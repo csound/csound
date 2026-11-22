@@ -2200,6 +2200,7 @@ struct CSOUND_ {
   uint32_t opcode_reclaim_busy;                              /* one consumer per Csound instance */
   /* Append new private fields at the very end to preserve CSOUND ABI offsets. */
   ORC_DELIMITER_SCAN orcScan;                                /* stateful scanner for live orchestra blocks */
+  int32_t lineventDiscardLine;                               /* discarding remainder of oversized -L line */
   /*struct CSOUND_ **self;*/
   /**@}*/
 #endif /* __BUILDING_LIBCSOUND */
