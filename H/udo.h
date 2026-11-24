@@ -144,6 +144,7 @@ void recycle_init_only_udo_instances(CSOUND *, INSDS *);
 int32_t user_opcode_recycled_init_only(const UOPCODE *);
 void build_user_opcode_rewire_plan(CSOUND *, OPCODINFO *);
 void free_opcode_info_chain(CSOUND *);
+void csound_publish_latest_udos(CSOUND *);
 
 /* Storage a pass-by-ref UDO argument was rewired onto (a caller argument or
    output work buffer), or NULL for an ordinary local or a pass-by-copy call.
