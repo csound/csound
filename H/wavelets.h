@@ -102,9 +102,10 @@ typedef struct {
   cs_float *kslew;
   int32_t bands;
   int32_t framesize;
+  int32_t hopsize;
   uint64_t generation;
-  uint64_t lastFrame;
-  int64_t frameStart;
+  uint64_t nextFrame;
+  int64_t framePos;
   int64_t outpos;
   AUXCH coef;
   AUXCH xnm1;
