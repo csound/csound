@@ -414,8 +414,22 @@ void instance_process_pending_turnoffs(CSOUND *csound)
   }
 
 #ifdef PARCS
-  if (csound->oparms->numThreads > 1 && (reclaim != NULL || anyFinalized))
-    dag_publish_active_snapshot_locked(csound);
+  if (csound->oparms->numThreads > 1 && (reclaim != NULL || anyFinalized)) {
+    if (dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS &&
+        reclaim != NULL &&
+        dag_load_active_snapshot(csound) != NULL) {
+      async_instance_lock(csound);
+      while (reclaim != NULL) {
+        INSDS *ip = reclaim;
+        reclaim = ip->init_turnoff_next;
+        ip->init_turnoff_next = NULL;
+        ATOMIC_SET(ip->free_pending, 1);
+        ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_RECLAIM);
+        enqueue_init_turnoff_locked(csound, ip);
+      }
+      async_instance_unlock(csound);
+    }
+  }
 #endif
 
   if (allocLocked)
@@ -1412,6 +1426,28 @@ uintptr_t event_insert_thread(void *p) {
           }
           initResult = instance_init_finish(csound, ip);
           if (error == 0 && initResult != INSTANCE_INIT_TURNOFF) {
+#ifdef PARCS
+            int32_t snapshotReady = 1;
+            if (initResult == INSTANCE_INIT_COMPLETE &&
+                csound->oparms->numThreads > 1 &&
+                dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS) {
+              csound->ErrorMsg(csound,
+                               Str("cannot publish active chain snapshot for instr %d: "
+                                   "out of memory\n"), ip->insno);
+              error = CSOUND_MEMORY;
+              ATOMIC_SET(ip->init_done, 0);
+              snapshotReady = 0;
+            }
+            if (snapshotReady) {
+              ATOMIC_SET8(ip->actflg, 1);
+              if (initResult == INSTANCE_INIT_COMPLETE) {
+                if (csound->oparms->numThreads > 1) {
+                  ATOMIC_INCR(csound->dag_changed);
+                }
+                ATOMIC_SET(ip->init_done, 1);
+              }
+            }
+#else
             ATOMIC_SET8(ip->actflg, 1);
             if (initResult == INSTANCE_INIT_COMPLETE) {
               if (csound->oparms->numThreads > 1) {
@@ -1419,6 +1455,7 @@ uintptr_t event_insert_thread(void *p) {
               }
               ATOMIC_SET(ip->init_done, 1);
             }
+#endif
           }
           else
             ATOMIC_SET(ip->init_done, 0);
@@ -1442,10 +1479,25 @@ uintptr_t event_insert_thread(void *p) {
           note_init_leave(outer);
           initResult = instance_init_finish(csound, ip);
           if (initResult == INSTANCE_INIT_COMPLETE && error == 0) {
+#ifdef PARCS
+            if (csound->oparms->numThreads > 1 &&
+                dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS) {
+              csound->ErrorMsg(csound,
+                               Str("cannot publish active chain snapshot for instr %d: "
+                                   "out of memory\n"), ip->insno);
+              error = CSOUND_MEMORY;
+            } else {
+              if (csound->oparms->numThreads > 1) {
+                ATOMIC_INCR(csound->dag_changed);
+              }
+              ATOMIC_SET(ip->init_done, 1);
+            }
+#else
             if (csound->oparms->numThreads > 1) {
               ATOMIC_INCR(csound->dag_changed);
             }
             ATOMIC_SET(ip->init_done, 1);
+#endif
           }
           if (error != 0)
             instance_init_request_turnoff(csound, ip);
@@ -1982,7 +2034,7 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
       ip->instance_id = csound->instance_count;
 #ifdef PARCS
     if (csound->oparms->numThreads > 1)
-      dag_publish_active_snapshot_locked(csound);
+      (void)dag_publish_active_snapshot_locked(csound);
 #endif
   }
 
@@ -2137,8 +2189,23 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
       csound->Message(csound, Str("instr %d now active:\n"), insno);
     show_allocs(csound);
   }
-  if (initResult == INSTANCE_INIT_COMPLETE && error == 0)
+  if (initResult == INSTANCE_INIT_COMPLETE && error == 0) {
+#ifdef PARCS
+    if (csound->oparms->numThreads > 1 &&
+        dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS) {
+      csound->ErrorMsg(csound,
+                       Str("cannot publish active chain snapshot for instr %d: "
+                           "out of memory\n"), insno);
+      ip->strarg = NULL;
+      if (csound->oparms->realtime)
+        instance_init_request_turnoff(csound, ip);
+      else
+        xturnoff_now(csound, ip);
+      return CSOUND_MEMORY;
+    }
+#endif
     instance_publish_ready(csound, ip);
+  }
   if (newevtp->pinstance != NULL) {
     /* place instance on output var memory */
     memcpy(newevtp->pinstance, &ip, sizeof(INSDS *));
@@ -2285,7 +2352,7 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
   ip->actflg++;                         /* and mark the instr active */
 #ifdef PARCS
   if (csound->oparms->numThreads > 1)
-    dag_publish_active_snapshot_locked(csound);
+    (void)dag_publish_active_snapshot_locked(csound);
 #endif
   ip->m_chnbp      = chn;               /* rec address of chnl ctrl blk */
   ip->m_pitch      = (unsigned char) mep->dat1;    /* rec MIDI data   */
@@ -2439,8 +2506,22 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
   }
   ip->tieflag = ip->reinitflag = 0;
   csound->tieflag = csound->reinitflag = 0;
-  if (initResult == INSTANCE_INIT_COMPLETE && error == 0)
+  if (initResult == INSTANCE_INIT_COMPLETE && error == 0) {
+#ifdef PARCS
+    if (csound->oparms->numThreads > 1 &&
+        dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS) {
+      csound->ErrorMsg(csound,
+                       Str("cannot publish active chain snapshot for instr %d: "
+                           "out of memory\n"), insno);
+      if (csound->oparms->realtime)
+        instance_init_request_turnoff(csound, ip);
+      else
+        xturnoff_now(csound, ip);
+      return CSOUND_MEMORY;
+    }
+#endif
     instance_publish_ready(csound, ip);
+  }
 
   if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME)) {
     char *name = csound->engineState.instrtxtp[insno]->insname;
@@ -3032,8 +3113,10 @@ void free_inactive_instances(CSOUND *csound)
      release files and memory after that lock is released. A caller may still
      serialize the surrounding section transition with alloc_spinlock. */
 #ifdef PARCS
-  if (csound->oparms->numThreads > 1)
-    dag_publish_active_snapshot_locked(csound);
+  if (csound->oparms->numThreads > 1 &&
+      dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS &&
+      dag_load_active_snapshot(csound) != NULL)
+    return;
 #endif
   inactive_instance_lock(csound);
   for (txtp = &(csound->engineState.instxtanchor);

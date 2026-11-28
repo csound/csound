@@ -118,6 +118,31 @@ int32_t prealloc_S(CSOUND *csound, AOP *p){
   return prealloc_(csound,p,1);
 }
 
+static int32_t inst_ops_refresh_snapshot_for_delete(CSOUND *csound)
+{
+#ifdef PARCS
+  if (csound->oparms->numThreads > 1) {
+    int32_t snapRes;
+    int32_t hasSnap;
+#if CSOUND_SPINLOCK_AVAILABLE
+    if (csound->realtime_locks_initialized)
+      csoundSpinLock(&csound->alloc_spinlock);
+#endif
+    snapRes = dag_publish_active_snapshot_locked(csound);
+    hasSnap = (dag_load_active_snapshot(csound) != NULL);
+#if CSOUND_SPINLOCK_AVAILABLE
+    if (csound->realtime_locks_initialized)
+      csoundSpinUnLock(&csound->alloc_spinlock);
+#endif
+    if (snapRes != CSOUND_SUCCESS && hasSnap)
+      return CSOUND_MEMORY;
+  }
+#else
+  IGN(csound);
+#endif
+  return CSOUND_SUCCESS;
+}
+
 int32_t delete_instr(CSOUND *csound, DELETEIN *p)
 {
   int32_t       n;
@@ -138,19 +163,11 @@ int32_t delete_instr(CSOUND *csound, DELETEIN *p)
                csound->engineState.instrtxtp[n] == NULL))
     return OK;                /* Instrument does not exist so noop */
   ip = csound->engineState.instrtxtp[n];
-#ifdef PARCS
-  if (csound->oparms->numThreads > 1) {
-#if CSOUND_SPINLOCK_AVAILABLE
-    if (csound->realtime_locks_initialized)
-      csoundSpinLock(&csound->alloc_spinlock);
-#endif
-    dag_publish_active_snapshot_locked(csound);
-#if CSOUND_SPINLOCK_AVAILABLE
-    if (csound->realtime_locks_initialized)
-      csoundSpinUnLock(&csound->alloc_spinlock);
-#endif
-  }
-#endif
+  if (UNLIKELY(inst_ops_refresh_snapshot_for_delete(csound) != CSOUND_SUCCESS))
+    return csound->InitError(
+        csound,
+        Str("Cannot update active chain snapshot before deleting instrument %d\n"),
+        n);
   active = ip->instance;
   while (active != NULL) {    /* Check there are no active instances */
     INSDS   *nxt = active->nxtinstance;
@@ -211,19 +228,11 @@ int32_t delete_instrdef_opcode(CSOUND *csound, DELETE_INSTRDEF *p)
                csound->engineState.instrtxtp[n] == NULL))
     return OK;                /* Instrument does not exist so noop */
   ip = csound->engineState.instrtxtp[n];
-#ifdef PARCS
-  if (csound->oparms->numThreads > 1) {
-#if CSOUND_SPINLOCK_AVAILABLE
-    if (csound->realtime_locks_initialized)
-      csoundSpinLock(&csound->alloc_spinlock);
-#endif
-    dag_publish_active_snapshot_locked(csound);
-#if CSOUND_SPINLOCK_AVAILABLE
-    if (csound->realtime_locks_initialized)
-      csoundSpinUnLock(&csound->alloc_spinlock);
-#endif
-  }
-#endif
+  if (UNLIKELY(inst_ops_refresh_snapshot_for_delete(csound) != CSOUND_SUCCESS))
+    return csound->InitError(
+        csound,
+        Str("Cannot update active chain snapshot before deleting instrument %d\n"),
+        n);
   active = ip->instance;
   while (active != NULL) {    /* Check there are no active instances */
     INSDS   *nxt = active->nxtinstance;
@@ -449,15 +458,29 @@ int32_t play_instr(CSOUND *csound, LINEVENT2 *p) {
         ip->nxtact = nxtp;
         ip->prvact = prvp;
         prvp->nxtact = ip;
+#ifdef PARCS
+        if (csound->oparms->numThreads > 1 &&
+            dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS) {
+          prvp->nxtact = nxtp;
+          ip->nxtact = NULL;
+          ip->prvact = NULL;
+          ATOMIC_SET(ip->init_done, 0);
+          ATOMIC_SET8(ip->actflg, 0);
+#if CSOUND_SPINLOCK_AVAILABLE
+          if (locked)
+            csoundSpinUnLock(&csound->alloc_spinlock);
+#endif
+          free_instance(csound, ip);
+          return csound->InitError(
+              csound, Str("could not publish active chain snapshot for instr %d\n"),
+              res);
+        }
+#endif
         if (csound->oparms->numThreads > 1) {
           ATOMIC_INCR(csound->dag_changed);
         } else {
           csound->dag_changed++;
         }
-#ifdef PARCS
-        if (csound->oparms->numThreads > 1)
-          dag_publish_active_snapshot_locked(csound);
-#endif
 #if CSOUND_SPINLOCK_AVAILABLE
         if (locked)
           csoundSpinUnLock(&csound->alloc_spinlock);
@@ -733,6 +756,9 @@ int32_t xtratim(CSOUND *csound, XTRADUR *p)
 int32_t splice_instance(CSOUND *csound, SPLICE_INSTR *p) {
   if (p->in->instance && p->nxt->instance) {
     int32_t res;
+    INSDS *ip = p->in->instance;
+    INSDS *old_prv;
+    INSDS *old_nxt;
 #if CSOUND_SPINLOCK_AVAILABLE
     int32_t locked = 0;
     if (csound->realtime_locks_initialized) {
@@ -740,21 +766,38 @@ int32_t splice_instance(CSOUND *csound, SPLICE_INSTR *p) {
       locked = 1;
     }
 #endif
+    old_prv = ip->prvact;
+    old_nxt = ip->nxtact;
     res = ((int32_t) *p->mode == 0) ?
-      splice_before_instance(csound, p->in->instance,
+      splice_before_instance(csound, ip,
                              p->nxt->instance) :
-      splice_after_instance(csound, p->in->instance,
+      splice_after_instance(csound, ip,
                             p->nxt->instance);
+#ifdef PARCS
+    if (res == CSOUND_SUCCESS && csound->oparms->numThreads > 1 &&
+        dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS) {
+      if (ip->prvact != old_prv || ip->nxtact != old_nxt) {
+        if (ip->prvact != NULL)
+          ip->prvact->nxtact = ip->nxtact;
+        if (ip->nxtact != NULL)
+          ip->nxtact->prvact = ip->prvact;
+        ip->prvact = old_prv;
+        ip->nxtact = old_nxt;
+        if (old_prv != NULL) {
+          old_prv->nxtact = ip;
+          if (old_nxt != NULL)
+            old_nxt->prvact = ip;
+        }
+      }
+      res = CSOUND_MEMORY;
+    }
+#endif
     if (res == CSOUND_SUCCESS) {
       if (csound->oparms->numThreads > 1) {
         ATOMIC_INCR(csound->dag_changed);
       } else {
         csound->dag_changed++;
       }
-#ifdef PARCS
-      if (csound->oparms->numThreads > 1)
-        dag_publish_active_snapshot_locked(csound);
-#endif
     }
 #if CSOUND_SPINLOCK_AVAILABLE
     if (locked)

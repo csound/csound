@@ -6432,6 +6432,292 @@ endin
 #endif
 }
 
+namespace {
+struct SnapshotAllocFailState {
+    size_t targetSize = 0;
+    std::atomic<int> failRemaining{0};
+    std::atomic<bool> failAlways{false};
+    std::atomic<int> failCount{0};
+};
+
+SnapshotAllocFailState &getSnapshotAllocFailState()
+{
+    static SnapshotAllocFailState state;
+    return state;
+}
+
+void *snapshotFailAllocHook(size_t sz)
+{
+    SnapshotAllocFailState &state = getSnapshotAllocFailState();
+    if (sz == state.targetSize) {
+        if (state.failAlways.load(std::memory_order_acquire)) {
+            state.failCount.fetch_add(1, std::memory_order_acq_rel);
+            return nullptr;
+        }
+        int expected = state.failRemaining.load(std::memory_order_acquire);
+        while (expected > 0 &&
+               !state.failRemaining.compare_exchange_weak(
+                   expected, expected - 1, std::memory_order_acq_rel)) {
+        }
+        if (expected > 0) {
+            state.failCount.fetch_add(1, std::memory_order_acq_rel);
+            return nullptr;
+        }
+    }
+    return malloc(sz);
+}
+
+struct SnapshotAllocHookGuard {
+    explicit SnapshotAllocHookGuard(size_t targetBytes, int onceCount, bool always) {
+        SnapshotAllocFailState &state = getSnapshotAllocFailState();
+        state.targetSize = targetBytes;
+        state.failCount.store(0, std::memory_order_release);
+        state.failRemaining.store(onceCount, std::memory_order_release);
+        state.failAlways.store(always, std::memory_order_release);
+#ifdef PARCS
+        dag_set_snapshot_alloc_for_test(snapshotFailAllocHook);
+#endif
+    }
+    ~SnapshotAllocHookGuard() {
+#ifdef PARCS
+        dag_set_snapshot_alloc_for_test(nullptr);
+#endif
+        SnapshotAllocFailState &state = getSnapshotAllocFailState();
+        state.failAlways.store(false, std::memory_order_release);
+        state.failRemaining.store(0, std::memory_order_release);
+    }
+};
+}  // namespace
+
+TEST(ParcsTests, SnapshotAllocationFailureDoesNotSkipReadyNoteUnderContention)
+{
+#if !defined(PARCS) || !CSOUND_SPINLOCK_AVAILABLE || \
+    (!defined(HAVE_ATOMIC_BUILTIN) && !defined(MSVC))
+    GTEST_SKIP() << "PARCS realtime snapshot requires native atomics";
+#else
+    struct SpinLockGuardThread {
+        spin_lock_t *lock;
+        std::atomic<bool> acquired{false};
+        std::atomic<bool> release{false};
+        std::thread worker;
+
+        explicit SpinLockGuardThread(spin_lock_t *l) : lock(l) {
+            worker = std::thread([this]() {
+                csoundSpinLock(lock);
+                acquired.store(true, std::memory_order_release);
+                while (!release.load(std::memory_order_acquire)) {
+                    csoundSleep(1);
+                }
+                csoundSpinUnLock(lock);
+            });
+            while (!acquired.load(std::memory_order_acquire)) {
+                csoundSleep(1);
+            }
+        }
+
+        void unlockAndJoin() {
+            if (worker.joinable()) {
+                release.store(true, std::memory_order_release);
+                worker.join();
+            }
+        }
+
+        ~SpinLockGuardThread() {
+            unlockAndJoin();
+        }
+    };
+
+    const size_t twoItemSnapBytes =
+        offsetof(DAG_ACTIVE_SNAPSHOT, items) + sizeof(INSDS *) * 2;
+    const char *orc = R"(
+sr = 44100
+ksmps = 32
+nchnls = 1
+0dbfs = 1
+
+instr 1
+  kCount init 0
+  kCount += 1
+  chnset kCount, "i1"
+endin
+
+instr 2
+  kCount init 0
+  kCount += 1
+  chnset kCount, "i2"
+endin
+)";
+
+    // Subcase A: 1-shot dag_alloc_snapshot(2) failure at splice time recovers
+    // before instance_publish_ready(), so note 2 is included in the snapshot
+    // and runs on every contended period.
+    {
+        CSOUND *csound = csoundCreate(nullptr, nullptr);
+        ASSERT_NE(nullptr, csound);
+        ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n"));
+        ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-d"));
+        ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-m0"));
+        ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "--realtime"));
+        ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-j2"));
+        ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, orc));
+        csoundReadScore(csound, "i 1 0 10\ne 11\n");
+        ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+        ASSERT_TRUE(csound->realtime_locks_initialized);
+
+        bool instr1Ready = false;
+        for (int step = 0; step < 2000; step++) {
+            ASSERT_EQ(0, csoundPerformKsmps(csound));
+            if (csound->dag_num_active == 1 &&
+                parcsAtomicLoadInt32(&csound->dag_changed) == 0 &&
+                csound->dag_task_map != nullptr &&
+                csound->dag_task_map[0]->insno == 1 &&
+                parcsAtomicLoadInt32(&csound->dag_task_map[0]->init_done) == 1) {
+                instr1Ready = true;
+                break;
+            }
+            csoundSleep(1);
+        }
+        ASSERT_TRUE(instr1Ready);
+
+        int32_t err = 0;
+        {
+            SnapshotAllocHookGuard guard(twoItemSnapBytes, 1, false);
+            csoundReadScore(csound, "i 2 0 10\n");
+            ASSERT_EQ(0, csoundPerformKsmps(csound));
+
+            bool instr2Ready = false;
+            for (int step = 0; step < 2000; step++) {
+                csoundSpinLock(&csound->alloc_spinlock);
+                for (INSDS *ip = csound->actanchor.nxtact; ip != nullptr;
+                     ip = ip->nxtact) {
+                    if (ip->insno == 2 &&
+                        parcsAtomicLoadInt32(&ip->init_done) == 1 &&
+                        parcsAtomicLoadInt32(&csound->dag_changed) > 0) {
+                        instr2Ready = true;
+                        break;
+                    }
+                }
+                csoundSpinUnLock(&csound->alloc_spinlock);
+                if (instr2Ready) {
+                    break;
+                }
+                csoundSleep(1);
+            }
+            ASSERT_TRUE(instr2Ready);
+            EXPECT_EQ(1, getSnapshotAllocFailState().failCount.load(
+                             std::memory_order_acquire));
+            EXPECT_EQ(1, csound->dag_num_active);
+            const DAG_ACTIVE_SNAPSHOT *snap = dag_load_active_snapshot(csound);
+            ASSERT_NE(nullptr, snap);
+            EXPECT_EQ(2, snap->count);
+
+            cs_float i1Before = csoundGetControlChannel(csound, "i1", &err);
+            ASSERT_EQ(FL(0.0), csoundGetControlChannel(csound, "i2", &err));
+            {
+                SpinLockGuardThread holder(&csound->alloc_spinlock);
+                for (int k = 0; k < 5; k++) {
+                    ASSERT_EQ(0, csoundPerformKsmps(csound));
+                }
+                holder.unlockAndJoin();
+            }
+            EXPECT_EQ(i1Before + FL(5.0), csoundGetControlChannel(csound, "i1", &err));
+            EXPECT_EQ(FL(5.0), csoundGetControlChannel(csound, "i2", &err));
+        }
+
+        csoundDestroy(csound);
+    }
+
+    // Subcase B: persistent dag_alloc_snapshot(2) failure rejects note 2
+    // instead of publishing init_done = 1 while leaving it out of the
+    // fallback snapshot.
+    {
+        CSOUND *csound = csoundCreate(nullptr, nullptr);
+        ASSERT_NE(nullptr, csound);
+        ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n"));
+        ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-d"));
+        ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-m0"));
+        ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "--realtime"));
+        ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-j2"));
+        ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, orc));
+        csoundReadScore(csound, "i 1 0 10\ne 11\n");
+        ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+        ASSERT_TRUE(csound->realtime_locks_initialized);
+
+        bool instr1Ready = false;
+        for (int step = 0; step < 2000; step++) {
+            ASSERT_EQ(0, csoundPerformKsmps(csound));
+            if (csound->dag_num_active == 1 &&
+                parcsAtomicLoadInt32(&csound->dag_changed) == 0 &&
+                csound->dag_task_map != nullptr &&
+                csound->dag_task_map[0]->insno == 1 &&
+                parcsAtomicLoadInt32(&csound->dag_task_map[0]->init_done) == 1) {
+                instr1Ready = true;
+                break;
+            }
+            csoundSleep(1);
+        }
+        ASSERT_TRUE(instr1Ready);
+
+        int32_t err = 0;
+        {
+            SnapshotAllocHookGuard guard(twoItemSnapBytes, 0, true);
+            csoundReadScore(csound, "i 2 0 10\n");
+            ASSERT_EQ(0, csoundPerformKsmps(csound));
+
+            bool sawPersistentFail = false;
+            for (int step = 0; step < 2000; step++) {
+                if (getSnapshotAllocFailState().failCount.load(
+                        std::memory_order_acquire) >= 2) {
+                    sawPersistentFail = true;
+                    break;
+                }
+                csoundSleep(1);
+            }
+            ASSERT_TRUE(sawPersistentFail);
+
+            // Synchronize on alloc_spinlock so insert_new() has returned and
+            // confirm no instr 2 node was marked ready outside the snapshot.
+            csoundSpinLock(&csound->alloc_spinlock);
+            for (INSDS *ip = csound->actanchor.nxtact; ip != nullptr;
+                 ip = ip->nxtact) {
+                if (ip->insno == 2) {
+                    EXPECT_EQ(0, parcsAtomicLoadInt32(&ip->init_done));
+                }
+            }
+            csoundSpinUnLock(&csound->alloc_spinlock);
+
+            cs_float i1Before = csoundGetControlChannel(csound, "i1", &err);
+            {
+                SpinLockGuardThread holder(&csound->alloc_spinlock);
+                for (int k = 0; k < 5; k++) {
+                    ASSERT_EQ(0, csoundPerformKsmps(csound));
+                }
+                holder.unlockAndJoin();
+            }
+            EXPECT_EQ(i1Before + FL(5.0), csoundGetControlChannel(csound, "i1", &err));
+            EXPECT_EQ(FL(0.0), csoundGetControlChannel(csound, "i2", &err));
+        }
+
+        // Disarmed: drain turnoff and verify a subsequent instr 2 starts and runs.
+        for (int k = 0; k < 4; k++) {
+            ASSERT_EQ(0, csoundPerformKsmps(csound));
+        }
+        csoundReadScore(csound, "i 2 0 10\n");
+        bool recovered = false;
+        for (int step = 0; step < 2000; step++) {
+            ASSERT_EQ(0, csoundPerformKsmps(csound));
+            if (csoundGetControlChannel(csound, "i2", &err) >= FL(5.0)) {
+                recovered = true;
+                break;
+            }
+            csoundSleep(1);
+        }
+        EXPECT_TRUE(recovered);
+        csoundDestroy(csound);
+    }
+#endif
+}
+
 #if !defined(_WIN32)
 TEST_F(OrcCompileTests, LineventPipeDoesNotBlockWhileProducerIsOpen)
 {

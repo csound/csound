@@ -1322,8 +1322,9 @@ typedef struct dag_active_snapshot {
 
 #ifdef PARCS
 const DAG_ACTIVE_SNAPSHOT *dag_load_active_snapshot(CSOUND *csound);
-void dag_publish_active_snapshot_locked(CSOUND *csound);
+int32_t dag_publish_active_snapshot_locked(CSOUND *csound);
 void dag_cleanup_active_snapshots(CSOUND *csound);
+void dag_set_snapshot_alloc_for_test(void *(*alloc_fn)(size_t));
 #endif
 #endif
 

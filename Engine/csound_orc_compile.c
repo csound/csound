@@ -2394,7 +2394,7 @@ void merge_state(CSOUND *csound, ENGINE_STATE *engineState,
   if (!landed || setjmp(landing.target) == 0) {
 #ifdef PARCS
     if (csound->oparms->numThreads > 1)
-      dag_publish_active_snapshot_locked(csound);
+      (void)dag_publish_active_snapshot_locked(csound);
 #endif
     merge_engine_state(csound, engineState, typetable);
     run_merged_global_init(csound, ids);
@@ -2432,7 +2432,7 @@ void merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
     allocLocked = 1;
 #ifdef PARCS
     if (csound->oparms->numThreads > 1)
-      dag_publish_active_snapshot_locked(csound);
+      (void)dag_publish_active_snapshot_locked(csound);
 #endif
     named_instr_assign_numbers(csound, engineState);
     merge_engine_state(csound, engineState, typetable);

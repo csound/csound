@@ -300,12 +300,22 @@ static void dag_retire_active_snapshot_locked(CSOUND *csound,
     }
 }
 
+static void *(*dag_snapshot_alloc_hook)(size_t) = NULL;
+
+void dag_set_snapshot_alloc_for_test(void *(*alloc_fn)(size_t))
+{
+    dag_snapshot_alloc_hook = alloc_fn;
+}
+
 static DAG_ACTIVE_SNAPSHOT *dag_alloc_snapshot(int32_t count)
 {
     size_t alloc_items = (size_t)(count > 0 ? count : 1);
     size_t sz = offsetof(DAG_ACTIVE_SNAPSHOT, items) +
                 sizeof(INSDS *) * alloc_items;
-    DAG_ACTIVE_SNAPSHOT *snap = (DAG_ACTIVE_SNAPSHOT *)malloc(sz);
+    DAG_ACTIVE_SNAPSHOT *snap =
+        (DAG_ACTIVE_SNAPSHOT *)(dag_snapshot_alloc_hook != NULL
+                                    ? dag_snapshot_alloc_hook(sz)
+                                    : malloc(sz));
     if (snap != NULL) {
       snap->count = count;
       snap->retired_epoch = 0;
@@ -322,11 +332,15 @@ static void dag_publish_active_snapshot_from_array_locked(
     DAG_ACTIVE_SNAPSHOT *new_snap;
 
     dag_reclaim_active_snapshots_locked(csound);
-    if (old_snap == NULL && count == 0)
+    if (count == 0) {
+      if (old_snap != NULL) {
+        dag_store_active_snapshot(csound, NULL);
+        dag_retire_active_snapshot_locked(csound, old_snap);
+      }
       return;
+    }
     if (old_snap != NULL && old_snap->count == count &&
-        (count == 0 ||
-         memcmp(old_snap->items, items, sizeof(INSDS *) * (size_t)count) == 0))
+        memcmp(old_snap->items, items, sizeof(INSDS *) * (size_t)count) == 0)
       return;
 
     new_snap = dag_alloc_snapshot(count);
@@ -335,19 +349,18 @@ static void dag_publish_active_snapshot_from_array_locked(
                                       ATOMIC_GET(csound->performance_epoch));
       return;
     }
-    if (count > 0)
-      memcpy(new_snap->items, items, sizeof(INSDS *) * (size_t)count);
+    memcpy(new_snap->items, items, sizeof(INSDS *) * (size_t)count);
     dag_store_active_snapshot(csound, new_snap);
     dag_retire_active_snapshot_locked(csound, old_snap);
 }
 
-void dag_publish_active_snapshot_locked(CSOUND *csound)
+int32_t dag_publish_active_snapshot_locked(CSOUND *csound)
 {
     DAG_ACTIVE_SNAPSHOT *old_snap;
     int32_t attempt;
 
     if (csound == NULL)
-      return;
+      return CSOUND_SUCCESS;
     dag_reclaim_active_snapshots_locked(csound);
     old_snap = csound->dag_active_snapshot;
 
@@ -365,10 +378,15 @@ void dag_publish_active_snapshot_locked(CSOUND *csound)
           same = 0;
         expected_count++;
       }
-      if (old_snap == NULL && expected_count == 0)
-        return;
+      if (expected_count == 0) {
+        if (old_snap != NULL) {
+          dag_store_active_snapshot(csound, NULL);
+          dag_retire_active_snapshot_locked(csound, old_snap);
+        }
+        return CSOUND_SUCCESS;
+      }
       if (same && expected_count == old_snap->count)
-        return;
+        return CSOUND_SUCCESS;
 
       new_snap = dag_alloc_snapshot(expected_count);
       if (new_snap == NULL)
@@ -383,13 +401,14 @@ void dag_publish_active_snapshot_locked(CSOUND *csound)
         new_snap->count = filled;
         dag_store_active_snapshot(csound, new_snap);
         dag_retire_active_snapshot_locked(csound, old_snap);
-        return;
+        return CSOUND_SUCCESS;
       }
       free(new_snap);
     }
 
     dag_pin_snapshot_inactive_nodes(old_snap,
                                     ATOMIC_GET(csound->performance_epoch));
+    return CSOUND_MEMORY;
 }
 
 void dag_cleanup_active_snapshots(CSOUND *csound)
