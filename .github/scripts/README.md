@@ -31,9 +31,11 @@ Its cache key includes the SDK, compiler, build tools, both target architectures
 and dependency build scripts. Save these libraries before packaging changes
 their install names. Update a revision or build script to refresh that cache.
 
-The macOS Homebrew and Linux sanitizer jobs each build once and publish a tar
-archive, which keeps executable permissions and framework symlinks. Four test
-jobs restore that build at the same path and use the same source commit.
+The Ubuntu apt-get, Linux sanitizer and macOS Homebrew jobs each build once
+and publish a tar archive, which keeps executable permissions and framework
+symlinks. Four test jobs restore that build at the same path and use the same
+source commit. The Ubuntu build and test jobs also install the pinned WASI SDK
+and Wasmtime C API at the same paths.
 `ci-test-shards.py` discovers both full suites, keeps CTest fixtures together,
 and divides each suite between the runners. It checks each runner's actual
 JUnit and CSD results against its assigned tests. The final jobs keep the

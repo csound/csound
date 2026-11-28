@@ -69,20 +69,14 @@ jobs:
           label: release
           github_token: ${{ secrets.GITHUB_TOKEN }}          
 
-  linux_build:
-    name: Linux/Ubuntu build (apt-get)
+  linux_ubuntu_build:
+    name: Linux/Ubuntu - build
     runs-on: ubuntu-latest
     env:
       CC: clang
       CXX: clang++
       CFLAGS: -Wshorten-64-to-32 -Wpointer-sign -Wformat-security -Wimplicit-const-int-float-conversion
       CXXFLAGS: -Wshorten-64-to-32 -Wformat-security -Wimplicit-const-int-float-conversion -Wwritable-strings
-      CSOUND_WASI_SDK_VERSION: '34'
-      CSOUND_WASI_SDK_FULL_VERSION: '34.0'
-      CSOUND_WASI_SDK_SHA256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
-      # Stay on the supported 48 LTS line and take its patch updates.
-      CSOUND_WASMTIME_VERSION: '48.0.5'
-      CSOUND_WASMTIME_SHA256: 81fffe5fe895c7f8f84a744f4d4d165dda28793d00ee943ee71fcfb6ab5ed923
     steps:
       - name: Checkout Source Code
         uses: actions/checkout@v7.0.1
@@ -95,39 +89,9 @@ jobs:
           compiler-cache: 'true'
 
       - name: Install Dependencies
-        uses: ./.github/actions/install-apt
-        with:
-          packages: >-
-            ninja-build ccache cmake curl xz-utils libgtest-dev libsndfile1-dev
-            libasound2-dev libjack-dev portaudio19-dev libportmidi-dev libpulse-dev
-            swig liblua5.1-0-dev default-jdk liblo-dev bison flex gettext
-            libsamplerate0-dev libpipewire-0.3-dev
+        uses: ./.github/actions/native-test-deps
 
-      - name: Download WASI SDK
-        id: wasi-sdk
-        uses: ./.github/actions/fetch-archive
-        with:
-          url: https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${{ env.CSOUND_WASI_SDK_VERSION }}/wasi-sdk-${{ env.CSOUND_WASI_SDK_FULL_VERSION }}-x86_64-linux.tar.gz
-          sha256: ${{ env.CSOUND_WASI_SDK_SHA256 }}
-      - name: Install WASI SDK
-        env:
-          ARCHIVE_PATH: ${{ steps.wasi-sdk.outputs.path }}
-        run: |
-          tar -xzf "$ARCHIVE_PATH" -C "$RUNNER_TEMP"
-          echo "WASI_SDK_PATH=$RUNNER_TEMP/wasi-sdk-$CSOUND_WASI_SDK_FULL_VERSION-x86_64-linux" >> "$GITHUB_ENV"
-
-      - name: Download Wasmtime C API
-        id: wasmtime
-        uses: ./.github/actions/fetch-archive
-        with:
-          url: https://github.com/bytecodealliance/wasmtime/releases/download/v${{ env.CSOUND_WASMTIME_VERSION }}/wasmtime-v${{ env.CSOUND_WASMTIME_VERSION }}-x86_64-linux-c-api.tar.xz
-          sha256: ${{ env.CSOUND_WASMTIME_SHA256 }}
-      - name: Install Wasmtime C API
-        env:
-          ARCHIVE_PATH: ${{ steps.wasmtime.outputs.path }}
-        run: |
-          tar -xJf "$ARCHIVE_PATH" -C "$RUNNER_TEMP"
-          echo "CSOUND_WASMTIME_ROOT=$RUNNER_TEMP/wasmtime-v$CSOUND_WASMTIME_VERSION-x86_64-linux-c-api" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-wasm-test-toolchain
 
       - name: Configure without Wasmtime
         run: |
@@ -176,16 +140,65 @@ jobs:
           cd build
           ninja
 
-      - name: Run unit tests
+      - name: Require the Wasmtime opcode cache test
+        shell: bash
         run: |
-          cd build
-          ctest -R '^commandline_wasmtime_opcode_cache$' --no-tests=error --output-on-failure
-          ctest -LE wasmtime -j$(nproc) --output-on-failure
-          
-      - name: Run CSD tests
-        run: |
-          cd build
-          ninja csdtests
+          ctest --test-dir build -R '^commandline_wasmtime_opcode_cache$' --show-only=json-v1 | python3 -c '
+          import json
+          import sys
+
+          if not any(test["name"] == "commandline_wasmtime_opcode_cache"
+                     for test in json.load(sys.stdin)["tests"]):
+              sys.exit("Wasmtime opcode cache test was not registered")
+          '
+
+      - name: Publish test build
+        uses: ./.github/actions/publish-test-build
+        with:
+          build: build
+          name: linux-ubuntu
+
+  linux_ubuntu_tests:
+    name: Linux/Ubuntu - tests ${{ matrix.part }} of 4
+    needs: linux_ubuntu_build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 0
+            part: 1
+          - shard: 1
+            part: 2
+          - shard: 2
+            part: 3
+          - shard: 3
+            part: 4
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: ./.github/actions/native-test-deps
+      - uses: ./.github/actions/setup-wasm-test-toolchain
+      - uses: ./.github/actions/run-test-shard
+        with:
+          build: build
+          name: linux-ubuntu
+          shard: ${{ matrix.shard }}
+
+  linux_build:
+    name: Linux/Ubuntu build (apt-get)
+    if: always()
+    needs: [linux_ubuntu_build, linux_ubuntu_tests]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every test group to pass
+        env:
+          BUILD_RESULT: ${{ needs.linux_ubuntu_build.result }}
+          TEST_RESULT: ${{ needs.linux_ubuntu_tests.result }}
+        run: test "$BUILD_RESULT" = success && test "$TEST_RESULT" = success
+      - uses: actions/checkout@v7.0.1
+      - uses: ./.github/actions/audit-test-shards
+        with:
+          name: linux-ubuntu
 
   linux_sanitizer_build:
     name: Linux ASan + UBSan - build
