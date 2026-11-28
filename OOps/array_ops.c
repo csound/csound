@@ -140,14 +140,18 @@ int32_t tabfill(CSOUND *csound, TABFILL *p)
       OPCODE_COPY_STATUS status =
         opcode_dataspace_acquire_copy(csound, src, p->h.insdshead,
                                       &dataspace, NULL, NULL, NULL, NULL);
-      if (status == OPCODE_COPY_ENDED || status == OPCODE_COPY_CONTEXT) {
+      if (status == OPCODE_COPY_ENDED || status == OPCODE_COPY_CONTEXT ||
+          status == OPCODE_COPY_BUSY) {
         const char *message = status == OPCODE_COPY_ENDED
           ? Str("opcode object UDO instance has ended\n")
-          : Str("could not copy opcode object: incompatible context\n");
+          : status == OPCODE_COPY_CONTEXT
+            ? Str("could not copy opcode object: incompatible context\n")
+            : Str("opcode object changed during copy\n");
         if (csound->mode == 1) return csound->InitError(csound, "%s", message);
         return csound->PerfError(csound, &p->h, "%s", message);
       }
-      if (status == OPCODE_COPY_OK) opcode_dataspace_decref(dataspace);
+      if (status == OPCODE_COPY_OK)
+        opcode_dataspace_release_acquired(csound, NULL, dataspace, 0);
     }
   }
   if (UNLIKELY(tabinit(csound, p->ans, nargs, p->h.insdshead) != OK))

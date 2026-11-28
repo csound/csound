@@ -4132,7 +4132,8 @@ static int32_t struct_opcode_sources_copyable(CSOUND *csound,
         csound, (OPCODEOBJ *) &member->value, ctx, &dataspace,
         NULL, NULL, NULL, NULL);
       if (status != OPCODE_COPY_OK && status != OPCODE_COPY_EMPTY) return NOTOK;
-      if (dataspace != NULL) opcode_dataspace_decref(dataspace);
+      if (dataspace != NULL)
+        opcode_dataspace_release_acquired(csound, NULL, dataspace, 0);
     }
     else if (member->varType == &CS_VAR_TYPE_ARRAY) {
       if (csound_opcode_array_sources_copyable(

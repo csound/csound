@@ -601,7 +601,8 @@ int32_t csound_opcode_array_sources_copyable(CSOUND *csound,
                 status == OPCODE_COPY_CONTEXT)) return NOTOK;
     if(UNLIKELY(status != OPCODE_COPY_OK &&
                 status != OPCODE_COPY_EMPTY)) return NOTOK;
-    if(status == OPCODE_COPY_OK) opcode_dataspace_decref(dataspace);
+    if(status == OPCODE_COPY_OK)
+      opcode_dataspace_release_acquired(csound, NULL, dataspace, 0);
   }
   return OK;
 }
@@ -841,52 +842,42 @@ static void opcodedef_copy_value(CSOUND* csound, const CS_TYPE* cstype, void* de
                        get_opcode_short_name(csound, p->entries->entries[0]->opname));
 }
 
-static void opcode_copy_value(CSOUND* csound, const CS_TYPE* cstype, void* dest,
-                       const void* src, INSDS *ctx) {
-  OPCODEOBJ *p, *psrc;
+OPCODE_COPY_STATUS opcode_copy_value_checked(CSOUND *csound, OPCODEOBJ *p,
+                                             OPCODEOBJ *psrc, INSDS *ctx) {
   OPDS *dataspace = NULL;
   cs_float **outargp = NULL, **inargp = NULL;
   size_t size = 0;
   uint32_t udo_flag = 0;
   OPCODE_COPY_STATUS status;
-  if (UNLIKELY(src == NULL || dest == NULL)) return;
-  p = (OPCODEOBJ *) dest;
-  psrc = (OPCODEOBJ *) src;
-  if(p->readonly) {
-    csound->Warning(csound, Str("opcode instance var is read-only:"
-                       " copy value bypassed\n"));
-    return;
-  }
+  if (UNLIKELY(psrc == NULL || p == NULL)) return OPCODE_COPY_OK;
   status = opcode_dataspace_acquire_copy(csound, psrc, ctx, &dataspace,
                                          &size, &outargp, &inargp, &udo_flag);
-  if(status == OPCODE_COPY_ENDED) {
+  if(status == OPCODE_COPY_ENDED || status == OPCODE_COPY_CONTEXT ||
+     status == OPCODE_COPY_BUSY)
+    return status;
+  status = opcode_dataspace_assign_copy(csound, p, dataspace, size,
+                                         outargp, inargp, udo_flag);
+  if(status == OPCODE_COPY_READONLY && dataspace != NULL)
+    opcode_dataspace_release_acquired(csound, NULL, dataspace, 0);
+  return status;
+}
+
+static void opcode_copy_value(CSOUND* csound, const CS_TYPE* cstype, void* dest,
+                              const void* src, INSDS *ctx) {
+  if(UNLIKELY(src == NULL || dest == NULL)) return;
+  OPCODE_COPY_STATUS status = opcode_copy_value_checked(csound,
+    (OPCODEOBJ *) dest, (OPCODEOBJ *) src, ctx);
+  if(status == OPCODE_COPY_ENDED)
     csound->Warning(csound, Str("opcode object UDO instance has ended: "
                        "copy value bypassed\n"));
-    return;
-  }
-  if(status == OPCODE_COPY_CONTEXT) {
+  else if(status == OPCODE_COPY_CONTEXT)
     csound->Warning(csound, Str("mismatching context: copy value bypassed\n"));
-    return;
-  }
-  if(status == OPCODE_COPY_EMPTY) {
-    opcode_dataspace_release(csound, p, 1);
-    p->size = 0;
-    p->udo_flag = 0;
-    p->readonly = 0;
-    return;
-  }
-  if(p->dataspace == dataspace) {
-    opcode_dataspace_decref(dataspace);
-    p->readonly = 0;
-    return;
-  }
-  opcode_dataspace_release(csound, p, 1);
-  p->dataspace = dataspace;
-  p->size = size;
-  p->outargp = outargp;
-  p->inargp = inargp;
-  p->udo_flag = udo_flag;
-  p->readonly = 0;
+  else if(status == OPCODE_COPY_READONLY)
+    csound->Warning(csound, Str("opcode instance var is read-only:"
+                       " copy value bypassed\n"));
+  else if(status == OPCODE_COPY_BUSY)
+    csound->Warning(csound, Str("opcode object changed during copy:"
+                       " copy value bypassed\n"));
 }
 
 

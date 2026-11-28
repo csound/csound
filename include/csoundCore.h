@@ -2003,6 +2003,7 @@ struct CSOUND_ {
 
   /* -------- Memory management -------- */
   void *memalloc_db;                                         /* memory allocation database */
+  void *opcode_retired_head;                                 /* opcode storage awaiting reclamation */
   ALLOC_DATA *alloc_queue;                                   /* queue of allocations pending free */
   volatile long alloc_queue_items;                          /* number of entries in the allocation queue */
   unsigned long alloc_queue_active;                          /* allocations currently active */
@@ -2145,6 +2146,7 @@ struct CSOUND_ {
   cs_float alloc_queue_work_p1;                              /* and that note's p1 */
   int32_t alloc_queue_work_note;                             /* that request has a p1: it starts or ties a note, it is no reinit */
   int32_t preserve_subnormals;                              /* preserve subnormal inputs and results on x86 */
+  volatile long opcode_active_callbacks;                    /* opcode object callbacks that may read setp slots */
   /*struct CSOUND_ **self;*/
   /**@}*/
 #endif /* __BUILDING_LIBCSOUND */
