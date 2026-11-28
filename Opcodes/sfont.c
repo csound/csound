@@ -384,7 +384,7 @@ static int32_t SfPlay_set(CSOUND *csound, SFPLAY *p)
             int32_t ipan;
             cs_double freq, orgfreq;
             cs_double tuneCorrection = split->coarseTune + layer->coarseTune +
-              (split->fineTune + layer->fineTune)*0.01;
+              (split->fineTune + layer->fineTune + sample->chCorrection)*0.01;
             int32_t orgkey = split->overridingRootKey, nm = notnum;
             if (orgkey == -1) orgkey = sample->byOriginalKey;
             orgfreq = globals->pitches[orgkey];
@@ -749,7 +749,7 @@ static int32_t SfPlayMono_set(CSOUND *csound, SFPLAYMONO *p)
             DWORD start=sample->dwStart;
             cs_double freq, orgfreq;
             cs_double tuneCorrection = split->coarseTune + layer->coarseTune +
-              (split->fineTune + layer->fineTune)*0.01;
+              (split->fineTune + layer->fineTune + sample->chCorrection)*0.01;
             int32_t orgkey = split->overridingRootKey, nn = notnum;
             if (orgkey == -1) orgkey = sample->byOriginalKey;
             orgfreq = globals->pitches[orgkey] ;
@@ -1019,7 +1019,8 @@ static int32_t SfInstrPlay_set(CSOUND *csound, SFIPLAY *p)
           DWORD start=sample->dwStart;
           cs_float attenuation, pan;
           cs_double freq, orgfreq;
-          cs_double tuneCorrection = split->coarseTune + split->fineTune*0.01;
+          cs_double tuneCorrection = split->coarseTune +
+            (split->fineTune + sample->chCorrection)*0.01;
           int32_t orgkey = split->overridingRootKey, nn = notnum;
           if (orgkey == -1) orgkey = sample->byOriginalKey;
           orgfreq = globals->pitches[orgkey] ;
@@ -1302,7 +1303,8 @@ static int32_t SfInstrPlayMono_set(CSOUND *csound, SFIPLAYMONO *p)
           sfSample *sample = split->sample;
           DWORD start=sample->dwStart;
           cs_double freq, orgfreq;
-          cs_double tuneCorrection = split->coarseTune + split->fineTune/100.0;
+          cs_double tuneCorrection = split->coarseTune +
+            (split->fineTune + sample->chCorrection)/100.0;
           int32_t orgkey = split->overridingRootKey, nn = (int32_t) notnum;
           if (orgkey == -1) orgkey = sample->byOriginalKey;
           orgfreq = globals->pitches[orgkey];
@@ -2339,7 +2341,7 @@ static int32_t sflooper_init(CSOUND *csound, sflooper *p)
             int32_t ipan;
             cs_double freq, orgfreq;
             cs_double tuneCorrection = split->coarseTune + layer->coarseTune +
-              (split->fineTune + layer->fineTune)*0.01;
+              (split->fineTune + layer->fineTune + sample->chCorrection)*0.01;
             int32_t orgkey = split->overridingRootKey;
             if (orgkey == -1) orgkey = sample->byOriginalKey;
             orgfreq = globals->pitches[orgkey];
