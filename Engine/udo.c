@@ -67,6 +67,13 @@ static int32_t useropcd_init_only(CSOUND *csound, UOPCODE *p)
   return OK;  // no-op
 }
 
+int32_t user_opcode_recycled_init_only(const UOPCODE *p)
+{
+  /* Recycling installs this no-op callback. Normal turnoff restores useropcd. */
+  return p != NULL && p->ip == NULL &&
+    p->h.perf == (SUBR)useropcd_init_only;
+}
+
 /* A copied audio array belongs to its receiving instrument. Keep its shape,
    but allocate each element for that instrument's ksmps. */
 static int32_t udo_init_audio_array(CSOUND *csound, ARRAYDAT *destination,

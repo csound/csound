@@ -88,6 +88,7 @@ typedef struct {
 } OPCODE_NATIVE_OWNER_LIST;
 
 #define OPCODE_NATIVE_OWNER_KEY "_csound_native_opcode_objects"
+#define OPCODE_INIT_ONLY_NOTE_KEY "_csound_init_only_opcode_note"
 #define OPCODE_NATIVE_ENDING 0x80000000u
 #define OPCODE_NATIVE_ACTIVE 0x7fffffffu
 
@@ -1602,6 +1603,9 @@ struct opcode_dataspace_header {
   uint64_t binding_instance_id;
   uint64_t binding_init_pass;
   int32_t binding_valid;
+  INSDS *init_only_owner;
+  uint64_t init_only_instance_id;
+  uint64_t init_only_init_pass;
   uint32_t pending_deinit;
   uint32_t deinit_done;
   volatile long active_callbacks;
@@ -2265,19 +2269,78 @@ static uint32_t *opcode_dataspace_refslot(OPDS *dataspace) {
   return &opcode_dataspace_header(dataspace)->refcount;
 }
 
-static void opcode_dataspace_mark_initialized(OPDS *dataspace) {
-  if(dataspace != NULL)
-    opcode_dataspace_header(dataspace)->initialized = 1;
+static int32_t opcode_dataspace_mark_initialized(CSOUND *csound,
+                                                  OPDS *dataspace,
+                                                  INSDS *caller) {
+  if(dataspace != NULL) {
+    OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+    if(header->isUdo && caller != NULL && dataspace->optext != NULL &&
+       dataspace->optext->t.oentry != NULL &&
+       dataspace->optext->t.oentry->perf == NULL) {
+      uint64_t *noteToken;
+      /* Init owns this caller while it creates the marker. Allocation may
+         jump on failure, so keep it outside the async spin lock. */
+      noteToken = (uint64_t *) csoundQueryInstanceVariable(
+        csound, caller, OPCODE_INIT_ONLY_NOTE_KEY);
+      if(noteToken == NULL) {
+        if(csoundCreateInstanceVariable(csound, caller,
+                                       OPCODE_INIT_ONLY_NOTE_KEY,
+                                       sizeof(*noteToken)) != CSOUND_SUCCESS)
+          return NOTOK;
+        noteToken = (uint64_t *) csoundQueryInstanceVariable(
+          csound, caller, OPCODE_INIT_ONLY_NOTE_KEY);
+        if(noteToken == NULL) return NOTOK;
+        *noteToken = caller->init_pass;
+      }
+      async_instance_lock(csound);
+      header->init_only_instance_id = caller->instance_id;
+      header->init_only_init_pass = *noteToken;
+      header->init_only_owner = caller;
+      ATOMIC_SET(header->initialized, 1);
+      async_instance_unlock(csound);
+    }
+    else ATOMIC_SET(header->initialized, 1);
+  }
+  return OK;
 }
 
-static void opcode_dataspace_clear_initialized(OPDS *dataspace) {
-  if(dataspace != NULL)
-    opcode_dataspace_header(dataspace)->initialized = 0;
+static void opcode_dataspace_clear_initialized(CSOUND *csound,
+                                                OPDS *dataspace) {
+  if(dataspace != NULL) {
+    OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+    async_instance_lock(csound);
+    header->init_only_owner = NULL;
+    ATOMIC_SET(header->initialized, 0);
+    async_instance_unlock(csound);
+  }
 }
 
 static int32_t opcode_dataspace_was_initialized(OPDS *dataspace) {
   return dataspace != NULL &&
-    opcode_dataspace_header(dataspace)->initialized != 0;
+    ATOMIC_GET(opcode_dataspace_header(dataspace)->initialized) != 0;
+}
+
+static int32_t opcode_dataspace_init_only_noop(CSOUND *csound,
+                                                OPDS *dataspace,
+                                                uint32_t udo_flag,
+                                                const INSDS *caller) {
+  OPCODE_DATASPACE_HEADER *header;
+  uint64_t *noteToken;
+  int32_t sameNote;
+  if(!udo_flag || caller == NULL ||
+     !user_opcode_recycled_init_only((UOPCODE *) dataspace)) return 0;
+  header = opcode_dataspace_header(dataspace);
+  /* The note marker survives reinit but is reset before a frame is reused. */
+  async_instance_lock(csound);
+  noteToken = (uint64_t *) csoundQueryInstanceVariable(
+    csound, caller, OPCODE_INIT_ONLY_NOTE_KEY);
+  sameNote = ATOMIC_GET(header->initialized) &&
+    !ATOMIC_GET(header->native_ended) && noteToken != NULL &&
+    header->init_only_owner == caller &&
+    header->init_only_instance_id == caller->instance_id &&
+    header->init_only_init_pass == *noteToken;
+  async_instance_unlock(csound);
+  return sameNote;
 }
 
 static int32_t opcode_setp_type_has_fsig(const CS_TYPE *type,
@@ -3303,7 +3366,7 @@ static int32_t opcode_create_one(CSOUND *csound, OPCODEOBJ *obj,
       opcode_acquire_readers_leave();
       if(reuse) {
         OPDS *empty = NULL;
-        opcode_dataspace_clear_initialized(dataspace);
+        opcode_dataspace_clear_initialized(csound, dataspace);
         opcode_dataspace_hold_setp(csound, dataspace);
         opcode_dataspace_set_binding(dataspace, NULL, NULL);
         dataspace->optext->t.outlist = NULL;
@@ -3333,7 +3396,7 @@ static int32_t opcode_create_one(CSOUND *csound, OPCODEOBJ *obj,
                                Str("could not allocate opcode object\n"));
     opcode_dataspace_set_creator_context(csound, dataspace, call->insdshead);
     opcode_dataspace_setref_unlocked(dataspace, 1);
-    opcode_dataspace_clear_initialized(dataspace);
+    opcode_dataspace_clear_initialized(csound, dataspace);
     opcode_dataspace_hold_setp(csound, dataspace);
     if(entry->useropinfo == NULL &&
        opcode_native_register_creator(csound, dataspace,
@@ -3472,10 +3535,19 @@ int32_t opcode_object_init(CSOUND *csound, OPRUN *p) {
       stale = opcode_dataspace_take_stale_slots(snap.dataspace);
       opcode_dataspace_finish_rebind(csound, snap.dataspace, stale,
                                      rebindEpoch, 1, result == OK);
-      if(result == OK) opcode_dataspace_mark_initialized(snap.dataspace);
+      if(result == OK &&
+         opcode_dataspace_mark_initialized(csound, snap.dataspace,
+                                           p->h.insdshead) != OK)
+        result = csound->InitError(csound,
+                     Str("could not retain opcode object binding\n"));
       goto done;
     }
-    opcode_dataspace_mark_initialized(snap.dataspace);
+    if(opcode_dataspace_mark_initialized(csound, snap.dataspace,
+                                        p->h.insdshead) != OK) {
+      result = csound->InitError(csound,
+                     Str("could not retain opcode object binding\n"));
+      goto done;
+    }
     stale = opcode_dataspace_take_stale_slots(snap.dataspace);
     opcode_dataspace_finish_rebind(csound, snap.dataspace, stale,
                                    rebindEpoch, 1, 1);
@@ -3505,11 +3577,14 @@ int32_t opcode_object_perf(CSOUND *csound, OPRUN *p) {
   OPCODE_SETP_SLOT *stale = NULL;
   long rebindEpoch = 0;
   int32_t rebindStarted = 0, rebound = 0;
+  int32_t initOnlyNoop;
   int32_t result;
   if(opcode_dataspace_acquire_run(csound, obj, &snap) != OK)
     return csound->PerfError(csound, &(p->h),
                              Str("opcode object not initialised\n"));
-  if(opcode_dataspace_ended(snap.dataspace, snap.udo_flag)) {
+  initOnlyNoop = opcode_dataspace_init_only_noop(
+    csound, snap.dataspace, snap.udo_flag, p->h.insdshead);
+  if(opcode_dataspace_ended(snap.dataspace, snap.udo_flag) && !initOnlyNoop) {
     result = csound->PerfError(csound, &(p->h),
                                Str("opcode object UDO instance has ended\n"));
     goto done;
@@ -3518,6 +3593,10 @@ int32_t opcode_object_perf(CSOUND *csound, OPRUN *p) {
     result = csound->PerfError(csound, &(p->h), Str("incompatible context, "
                                "cannot perform opcode obj for %s\n"),
                                snap.dataspace->optext->t.oentry->opname);
+    goto done;
+  }
+  if(initOnlyNoop) {
+    result = OK;
     goto done;
   }
   set_line_num_and_loc(snap.dataspace, p);
@@ -3612,6 +3691,7 @@ int32_t opcode_run_perf(CSOUND *csound, OPRUN *p) {
   OPCODE_SETP_SLOT *stale = NULL;
   long rebindEpoch = 0;
   int32_t rebindStarted = 0, rebound = 0;
+  int32_t initOnlyNoop;
   int32_t result;
   if(opcode_dataspace_acquire_run(csound, obj, &snap) != OK)
     return csound->PerfError(csound, &(p->h),
@@ -3622,7 +3702,9 @@ int32_t opcode_run_perf(CSOUND *csound, OPRUN *p) {
                                Str("opcode object not initialised\n"));
     goto done;
   }
-  if(opcode_dataspace_ended(snap.dataspace, snap.udo_flag)) {
+  initOnlyNoop = opcode_dataspace_init_only_noop(
+    csound, snap.dataspace, snap.udo_flag, p->h.insdshead);
+  if(opcode_dataspace_ended(snap.dataspace, snap.udo_flag) && !initOnlyNoop) {
     result = csound->PerfError(csound, &(p->h),
                                Str("opcode object UDO instance has ended\n"));
     goto done;
@@ -3631,6 +3713,10 @@ int32_t opcode_run_perf(CSOUND *csound, OPRUN *p) {
     result = csound->PerfError(csound, &(p->h), Str("incompatible context, "
                                "cannot perform opcode obj for %s\n"),
                                snap.dataspace->optext->t.oentry->opname);
+    goto done;
+  }
+  if(initOnlyNoop) {
+    result = OK;
     goto done;
   }
   set_line_num_and_loc(snap.dataspace, p);
@@ -3945,7 +4031,11 @@ array_prepass_done:
         stale = opcode_dataspace_take_stale_slots(snap.dataspace);
         opcode_dataspace_finish_rebind(csound, snap.dataspace, stale,
                                        rebindEpoch, 1, initResult == OK);
-        if(initResult == OK) opcode_dataspace_mark_initialized(snap.dataspace);
+        if(initResult == OK &&
+           opcode_dataspace_mark_initialized(csound, snap.dataspace,
+                                             p->h.insdshead) != OK)
+          initError = csound->InitError(csound,
+                     Str("could not retain opcode object binding\n"));
         // copy array args data out
         for(j = 0; j < GetOutputArgCnt(&p->h); j++) {
            if(csoundGetTypeForArg(pargs[j]) == &CS_VAR_TYPE_ARRAY) {
@@ -4008,6 +4098,7 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
     const CS_TYPE *types[VARGMAX] = {0};
     long rebindEpoch = 0;
     int32_t rebindStarted = 0, rebound = 0;
+    int32_t initOnlyNoop;
     int32_t result = OK;
 
     if(opcode_dataspace_acquire_run(csound, obj, &snap) != OK)
@@ -4020,7 +4111,9 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
                                  Str("opcode object not initialised\n"));
       goto array_perf_done;
     }
-    if(opcode_dataspace_ended(snap.dataspace, snap.udo_flag)) {
+    initOnlyNoop = opcode_dataspace_init_only_noop(
+      csound, snap.dataspace, snap.udo_flag, p->h.insdshead);
+    if(opcode_dataspace_ended(snap.dataspace, snap.udo_flag) && !initOnlyNoop) {
       result = csound->PerfError(csound, &(p->h),
                                  Str("opcode object UDO instance has ended\n"));
       goto array_perf_done;
@@ -4068,6 +4161,7 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
         memcpy(&argmem->value, (char *) array->data + i*size, size);
     }
 
+    if(initOnlyNoop) goto array_perf_done;
     set_line_num_and_loc(snap.dataspace, p);
     if(check_consistency(&snap, p->h.insdshead, args, no, ni) != OK) {
       ATOMIC_SET(opcode_dataspace_header(snap.dataspace)->needs_rebind, 1);
