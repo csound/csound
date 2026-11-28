@@ -20,7 +20,6 @@
 extern "C" int32_t csound_cleanup(CSOUND *);
 
 namespace {
-extern "C" void opcode_set_reclaim_hook(void (*)(CSOUND *, void *));
 OPCODEOBJ *capturedObject = nullptr;
 OPCODEOBJ *capturedSecondObject = nullptr;
 INSDS *capturedCaller = nullptr;
@@ -626,6 +625,10 @@ TEST_F(OpcodeRefcountTests, CopyPublishesArgumentsWithDataspace) {
   EXPECT_EQ(dest.inargp, capturedObject->inargp);
   EXPECT_EQ(dest.size, capturedObject->size);
   const int32_t refs = opcode_dataspace_refcount(dest.dataspace);
+  EXPECT_EQ(opcode_dataspace_acquire_copy(
+    csound, &dest, dest.dataspace->insdshead, nullptr,
+    nullptr, nullptr, nullptr, nullptr), OPCODE_COPY_BUSY);
+  EXPECT_EQ(opcode_dataspace_refcount(dest.dataspace), refs);
   EXPECT_EQ(opcode_copy_value_checked(
     csound, &dest, &dest, dest.dataspace->insdshead), OPCODE_COPY_OK);
   EXPECT_EQ(opcode_dataspace_refcount(dest.dataspace), refs);

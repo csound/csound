@@ -97,6 +97,8 @@ void opcode_set_create_publish_hook(void (*hook)(CSOUND *, OPCODEOBJ *));
 typedef void (*OPCODE_ACQUIRE_HOOK)(CSOUND *, OPCODEOBJ *, OPDS *);
 void opcode_set_acquire_hook(OPCODE_ACQUIRE_HOOK hook);
 void opcode_set_reuse_hook(OPCODE_ACQUIRE_HOOK hook);
+typedef void (*OPCODE_RECLAIM_HOOK)(CSOUND *, void *);
+void opcode_set_reclaim_hook(OPCODE_RECLAIM_HOOK hook);
 OPCODE_COPY_STATUS opcode_dataspace_acquire_copy(CSOUND *csound,
                                                  OPCODEOBJ *src, INSDS *ctx,
                                                  OPDS **dataspace,

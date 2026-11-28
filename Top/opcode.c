@@ -153,7 +153,6 @@ static OPCODE_ACQUIRE_HOOK opcode_acquire_hook;
 static OPCODE_ACQUIRE_HOOK opcode_reuse_hook;
 static void (*opcode_copy_publish_hook)(CSOUND *, OPCODEOBJ *);
 static void (*opcode_create_publish_hook)(CSOUND *, OPCODEOBJ *);
-typedef void (*OPCODE_RECLAIM_HOOK)(CSOUND *, void *);
 static OPCODE_RECLAIM_HOOK opcode_reclaim_hook;
 
 void opcode_set_reclaim_hook(OPCODE_RECLAIM_HOOK hook) {
@@ -3047,7 +3046,9 @@ OPCODE_COPY_STATUS opcode_dataspace_acquire_copy(CSOUND *csound,
   OPCODE_COPY_STATUS status = OPCODE_COPY_EMPTY;
   OPCODE_CALLBACK_SCOPE *scope;
   if(src == NULL) return OPCODE_COPY_EMPTY;
-  if(dataspace != NULL) *dataspace = NULL;
+  /* A successful copy must return the reference it acquired. */
+  if(dataspace == NULL) return OPCODE_COPY_BUSY;
+  *dataspace = NULL;
   if(size != NULL) *size = 0;
   if(outargp != NULL) *outargp = NULL;
   if(inargp != NULL) *inargp = NULL;
