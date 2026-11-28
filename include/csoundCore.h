@@ -490,6 +490,9 @@ typedef struct {
     struct insds * nxtolap;
     /* Instrument number */
     int16   insno;
+    /* A queued normal turnoff may keep xtratim. This byte uses the gap
+       before instr so existing INSDS offsets stay fixed. */
+    volatile char turnoff_allow_release;
     /* Instrument def address */
     INSTRTXT *instr;
     /* non-zero for sustaining MIDI note */
@@ -537,11 +540,9 @@ typedef struct {
        async_ref_spinlock. A terminal turnoff remains sticky until the
        outermost finish publishes this instance to the performance-thread
        handoff. free_pending transfers unlinked deletion to that handoff, and
-       RECLAIM records that deinit is complete while an async reader exits.
-       turnoff_allow_release lets a queued normal turnoff keep xtratim. */
+       RECLAIM records that deinit is complete while an async reader exits. */
     volatile int32_t init_running;
     volatile int32_t turnoff_pending;
-    volatile int32_t turnoff_allow_release;
     volatile int32_t free_pending;
     struct insds *init_turnoff_next;
     int32_t  tieflag;
@@ -552,9 +553,10 @@ typedef struct {
     int32_t  linked;  /* linked to instrtxt->act_instance */
     uint64_t instance_id; /* instance id number */
     /* Background users that must finish before this instance is reused or
-       reclaimed. Increment only while a lock proves the INSDS is alive. Every
-       reuse and free path must reject a nonzero count, and a borrower must not
-       access the INSDS after its final decrement. */
+       reclaimed. A new hold needs either a lock that proves the INSDS is
+       alive or an active init/perf call on that instance, protected by
+       init_running or the render epoch. Every reuse and free path must reject
+       a nonzero count; a borrower must not use the INSDS after its final drop. */
     volatile int32_t async_ref_count;
     /* Private named storage. Use Create/QueryInstanceVariable to access it. */
     void *instance_variables;

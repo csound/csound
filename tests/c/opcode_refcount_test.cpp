@@ -1,3 +1,4 @@
+#define __BUILDING_LIBCSOUND
 #include "gtest/gtest.h"
 #include <atomic>
 #include <chrono>
@@ -11,6 +12,7 @@
 #include <unordered_set>
 #include <vector>
 #include "csound.h"
+#include "csoundCore.h"
 #include "csdl.h"
 #include "opcode.h"
 #include "pstream.h"
@@ -56,9 +58,14 @@ int32_t countRepeatedUdoDeinit(CSOUND *csound, void *dataspace) {
     savedCountedUdoDeinit(csound, dataspace) : OK;
 }
 struct CaptureOpcode { OPDS h; OPCODEOBJ *object; };
+std::atomic<OPCODEOBJ *> capturedRealtimeObject{nullptr};
 int32_t captureOpcode(CSOUND *, CaptureOpcode *p) {
   capturedObject = p->object;
   capturedCaller = p->h.insdshead;
+  return OK;
+}
+int32_t captureRealtimeOpcode(CSOUND *, CaptureOpcode *p) {
+  capturedRealtimeObject.store(p->object, std::memory_order_release);
   return OK;
 }
 int32_t captureSecondOpcode(CSOUND *, CaptureOpcode *p) {
@@ -304,6 +311,17 @@ int32_t jump_probe(CSOUND *csound, JumpProbe *p) {
   return NOTOK;
 }
 
+int nativeScopeSeedCalls = 0;
+bool nativeScopeSeedArmed = false;
+int32_t jump_native_once(CSOUND *csound, JumpProbe *) {
+  ++nativeScopeSeedCalls;
+  if(nativeScopeSeedArmed) {
+    nativeScopeSeedArmed = false;
+    csound->LongJmp(csound, 1);
+  }
+  return OK;
+}
+
 int deinitJumpCalls = 0;
 bool deinitJumpArmed = false;
 int32_t deinit_jump_probe(CSOUND *csound, JumpProbe *) {
@@ -419,6 +437,16 @@ int32_t native_exclusive_probe_perf(CSOUND *, NativeExclusiveProbe *p) {
   }
   *p->value = 1;
   return OK;
+}
+
+std::atomic<OPRUN *> nativeNestedTarget{nullptr};
+std::atomic<int> nativeNestedCalls{0};
+int32_t native_nested_probe_perf(CSOUND *csound, NativeExclusiveProbe *p) {
+  nativeNestedCalls.fetch_add(1);
+  OPRUN *target = nativeNestedTarget.load();
+  int32_t result = target != nullptr ? opcode_object_perf(csound, target) : OK;
+  *p->value = result == OK ? 1 : 0;
+  return result;
 }
 
 int setpDeinitCalls = 0;
@@ -2192,6 +2220,79 @@ TEST_F(OpcodeRefcountTests, DeleteReleasesNativeCreatorBeforeNoteTurnoff) {
   EXPECT_EQ(csoundErrCnt(csound), 0) << messages();
 }
 
+TEST_F(OpcodeRefcountTests, NativeDropAndReclaimDoNotWaitForAsyncLock) {
+  capturedObject = nullptr;
+  capturedCaller = nullptr;
+  capturedRealtimeObject.store(nullptr, std::memory_order_relaxed);
+  creatorBaselineRefCount = -1;
+  ASSERT_EQ(csoundSetOption(csound, "--realtime"), CSOUND_SUCCESS);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_creator_baseline",
+                               sizeof(CaptureCreatorContext), 0, "", "",
+                               (SUBR) captureCreatorBaseline, NULL, NULL), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureRealtimeOpcode, NULL, NULL), OK);
+  const std::string orchestra = std::string(header) +
+    "instr 1\n"
+    "  capture_creator_baseline\n"
+    "  object:Opcode = create(opcoderef(\"lincos\"))\n"
+    "  capture_opcode_object object\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 1\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  for(int i = 0; i < 1000; ++i) {
+    if(capturedRealtimeObject.load(std::memory_order_acquire) != nullptr)
+      break;
+    ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+    csoundSleep(1);
+  }
+  OPCODEOBJ *object = capturedRealtimeObject.load(std::memory_order_acquire);
+  ASSERT_NE(object, nullptr);
+  ASSERT_NE(capturedCaller, nullptr);
+  ASSERT_NE(object->dataspace, nullptr);
+  ASSERT_TRUE(csound->realtime_locks_initialized);
+  OPDS *dataspace = object->dataspace;
+  AOP deletion{};
+  deletion.r = (cs_float *) object;
+  auto completesWhileAsyncLockHeld = [&](auto work) {
+    std::atomic<bool> started{false};
+    std::atomic<bool> finished{false};
+    csoundSpinLock(&csound->async_ref_spinlock);
+    std::thread worker([&] {
+      started.store(true, std::memory_order_release);
+      work();
+      finished.store(true, std::memory_order_release);
+    });
+    while(!started.load(std::memory_order_acquire))
+      std::this_thread::yield();
+    const auto deadline = std::chrono::steady_clock::now() +
+      std::chrono::seconds(1);
+    while(!finished.load(std::memory_order_acquire) &&
+          std::chrono::steady_clock::now() < deadline)
+      std::this_thread::yield();
+    const bool completed = finished.load(std::memory_order_acquire);
+    csoundSpinUnLock(&csound->async_ref_spinlock);
+    worker.join();
+    return completed;
+  };
+  int32_t deleteResult = NOTOK;
+  EXPECT_TRUE(completesWhileAsyncLockHeld([&] {
+    deleteResult = opcode_delete(csound, &deletion);
+  }));
+  ASSERT_EQ(deleteResult, OK) << messages();
+  EXPECT_EQ(opcode_dataspace_refcount(dataspace), 1);
+  opcode_dataspace_reclaim(csound);
+  EXPECT_EQ(capturedCaller->async_ref_count, creatorBaselineRefCount + 1);
+  EXPECT_TRUE(completesWhileAsyncLockHeld([&] {
+    opcode_dataspace_reclaim(csound);
+  }));
+  EXPECT_EQ(capturedCaller->async_ref_count, creatorBaselineRefCount + 1);
+  opcode_dataspace_drain(csound);
+  EXPECT_EQ(capturedCaller->async_ref_count, creatorBaselineRefCount);
+  EXPECT_EQ(csoundErrCnt(csound), 0) << messages();
+}
+
 TEST_F(OpcodeRefcountTests, RepeatedNativeCreateDeleteReclaimsBeforeTurnoff) {
   capturedObject = nullptr;
   capturedCaller = nullptr;
@@ -2362,6 +2463,228 @@ TEST_F(OpcodeRefcountTests, ContendedNativeRunWaitsForCurrentCallback) {
   EXPECT_EQ(csoundErrCnt(csound), 0) << messages();
 }
 
+TEST_F(OpcodeRefcountTests, RealtimeContendedNativeRunReportsBusy) {
+  capturedObject = nullptr;
+  capturedCaller = nullptr;
+  nativeExclusiveCalls.store(0);
+  {
+    std::lock_guard<std::mutex> lock(nativeExclusiveMutex);
+    nativeExclusiveBlock = false;
+    nativeExclusiveEntered = false;
+    nativeExclusiveRelease = false;
+  }
+  ASSERT_EQ(csoundAppendOpcode(csound, "native_exclusive_probe",
+                               sizeof(NativeExclusiveProbe), 0, "k", "k",
+                               nullptr, (SUBR) native_exclusive_probe_perf,
+                               nullptr), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, nullptr, nullptr), OK);
+  const std::string orchestra = std::string(header) +
+    "shared@global:Opcode = create(opcoderef(\"native_exclusive_probe\"))\n"
+    "instr 1\n"
+    "  capture_opcode_object shared\n"
+    "  value:k run shared, 0\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 1\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  ASSERT_NE(capturedObject, nullptr);
+  ASSERT_NE(capturedCaller, nullptr);
+
+  OPTXT runText{};
+  runText.t.outArgCount = 1;
+  runText.t.inArgCount = 2;
+  OPRUN firstCall{};
+  firstCall.h.optext = &runText;
+  firstCall.h.insdshead = capturedCaller;
+  firstCall.args[0] = capturedObject->outargp[0];
+  firstCall.args[1] = reinterpret_cast<cs_float *>(capturedObject);
+  firstCall.args[2] = capturedObject->inargp[0];
+  OPRUN secondCall = firstCall;
+
+  const int baseRefs = opcode_dataspace_refcount(capturedObject->dataspace);
+  OPARMS *params = const_cast<OPARMS *>(csoundGetParams(csound));
+  params->realtime = 1;
+  {
+    std::lock_guard<std::mutex> lock(nativeExclusiveMutex);
+    nativeExclusiveBlock = true;
+  }
+  int32_t firstResult = NOTOK, secondResult = OK;
+  std::thread first([&] { firstResult = opcode_object_perf(csound, &firstCall); });
+  bool entered;
+  {
+    std::unique_lock<std::mutex> lock(nativeExclusiveMutex);
+    entered = nativeExclusiveCv.wait_for(lock, std::chrono::seconds(5),
+                                          [] { return nativeExclusiveEntered; });
+  }
+  bool finishedBeforeRelease = false;
+  if(entered) {
+    std::atomic<bool> secondDone{false};
+    std::thread second([&] {
+      secondResult = opcode_object_perf(csound, &secondCall);
+      secondDone.store(true, std::memory_order_release);
+    });
+    const auto deadline = std::chrono::steady_clock::now() +
+      std::chrono::seconds(5);
+    while(!secondDone.load(std::memory_order_acquire) &&
+          std::chrono::steady_clock::now() < deadline)
+      std::this_thread::yield();
+    finishedBeforeRelease = secondDone.load(std::memory_order_acquire);
+    {
+      std::lock_guard<std::mutex> lock(nativeExclusiveMutex);
+      nativeExclusiveRelease = true;
+    }
+    nativeExclusiveCv.notify_all();
+    first.join();
+    second.join();
+  }
+  else {
+    {
+      std::lock_guard<std::mutex> lock(nativeExclusiveMutex);
+      nativeExclusiveRelease = true;
+    }
+    nativeExclusiveCv.notify_all();
+    first.join();
+  }
+  params->realtime = 0;
+  const std::string output = messages();
+  ASSERT_TRUE(entered) << output;
+  EXPECT_TRUE(finishedBeforeRelease) << output;
+  EXPECT_EQ(firstResult, OK) << output;
+  EXPECT_NE(secondResult, OK) << output;
+  EXPECT_EQ(nativeExclusiveCalls.load(), 2);
+  EXPECT_NE(output.find("opcode object busy during realtime callback"),
+            std::string::npos) << output;
+  EXPECT_EQ(opcode_dataspace_refcount(capturedObject->dataspace), baseRefs);
+}
+
+TEST_F(OpcodeRefcountTests, NestedNativeRunReportsBusyWithoutWaiting) {
+  capturedObject = nullptr;
+  capturedSecondObject = nullptr;
+  capturedCaller = nullptr;
+  nativeNestedTarget.store(nullptr);
+  nativeNestedCalls.store(0);
+  nativeExclusiveCalls.store(0);
+  {
+    std::lock_guard<std::mutex> lock(nativeExclusiveMutex);
+    nativeExclusiveBlock = false;
+    nativeExclusiveEntered = false;
+    nativeExclusiveRelease = false;
+  }
+  ASSERT_EQ(csoundAppendOpcode(csound, "native_exclusive_probe",
+                               sizeof(NativeExclusiveProbe), 0, "k", "k",
+                               nullptr, (SUBR) native_exclusive_probe_perf,
+                               nullptr), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "native_nested_probe",
+                               sizeof(NativeExclusiveProbe), 0, "k", "k",
+                               nullptr, (SUBR) native_nested_probe_perf,
+                               nullptr), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, nullptr, nullptr), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_second_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureSecondOpcode, nullptr, nullptr), OK);
+  const std::string orchestra = std::string(header) +
+    "target@global:Opcode = create(opcoderef(\"native_exclusive_probe\"))\n"
+    "outer@global:Opcode = create(opcoderef(\"native_nested_probe\"))\n"
+    "instr 1\n"
+    "  capture_opcode_object target\n"
+    "  capture_second_opcode_object outer\n"
+    "  targetValue:k run target, 0\n"
+    "  outerValue:k run outer, 0\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 1\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  ASSERT_NE(capturedObject, nullptr);
+  ASSERT_NE(capturedSecondObject, nullptr);
+  ASSERT_NE(capturedCaller, nullptr);
+
+  OPTXT runText{};
+  runText.t.outArgCount = 1;
+  runText.t.inArgCount = 2;
+  OPRUN targetCall{};
+  targetCall.h.optext = &runText;
+  targetCall.h.insdshead = capturedCaller;
+  targetCall.args[0] = capturedObject->outargp[0];
+  targetCall.args[1] = reinterpret_cast<cs_float *>(capturedObject);
+  targetCall.args[2] = capturedObject->inargp[0];
+  OPRUN outerCall{};
+  outerCall.h.optext = &runText;
+  outerCall.h.insdshead = capturedCaller;
+  outerCall.args[0] = capturedSecondObject->outargp[0];
+  outerCall.args[1] = reinterpret_cast<cs_float *>(capturedSecondObject);
+  outerCall.args[2] = capturedSecondObject->inargp[0];
+  nativeNestedTarget.store(&targetCall);
+  const int targetRefs = opcode_dataspace_refcount(capturedObject->dataspace);
+  const int outerRefs =
+    opcode_dataspace_refcount(capturedSecondObject->dataspace);
+  {
+    std::lock_guard<std::mutex> lock(nativeExclusiveMutex);
+    nativeExclusiveBlock = true;
+  }
+  int32_t targetResult = NOTOK, outerResult = OK;
+  std::thread targetThread([&] {
+    targetResult = opcode_object_perf(csound, &targetCall);
+  });
+  bool entered;
+  {
+    std::unique_lock<std::mutex> lock(nativeExclusiveMutex);
+    entered = nativeExclusiveCv.wait_for(lock, std::chrono::seconds(5),
+                                          [] { return nativeExclusiveEntered; });
+  }
+  bool finishedBeforeRelease = false;
+  if(entered) {
+    std::atomic<bool> outerDone{false};
+    std::thread outerThread([&] {
+      outerResult = opcode_object_perf(csound, &outerCall);
+      outerDone.store(true, std::memory_order_release);
+    });
+    const auto deadline = std::chrono::steady_clock::now() +
+      std::chrono::seconds(5);
+    while(!outerDone.load(std::memory_order_acquire) &&
+          std::chrono::steady_clock::now() < deadline)
+      std::this_thread::yield();
+    finishedBeforeRelease = outerDone.load(std::memory_order_acquire);
+    {
+      std::lock_guard<std::mutex> lock(nativeExclusiveMutex);
+      nativeExclusiveRelease = true;
+    }
+    nativeExclusiveCv.notify_all();
+    targetThread.join();
+    outerThread.join();
+  }
+  else {
+    {
+      std::lock_guard<std::mutex> lock(nativeExclusiveMutex);
+      nativeExclusiveRelease = true;
+    }
+    nativeExclusiveCv.notify_all();
+    targetThread.join();
+  }
+  const std::string output = messages();
+  const int32_t recoveredTarget =
+    opcode_object_perf(csound, &targetCall);
+  const int32_t recoveredOuter =
+    opcode_object_perf(csound, &outerCall);
+  nativeNestedTarget.store(nullptr);
+  ASSERT_TRUE(entered) << output;
+  EXPECT_TRUE(finishedBeforeRelease) << output;
+  EXPECT_EQ(targetResult, OK) << output;
+  EXPECT_NE(outerResult, OK) << output;
+  EXPECT_NE(output.find("cannot wait for a busy opcode object inside another native opcode object"),
+            std::string::npos) << output;
+  EXPECT_EQ(recoveredTarget, OK) << messages();
+  EXPECT_EQ(recoveredOuter, OK) << messages();
+  EXPECT_EQ(opcode_dataspace_refcount(capturedObject->dataspace), targetRefs);
+  EXPECT_EQ(opcode_dataspace_refcount(capturedSecondObject->dataspace),
+            outerRefs);
+}
+
 TEST_F(OpcodeRefcountTests, OpcodeInfoMessageJumpReleasesReadPin) {
   capturedObject = nullptr;
   infoJumpCalls = 0;
@@ -2483,6 +2806,65 @@ TEST_F(OpcodeRefcountTests, CopyContextWarningJumpReleasesPinAndReader) {
             copyBaselineRefcount);
   INSDS *creator = capturedObject->dataspace->insdshead;
   ASSERT_NE(creator, nullptr);
+  opcode_native_creator_end(csound, creator);
+  opcode_dataspace_release(csound, capturedObject, 1);
+  const size_t allocationsAfterJump = liveCallocs.size();
+  opcode_dataspace_drain(csound);
+  EXPECT_LT(liveCallocs.size(), allocationsAfterJump);
+}
+
+TEST_F(OpcodeRefcountTests, CopyContextJumpClearsReusedNativeScope) {
+  capturedObject = nullptr;
+  nativeScopeSeedCalls = 0;
+  nativeScopeSeedArmed = true;
+  copyContextJumpCalls = 0;
+  copyContextJumpArmed = false;
+  copyContextObservedMessage.clear();
+  ASSERT_EQ(csoundSetOption(csound, "-m4"), CSOUND_SUCCESS);
+  CallocCountGuard allocationGuard(csound);
+  ASSERT_EQ(csoundAppendOpcode(csound, "jump_native_once",
+                               sizeof(JumpProbe), 0, "", "k", nullptr,
+                               (SUBR) jump_native_once, nullptr), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, nullptr, nullptr), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "copy_with_null_context",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               nullptr, (SUBR) copy_with_null_context,
+                               nullptr), OK);
+  const std::string orchestra = std::string(header) +
+    "shared@global:Opcode = create(opcoderef(\"jump_native_once\"))\n"
+    "instr 1\n"
+    "  capture_opcode_object shared\n"
+    "  run shared, 1\n"
+    "  copy_with_null_context shared\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.1\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  EXPECT_NE(csoundPerformKsmps(csound), 0) << messages();
+  ASSERT_NE(capturedObject, nullptr);
+  ASSERT_NE(capturedObject->dataspace, nullptr);
+  EXPECT_EQ(nativeScopeSeedCalls, 1);
+  EXPECT_EQ(opcode_dataspace_callback_depth(), 0);
+  EXPECT_EQ(ATOMIC_GET(csound->opcode_active_callbacks), 0);
+  INSDS *creator = capturedObject->dataspace->insdshead;
+  ASSERT_NE(creator, nullptr);
+  EXPECT_EQ(opcode_native_creator_active(csound, creator), 0);
+  const int refcount = opcode_dataspace_refcount(capturedObject->dataspace);
+
+  csoundSetMessageCallback(csound, jumpOnCopyContextWarning);
+  copyContextJumpArmed = true;
+  const int result = csoundPerformKsmps(csound);
+  copyContextJumpArmed = false;
+  csoundSetMessageCallback(csound, nullptr);
+  EXPECT_NE(result, 0) << copyContextObservedMessage;
+  EXPECT_EQ(nativeScopeSeedCalls, 2);
+  EXPECT_EQ(copyContextJumpCalls, 1) << copyContextObservedMessage;
+  EXPECT_EQ(opcode_dataspace_callback_depth(), 0);
+  EXPECT_EQ(ATOMIC_GET(csound->opcode_active_callbacks), 0);
+  EXPECT_EQ(opcode_native_creator_active(csound, creator), 0);
+  EXPECT_EQ(opcode_dataspace_refcount(capturedObject->dataspace), refcount);
   opcode_native_creator_end(csound, creator);
   opcode_dataspace_release(csound, capturedObject, 1);
   const size_t allocationsAfterJump = liveCallocs.size();

@@ -268,7 +268,7 @@ INSTANCE_INIT_RESULT instance_init_finish(CSOUND *csound, INSDS *ip)
   ATOMIC_SET(ip->init_running, --depth);
   if (depth == 0) {
     if (ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_REQUESTED) {
-      int32_t allowRelease = ATOMIC_GET(ip->turnoff_allow_release);
+      int32_t allowRelease = ATOMIC_GET8(ip->turnoff_allow_release);
       /* The last init callback has returned, so a native owner list can no
          longer be in its first allocation. Close the gate before deciding
          whether this immediate turnoff must wait for active calls. */
@@ -312,7 +312,7 @@ void instance_init_request_turnoff(CSOUND *csound, INSDS *ip)
   if (!initializing && state != INSTANCE_TURNOFF_FINALIZING &&
       state != INSTANCE_TURNOFF_RECLAIM)
     nativeBusy = opcode_native_creator_begin_turnoff(csound, ip);
-  ATOMIC_SET(ip->turnoff_allow_release, 0);
+  ATOMIC_SET8(ip->turnoff_allow_release, 0);
   ATOMIC_SET(ip->init_done, 0);
   if (state != INSTANCE_TURNOFF_FINALIZING &&
       state != INSTANCE_TURNOFF_RECLAIM) {
@@ -362,7 +362,7 @@ void instance_process_pending_turnoffs(CSOUND *csound)
     finalize = state == INSTANCE_TURNOFF_FINALIZING &&
                ATOMIC_GET(ip->init_running) == 0;
     if (finalize) {
-      release = ATOMIC_GET(ip->turnoff_allow_release) &&
+      release = ATOMIC_GET8(ip->turnoff_allow_release) &&
         ATOMIC_GET8(ip->actflg) && (ip->relesing || ip->xtratim > 0);
       alreadyReleasing = release && ip->relesing;
       if (!release && opcode_native_creator_begin_turnoff(csound, ip)) {
@@ -370,7 +370,7 @@ void instance_process_pending_turnoffs(CSOUND *csound)
         ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_REQUESTED);
         finalize = 0;
       }
-      ATOMIC_SET(ip->turnoff_allow_release, 0);
+      ATOMIC_SET8(ip->turnoff_allow_release, 0);
     }
     async_instance_unlock(csound);
 
@@ -399,7 +399,7 @@ void instance_process_pending_turnoffs(CSOUND *csound)
         freeNow = ATOMIC_GET(ip->free_pending) && !ip->linked;
         ATOMIC_SET(ip->free_pending, 0);
         ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_NONE);
-        ATOMIC_SET(ip->turnoff_allow_release, 0);
+        ATOMIC_SET8(ip->turnoff_allow_release, 0);
       }
     }
     async_instance_unlock(csound);
@@ -2525,9 +2525,9 @@ static TURNOFF_DECISION instance_turnoff_claim(CSOUND *csound, INSDS *ip,
   state = ATOMIC_GET(ip->turnoff_pending);
   if ((state == INSTANCE_TURNOFF_REQUESTED ||
        state == INSTANCE_TURNOFF_FINALIZING) &&
-      !allowRelease && ATOMIC_GET(ip->turnoff_allow_release)) {
+      !allowRelease && ATOMIC_GET8(ip->turnoff_allow_release)) {
     /* A later immediate turnoff overrides a queued normal release. */
-    ATOMIC_SET(ip->turnoff_allow_release, 0);
+    ATOMIC_SET8(ip->turnoff_allow_release, 0);
     if (ATOMIC_GET(ip->init_running) == 0)
       opcode_native_creator_begin_turnoff(csound, ip);
     if (state == INSTANCE_TURNOFF_REQUESTED &&
@@ -2540,7 +2540,7 @@ static TURNOFF_DECISION instance_turnoff_claim(CSOUND *csound, INSDS *ip,
   }
   else if (state == INSTANCE_TURNOFF_NONE) {
     if (ATOMIC_GET(ip->init_running) > 0) {
-      ATOMIC_SET(ip->turnoff_allow_release, allowRelease);
+      ATOMIC_SET8(ip->turnoff_allow_release, allowRelease);
       ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_REQUESTED);
     }
     else if (allowRelease && ip->relesing)
@@ -2548,7 +2548,7 @@ static TURNOFF_DECISION instance_turnoff_claim(CSOUND *csound, INSDS *ip,
     else if (allowRelease && ip->xtratim > 0)
       decision = TURNOFF_RELEASE;
     else if (opcode_native_creator_begin_turnoff(csound, ip)) {
-      ATOMIC_SET(ip->turnoff_allow_release, 0);
+      ATOMIC_SET8(ip->turnoff_allow_release, 0);
       ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_REQUESTED);
     }
     else
@@ -2558,7 +2558,7 @@ static TURNOFF_DECISION instance_turnoff_claim(CSOUND *csound, INSDS *ip,
     /* FINALIZING quarantines the instance until this thread has completed
        every active-chain and free-list update. */
     ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_FINALIZING);
-    ATOMIC_SET(ip->turnoff_allow_release, 0);
+    ATOMIC_SET8(ip->turnoff_allow_release, 0);
   }
   async_instance_unlock(csound);
   return decision;
@@ -2577,7 +2577,7 @@ static void instance_turnoff_complete(CSOUND *csound, INSDS *ip,
     else
       ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_NONE);
     if(ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_NONE)
-      ATOMIC_SET(ip->turnoff_allow_release, 0);
+      ATOMIC_SET8(ip->turnoff_allow_release, 0);
     if(!deactivated &&
        ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_NONE)
       opcode_native_creator_cancel_turnoff(csound, ip);
@@ -2590,7 +2590,7 @@ void instance_native_callbacks_finished(CSOUND *csound, INSDS *ip)
   async_instance_lock(csound);
   if(ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_REQUESTED &&
      ATOMIC_GET(ip->init_running) == 0 &&
-     (ATOMIC_GET(ip->turnoff_allow_release) ||
+     (ATOMIC_GET8(ip->turnoff_allow_release) ||
       !opcode_native_creator_active(csound, ip))) {
     ATOMIC_SET(ip->init_done, 0);
     ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_FINALIZING);
