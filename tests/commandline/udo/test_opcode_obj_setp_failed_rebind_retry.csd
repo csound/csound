@@ -31,9 +31,16 @@ shared@global:Opcode = create(opcoderef("Echo"))
 
 instr 1
   gSshared init shared, gSshared, gSold
+  kOnce init 0
+  if kOnce == 0 then
+    event "i", 2, 0, 0.02
+    event "i", 3, 0.04, 0.05
+    kOnce = 1
+  endif
 endin
 
 instr 2
+  gSshared strcpyk "short"
   setp shared, 1, gSold
   gSshared strcpyk "a long text, longer than the sixty-four bytes the input variable has from init, by far"
   setp shared, 1, gSnew
@@ -47,9 +54,7 @@ instr 3
 endin
 </CsInstruments>
 <CsScore>
-i 1 0 0.2
-i 2 0.04 0.02
-i 3 0.08 0.05
+i 1 0 2
 e
 </CsScore>
 </CsoundSynthesizer>
