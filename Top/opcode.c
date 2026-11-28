@@ -1535,7 +1535,7 @@ int32_t opcode_udo_ended(OPCODEOBJ *obj) {
 
 #define OPCODE_RUN_SCOPE_MAX 64
 #define OPCODE_CALLBACK_SCOPE_MAX 256
-#define OPCODE_NATIVE_EXCLUSIVE_RETRIES 100000
+#define OPCODE_NATIVE_EXCLUSIVE_SPINS 100000u
 
 typedef struct {
   CSOUND *csound;
@@ -1645,6 +1645,8 @@ static int32_t opcode_native_scope_begin(CSOUND *csound, OPDS *dataspace,
   OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
   OPCODE_NATIVE_OWNER_LIST *list;
   uint32_t old, updated;
+  uint32_t attempts = 0;
+  int32_t holdsOtherNative = 0;
   scope->nativeList = NULL;
   scope->nativeCreator = NULL;
   scope->nativeExclusive = 0;
@@ -1668,15 +1670,21 @@ static int32_t opcode_native_scope_begin(CSOUND *csound, OPDS *dataspace,
   }
   scope->nativeList = list;
   scope->nativeCreator = dataspace->insdshead;
+  /* The dataspace pin and active native list now protect both objects.
+     Drop the process-wide reader guard before waiting for this lock. */
+  if(scope->readerGuard) {
+    opcode_acquire_readers_leave();
+    scope->readerGuard = 0;
+  }
   if(exclusive) {
     /* A shared native dataspace has one mutable argument list and one set of
        opcode state. Only one callback may use either at a time. */
-    for(int32_t n = 0; n < opcode_callback_depth - 1; n++)
-      if(opcode_callback_stack[n].dataspace == dataspace &&
-         opcode_callback_stack[n].nativeExclusive)
-        return NOTOK;
-    for(int32_t attempt = 0;
-        attempt < OPCODE_NATIVE_EXCLUSIVE_RETRIES; attempt++) {
+    for(int32_t n = 0; n < opcode_callback_depth - 1; n++) {
+      if(!opcode_callback_stack[n].nativeExclusive) continue;
+      if(opcode_callback_stack[n].dataspace == dataspace) return NOTOK;
+      holdsOtherNative = 1;
+    }
+    for(;;) {
       uint32_t expected = 0;
       if(OPCODE_ATOMIC_CAS_U32(header->native_exclusive, 1, expected)) {
         scope->nativeExclusive = 1;
@@ -1684,10 +1692,18 @@ static int32_t opcode_native_scope_begin(CSOUND *csound, OPDS *dataspace,
       }
       if(ATOMIC_GET(header->native_ended) ||
          (ATOMIC_GET(list->state) & OPCODE_NATIVE_ENDING)) return NOTOK;
+      /* A nested call cannot wait on another native object: two threads
+         could otherwise hold one object each and wait for the other. */
+      if(holdsOtherNative) return NOTOK;
+      if(++attempts == OPCODE_NATIVE_EXCLUSIVE_SPINS) {
+        attempts = 0;
+        csoundSleep(1);
+      }
     }
-    if(!scope->nativeExclusive) return NOTOK;
   }
-  return !ATOMIC_GET(header->native_ended) && scope->nativeCreator != NULL
+  return !ATOMIC_GET(header->native_ended) &&
+    !(ATOMIC_GET(list->state) & OPCODE_NATIVE_ENDING) &&
+    scope->nativeCreator != NULL
     ? OK : NOTOK;
 }
 
@@ -2125,8 +2141,10 @@ static int32_t opcode_dataspace_acquire_read(CSOUND *csound, OPCODEOBJ *obj,
     }
     opcode_dataspace_release_temp(csound, NULL, dataspace, 1);
   }
-  opcode_acquire_readers_leave();
-  scope->readerGuard = 0;
+  if(scope->readerGuard) {
+    opcode_acquire_readers_leave();
+    scope->readerGuard = 0;
+  }
   if(result == OK) {
     scope->dataspace = snap->dataspace;
     scope->readPin = 1;
@@ -2142,6 +2160,7 @@ static int32_t opcode_dataspace_acquire_snapshot(CSOUND *csound,
   OPDS *dataspace;
   int32_t attempts = 0;
   int32_t result = NOTOK;
+  int32_t readerGuard = 1;
   if(obj == NULL || snap == NULL) return NOTOK;
   memset(snap, 0, sizeof(*snap));
   if(opcode_callback_depth >= OPCODE_CALLBACK_SCOPE_MAX ||
@@ -2162,12 +2181,16 @@ static int32_t opcode_dataspace_acquire_snapshot(CSOUND *csound,
       scope->csound = csound;
       scope->dataspace = dataspace;
       scope->runScope = runScope;
+      scope->readerGuard = 1;
       if(runScope) opcode_run_depth++;
       ATOMIC_INCR(opcode_dataspace_header(dataspace)->active_callbacks);
       ATOMIC_INCR(opcode_dataspace_header(dataspace)->callback_epoch);
       ATOMIC_INCR(csound->opcode_active_callbacks);
       scope->activeCounted = 1;
-      if(opcode_native_scope_begin(csound, dataspace, scope, 1) == OK)
+      int32_t nativeReady = opcode_native_scope_begin(csound, dataspace,
+                                                      scope, 1);
+      readerGuard = scope->readerGuard;
+      if(nativeReady == OK)
         result = OK;
       else {
         opcode_native_scope_leave(csound, dataspace, scope);
@@ -2179,7 +2202,11 @@ static int32_t opcode_dataspace_acquire_snapshot(CSOUND *csound,
     }
     opcode_dataspace_release_temp(csound, NULL, dataspace, 1);
   }
-  opcode_acquire_readers_leave();
+  if(readerGuard) {
+    opcode_acquire_readers_leave();
+    if(result == OK)
+      opcode_callback_stack[opcode_callback_depth - 1].readerGuard = 0;
+  }
   return result;
 }
 
