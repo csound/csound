@@ -2217,6 +2217,7 @@ struct CSOUND_ {
   struct provisional_struct_entry *provisionalStructs;       /* uncommitted parsed struct types */
   struct dag_active_snapshot *dag_active_snapshot;           /* published active-chain snapshot for busy-lock PARCS fallback */
   struct dag_active_snapshot *dag_active_retired;            /* retired active-chain snapshots awaiting epoch reclamation */
+  struct provisional_instr_entry *provisionalInstrs;         /* uncommitted parsed named instruments */
   /*struct CSOUND_ **self;*/
   /**@}*/
 #endif /* __BUILDING_LIBCSOUND */

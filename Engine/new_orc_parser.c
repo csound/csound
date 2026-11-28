@@ -296,6 +296,7 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
       typeTable = csoundParserOwn(csound, csound->Calloc(csound, sizeof(TYPE_TABLE)));
       typeTable->udos = NULL;
       typeTable->retainedStructs = NULL;
+      typeTable->retainedInstrs = NULL;
 
       typeTable->globalPool = csoundParserCreateVarPool(csound);
       if (typeTable->globalPool == NULL) {
@@ -400,6 +401,7 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
       astTree = csound_orc_optimize(csound, astTree, typeTable);
       retain_parsed_provisional_structs(csound, astTree, typeTable,
                                         &newStructTypes);
+      retain_parsed_provisional_instrs(csound, astTree, typeTable);
       /* Prepend a sentinel node to the statement list to carry the
          TYPE_TABLE across to the compilation step, which receives only the
          tree root and reads the table back from root->markup. The node is

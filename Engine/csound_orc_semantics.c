@@ -234,6 +234,9 @@ CS_VARIABLE* find_var_from_pools(CSOUND* csound, const char* varName,
   if(var == NULL)
     var = csoundFindVariableWithName(csound, typeTable->globalPool,
                                      varBaseName);
+  // plus uncommitted named instruments retained by earlier parsed ASTs
+  if(var == NULL)
+    var = find_provisional_instr_var(csound, varBaseName);
 
   return var;
 }
@@ -1070,6 +1073,9 @@ static char* get_arg_type2_impl(CSOUND* csound, TREE* tree, TYPE_TABLE* typeTabl
       if (var->varType == &CS_VAR_TYPE_INSTR)
         // found it, return type.
         return csoundStrdup(csound, var->varType->varTypeName);
+    }
+    if ((var = find_provisional_instr_var(csound, tree->value->lexeme)) != NULL) {
+      return csoundStrdup(csound, var->varType->varTypeName);
     }
 
     if(!strcmp(tree->value->lexeme, "this_instr")) {
@@ -2852,6 +2858,8 @@ void add_arg(CSOUND* csound, char* varName, char* annotation,
       if(var == NULL)
 	var = csoundFindVariableWithName(csound, csound->engineState.varPool,
 	                                  varName);
+      if(var == NULL)
+        var = find_provisional_instr_var(csound, varName);
       // we are only concerned with opcoderef and instr vars
       // added by the compiler as global read-only, internally
       if(var && (var->varType == &CS_VAR_TYPE_OPCODEREF ||
@@ -4913,6 +4921,7 @@ void csoundDeleteTree(CSOUND *csound, TREE *tree)
     }
     if (types != NULL) {
       release_provisional_structs(csound, &types->retainedStructs);
+      release_provisional_instrs(csound, &types->retainedInstrs);
       csoundFreeParserVarPool(csound, types->globalPool);
       csoundFreeParserVarPool(csound, types->instr0LocalPool);
       cs_cons_free_complete(csound, types->labelList);
@@ -5206,6 +5215,127 @@ void handle_optional_args(CSOUND *csound, TREE *l)
   }
 }
 
+
+typedef struct provisional_instr_entry {
+  char *name;
+  CS_VARIABLE *var;
+  int32_t refCount;
+  struct provisional_instr_entry *next;
+} PROVISIONAL_INSTR_ENTRY;
+
+CS_VARIABLE *find_provisional_instr_var(CSOUND *csound, const char *name) {
+  PROVISIONAL_INSTR_ENTRY *entry;
+  if (csound == NULL || name == NULL) {
+    return NULL;
+  }
+  for (entry = csound->provisionalInstrs; entry != NULL; entry = entry->next) {
+    if (entry->name != NULL && strcmp(entry->name, name) == 0) {
+      return entry->var;
+    }
+  }
+  return NULL;
+}
+
+void retain_parsed_provisional_instrs(CSOUND *csound, TREE *astTree,
+                                      TYPE_TABLE *typeTable) {
+  TREE *node;
+  if (csound == NULL || typeTable == NULL || typeTable->globalPool == NULL) {
+    return;
+  }
+  for (node = astTree; node != NULL; node = node->next) {
+    TREE *id;
+    if (node->type != INSTR_TOKEN) {
+      continue;
+    }
+    for (id = node->left; id != NULL; id = id->next) {
+      TREE *target = (id->left != NULL) ? id->left : id;
+      const char *varname;
+      CS_VARIABLE *staged;
+      PROVISIONAL_INSTR_ENTRY *entry = NULL;
+      int32_t alreadyRetained = 0;
+      CONS_CELL *cell;
+
+      if (target->type != T_IDENT || target->value == NULL ||
+          target->value->lexeme == NULL) {
+        continue;
+      }
+      varname = target->value->lexeme;
+      staged = csoundFindVariableWithName(csound, typeTable->globalPool,
+                                          varname);
+      if (staged == NULL || staged->varType != &CS_VAR_TYPE_INSTR) {
+        continue;
+      }
+      for (entry = csound->provisionalInstrs; entry != NULL; entry = entry->next) {
+        if (entry->name != NULL && strcmp(entry->name, varname) == 0) {
+          break;
+        }
+      }
+      if (entry != NULL) {
+        for (cell = typeTable->retainedInstrs; cell != NULL; cell = cell->next) {
+          if (cell->value == entry) {
+            alreadyRetained = 1;
+            break;
+          }
+        }
+        if (alreadyRetained) {
+          continue;
+        }
+      } else {
+        entry = (PROVISIONAL_INSTR_ENTRY *)csound->Calloc(csound, sizeof(*entry));
+        if (entry == NULL) {
+          continue;
+        }
+        entry->name = csoundStrdup(csound, (char *)varname);
+        entry->var = csoundCreateVariable(csound, csound->typePool,
+                                          &CS_VAR_TYPE_INSTR,
+                                          (char *)varname, NULL);
+        if (entry->name == NULL || entry->var == NULL) {
+          if (entry->var != NULL) {
+            csound->Free(csound, entry->var->varName);
+            csound->Free(csound, entry->var);
+          }
+          csound->Free(csound, entry->name);
+          csound->Free(csound, entry);
+          continue;
+        }
+        entry->next = csound->provisionalInstrs;
+        csound->provisionalInstrs = entry;
+      }
+      entry->refCount++;
+      typeTable->retainedInstrs = cs_cons(csound, entry, typeTable->retainedInstrs);
+    }
+  }
+}
+
+void release_provisional_instrs(CSOUND *csound, CONS_CELL **retainedInstrs) {
+  CONS_CELL *cell;
+  if (csound == NULL || retainedInstrs == NULL || *retainedInstrs == NULL) {
+    return;
+  }
+  for (cell = *retainedInstrs; cell != NULL; cell = cell->next) {
+    PROVISIONAL_INSTR_ENTRY *target = (PROVISIONAL_INSTR_ENTRY *)cell->value;
+    PROVISIONAL_INSTR_ENTRY **link = &csound->provisionalInstrs;
+    while (*link != NULL) {
+      PROVISIONAL_INSTR_ENTRY *entry = *link;
+      if (entry == target) {
+        entry->refCount--;
+        if (entry->refCount <= 0) {
+          *link = entry->next;
+          if (entry->var != NULL) {
+            csound->Free(csound, entry->var->varName);
+            csound->Free(csound, entry->var);
+          }
+          csound->Free(csound, entry->name);
+          csound->Free(csound, entry);
+        }
+        break;
+      }
+      link = &entry->next;
+    }
+  }
+  cs_cons_free(csound, *retainedInstrs);
+  *retainedInstrs = NULL;
+}
 
 CS_VARIABLE *add_global_variable(CSOUND *csound, ENGINE_STATE *engineState,
                                  const CS_TYPE *type, char *name,

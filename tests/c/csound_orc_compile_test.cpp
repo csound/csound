@@ -7213,3 +7213,125 @@ endin
                                              "gkTmp"));
     }
 }
+
+TEST_F(OrcCompileTests, ParseAheadNamedInstrumentVisibleAcrossTreesAndRolledBackOnDelete)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -d -m0"));
+
+    // 1. Two-tree parse-ahead: parse Named first, parse a caller referencing Named
+    // before compiling either, then compile and run both.
+    {
+        TREE *treeA = csoundParseOrc(csound, R"(
+sr = 44100
+ksmps = 32
+nchnls = 1
+0dbfs = 1
+
+instr Named
+  chnset 7, "named"
+endin
+)");
+        ASSERT_NE(nullptr, treeA);
+
+        TREE *treeB = csoundParseOrc(csound, R"(
+instr 10
+  schedule Named, 0, 0.01
+endin
+)");
+        ASSERT_NE(nullptr, treeB);
+
+        ASSERT_EQ(CSOUND_SUCCESS, csoundCompileTree(csound, treeA, 0));
+        ASSERT_EQ(CSOUND_SUCCESS, csoundCompileTree(csound, treeB, 0));
+        csoundDeleteTree(csound, treeA);
+        csoundDeleteTree(csound, treeB);
+        EXPECT_EQ(nullptr, csound->provisionalInstrs);
+
+        csoundReadScore(csound, "i 10 0 0.02\ne 0.05\n");
+        ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+        int perfStatus = 0;
+        while ((perfStatus = csoundPerformKsmps(csound)) == 0) {
+        }
+        EXPECT_GT(perfStatus, 0);
+        int32_t err = 0;
+        EXPECT_EQ(FL(7.0), csoundGetControlChannel(csound, "named", &err));
+        EXPECT_EQ(0, err);
+    }
+
+    // 2. Delete rollback: deleting uncompiled parsed trees rolls back provisional
+    // instrument visibility and does not pollute engineState.varPool.
+    csoundReset(csound);
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -d -m0"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
+sr = 44100
+ksmps = 32
+nchnls = 1
+0dbfs = 1
+
+instr 1
+  kDummy = 0
+endin
+)"));
+    {
+        TREE *treeA = csoundParseOrc(csound, R"(
+instr 3, gkParsedOnly
+  kOk = 1
+endin
+)");
+        ASSERT_NE(nullptr, treeA);
+
+        TREE *treeB = csoundParseOrc(csound, R"(
+instr 11
+  schedule gkParsedOnly, 0, 0.01
+endin
+)");
+        ASSERT_NE(nullptr, treeB);
+
+        csoundDeleteTree(csound, treeA);
+        csoundDeleteTree(csound, treeB);
+
+        EXPECT_EQ(nullptr, csoundFindVariableWithName(
+            csound, csound->engineState.varPool, "gkParsedOnly"));
+        EXPECT_EQ(nullptr, csound->provisionalInstrs);
+
+        EXPECT_EQ(nullptr, csoundParseOrc(csound, R"(
+instr 12
+  schedule gkParsedOnly, 0, 0.01
+endin
+)"));
+        ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "gkParsedOnly = 9\n"));
+    }
+
+    // 3. Overlapping definitions stay visible while at least one tree retains them.
+    {
+        TREE *tree1 = csoundParseOrc(csound, R"(
+instr SharedParsed
+  kA = 1
+endin
+)");
+        ASSERT_NE(nullptr, tree1);
+
+        TREE *tree2 = csoundParseOrc(csound, R"(
+instr SharedParsed
+  kA = 2
+endin
+)");
+        ASSERT_NE(nullptr, tree2);
+
+        csoundDeleteTree(csound, tree1);
+        TREE *treeRef = csoundParseOrc(csound, R"(
+instr 13
+  schedule SharedParsed, 0, 0.01
+endin
+)");
+        ASSERT_NE(nullptr, treeRef);
+
+        csoundDeleteTree(csound, treeRef);
+        csoundDeleteTree(csound, tree2);
+        EXPECT_EQ(nullptr, csound->provisionalInstrs);
+        EXPECT_EQ(nullptr, csoundParseOrc(csound, R"(
+instr 14
+  schedule SharedParsed, 0, 0.01
+endin
+)"));
+    }
+}

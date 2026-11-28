@@ -2246,6 +2246,10 @@ static void free_typetable(CSOUND *csound, TYPE_TABLE *typeTable) {
     cs_cons_free(csound, typeTable->retainedStructs);
     typeTable->retainedStructs = NULL;
   }
+  if (typeTable->retainedInstrs != NULL) {
+    cs_cons_free(csound, typeTable->retainedInstrs);
+    typeTable->retainedInstrs = NULL;
+  }
   cs_cons_free_complete(csound, typeTable->labelList);
   csound->Free(csound, typeTable);
 }
@@ -2888,6 +2892,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       /* Commit retained structs before merge frees typeTable, so a deleted
          earlier parse cannot roll them back out from under live instruments. */
       commit_provisional_structs(csound, &typeTable->retainedStructs);
+      release_provisional_instrs(csound, &typeTable->retainedInstrs);
       if (csound->oparms->realtime && csound->realtime_locks_initialized) {
         /* A synchronous background caller needs the same publication lock
            as the realtime init queue. Rendering only tries this spinlock. */
@@ -2909,18 +2914,22 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       }
     } else {
       CONS_CELL *retained = typeTable->retainedStructs;
+      CONS_CELL *retainedInstrs = typeTable->retainedInstrs;
       typeTable->retainedStructs = NULL;
+      typeTable->retainedInstrs = NULL;
       /* Defer UDO opcode table binding updates until async merge runs under lock. */
       finish_compile_references(csound, references, 1, plansBuilt);
       references = NULL;
       if (UNLIKELY(merge_state_enqueue(csound, engineState,
                                        typeTable, ids) != CSOUND_SUCCESS)) {
         typeTable->retainedStructs = retained;
+        typeTable->retainedInstrs = retainedInstrs;
         csound->ErrorMsg(csound, "%s", Str("cannot merge compiled orchestra: "
                                            "async queue is full or busy\n"));
         goto invalid;
       }
       commit_provisional_structs(csound, &retained);
+      release_provisional_instrs(csound, &retainedInstrs);
     }
   } else {
     /* now add the instruments with names, assigning them fake instr numbers */
@@ -3013,6 +3022,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
   if (engineState == &csound->engineState) {
     csound_publish_latest_udos(csound);
     commit_provisional_structs(csound, &typeTable->retainedStructs);
+    release_provisional_instrs(csound, &typeTable->retainedInstrs);
     free_typetable(csound, typeTable);
   }
   return CSOUND_SUCCESS;
@@ -3036,8 +3046,9 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       engineState->maxinsno = 0;
     }
   }
-  /* Release only structs no other live parsed tree or committed compile owns. */
+  /* Release only structs and instruments no other live parsed tree or committed compile owns. */
   release_provisional_structs(csound, &typeTable->retainedStructs);
+  release_provisional_instrs(csound, &typeTable->retainedInstrs);
   free_typetable(csound, typeTable);
   return CSOUND_ERROR;
 }

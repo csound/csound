@@ -44,6 +44,7 @@ typedef struct type_table {
     const char* udoName; /* of the new-style UDO being verified, for its xout */
     int32_t udoHasXout; /* and whether its body has an xout */
     CONS_CELL* retainedStructs; /* provisional CS_TYPE* entries retained by this tree */
+    CONS_CELL* retainedInstrs; /* provisional named-instr entries retained by this tree */
 } TYPE_TABLE;
 
 /* Parser nodes can be detached or share children during rewriting. Track

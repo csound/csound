@@ -1115,6 +1115,7 @@ static const CSOUND cenviron_ = {
     .provisionalStructs = NULL,
     .dag_active_snapshot = NULL,
     .dag_active_retired = NULL,
+    .provisionalInstrs = NULL,
 
 };
 
