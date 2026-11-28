@@ -113,6 +113,7 @@ extern "C" {
   } INSTANCE_TURNOFF_STATE;
   int32_t instance_init_begin(CSOUND *, INSDS *);
   INSTANCE_INIT_RESULT instance_init_finish(CSOUND *, INSDS *);
+  void instance_native_callbacks_finished(CSOUND *, INSDS *);
   void instance_init_request_turnoff(CSOUND *, INSDS *);
   void instance_process_pending_turnoffs(CSOUND *);
   INSDS *create_instance(CSOUND *csound, int32_t insno);
@@ -208,6 +209,7 @@ extern "C" {
     CSOUND *csound;
     jmp_buf target;
     struct init_landing_s *outer;
+    int32_t opcodeCallbackDepth;
   } INIT_LANDING;
   void init_pass_unwind(CSOUND *, int32_t n);
   /* Sets a landing, if this thread lands this instance's jumps, and says

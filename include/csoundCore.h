@@ -490,6 +490,9 @@ typedef struct {
     struct insds * nxtolap;
     /* Instrument number */
     int16   insno;
+    /* A queued normal turnoff may keep xtratim. This byte uses the gap
+       before instr so existing INSDS offsets stay fixed. */
+    volatile char turnoff_allow_release;
     /* Instrument def address */
     INSTRTXT *instr;
     /* non-zero for sustaining MIDI note */
@@ -550,9 +553,10 @@ typedef struct {
     int32_t  linked;  /* linked to instrtxt->act_instance */
     uint64_t instance_id; /* instance id number */
     /* Background users that must finish before this instance is reused or
-       reclaimed. Increment only while a lock proves the INSDS is alive. Every
-       reuse and free path must reject a nonzero count, and a borrower must not
-       access the INSDS after its final decrement. */
+       reclaimed. A new hold needs either a lock that proves the INSDS is
+       alive or an active init/perf call on that instance, protected by
+       init_running or the render epoch. Every reuse and free path must reject
+       a nonzero count; a borrower must not use the INSDS after its final drop. */
     volatile int32_t async_ref_count;
     /* Private named storage. Use Create/QueryInstanceVariable to access it. */
     void *instance_variables;
@@ -2145,6 +2149,10 @@ struct CSOUND_ {
   cs_float alloc_queue_work_p1;                              /* and that note's p1 */
   int32_t alloc_queue_work_note;                             /* that request has a p1: it starts or ties a note, it is no reinit */
   int32_t preserve_subnormals;                              /* preserve subnormal inputs and results on x86 */
+  volatile long opcode_active_callbacks;                    /* opcode object callbacks that may read setp slots */
+  void *opcode_retired_head;                                 /* opcode storage awaiting reclamation */
+  void *opcode_retired_backlog;                              /* retired nodes left by a bounded pass */
+  uint32_t opcode_reclaim_busy;                              /* one consumer per Csound instance */
   /*struct CSOUND_ **self;*/
   /**@}*/
 #endif /* __BUILDING_LIBCSOUND */

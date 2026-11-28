@@ -36,10 +36,18 @@
 #include "csound_standard_types.h"
 #include "csound_orc_semantics.h"
 #include "csound_orc_compile.h"
+#include "opcode.h"
 #include <inttypes.h>
 
 static void show_allocs(CSOUND *);
 static void deact(CSOUND *, INSDS *);
+typedef enum {
+  TURNOFF_CLAIM,
+  TURNOFF_FORCE_DEACTIVATE,
+  TURNOFF_PENDING_RELEASE,
+  TURNOFF_PENDING_ALREADY_RELEASING
+} TURNOFF_MODE;
+static void xturnoff_internal(CSOUND *, INSDS *, TURNOFF_MODE);
 static void xturnoff_now_internal(CSOUND *, INSDS *, int32_t);
 static void free_unlinked_instance(CSOUND *, INSDS *);
 static void sched_off_time(CSOUND *, INSDS *);
@@ -69,7 +77,8 @@ typedef struct instance_variable {
  * to this CSOUND. Size limits match CreateGlobalVariable.
  *
  * Entries survive ties and reinit and remain available through opcode deinit.
- * The engine discards them after deactivation, before reusing the instance.
+ * The engine discards them after deactivation when no callback holds the
+ * instance, or before reuse after the last held callback finishes.
  * It retains their allocations for reuse until it frees the INSDS. Nested
  * UDOs and subinstruments have separate storage, with no parent lookup.
  *
@@ -150,8 +159,8 @@ void *csoundQueryInstanceVariable(CSOUND *csound, const INSDS *owner,
     return NULL;
 }
 
-/* Run after deinit and before publishing the INSDS for reuse. Do not call
-   during reinit, which can leave other opcodes using their existing entries. */
+/* Run after all callbacks have finished and before reusing the INSDS. Do not
+   call during reinit, which can leave other opcodes using their entries. */
 void reset_instance_variables(INSDS *owner)
 {
     INSTANCE_VARIABLE *entry;
@@ -259,10 +268,18 @@ INSTANCE_INIT_RESULT instance_init_finish(CSOUND *csound, INSDS *ip)
   ATOMIC_SET(ip->init_running, --depth);
   if (depth == 0) {
     if (ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_REQUESTED) {
-      ATOMIC_SET(ip->init_done, 0);
-      ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_FINALIZING);
-      enqueue_init_turnoff_locked(csound, ip);
-      result = INSTANCE_INIT_TURNOFF;
+      int32_t allowRelease = ATOMIC_GET8(ip->turnoff_allow_release);
+      /* The last init callback has returned, so a native owner list can no
+         longer be in its first allocation. Close the gate before deciding
+         whether this immediate turnoff must wait for active calls. */
+      int32_t nativeBusy = !allowRelease &&
+        opcode_native_creator_begin_turnoff(csound, ip);
+      if (allowRelease || !nativeBusy) {
+        ATOMIC_SET(ip->init_done, 0);
+        ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_FINALIZING);
+        enqueue_init_turnoff_locked(csound, ip);
+        result = INSTANCE_INIT_TURNOFF;
+      }
     }
     else if (ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_NONE)
       result = INSTANCE_INIT_COMPLETE;
@@ -286,13 +303,20 @@ static void instance_publish_ready(CSOUND *csound, INSDS *ip)
 void instance_init_request_turnoff(CSOUND *csound, INSDS *ip)
 {
   int32_t state;
+  int32_t nativeBusy = 0;
+  int32_t initializing;
 
   async_instance_lock(csound);
   state = ATOMIC_GET(ip->turnoff_pending);
+  initializing = ATOMIC_GET(ip->init_running) > 0;
+  if (!initializing && state != INSTANCE_TURNOFF_FINALIZING &&
+      state != INSTANCE_TURNOFF_RECLAIM)
+    nativeBusy = opcode_native_creator_begin_turnoff(csound, ip);
+  ATOMIC_SET8(ip->turnoff_allow_release, 0);
   ATOMIC_SET(ip->init_done, 0);
   if (state != INSTANCE_TURNOFF_FINALIZING &&
       state != INSTANCE_TURNOFF_RECLAIM) {
-    if (ATOMIC_GET(ip->init_running) > 0) {
+    if (initializing || nativeBusy) {
       ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_REQUESTED);
     }
     else {
@@ -326,6 +350,8 @@ void instance_process_pending_turnoffs(CSOUND *csound)
     INSDS *ip = pending;
     INSDS *next = ip->init_turnoff_next;
     int32_t finalize = 0;
+    int32_t release = 0;
+    int32_t alreadyReleasing = 0;
     int32_t freeNow = 0;
     int32_t waitForReaders = 0;
     int32_t state;
@@ -335,12 +361,28 @@ void instance_process_pending_turnoffs(CSOUND *csound)
     state = ATOMIC_GET(ip->turnoff_pending);
     finalize = state == INSTANCE_TURNOFF_FINALIZING &&
                ATOMIC_GET(ip->init_running) == 0;
+    if (finalize) {
+      release = ATOMIC_GET8(ip->turnoff_allow_release) &&
+        ATOMIC_GET8(ip->actflg) && (ip->relesing || ip->xtratim > 0);
+      alreadyReleasing = release && ip->relesing;
+      if (!release && opcode_native_creator_begin_turnoff(csound, ip)) {
+        /* Wait for the native calls before deactivating. */
+        ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_REQUESTED);
+        finalize = 0;
+      }
+      ATOMIC_SET8(ip->turnoff_allow_release, 0);
+    }
     async_instance_unlock(csound);
 
     if (finalize) {
       if (ATOMIC_GET8(ip->actflg) == 0)
         ATOMIC_SET8(ip->actflg, 1);
-      xturnoff_now_internal(csound, ip, 1);
+      if (release)
+        xturnoff_internal(csound, ip, alreadyReleasing ?
+                          TURNOFF_PENDING_ALREADY_RELEASING :
+                          TURNOFF_PENDING_RELEASE);
+      else
+        xturnoff_now_internal(csound, ip, 1);
     }
 
     async_instance_lock(csound);
@@ -357,6 +399,7 @@ void instance_process_pending_turnoffs(CSOUND *csound)
         freeNow = ATOMIC_GET(ip->free_pending) && !ip->linked;
         ATOMIC_SET(ip->free_pending, 0);
         ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_NONE);
+        ATOMIC_SET8(ip->turnoff_allow_release, 0);
       }
     }
     async_instance_unlock(csound);
@@ -406,6 +449,7 @@ static INSDS *take_inactive_instance(CSOUND *csound, INSTRTXT *tp)
      asynchronous reader released the instance. No reader remains here. */
   if (current->fdchp != NULL)
     fdchclose(csound, current);
+  reset_instance_variables(current);
   return current;
 }
 
@@ -1045,6 +1089,7 @@ int32_t init_landing_push(CSOUND *csound, INIT_LANDING *landing)
     return 0;
   landing->csound = csound;
   landing->outer = init_landing;
+  landing->opcodeCallbackDepth = opcode_dataspace_callback_depth();
   init_landing = landing;
   return 1;
 }
@@ -1076,6 +1121,7 @@ void init_pass_unwind(CSOUND *csound, int32_t n)
       init_jumped = 1;
       ATOMIC_SET(csound->init_thread_jump, n);
     }
+    opcode_dataspace_unwind_to(landing->opcodeCallbackDepth);
     longjmp(landing->target, 1);
   }
 }
@@ -2462,25 +2508,60 @@ void deinit_pass(CSOUND *csound, INSDS *ip) {
   }
 }
 
-static int32_t instance_turnoff_claim(CSOUND *csound, INSDS *ip)
+typedef enum {
+  TURNOFF_NONE,
+  TURNOFF_ALREADY_RELEASING,
+  TURNOFF_RELEASE,
+  TURNOFF_DEACTIVATE
+} TURNOFF_DECISION;
+
+static TURNOFF_DECISION instance_turnoff_claim(CSOUND *csound, INSDS *ip,
+                                               int32_t allowRelease)
 {
-  int32_t claimed = 0;
+  TURNOFF_DECISION decision = TURNOFF_NONE;
   int32_t state;
 
   async_instance_lock(csound);
   state = ATOMIC_GET(ip->turnoff_pending);
-  if (ATOMIC_GET(ip->init_running) > 0) {
-    if (state == INSTANCE_TURNOFF_NONE)
-      ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_REQUESTED);
+  if ((state == INSTANCE_TURNOFF_REQUESTED ||
+       state == INSTANCE_TURNOFF_FINALIZING) &&
+      !allowRelease && ATOMIC_GET8(ip->turnoff_allow_release)) {
+    /* A later immediate turnoff overrides a queued normal release. */
+    ATOMIC_SET8(ip->turnoff_allow_release, 0);
+    if (ATOMIC_GET(ip->init_running) == 0)
+      opcode_native_creator_begin_turnoff(csound, ip);
+    if (state == INSTANCE_TURNOFF_REQUESTED &&
+        ATOMIC_GET(ip->init_running) == 0) {
+      if (!opcode_native_creator_active(csound, ip)) {
+        ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_FINALIZING);
+        enqueue_init_turnoff_locked(csound, ip);
+      }
+    }
   }
   else if (state == INSTANCE_TURNOFF_NONE) {
+    if (ATOMIC_GET(ip->init_running) > 0) {
+      ATOMIC_SET8(ip->turnoff_allow_release, allowRelease);
+      ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_REQUESTED);
+    }
+    else if (allowRelease && ip->relesing)
+      decision = TURNOFF_ALREADY_RELEASING;
+    else if (allowRelease && ip->xtratim > 0)
+      decision = TURNOFF_RELEASE;
+    else if (opcode_native_creator_begin_turnoff(csound, ip)) {
+      ATOMIC_SET8(ip->turnoff_allow_release, 0);
+      ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_REQUESTED);
+    }
+    else
+      decision = TURNOFF_DEACTIVATE;
+  }
+  if (decision != TURNOFF_NONE) {
     /* FINALIZING quarantines the instance until this thread has completed
        every active-chain and free-list update. */
     ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_FINALIZING);
-    claimed = 1;
+    ATOMIC_SET8(ip->turnoff_allow_release, 0);
   }
   async_instance_unlock(csound);
-  return claimed;
+  return decision;
 }
 
 static void instance_turnoff_complete(CSOUND *csound, INSDS *ip,
@@ -2495,6 +2576,25 @@ static void instance_turnoff_complete(CSOUND *csound, INSDS *ip,
     }
     else
       ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_NONE);
+    if(ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_NONE)
+      ATOMIC_SET8(ip->turnoff_allow_release, 0);
+    if(!deactivated &&
+       ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_NONE)
+      opcode_native_creator_cancel_turnoff(csound, ip);
+  }
+  async_instance_unlock(csound);
+}
+
+void instance_native_callbacks_finished(CSOUND *csound, INSDS *ip)
+{
+  async_instance_lock(csound);
+  if(ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_REQUESTED &&
+     ATOMIC_GET(ip->init_running) == 0 &&
+     (ATOMIC_GET8(ip->turnoff_allow_release) ||
+      !opcode_native_creator_active(csound, ip))) {
+    ATOMIC_SET(ip->init_done, 0);
+    ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_FINALIZING);
+    enqueue_init_turnoff_locked(csound, ip);
   }
   async_instance_unlock(csound);
 }
@@ -2569,6 +2669,7 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
     case DEACT_ENTER: {
       UOPCODE *udo;
 
+      opcode_native_creator_end(csound, current);
       deinit_pass(csound, current);
       csound->engineState.instrtxtp[current->insno]->active--;
       if (current->xtratim > 0)
@@ -2588,7 +2689,8 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
         free_user_opcode_buffers(csound, udo);
 
       if (udo->ip == NULL || ATOMIC_GET8(udo->ip->actflg) == 0 ||
-          !instance_turnoff_claim(csound, udo->ip))
+          instance_turnoff_claim(csound, udo->ip, 0) !=
+            TURNOFF_DEACTIVATE)
         continue;
       if (UNLIKELY(frameCount == capacity))
         stack = deact_grow_stack(csound, stack, localStack, frameCount,
@@ -2615,7 +2717,8 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
 
       subinstr = (SUBINST *) current->subins_deact;
       if (subinstr->ip == NULL || ATOMIC_GET8(subinstr->ip->actflg) == 0 ||
-          !instance_turnoff_claim(csound, subinstr->ip))
+          instance_turnoff_claim(csound, subinstr->ip, 0) !=
+            TURNOFF_DEACTIVATE)
         continue;
       if (UNLIKELY(frameCount == capacity))
         stack = deact_grow_stack(csound, stack, localStack, frameCount,
@@ -2631,7 +2734,10 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
       int32_t closeFiles = 0;
       INSDS *nxtp;
 
-      reset_instance_variables(current);
+      /* Native object deinit may still use this note's entries. Its owner
+         pin keeps the entries active until an inactive instance is reused. */
+      if (!instance_has_async_refs(current))
+        reset_instance_variables(current);
 
       if (current->subins_deact != NULL) {
         SUBINST *subinstr = (SUBINST *) current->subins_deact;
@@ -2703,7 +2809,7 @@ static void deact(CSOUND *csound, INSDS *ip)
 {
   if (ATOMIC_GET8(ip->actflg) == 0)
     return;
-  if (!instance_turnoff_claim(csound, ip))
+  if (instance_turnoff_claim(csound, ip, 0) != TURNOFF_DEACTIVATE)
     return;
   deact_internal(csound, ip);
   instance_turnoff_complete(csound, ip, 1);
@@ -2711,16 +2817,26 @@ static void deact(CSOUND *csound, INSDS *ip)
 
 /* Turn off a particular insalloc, also remove from list of active */
 /* MIDI notes. Allows for releasing if ip->xtratim > 0. */
-static void xturnoff_internal(CSOUND *csound, INSDS *ip, int32_t force)
+static void xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
 {
   MCHNBLK *chn;
+  TURNOFF_DECISION decision;
+  int32_t completeClaim = mode != TURNOFF_FORCE_DEACTIVATE;
 
-  if (!force && ATOMIC_GET8(ip->actflg) == 0)
+  if (mode == TURNOFF_CLAIM && ATOMIC_GET8(ip->actflg) == 0)
     return;
-  if (!force && !instance_turnoff_claim(csound, ip))
+  if (mode == TURNOFF_CLAIM)
+    decision = instance_turnoff_claim(csound, ip, 1);
+  else if (mode == TURNOFF_PENDING_RELEASE)
+    decision = TURNOFF_RELEASE;
+  else if (mode == TURNOFF_PENDING_ALREADY_RELEASING)
+    decision = TURNOFF_ALREADY_RELEASING;
+  else
+    decision = TURNOFF_DEACTIVATE;
+  if (decision == TURNOFF_NONE)
     return;
-  if (UNLIKELY(ip->relesing)) {
-    if (!force)
+  if (decision == TURNOFF_ALREADY_RELEASING) {
+    if (completeClaim)
       instance_turnoff_complete(csound, ip, 0);
     return;                             /* already releasing: nothing to do */
   }
@@ -2757,11 +2873,11 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, int32_t force)
     }
   }
   /* if extra time needed: schedoff at new time */
-  if (ip->xtratim > 0) {
+  if (decision == TURNOFF_RELEASE) {
     set_xtratim(csound, ip);
     /* sched_off_time can expire this note synchronously. Release ownership so
        the nested deactivation can claim and finish the turnoff. */
-    if (!force)
+    if (completeClaim)
       instance_turnoff_complete(csound, ip, 0);
 #ifdef BETA
     if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
@@ -2773,14 +2889,14 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, int32_t force)
     /* no extra time needed: deactivate immediately */
     deact_internal(csound, ip);
     csound->dag_changed++;      /* Need to remake DAG */
-    if (!force)
+    if (completeClaim)
       instance_turnoff_complete(csound, ip, 1);
   }
 }
 
 void xturnoff(CSOUND *csound, INSDS *ip)  /* turnoff a particular insalloc  */
 {                                         /* called by inexclus on ctrl 111 */
-  xturnoff_internal(csound, ip, 0);
+  xturnoff_internal(csound, ip, TURNOFF_CLAIM);
 }
 
 /* Turn off instrument instance immediately, without releasing. */
@@ -2789,13 +2905,14 @@ static void xturnoff_now_internal(CSOUND *csound, INSDS *ip, int32_t force)
 {
   if (!force && ATOMIC_GET8(ip->actflg) == 0)
     return;
-  if (!force && !instance_turnoff_claim(csound, ip))
+  if (!force && instance_turnoff_claim(csound, ip, 0) !=
+                  TURNOFF_DEACTIVATE)
     return;
   if (ip->xtratim > 0 && ip->relesing)
     csound->engineState.instrtxtp[ip->insno]->pending_release--;
   ip->xtratim = 0;
   ip->relesing = 0;
-  xturnoff_internal(csound, ip, 1);
+  xturnoff_internal(csound, ip, TURNOFF_FORCE_DEACTIVATE);
   if (!force)
     instance_turnoff_complete(csound, ip, 1);
 }

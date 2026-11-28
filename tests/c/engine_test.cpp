@@ -369,6 +369,30 @@ TEST_F (EngineTests, testNestedInitKeepsTurnoffPending)
     instance.turnoff_pending = INSTANCE_TURNOFF_NONE;
 }
 
+TEST_F (EngineTests, testReleaseTurnoffQueuedDuringInitCanBeOverridden)
+{
+    INSDS instance {};
+    instance.csound = csound;
+    instance.actflg = 1;
+    instance.xtratim = 4;
+
+    ASSERT_EQ(instance_init_begin(csound, &instance), CSOUND_SUCCESS);
+    xturnoff(csound, &instance);
+    EXPECT_EQ(instance.turnoff_pending, INSTANCE_TURNOFF_REQUESTED);
+    EXPECT_EQ(instance.turnoff_allow_release, 1);
+    EXPECT_EQ(instance_init_finish(csound, &instance), INSTANCE_INIT_TURNOFF);
+    EXPECT_EQ(instance.turnoff_pending, INSTANCE_TURNOFF_FINALIZING);
+    EXPECT_EQ(csound->init_turnoff_pending, &instance);
+
+    xturnoff_now(csound, &instance);
+    EXPECT_EQ(instance.turnoff_pending, INSTANCE_TURNOFF_FINALIZING);
+    EXPECT_EQ(instance.turnoff_allow_release, 0);
+
+    csound->init_turnoff_pending = nullptr;
+    instance.init_turnoff_next = nullptr;
+    instance.turnoff_pending = INSTANCE_TURNOFF_NONE;
+}
+
 TEST_F (EngineTests, testRecycleDetachedInactiveInstance)
 {
     INSTRTXT instrument {};

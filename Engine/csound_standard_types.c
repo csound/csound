@@ -32,6 +32,8 @@
 #include "swtdat.h"
 #include "wavelets.h"
 #include "find_opcode.h"
+#include "opcode.h"
+#include "udo.h"
 #include <stdlib.h>
 
 /* MEMORY COPYING FUNCTIONS */
@@ -581,10 +583,56 @@ static int32_t csound_array_copy_dimensions(CSOUND *csound,
     return OK;
 }
 
+int32_t csound_opcode_array_sources_copyable(CSOUND *csound,
+                                             const ARRAYDAT *source,
+                                             INSDS *ctx) {
+  size_t memberCount, allocated, stride, i;
+  int32_t opcodeElements;
+  if (source == NULL) return NOTOK;
+  opcodeElements = source->arrayType == &CS_VAR_TYPE_OPCODEOBJ;
+  if (!opcodeElements) {
+    CS_VARIABLE element = {0};
+    if (source->arrayType == NULL ||
+        !source->arrayType->userDefinedType) return OK;
+    element.varType = source->arrayType;
+    if (!csound_variable_contains_type(&element, &CS_VAR_TYPE_OPCODEOBJ))
+      return OK;
+  }
+  if(UNLIKELY(csound_array_member_count(source, &memberCount) != OK))
+    return NOTOK;
+  stride = (size_t) source->arrayMemberSize;
+  allocated = csound_array_allocated_bytes(csound, source);
+  if (memberCount > 0 &&
+      (source->data == NULL || source->arrayMemberSize <= 0 ||
+       (opcodeElements && stride < sizeof(OPCODEOBJ)) ||
+       (!opcodeElements && stride < sizeof(CS_STRUCT_VAR)) ||
+       memberCount > SIZE_MAX / stride ||
+       (allocated > 0 && allocated < memberCount * stride))) return NOTOK;
+  for(i = 0; i < memberCount; i++) {
+    const char *element = (const char *) source->data + i * stride;
+    if (!opcodeElements) {
+      if (csound_struct_opcode_sources_copyable(
+            csound, source->arrayType, (const CS_STRUCT_VAR *) element,
+            ctx) != OK) return NOTOK;
+    }
+    else {
+      OPDS *dataspace = NULL;
+      OPCODE_COPY_STATUS status = opcode_dataspace_acquire_copy(
+        csound, (OPCODEOBJ *) element, ctx, &dataspace,
+        NULL, NULL, NULL, NULL);
+      if(UNLIKELY(status != OPCODE_COPY_OK &&
+                  status != OPCODE_COPY_EMPTY)) return NOTOK;
+      if(status == OPCODE_COPY_OK)
+        opcode_dataspace_release_acquired(csound, NULL, dataspace, 0);
+    }
+  }
+  return OK;
+}
+
 static int32_t csound_array_copy(CSOUND *csound, ARRAYDAT *destination,
-                                 const ARRAYDAT *source, INSDS *ctx,
-                                 int32_t shareStructured,
-                                 int32_t allowAllocation)
+                                  const ARRAYDAT *source, INSDS *ctx,
+                                  int32_t shareStructured,
+                                  int32_t allowAllocation)
 {
     CS_VARIABLE *var = NULL;
     size_t memberCount;
@@ -603,12 +651,15 @@ static int32_t csound_array_copy(CSOUND *csound, ARRAYDAT *destination,
                    destination->arrayType, source->arrayType))) {
         return NOTOK;
     }
-    if (destination->arrayType == NULL) {
-        destination->arrayType = source->arrayType;
-    }
     if (UNLIKELY(csound_array_member_count(source, &memberCount) != OK ||
                  (memberCount > 0 && source->data == NULL))) {
         return NOTOK;
+    }
+    if (UNLIKELY(csound_opcode_array_sources_copyable(csound, source, ctx) != OK)) {
+        return NOTOK;
+    }
+    if (destination->arrayType == NULL) {
+        destination->arrayType = source->arrayType;
     }
 
     /* A performance-owned or legacy UDT source is copied independently. */
@@ -787,6 +838,12 @@ int32_t csound_array_copy_independent(CSOUND *csound,
                              mode == CSOUND_ARRAY_COPY_ALLOW_ALLOCATION);
 }
 
+int32_t csound_array_copy_shared(CSOUND *csound, ARRAYDAT *destination,
+                                 const ARRAYDAT *source, INSDS *ctx)
+{
+    return csound_array_copy(csound, destination, source, ctx, 1, 1);
+}
+
 /* Structured arrays share backing storage and detach on write. Other arrays
    retain their established deep-copy semantics. */
 static void array_copy_value(CSOUND *csound, const CS_TYPE *cstype, void *dest,
@@ -794,8 +851,8 @@ static void array_copy_value(CSOUND *csound, const CS_TYPE *cstype, void *dest,
 {
     if (UNLIKELY(src == NULL || dest == NULL)) return;
     IGN(cstype);
-    if (UNLIKELY(csound_array_copy(csound, (ARRAYDAT *)dest,
-                                   (const ARRAYDAT *)src, ctx, 1, 1) != OK)) {
+    if (UNLIKELY(csound_array_copy_shared(csound, (ARRAYDAT *)dest,
+                                          (const ARRAYDAT *)src, ctx) != OK)) {
         csound->ErrorMsg(csound, "%s\n", Str("array copy failed"));
     }
 }
@@ -813,27 +870,44 @@ static void opcodedef_copy_value(CSOUND* csound, const CS_TYPE* cstype, void* de
                        get_opcode_short_name(csound, p->entries->entries[0]->opname));
 }
 
-// from opcode.c
-int32_t context_check(CSOUND* csound, OPCODEOBJ *p, INSDS *ctx);
+OPCODE_COPY_STATUS opcode_copy_value_checked(CSOUND *csound, OPCODEOBJ *p,
+                                             OPCODEOBJ *psrc, INSDS *ctx) {
+  OPDS *dataspace = NULL;
+  cs_float **outargp = NULL, **inargp = NULL;
+  size_t size = 0;
+  uint32_t udo_flag = 0;
+  OPCODE_COPY_STATUS status;
+  if (UNLIKELY(psrc == NULL || p == NULL)) return OPCODE_COPY_OK;
+  status = opcode_dataspace_acquire_copy(csound, psrc, ctx, &dataspace,
+                                         &size, &outargp, &inargp, &udo_flag);
+  if(status == OPCODE_COPY_ENDED || status == OPCODE_COPY_CONTEXT ||
+     status == OPCODE_COPY_BUSY)
+    return status;
+  status = opcode_dataspace_assign_copy(csound, p, dataspace, size,
+                                         outargp, inargp, udo_flag);
+  if(status == OPCODE_COPY_READONLY && dataspace != NULL)
+    opcode_dataspace_release_acquired(csound, NULL, dataspace, 0);
+  return status;
+}
+
 static void opcode_copy_value(CSOUND* csound, const CS_TYPE* cstype, void* dest,
-                      const void* src, INSDS *ctx) {
-  if (UNLIKELY(src == NULL || dest == NULL)) return;
-  OPCODEOBJ *p = (OPCODEOBJ *) dest;
-  OPCODEOBJ *psrc = (OPCODEOBJ *) src;
-  if(psrc->dataspace != NULL && context_check(csound, psrc, ctx) != 0) {
+                              const void* src, INSDS *ctx) {
+  if(UNLIKELY(src == NULL || dest == NULL)) return;
+  OPCODE_COPY_STATUS status = opcode_copy_value_checked(csound,
+    (OPCODEOBJ *) dest, (OPCODEOBJ *) src, ctx);
+  if(status == OPCODE_COPY_ENDED)
+    csound->Warning(csound, Str("opcode object UDO instance has ended: "
+                       "copy value bypassed\n"));
+  else if(status == OPCODE_COPY_CONTEXT)
     csound->Warning(csound, Str("mismatching context: copy value bypassed\n"));
-    return;
-  }
-  if(!p->readonly) {
-   // a spare dataspace belongs to the variable that deleted it
-   struct opds *spare = p->spare;
-   memcpy(dest, src, sizeof(OPCODEOBJ));
-   p->readonly = 0; // clear readonly flag (which is not copied)
-   p->spare = spare;
-  }
-  else csound->Warning(csound, Str("opcode instance var is read-only:"
+  else if(status == OPCODE_COPY_READONLY)
+    csound->Warning(csound, Str("opcode instance var is read-only:"
+                       " copy value bypassed\n"));
+  else if(status == OPCODE_COPY_BUSY)
+    csound->Warning(csound, Str("opcode object changed during copy:"
                        " copy value bypassed\n"));
 }
+
 
 
 static void instrdef_copy_value(CSOUND* csound, const CS_TYPE* cstype, void* dest,
@@ -848,6 +922,19 @@ static void instrdef_copy_value(CSOUND* csound, const CS_TYPE* cstype, void* des
   }
   else csound->Warning(csound, Str("instr ref var %s is read-only: copy value bypassed\n"),
                        p->instr ? p->instr->insname : "(uninitialized)");
+}
+
+static void opcode_free_variable_memory(void *csnd, void *p) {
+  CSOUND *csound = (CSOUND *)csnd;
+  OPCODEOBJ *obj = (OPCODEOBJ *) p;
+  if (obj == NULL) return;
+  if (obj->dataspace != NULL)
+    opcode_dataspace_release(csound, obj, 0);
+  opcode_dataspace_release_spare(csound, obj);
+  obj->dataspace = NULL;
+  obj->outargp = obj->inargp = NULL;
+  obj->size = 0;
+  obj->udo_flag = 0;
 }
 
 static void instr_copy_value(CSOUND* csound, const CS_TYPE* cstype, void* dest,
@@ -1467,7 +1554,7 @@ const CS_TYPE CS_VAR_TYPE_OPCODEREF = {
 
 const CS_TYPE CS_VAR_TYPE_OPCODEOBJ = {
   "Opcode", "opcode instance reference", CS_ARG_TYPE_BOTH,
-  create_opcode, opcode_copy_value, NULL, NULL, 0
+  create_opcode, opcode_copy_value, opcode_free_variable_memory, NULL, 0
 };
 
 const CS_TYPE CS_VAR_TYPE_INSTR = {

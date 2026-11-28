@@ -67,6 +67,13 @@ static int32_t useropcd_init_only(CSOUND *csound, UOPCODE *p)
   return OK;  // no-op
 }
 
+int32_t user_opcode_recycled_init_only(const UOPCODE *p)
+{
+  /* Recycling installs this no-op callback. Normal turnoff restores useropcd. */
+  return p != NULL && p->ip == NULL &&
+    p->h.perf == (SUBR)useropcd_init_only;
+}
+
 /* A copied audio array belongs to its receiving instrument. Keep its shape,
    but allocate each element for that instrument's ksmps. */
 static int32_t udo_init_audio_array(CSOUND *csound, ARRAYDAT *destination,
@@ -2773,9 +2780,10 @@ typedef struct udo_walk {
   const INSDS *ip;
   const struct udo_walk *up;
 } UDO_WALK;
-static void udo_skip_calls(const INSDS *ip, int32_t cycles,
+static void udo_skip_calls(CSOUND *csound, const INSDS *ip, int32_t cycles,
                            const UDO_WALK *up);
-static void udo_pass_cycles(INSDS *ip, int32_t cycles, const UDO_WALK *up);
+static void udo_pass_cycles(CSOUND *csound, INSDS *ip, int32_t cycles,
+                            const UDO_WALK *up);
 
 // local ksmps and global sr, pass-by-copy
 int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
@@ -2819,7 +2827,7 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
     this_instr->spout += ofs;
     /* the samples before the note's start pass without running */
     if (ofs > 0)
-      udo_pass_cycles(this_instr, ofs, NULL);
+      udo_pass_cycles(csound, this_instr, ofs, NULL);
     do {
       this_instr->kcounter++; /*kcounter needs to be incremented BEFORE perf */
       /* copy inputs */
@@ -2949,7 +2957,7 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
     }
     /* the blocks before the note's start pass without running */
     if (start > 0)
-      udo_pass_cycles(this_instr, start / lksmps, NULL);
+      udo_pass_cycles(csound, this_instr, start / lksmps, NULL);
     this_instr->ksmps_offset = ofs;
     ofs = start;
     do {
@@ -3246,7 +3254,7 @@ int32_t useropcd_pass_by_copy(CSOUND *csound, UOPCODE *p)
       /* A cycle with none of the note keeps time, and runs nothing: what
          its body calls keeps time with it. */
       if (!active)
-        udo_skip_calls(p->ip, 1, NULL);
+        udo_skip_calls(csound, p->ip, 1, NULL);
       else do {
         if(UNLIKELY(!ATOMIC_GET8(this_instr->actflg))) goto endop;
         this_instr->pds = opstart;
@@ -4034,10 +4042,11 @@ static INSDS *udo_callee(const OPDS *op, const INSDS **from,
    of the UDOs and subinstruments its body calls, directly or as opcode
    objects, by the cycles each would have run, without running anything.
    up holds the instances the walk came through, NULL at its start. */
-static void udo_pass_cycles(INSDS *ip, int32_t cycles, const UDO_WALK *up)
+static void udo_pass_cycles(CSOUND *csound, INSDS *ip, int32_t cycles,
+                            const UDO_WALK *up)
 {
   ip->kcounter += (uint64_t) cycles;
-  udo_skip_calls(ip, cycles, up);
+  udo_skip_calls(csound, ip, cycles, up);
 }
 
 /* A call op makes, or with object an opcode object op runs, passes the
@@ -4046,7 +4055,8 @@ static void udo_pass_cycles(INSDS *ip, int32_t cycles, const UDO_WALK *up)
    it already: one set up elsewhere, such as one running the UDO that
    skipped, keeps the clock of where it was set up, and one on the walk,
    which its own body could run, passes once. */
-static void udo_skip_call(const OPDS *op, int32_t object, int32_t cycles,
+static void udo_skip_call(CSOUND *csound, const OPDS *op, int32_t object,
+                          int32_t cycles,
                           const UDO_WALK *walk)
 {
   const INSDS *from;
@@ -4055,19 +4065,22 @@ static void udo_skip_call(const OPDS *op, int32_t object, int32_t cycles,
   if (child != NULL &&
       (!object ||
        (udo_set_up_on_walk(walk, from) && !udo_on_walk(walk, child))))
-    udo_pass_cycles(child, cycles * each, walk);
+    udo_pass_cycles(csound, child, cycles * each, walk);
 }
 
 /* The callees' part of udo_pass_cycles: each op of ip's body, and the
    objects it runs. */
-static void udo_skip_calls(const INSDS *ip, int32_t cycles,
+static void udo_skip_calls(CSOUND *csound, const INSDS *ip, int32_t cycles,
                            const UDO_WALK *up)
 {
   const UDO_WALK walk = { ip, up };
   for (OPDS *op = ip->nxtp; op != NULL; op = op->nxtp) {
     int32_t i, n = opcode_run_count(op);
-    udo_skip_call(op, 0, cycles, &walk);
-    for (i = 0; i < n; i++)
-      udo_skip_call(opcode_run_dataspace(op, i), 1, cycles, &walk);
+    udo_skip_call(csound, op, 0, cycles, &walk);
+    for (i = 0; i < n; i++) {
+      OPDS *dataspace = opcode_run_dataspace_acquire(csound, op, i);
+      udo_skip_call(csound, dataspace, 1, cycles, &walk);
+      opcode_run_dataspace_release(csound, dataspace);
+    }
   }
 }

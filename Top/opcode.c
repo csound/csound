@@ -26,11 +26,217 @@
 #include "csound_standard_types.h"
 #include "arrays.h"
 #include "arrays_internal.h"
+#include "csound_orc_structs.h"
 #include "opcode.h"
+#include "pstream.h"
 #include "udo.h"
 #include <ctype.h>
 #include "interlocks.h"
 #include "find_opcode.h"
+#include "prototyp.h"
+
+#if defined(_MSC_VER)
+#define OPCODE_THREAD_LOCAL __declspec(thread)
+#elif defined(BARE_METAL)
+#define OPCODE_THREAD_LOCAL
+#else
+#define OPCODE_THREAD_LOCAL _Thread_local
+#endif
+
+#if defined(MSVC)
+#define OPCODE_ATOMIC_LOAD_PTR(var) \
+  ((void *) InterlockedCompareExchangePointer((void **) &(var), NULL, NULL))
+#define OPCODE_ATOMIC_STORE_PTR(var, val) \
+  ((void) InterlockedExchangePointer((void **) &(var), (void *) (val)))
+#define OPCODE_ATOMIC_CAS_PTR(var, newVal, oldVal) \
+  (InterlockedCompareExchangePointer((void **) &(var), (void *) (newVal), \
+                                     (void *) (oldVal)) == (void *) (oldVal))
+#define OPCODE_ATOMIC_XCHG_PTR(var, val) \
+  ((void *) InterlockedExchangePointer((void **) &(var), (void *) (val)))
+#define OPCODE_ATOMIC_CAS_U32(var, newVal, oldVal) \
+  (InterlockedCompareExchange((volatile long *) &(var), (long) (newVal), \
+                              (long) (oldVal)) == (long) (oldVal))
+#elif defined(HAVE_ATOMIC_BUILTIN)
+#define OPCODE_ATOMIC_LOAD_PTR(var) __atomic_load_n(&(var), __ATOMIC_SEQ_CST)
+#define OPCODE_ATOMIC_STORE_PTR(var, val) \
+  ((void) __atomic_store_n(&(var), (val), __ATOMIC_SEQ_CST))
+#define OPCODE_ATOMIC_CAS_PTR(var, newVal, oldVal) \
+  __atomic_compare_exchange_n(&(var), &(oldVal), (newVal), 0, \
+                              __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
+#define OPCODE_ATOMIC_XCHG_PTR(var, val) \
+  __atomic_exchange_n(&(var), (val), __ATOMIC_SEQ_CST)
+#define OPCODE_ATOMIC_CAS_U32(var, newVal, oldVal) \
+  __atomic_compare_exchange_n(&(var), &(oldVal), (newVal), 0, \
+                              __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
+#else
+#define OPCODE_ATOMIC_LOAD_PTR(var) (var)
+#define OPCODE_ATOMIC_STORE_PTR(var, val) ((var) = (val))
+#define OPCODE_ATOMIC_CAS_PTR(var, newVal, oldVal) \
+  (((var) != (oldVal)) ? 0 : ((var) = (newVal), 1))
+#define OPCODE_ATOMIC_XCHG_PTR(var, val) \
+  (__extension__ ({ void *opcode_old_ = (void *) (var); (var) = (val); opcode_old_; }))
+#define OPCODE_ATOMIC_CAS_U32(var, newVal, oldVal) \
+  (((var) != (oldVal)) ? 0 : ((var) = (newVal), 1))
+#endif
+
+typedef struct opcode_retired OPCODE_RETIRED;
+typedef struct opcode_dataspace_header OPCODE_DATASPACE_HEADER;
+typedef struct {
+  OPDS *head;
+  uint32_t state;
+  uint64_t instance_id;
+} OPCODE_NATIVE_OWNER_LIST;
+
+#define OPCODE_NATIVE_OWNER_KEY "_csound_native_opcode_objects"
+#define OPCODE_INIT_ONLY_NOTE_KEY "_csound_init_only_opcode_note"
+#define OPCODE_NATIVE_ENDING 0x80000000u
+#define OPCODE_NATIVE_ACTIVE 0x7fffffffu
+
+struct opcode_retired {
+  OPCODE_RETIRED *next;
+  int32_t kind;
+  int32_t runDeinit;
+  int32_t freeAfter;
+  void *ptr;
+};
+
+typedef struct opcode_setp_slot OPCODE_SETP_SLOT;
+typedef struct opcode_setp_entry OPCODE_SETP_ENTRY;
+
+struct opcode_setp_slot {
+  OPCODE_RETIRED retire;
+  OPCODE_SETP_SLOT *next;
+  CS_VAR_MEM *storage;
+  cs_float *value;
+  AUXCH *auxchp;
+};
+
+struct opcode_setp_entry {
+  OPCODE_RETIRED retire;
+  OPCODE_SETP_ENTRY *next;
+  OPCODE_SETP_SLOT *slot;
+  uint32_t ndx;
+};
+
+enum {
+  OPCODE_RETIRE_DATASPACE = 1,
+  OPCODE_RETIRE_SETP = 2,
+  OPCODE_RETIRE_SETP_SLOT = 3,
+  OPCODE_RETIRE_NATIVE_DEINIT = 4,
+  OPCODE_RETIRE_NATIVE_OWNER = 5
+};
+
+enum {
+  OPCODE_DATASPACE_RETIRING = 1u,
+  OPCODE_DATASPACE_FREED = 2u,
+  OPCODE_DATASPACE_RUN_DEINIT = 4u,
+  OPCODE_DATASPACE_FREE_AFTER = 8u,
+  OPCODE_DATASPACE_DEINIT_STARTED = 16u,
+  OPCODE_DATASPACE_FREE_WAIT = 32u
+};
+
+typedef struct {
+  OPDS *dataspace;
+  cs_float **outargp;
+  cs_float **inargp;
+  size_t size;
+  uint32_t udo_flag;
+} OPCODE_SNAPSHOT;
+
+static OPCODE_THREAD_LOCAL int32_t opcode_reclaiming;
+static OPCODE_THREAD_LOCAL CSOUND *opcode_reclaim_csound;
+/* Nodes taken from the queue but not yet freed must survive LongJmp. */
+static OPCODE_THREAD_LOCAL OPCODE_RETIRED *opcode_reclaim_pending;
+static OPCODE_THREAD_LOCAL OPCODE_RETIRED *opcode_reclaim_deferred;
+static OPCODE_THREAD_LOCAL OPDS *opcode_native_deinit_current;
+static volatile long opcode_acquire_readers;
+static OPCODE_ACQUIRE_HOOK opcode_acquire_hook;
+static OPCODE_ACQUIRE_HOOK opcode_reuse_hook;
+static void (*opcode_copy_publish_hook)(CSOUND *, OPCODEOBJ *);
+static void (*opcode_create_publish_hook)(CSOUND *, OPCODEOBJ *);
+static OPCODE_RECLAIM_HOOK opcode_reclaim_hook;
+
+void opcode_set_reclaim_hook(OPCODE_RECLAIM_HOOK hook) {
+  opcode_reclaim_hook = hook;
+}
+
+void opcode_set_acquire_hook(OPCODE_ACQUIRE_HOOK hook) {
+  opcode_acquire_hook = hook;
+}
+
+void opcode_set_reuse_hook(OPCODE_ACQUIRE_HOOK hook) {
+  opcode_reuse_hook = hook;
+}
+
+void opcode_set_copy_publish_hook(void (*hook)(CSOUND *, OPCODEOBJ *)) {
+  opcode_copy_publish_hook = hook;
+}
+
+void opcode_set_create_publish_hook(void (*hook)(CSOUND *, OPCODEOBJ *)) {
+  opcode_create_publish_hook = hook;
+}
+
+static void opcode_acquire_readers_enter(void) {
+  ATOMIC_INCR(opcode_acquire_readers);
+}
+
+static void opcode_acquire_readers_leave(void) {
+  ATOMIC_DECR(opcode_acquire_readers);
+}
+
+void opcode_dataspace_free(CSOUND *csound, OPDS *dataspace);
+static void opcode_dataspace_free_now(CSOUND *csound, OPDS *dataspace);
+static OPCODE_DATASPACE_HEADER *opcode_dataspace_header(OPDS *dataspace);
+static void opcode_setp_storage_free(CSOUND *csound, CS_VAR_MEM *storage,
+                                      AUXCH *auxchp);
+static void opcode_setp_slot_free(CSOUND *csound, OPCODE_SETP_SLOT *slot);
+static void opcode_dataspace_free_setp(CSOUND *csound, OPDS *dataspace);
+static void opcode_dataspace_retire_stale_slots(CSOUND *csound,
+                                                 OPDS *dataspace);
+static void opcode_native_end(CSOUND *csound, OPDS *dataspace,
+                              int32_t creatorTurnoff);
+static void opcode_native_unlink_creator_locked(OPDS *dataspace);
+static int32_t opcode_dataspace_drop_owner(CSOUND *csound, OPCODEOBJ *owner,
+                                            OPDS *dataspace,
+                                            int32_t runDeinit);
+static int32_t opcode_dataspace_decref_cas(OPDS *dataspace);
+static void opcode_dataspace_release_last(CSOUND *csound, OPCODEOBJ *owner,
+                                           OPDS *dataspace, int32_t runDeinit);
+static int32_t opcode_dataspace_needs_rebind(OPDS *dataspace);
+static int32_t opcode_dataspace_is_udo(OPDS *dataspace);
+static void opcode_dataspace_set_binding(OPDS *dataspace,
+                                          cs_float **outargs,
+                                          cs_float **inargs);
+static void opcode_dataspace_set_binding_owner(OPDS *dataspace,
+                                                INSDS *owner);
+static void opcode_dataspace_invalidate_binding(OPDS *dataspace);
+static void opcode_dataspace_release_binding_owner(OPDS *dataspace);
+static int32_t opcode_dataspace_binding_matches(OPDS *dataspace,
+                                                 const INSDS *caller);
+static void opcode_snapshot_from_dataspace(OPCODE_SNAPSHOT *snap,
+                                            OPDS *dataspace);
+
+static void opcode_retired_push(CSOUND *csound, OPCODE_RETIRED *node) {
+  void *head;
+  if(node == NULL) return;
+  do {
+    head = OPCODE_ATOMIC_LOAD_PTR(csound->opcode_retired_head);
+    node->next = (OPCODE_RETIRED *) head;
+  } while(!OPCODE_ATOMIC_CAS_PTR(csound->opcode_retired_head, node, head));
+}
+
+static OPCODE_RETIRED *opcode_retired_take(CSOUND *csound) {
+  return (OPCODE_RETIRED *) OPCODE_ATOMIC_XCHG_PTR(
+    csound->opcode_retired_head, NULL);
+}
+
+static void opcode_retired_repush(CSOUND *csound, OPCODE_RETIRED *list) {
+  while(list != NULL) {
+    OPCODE_RETIRED *next = list->next;
+    opcode_retired_push(csound, list);
+    list = next;
+  }
+}
 
 /* Print opcodes in system */
 /* John ffitch -- 26 Jan 97 */
@@ -447,6 +653,18 @@ static const CS_TYPE *check_arg_type(void *arg, const CS_TYPE **types, int32_t n
   else return types[n];
 }
 
+static void opcode_dataspace_publish_binding(OPCODEOBJ *obj, OPDS *dataspace,
+                                             INSDS *binder,
+                                             cs_float **outargs,
+                                             cs_float **inargs) {
+  opcode_dataspace_set_binding(dataspace, outargs, inargs);
+  opcode_dataspace_set_binding_owner(dataspace, binder);
+  if(OPCODE_ATOMIC_LOAD_PTR(obj->dataspace) == dataspace) {
+    OPCODE_ATOMIC_STORE_PTR(obj->outargp, outargs);
+    OPCODE_ATOMIC_STORE_PTR(obj->inargp, inargs);
+  }
+}
+
 /**
  * whether type is the one a long name in a type list names: name is the
  * text between the ':' and the ';', len its length. A struct type's own
@@ -471,25 +689,34 @@ static int32_t is_named_type(const CS_TYPE *type, const char *name, size_t len) 
  * returns an error if args do not match
  */
 static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *args[],
-                   const CS_TYPE **cstypes, int32_t no, int32_t ni){
-  TEXT *t = &(obj->dataspace->optext->t);
-  OENTRY *ep = t->oentry;
-  char *opname = ep->opname;
+                    const CS_TYPE **cstypes, int32_t no, int32_t ni,
+                    OPCODE_SNAPSHOT *snap){
+  OPDS *dataspace;
+  uint32_t udo_flag;
+  TEXT *t;
+  OENTRY *ep;
+  char *opname;
   char *types;
   const CS_TYPE *argtype;
   int32_t n = 0, opt = 0;
   int32_t  len, i = 0;
   cs_float **outargs;
   cs_float **inargs;
-  if(obj->udo_flag) {
+  dataspace = snap->dataspace;
+  udo_flag = snap->udo_flag;
+  opcode_dataspace_invalidate_binding(dataspace);
+  t = &(dataspace->optext->t);
+  ep = t->oentry;
+  opname = ep->opname;
+  if(udo_flag) {
     // udo args located at the end of udo struct
-    UOPCODE *udo = (UOPCODE *) obj->dataspace;
+    UOPCODE *udo = (UOPCODE *) dataspace;
     outargs = udo->ar;
   } else {
     // opcode args located after OPDS struct
-    outargs = (cs_float **) (obj->dataspace + 1);
+    outargs = (cs_float **) (dataspace + 1);
   }
-  obj->outargp = outargs;
+  snap->outargp = outargs;
   // out args first
   types = ep->outypes;
   while(*types != '\0') {
@@ -720,7 +947,8 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
   n++;    // skip opc obj arg
   types = ep->intypes;
   // opcode input args located after after outargs
-  obj->inargp = inargs = outargs + i;
+  inargs = outargs + i;
+  snap->inargp = inargs;
   i = 0;  // set inarg count to 0
   while(*types != '\0') {
     // now deal with multiple inargs
@@ -1215,6 +1443,8 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
   t->inArgs = h->optext->t.inArgs->next;
   t->inlist->count = ni = t->inArgCount = ni;
   t->inlist->arg[0] = (char *) t->inArgs;
+  opcode_dataspace_publish_binding(obj, dataspace, h->insdshead,
+                                   outargs, inargs);
   return OK;
 }
 
@@ -1242,11 +1472,11 @@ static uint32_t input_slots(const char *types, uint32_t given) {
  *  if types do not match or if object was not initialised,
  *  return an error
  */
-static int32_t check_and_set_arg(CSOUND *csound, OPCODEOBJ *obj, uint32_t ndx,
-                          cs_float *arg) {
-  if(obj->inargp != NULL) {
-    cs_float **inargp = obj->inargp;
-    const TEXT *t = &(obj->dataspace->optext->t);
+static int32_t check_and_set_arg(CSOUND *csound, OPCODE_SNAPSHOT *snap,
+                                 uint32_t ndx, cs_float *arg) {
+  if(snap->inargp != NULL) {
+    cs_float **inargp = snap->inargp;
+    const TEXT *t = &(snap->dataspace->optext->t);
     // the slots setup_args filled; one a failed call left empty is none
     if(ndx >= input_slots(t->oentry->intypes, t->inArgCount) ||
        inargp[ndx] == NULL) return NOTOK;
@@ -1278,72 +1508,1317 @@ static int32_t check_and_set_arg(CSOUND *csound, OPCODEOBJ *obj, uint32_t ndx,
 /**
  * connect caller locn to opcode TXT
  */
-static void set_line_num_and_loc(OPCODEOBJ *obj, OPRUN *p) {
-  obj->dataspace->optext->t.linenum = p->h.optext->t.linenum;
-  obj->dataspace->optext->t.locn = p->h.optext->t.locn;
+static void set_line_num_and_loc(OPDS *dataspace, OPRUN *p) {
+  dataspace->optext->t.linenum = p->h.optext->t.linenum;
+  dataspace->optext->t.locn = p->h.optext->t.locn;
 }
 
-/**
- * check for mismatching context
- */
-int32_t context_check(CSOUND *csound, OPCODEOBJ *obj, INSDS *insds) {
-  if(obj->dataspace->insdshead == insds) return OK;
-  INSDS *ip = obj->dataspace->insdshead;
-  INSDS *ctx = insds;
-  if(ctx) {
-  // different SR always fails check
-  if(ip->esr != ctx->esr) return NOTOK;
-  // ksmps less than ctx fails check
-  if(ip->ksmps < ctx->ksmps) return NOTOK;
-  // otherwise there is no context incompatibility
-  }
-  else {
-    csound->Warning(csound, Str("no valid context for opcode object\n"));
-    return NOTOK;
-  }
-  return OK;
+static int32_t opcode_dataspace_was_initialized(OPDS *dataspace);
+static cs_float *opcode_dataspace_setp_arg(OPDS *dataspace, uint32_t ndx);
+
+static int32_t opcode_dataspace_ended(OPDS *dataspace, uint32_t udo_flag);
+
+int32_t opcode_udo_ended(OPCODEOBJ *obj) {
+  OPDS *dataspace;
+  int32_t ended;
+  if(obj == NULL) return 0;
+  opcode_acquire_readers_enter();
+  dataspace = (OPDS *) OPCODE_ATOMIC_LOAD_PTR(obj->dataspace);
+  ended = opcode_dataspace_ended(dataspace,
+                                  opcode_dataspace_is_udo(dataspace));
+  opcode_acquire_readers_leave();
+  return ended;
+}
+
+#define OPCODE_RUN_SCOPE_MAX 64
+#define OPCODE_CALLBACK_SCOPE_MAX 256
+#define OPCODE_NATIVE_EXCLUSIVE_SPINS 100000u
+#define OPCODE_NATIVE_REALTIME_SPINS 256u
+#define OPCODE_ACQUIRE_BUSY (-2)
+#define OPCODE_ACQUIRE_NESTED (-3)
+#define OPCODE_ACQUIRE_RECURSIVE (-4)
+
+typedef struct {
+  CSOUND *csound;
+  OPDS *dataspace;
+  int32_t runScope;
+  int32_t readPin;
+  int32_t readerGuard;
+  int32_t readDeinit;
+  int32_t activeCounted;
+  int32_t nativeExclusive;
+  OPCODE_NATIVE_OWNER_LIST *nativeList;
+  INSDS *nativeCreator;
+} OPCODE_CALLBACK_SCOPE;
+
+static OPCODE_THREAD_LOCAL OPCODE_CALLBACK_SCOPE
+  opcode_callback_stack[OPCODE_CALLBACK_SCOPE_MAX];
+static OPCODE_THREAD_LOCAL int32_t opcode_callback_depth;
+static OPCODE_THREAD_LOCAL int32_t opcode_run_depth;
+
+int32_t opcode_dataspace_callback_depth(void) {
+  return opcode_callback_depth;
+}
+
+static int32_t opcode_dataspace_is_running(OPDS *dataspace) {
+  int32_t n;
+  for(n = 0; n < opcode_callback_depth; n++)
+    if(opcode_callback_stack[n].runScope &&
+       opcode_callback_stack[n].dataspace == dataspace) return 1;
+  return 0;
 }
 
 /**
  * check consistency of arg pointers (for perf-time)
  * returns OK if the args are those bound by setup_args, NOTOK otherwise
  */
-static int32_t check_consistency(OPCODEOBJ *obj, cs_float **args,
-                          int32_t no, int32_t ni) {
+static int32_t check_consistency(OPCODE_SNAPSHOT *snap, INSDS *caller,
+                                 cs_float **args, int32_t no, int32_t ni) {
   int32_t n;
+  if(!opcode_dataspace_binding_matches(snap->dataspace, caller)) return NOTOK;
+  if(opcode_dataspace_needs_rebind(snap->dataspace)) return NOTOK;
   // setup_args stores these, in udo->ar for UDOs
-  cs_float **oargs = obj->outargp, **iargs = obj->inargp;
+  cs_float **oargs = snap->outargp, **iargs = snap->inargp;
   if(oargs == NULL || iargs == NULL) return NOTOK;
   for(n = 0; n < no; n++)
     if(oargs[n] != args[n]) return NOTOK;
-  // inargs follow the opcode object arg
-  for(n = 0; n < ni; n++)
-    if(iargs[n] != args[no + 1 + n]) return NOTOK;
+  // inargs follow the opcode object arg; a recorded setp overrides the call
+  for(n = 0; n < ni; n++) {
+    cs_float *want = opcode_dataspace_setp_arg(snap->dataspace, (uint32_t) n);
+    if(iargs[n] != (want != NULL ? want : args[no + 1 + n])) return NOTOK;
+  }
   return OK;
 }
 
+struct opcode_dataspace_header {
+  uint32_t refcount;
+  uint32_t initialized;
+  uint32_t retired;
+  uint32_t isUdo;
+  cs_float creator_esr;
+  uint32_t creator_ksmps;
+  size_t size;
+  cs_float **outargp;
+  cs_float **inargp;
+  INSDS *binding_owner;
+  uint64_t binding_instance_id;
+  uint64_t binding_init_pass;
+  int32_t binding_valid;
+  INSDS *init_only_owner;
+  uint64_t init_only_instance_id;
+  uint64_t init_only_init_pass;
+  uint32_t pending_deinit;
+  uint32_t deinit_done;
+  volatile long active_callbacks;
+  volatile long callback_epoch;
+  volatile long needs_rebind;
+  uint32_t native_exclusive;
+  uint32_t native_ended;
+  uint32_t native_deinit_queued;
+  uint32_t native_deinit_complete;
+  uint32_t native_turnoff;
+  uint32_t native_owner_queued;
+  uint32_t native_hold_released;
+  OPDS *native_creator_next;
+  OPCODE_NATIVE_OWNER_LIST *native_owner_list;
+  OPCODE_RETIRED native_deinit_retire;
+  OPCODE_RETIRED native_owner_retire;
+  OPCODE_RETIRED retire;
+  OPCODE_SETP_ENTRY *setp;
+  OPCODE_SETP_SLOT *setp_stale;
+  void *allocation;
+};
+
+
+#define OPCODE_DATASPACE_ALIGNMENT 16u
+#define OPCODE_DATASPACE_PREFIX \
+  ((sizeof(OPCODE_DATASPACE_HEADER) + OPCODE_DATASPACE_ALIGNMENT - 1) / \
+   OPCODE_DATASPACE_ALIGNMENT * OPCODE_DATASPACE_ALIGNMENT)
+
+static OPCODE_DATASPACE_HEADER *opcode_dataspace_header(OPDS *dataspace) {
+  return (OPCODE_DATASPACE_HEADER *)
+    ((char *) dataspace - OPCODE_DATASPACE_PREFIX);
+}
+
+static int32_t opcode_native_scope_begin(CSOUND *csound, OPDS *dataspace,
+                                         OPCODE_CALLBACK_SCOPE *scope,
+                                         int32_t exclusive) {
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  OPCODE_NATIVE_OWNER_LIST *list;
+  uint32_t old, updated;
+  uint32_t attempts = 0;
+  int32_t holdsOtherNative = 0;
+  scope->nativeList = NULL;
+  scope->nativeCreator = NULL;
+  scope->nativeExclusive = 0;
+  if(header->isUdo) return OK;
+  if(!scope->activeCounted) {
+    ATOMIC_INCR(header->active_callbacks);
+    ATOMIC_INCR(header->callback_epoch);
+    ATOMIC_INCR(csound->opcode_active_callbacks);
+    scope->activeCounted = 1;
+  }
+  if(ATOMIC_GET(header->native_ended)) return NOTOK;
+  list = (OPCODE_NATIVE_OWNER_LIST *)
+    OPCODE_ATOMIC_LOAD_PTR(header->native_owner_list);
+  if(list == NULL) return NOTOK;
+  for(;;) {
+    old = (uint32_t) ATOMIC_GET(list->state);
+    if(old & OPCODE_NATIVE_ENDING ||
+       (old & OPCODE_NATIVE_ACTIVE) == OPCODE_NATIVE_ACTIVE) return NOTOK;
+    updated = old + 1;
+    if(OPCODE_ATOMIC_CAS_U32(list->state, updated, old)) break;
+  }
+  scope->nativeList = list;
+  scope->nativeCreator = dataspace->insdshead;
+  /* The dataspace pin and active native list now protect both objects.
+     Drop the process-wide reader guard before waiting for this lock. */
+  if(scope->readerGuard) {
+    opcode_acquire_readers_leave();
+    scope->readerGuard = 0;
+  }
+  if(exclusive) {
+    /* A shared native dataspace has one mutable argument list and one set of
+       opcode state. Only one callback may use either at a time. */
+    for(int32_t n = 0; n < opcode_callback_depth - 1; n++) {
+      if(!opcode_callback_stack[n].nativeExclusive) continue;
+      if(opcode_callback_stack[n].dataspace == dataspace)
+        return OPCODE_ACQUIRE_RECURSIVE;
+      holdsOtherNative = 1;
+    }
+    for(;;) {
+      uint32_t expected = 0;
+      if(OPCODE_ATOMIC_CAS_U32(header->native_exclusive, 1, expected)) {
+        scope->nativeExclusive = 1;
+        break;
+      }
+      if(ATOMIC_GET(header->native_ended) ||
+         (ATOMIC_GET(list->state) & OPCODE_NATIVE_ENDING)) return NOTOK;
+      /* A nested call cannot wait on another native object: two threads
+         could otherwise hold one object each and wait for the other. */
+      if(holdsOtherNative) return OPCODE_ACQUIRE_NESTED;
+      /* Give a finishing callback a brief chance to release the slot.
+         Realtime cannot wait for another thread past this fixed limit. */
+      if(++attempts == OPCODE_NATIVE_REALTIME_SPINS &&
+         csound->oparms->realtime) return OPCODE_ACQUIRE_BUSY;
+      if(attempts == OPCODE_NATIVE_EXCLUSIVE_SPINS) {
+        attempts = 0;
+        csoundSleep(1);
+      }
+    }
+  }
+  return !ATOMIC_GET(header->native_ended) &&
+    !(ATOMIC_GET(list->state) & OPCODE_NATIVE_ENDING) &&
+    scope->nativeCreator != NULL
+    ? OK : NOTOK;
+}
+
+static void opcode_native_scope_leave(CSOUND *csound, OPDS *dataspace,
+                                      OPCODE_CALLBACK_SCOPE *scope) {
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  if(scope->nativeExclusive) {
+    ATOMIC_SET(header->native_exclusive, 0);
+    scope->nativeExclusive = 0;
+  }
+  if(scope->nativeList != NULL) {
+    OPCODE_NATIVE_OWNER_LIST *list = scope->nativeList;
+    uint32_t old, updated;
+    do {
+      old = (uint32_t) ATOMIC_GET(list->state);
+      updated = old - 1;
+    } while(!OPCODE_ATOMIC_CAS_U32(list->state, updated, old));
+    scope->nativeList = NULL;
+    if((updated & OPCODE_NATIVE_ENDING) &&
+       (updated & OPCODE_NATIVE_ACTIVE) == 0)
+      instance_native_callbacks_finished(csound, scope->nativeCreator);
+    scope->nativeCreator = NULL;
+  }
+  if(scope->activeCounted) {
+    ATOMIC_INCR(header->callback_epoch);
+    ATOMIC_DECR(header->active_callbacks);
+    ATOMIC_DECR(csound->opcode_active_callbacks);
+    scope->activeCounted = 0;
+  }
+}
+
+static int32_t opcode_dataspace_ended(OPDS *dataspace, uint32_t udo_flag) {
+  UOPCODE *udo;
+  if(dataspace == NULL) return 0;
+  if(ATOMIC_GET(opcode_dataspace_header(dataspace)->native_ended)) return 1;
+  if(!udo_flag) return 0;
+  udo = (UOPCODE *) dataspace;
+  return udo->ip == NULL && opcode_dataspace_was_initialized(dataspace);
+}
+
+static void opcode_dataspace_set_creator_context(CSOUND *csound,
+                                                  OPDS *dataspace,
+                                                  INSDS *creator) {
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  header->creator_esr = creator != NULL ? creator->esr : csound->esr;
+  header->creator_ksmps = creator != NULL ? creator->ksmps : csound->ksmps;
+}
+
+int32_t context_check(CSOUND *csound, OPDS *dataspace, INSDS *insds) {
+  OPCODE_DATASPACE_HEADER *header;
+  if(insds == NULL) {
+    csound->Warning(csound, Str("no valid context for opcode object\n"));
+    return NOTOK;
+  }
+  header = opcode_dataspace_header(dataspace);
+  if(header->creator_esr != insds->esr ||
+     header->creator_ksmps < insds->ksmps) return NOTOK;
+  return OK;
+}
+
+static int32_t opcode_dataspace_is_udo(OPDS *dataspace) {
+  return dataspace != NULL && opcode_dataspace_header(dataspace)->isUdo;
+}
+
+static void opcode_dataspace_set_binding(OPDS *dataspace,
+                                          cs_float **outargs,
+                                          cs_float **inargs) {
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  OPCODE_ATOMIC_STORE_PTR(header->outargp, outargs);
+  OPCODE_ATOMIC_STORE_PTR(header->inargp, inargs);
+  if(outargs == NULL || inargs == NULL) header->binding_valid = 0;
+}
+
+static void opcode_dataspace_invalidate_binding(OPDS *dataspace) {
+  opcode_dataspace_header(dataspace)->binding_valid = 0;
+}
+
+static void opcode_dataspace_set_binding_owner(OPDS *dataspace,
+                                                INSDS *owner) {
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  INSDS *old = header->binding_owner;
+  if(owner == NULL || header->isUdo) return;
+  if(old != owner) {
+    /* setup_args runs in this caller's init or perf pass, which keeps it
+       alive while we take the binding pin. */
+    ATOMIC_INCR(owner->async_ref_count);
+  }
+  header->binding_instance_id = owner->instance_id;
+  header->binding_init_pass = owner->init_pass;
+  OPCODE_ATOMIC_STORE_PTR(header->binding_owner, owner);
+  header->binding_valid = 1;
+  if(old != NULL && old != owner) {
+    /* The old pin keeps old alive through this final atomic drop. */
+    ATOMIC_DECR(old->async_ref_count);
+  }
+}
+
+static void opcode_dataspace_release_binding_owner(OPDS *dataspace) {
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  INSDS *owner;
+  if(header->isUdo) return;
+  header->binding_valid = 0;
+  owner = (INSDS *) OPCODE_ATOMIC_XCHG_PTR(header->binding_owner, NULL);
+  if(owner != NULL) {
+    ATOMIC_DECR(owner->async_ref_count);
+  }
+}
+
+static int32_t opcode_dataspace_binding_matches(OPDS *dataspace,
+                                                 const INSDS *caller) {
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  if(header->isUdo) return 1;
+  return caller != NULL && header->binding_valid &&
+    OPCODE_ATOMIC_LOAD_PTR(header->binding_owner) == caller &&
+    header->binding_instance_id == caller->instance_id &&
+    header->binding_init_pass == caller->init_pass;
+}
+
+static void opcode_snapshot_from_dataspace(OPCODE_SNAPSHOT *snap,
+                                            OPDS *dataspace) {
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  snap->dataspace = dataspace;
+  snap->size = header->size;
+  snap->udo_flag = header->isUdo;
+  snap->outargp = (cs_float **) OPCODE_ATOMIC_LOAD_PTR(header->outargp);
+  snap->inargp = (cs_float **) OPCODE_ATOMIC_LOAD_PTR(header->inargp);
+}
+
+static int32_t opcode_dataspace_needs_rebind(OPDS *dataspace) {
+  return dataspace != NULL &&
+    ATOMIC_GET(opcode_dataspace_header(dataspace)->needs_rebind) != 0;
+}
+
+static int32_t opcode_dataspace_process_retired(CSOUND *csound,
+                                                OPCODE_RETIRED *list,
+                                                size_t limit,
+                                                int32_t blocking,
+                                                OPCODE_RETIRED **remaining) {
+  OPCODE_RETIRED *next, *other = NULL;
+  int32_t processed = 0;
+  size_t visited = 0;
+  while(list != NULL && visited++ < limit) {
+    next = list->next;
+    if(list->kind == OPCODE_RETIRE_SETP) {
+      opcode_reclaim_pending = next;
+      csound->Free(csound, list->ptr);
+      processed = 1;
+    }
+    else if(list->kind == OPCODE_RETIRE_SETP_SLOT) {
+      opcode_reclaim_pending = next;
+      opcode_setp_slot_free(csound, (OPCODE_SETP_SLOT *) list->ptr);
+      processed = 1;
+    }
+    else if(list->kind == OPCODE_RETIRE_NATIVE_DEINIT) {
+      OPDS *dataspace = (OPDS *) list->ptr;
+      OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+      uint32_t expected = 0;
+      if(ATOMIC_GET(header->active_callbacks) != 0 ||
+         !OPCODE_ATOMIC_CAS_U32(header->native_deinit_complete, 1,
+                                expected)) {
+        if(ATOMIC_GET(header->native_deinit_complete) != 2) {
+          list->next = other;
+          other = list;
+          opcode_reclaim_deferred = other;
+          opcode_reclaim_pending = next;
+          list = next;
+          continue;
+        }
+      }
+      else {
+        expected = 0;
+        opcode_native_deinit_current = dataspace;
+        opcode_reclaim_pending = next;
+        ATOMIC_SET(header->pending_deinit, 0);
+        if(opcode_dataspace_was_initialized(dataspace) &&
+           OPCODE_ATOMIC_CAS_U32(header->deinit_done, 1, expected) &&
+           dataspace->deinit != NULL)
+          dataspace->deinit(csound, dataspace);
+        opcode_native_deinit_current = NULL;
+        opcode_dataspace_release_binding_owner(dataspace);
+        ATOMIC_SET(header->native_deinit_complete, 2);
+      }
+      processed = 1;
+    }
+    else if(list->kind == OPCODE_RETIRE_NATIVE_OWNER) {
+      OPDS *dataspace = (OPDS *) list->ptr;
+      OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+      int32_t locked = 0;
+      if(ATOMIC_GET(header->active_callbacks) != 0 ||
+         ATOMIC_GET(header->native_deinit_complete) != 2) {
+        list->next = other;
+        other = list;
+        opcode_reclaim_deferred = other;
+        opcode_reclaim_pending = next;
+        list = next;
+        continue;
+      }
+      if(csound->realtime_locks_initialized) {
+        if(blocking) async_instance_lock(csound);
+        else if(csoundSpinTryLock(&csound->async_ref_spinlock) !=
+                CSOUND_SUCCESS) {
+          list->next = other;
+          other = list;
+          opcode_reclaim_deferred = other;
+          opcode_reclaim_pending = next;
+          list = next;
+          continue;
+        }
+        locked = 1;
+      }
+      uint32_t expected = 0;
+      if(OPCODE_ATOMIC_CAS_U32(header->native_hold_released, 1, expected)) {
+        INSDS *creator = dataspace->insdshead;
+        int32_t rc;
+        opcode_native_unlink_creator_locked(dataspace);
+        dataspace->insdshead = NULL;
+        ATOMIC_DECR(creator->async_ref_count);
+        rc = opcode_dataspace_decref_cas(dataspace);
+        if(locked) async_instance_unlock(csound);
+        opcode_reclaim_pending = next;
+        if(rc == 0)
+          opcode_dataspace_release_last(csound, NULL, dataspace, 0);
+      }
+      else if(locked) async_instance_unlock(csound);
+      processed = 1;
+    }
+    else if(list->kind == OPCODE_RETIRE_DATASPACE) {
+      OPDS *dataspace = (OPDS *) list->ptr;
+      OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+      if(opcode_dataspace_refcount(dataspace) != 0) {
+        ATOMIC_SET(header->retired, 0);
+      }
+      else {
+        uint32_t state, nextState;
+        int32_t requeue = 0;
+        for(;;) {
+          state = (uint32_t) ATOMIC_GET(header->retired);
+          if((state & OPCODE_DATASPACE_RUN_DEINIT) &&
+             !(state & OPCODE_DATASPACE_DEINIT_STARTED)) {
+            if(!OPCODE_ATOMIC_CAS_U32(header->retired,
+                    (state | OPCODE_DATASPACE_DEINIT_STARTED) &
+                      ~OPCODE_DATASPACE_RUN_DEINIT, state)) continue;
+            uint32_t expected = 0;
+            /* A deinit callback may jump out before it returns. */
+            ATOMIC_SET(header->pending_deinit, 0);
+            if(OPCODE_ATOMIC_CAS_U32(header->deinit_done, 1, expected) &&
+               dataspace->deinit != NULL)
+              dataspace->deinit(csound, dataspace);
+            continue;
+          }
+          /* A free request added to a retirement already in flight needs
+             a new reader check after the spare has been unpublished. */
+          if(state & OPCODE_DATASPACE_FREE_WAIT) {
+            if(!OPCODE_ATOMIC_CAS_U32(header->retired,
+                    state & ~OPCODE_DATASPACE_FREE_WAIT, state)) continue;
+            requeue = 1;
+            processed = 1;
+            break;
+          }
+          if((state & OPCODE_DATASPACE_FREE_AFTER) &&
+             opcode_dataspace_is_udo(dataspace) &&
+             ((UOPCODE *) dataspace)->ip != NULL) {
+            requeue = 1;
+            break;
+          }
+          nextState = (state & OPCODE_DATASPACE_FREE_AFTER) ?
+            OPCODE_DATASPACE_FREED : 0;
+          if(OPCODE_ATOMIC_CAS_U32(header->retired, nextState, state)) break;
+        }
+        if(requeue) {
+          list->next = other;
+          other = list;
+          opcode_reclaim_deferred = other;
+          opcode_reclaim_pending = next;
+          list = next;
+          continue;
+        }
+        processed = 1;
+        if(nextState == OPCODE_DATASPACE_FREED) {
+          opcode_reclaim_pending = next;
+          opcode_dataspace_free_now(csound, dataspace);
+        }
+      }
+    }
+    opcode_reclaim_pending = next;
+    list = next;
+  }
+  *remaining = list;
+  opcode_retired_repush(csound, other);
+  opcode_reclaim_deferred = NULL;
+  return processed;
+}
+
+void opcode_dataspace_unwind_reclaim(CSOUND *csound) {
+  if(!opcode_reclaiming || opcode_reclaim_csound != csound) return;
+  if(opcode_native_deinit_current != NULL) {
+    OPCODE_DATASPACE_HEADER *header =
+      opcode_dataspace_header(opcode_native_deinit_current);
+    opcode_dataspace_release_binding_owner(opcode_native_deinit_current);
+    ATOMIC_SET(header->native_deinit_complete, 2);
+    opcode_native_deinit_current = NULL;
+  }
+  /* The consumer owns the unvisited suffix. Keep it as one list so a jump
+     cannot turn a large backlog into a long sequence of atomic pushes. */
+  csound->opcode_retired_backlog = opcode_reclaim_pending;
+  opcode_retired_repush(csound, opcode_reclaim_deferred);
+  opcode_reclaim_pending = NULL;
+  opcode_reclaim_deferred = NULL;
+  opcode_reclaim_csound = NULL;
+  opcode_reclaiming = 0;
+  ATOMIC_SET(csound->opcode_reclaim_busy, 0);
+}
+
+#define OPCODE_RECLAIM_BATCH 64u
+
+void opcode_dataspace_reclaim(CSOUND *csound) {
+  OPCODE_RETIRED *list, *remaining;
+  uint32_t expected = 0;
+  if(csound == NULL || opcode_reclaiming) return;
+  if(ATOMIC_GET(opcode_acquire_readers) != 0 ||
+     ATOMIC_GET(csound->opcode_active_callbacks) != 0) return;
+  if(!OPCODE_ATOMIC_CAS_U32(csound->opcode_reclaim_busy, 1, expected)) return;
+  opcode_reclaiming = 1;
+  opcode_reclaim_csound = csound;
+  list = (OPCODE_RETIRED *) csound->opcode_retired_backlog;
+  csound->opcode_retired_backlog = NULL;
+  if(list == NULL) list = opcode_retired_take(csound);
+  opcode_reclaim_pending = list;
+  if(opcode_reclaim_hook != NULL)
+    opcode_reclaim_hook(csound, list);
+  if(ATOMIC_GET(opcode_acquire_readers) != 0 ||
+     ATOMIC_GET(csound->opcode_active_callbacks) != 0) {
+    csound->opcode_retired_backlog = list;
+    opcode_reclaim_pending = NULL;
+    opcode_reclaim_csound = NULL;
+    opcode_reclaiming = 0;
+    ATOMIC_SET(csound->opcode_reclaim_busy, 0);
+    return;
+  }
+  opcode_dataspace_process_retired(csound, list, OPCODE_RECLAIM_BATCH, 0,
+                                    &remaining);
+  csound->opcode_retired_backlog = remaining;
+  opcode_reclaim_pending = NULL;
+  opcode_reclaim_csound = NULL;
+  opcode_reclaiming = 0;
+  ATOMIC_SET(csound->opcode_reclaim_busy, 0);
+}
+
+void opcode_dataspace_drain(CSOUND *csound) {
+  OPCODE_RETIRED *list, *remaining;
+  uint32_t expected;
+  if(csound == NULL || opcode_reclaiming) return;
+  do {
+    expected = 0;
+    if(OPCODE_ATOMIC_CAS_U32(csound->opcode_reclaim_busy, 1, expected)) break;
+    csoundSleep(1);
+  } while(1);
+  opcode_reclaiming = 1;
+  opcode_reclaim_csound = csound;
+  for(;;) {
+    list = (OPCODE_RETIRED *) csound->opcode_retired_backlog;
+    csound->opcode_retired_backlog = NULL;
+    int32_t fromBacklog = list != NULL;
+    if(!fromBacklog) list = opcode_retired_take(csound);
+    opcode_reclaim_pending = list;
+    int32_t processed = opcode_dataspace_process_retired(csound, list,
+                                                         SIZE_MAX, 1, &remaining);
+    csound->opcode_retired_backlog = remaining;
+    if(processed) continue;
+    if(fromBacklog) {
+      /* A deferred backlog may hide new, processable nodes on the head. */
+      list = opcode_retired_take(csound);
+      opcode_reclaim_pending = list;
+      processed = opcode_dataspace_process_retired(csound, list,
+                                                   SIZE_MAX, 1, &remaining);
+      csound->opcode_retired_backlog = remaining;
+      if(processed) continue;
+    }
+    break;
+  }
+  opcode_reclaim_pending = NULL;
+  opcode_reclaim_csound = NULL;
+  opcode_reclaiming = 0;
+  ATOMIC_SET(csound->opcode_reclaim_busy, 0);
+}
+
+static char *opcode_dataspace_base(OPDS *dataspace) {
+  return (char *) opcode_dataspace_header(dataspace)->allocation;
+}
+
+static int32_t opcode_dataspace_try_incref(OPDS *dataspace);
+static void opcode_dataspace_release_temp(CSOUND *csound, OPCODEOBJ *owner,
+                                          OPDS *dataspace, int32_t runDeinit);
+
+#define OPCODE_HOLDER_RETRIES 8
+
+/* getp needs a stable dataspace but does not run the opcode. */
+static int32_t opcode_dataspace_acquire_read(CSOUND *csound, OPCODEOBJ *obj,
+                                             OPCODE_SNAPSHOT *snap,
+                                             int32_t runDeinit,
+                                             int32_t exclusive) {
+  OPDS *dataspace;
+  OPCODE_CALLBACK_SCOPE *scope;
+  int32_t attempts = 0;
+  int32_t result = NOTOK;
+  if(obj == NULL || snap == NULL) return NOTOK;
+  if(opcode_callback_depth >= OPCODE_CALLBACK_SCOPE_MAX) return NOTOK;
+  memset(snap, 0, sizeof(*snap));
+  scope = &opcode_callback_stack[opcode_callback_depth++];
+  scope->csound = csound;
+  scope->dataspace = NULL;
+  scope->runScope = 0;
+  scope->readPin = 0;
+  scope->readerGuard = 1;
+  scope->readDeinit = runDeinit;
+  scope->activeCounted = 0;
+  scope->nativeExclusive = 0;
+  scope->nativeList = NULL;
+  scope->nativeCreator = NULL;
+  opcode_acquire_readers_enter();
+  while(attempts++ < OPCODE_HOLDER_RETRIES) {
+    dataspace = (OPDS *) OPCODE_ATOMIC_LOAD_PTR(obj->dataspace);
+    if(dataspace == NULL) break;
+    if(opcode_acquire_hook != NULL)
+      opcode_acquire_hook(csound, obj, dataspace);
+    if(!opcode_dataspace_try_incref(dataspace)) {
+      if((OPDS *) OPCODE_ATOMIC_LOAD_PTR(obj->dataspace) == dataspace) break;
+      continue;
+    }
+    opcode_snapshot_from_dataspace(snap, dataspace);
+    if((OPDS *) OPCODE_ATOMIC_LOAD_PTR(obj->dataspace) == dataspace) {
+      scope->dataspace = dataspace;
+      scope->readPin = 1;
+      int32_t nativeReady = opcode_native_scope_begin(csound, dataspace,
+                                                       scope, exclusive);
+      if(nativeReady == OK)
+        result = OK;
+      else {
+        result = nativeReady;
+        opcode_native_scope_leave(csound, dataspace, scope);
+        scope->readPin = 0;
+        scope->dataspace = NULL;
+        opcode_dataspace_release_temp(csound, NULL, dataspace, runDeinit);
+      }
+      break;
+    }
+    opcode_dataspace_release_temp(csound, NULL, dataspace, 1);
+  }
+  if(scope->readerGuard) {
+    opcode_acquire_readers_leave();
+    scope->readerGuard = 0;
+  }
+  if(result == OK) {
+    scope->dataspace = snap->dataspace;
+    scope->readPin = 1;
+  }
+  else opcode_callback_depth--;
+  return result;
+}
+
+static int32_t opcode_dataspace_acquire_snapshot(CSOUND *csound,
+                                                 OPCODEOBJ *obj,
+                                                 OPCODE_SNAPSHOT *snap,
+                                                 int32_t runScope) {
+  OPDS *dataspace;
+  int32_t attempts = 0;
+  int32_t result = NOTOK;
+  int32_t readerGuard = 1;
+  if(obj == NULL || snap == NULL) return NOTOK;
+  memset(snap, 0, sizeof(*snap));
+  if(opcode_callback_depth >= OPCODE_CALLBACK_SCOPE_MAX ||
+     (runScope && opcode_run_depth >= OPCODE_RUN_SCOPE_MAX)) return NOTOK;
+  opcode_acquire_readers_enter();
+  while(attempts++ < OPCODE_HOLDER_RETRIES) {
+    dataspace = (OPDS *) OPCODE_ATOMIC_LOAD_PTR(obj->dataspace);
+    if(dataspace == NULL) break;
+    if(!opcode_dataspace_try_incref(dataspace)) {
+      if((OPDS *) OPCODE_ATOMIC_LOAD_PTR(obj->dataspace) == dataspace) break;
+      continue;
+    }
+    opcode_snapshot_from_dataspace(snap, dataspace);
+    if((OPDS *) OPCODE_ATOMIC_LOAD_PTR(obj->dataspace) == dataspace) {
+      OPCODE_CALLBACK_SCOPE *scope =
+        &opcode_callback_stack[opcode_callback_depth++];
+      memset(scope, 0, sizeof(*scope));
+      scope->csound = csound;
+      scope->dataspace = dataspace;
+      scope->runScope = runScope;
+      scope->readerGuard = 1;
+      if(runScope) opcode_run_depth++;
+      ATOMIC_INCR(opcode_dataspace_header(dataspace)->active_callbacks);
+      ATOMIC_INCR(opcode_dataspace_header(dataspace)->callback_epoch);
+      ATOMIC_INCR(csound->opcode_active_callbacks);
+      scope->activeCounted = 1;
+      int32_t nativeReady = opcode_native_scope_begin(csound, dataspace,
+                                                      scope, 1);
+      readerGuard = scope->readerGuard;
+      if(nativeReady == OK)
+        result = OK;
+      else {
+        result = nativeReady;
+        opcode_native_scope_leave(csound, dataspace, scope);
+        if(runScope) opcode_run_depth--;
+        opcode_callback_depth--;
+        opcode_dataspace_release_temp(csound, NULL, dataspace, 1);
+      }
+      break;
+    }
+    opcode_dataspace_release_temp(csound, NULL, dataspace, 1);
+  }
+  if(readerGuard) {
+    opcode_acquire_readers_leave();
+    if(result == OK)
+      opcode_callback_stack[opcode_callback_depth - 1].readerGuard = 0;
+  }
+  return result;
+}
+
+static int32_t opcode_dataspace_acquire_run(CSOUND *csound, OPCODEOBJ *obj,
+                                            OPCODE_SNAPSHOT *snap) {
+  return opcode_dataspace_acquire_snapshot(csound, obj, snap, 1);
+}
+
+static int32_t opcode_dataspace_acquire_init(CSOUND *csound, OPCODEOBJ *obj,
+                                             OPCODE_SNAPSHOT *snap) {
+  return opcode_dataspace_acquire_snapshot(csound, obj, snap, 0);
+}
+
+static int32_t opcode_dataspace_acquire_error(CSOUND *csound, OPDS *call,
+                                              int32_t status,
+                                              int32_t initializing,
+                                              const char *notReady) {
+  const char *message = notReady;
+  if(status == OPCODE_ACQUIRE_BUSY)
+    message = Str("opcode object busy during realtime callback\n");
+  else if(status == OPCODE_ACQUIRE_NESTED)
+    message = Str("cannot wait for a busy opcode object inside another native opcode object\n");
+  else if(status == OPCODE_ACQUIRE_RECURSIVE)
+    message = Str("cannot call a native opcode object from itself\n");
+  return initializing ? csound->InitError(csound, "%s", message)
+    : csound->PerfError(csound, call, "%s", message);
+}
+
+static void opcode_dataspace_release_callback(CSOUND *csound,
+                                              OPDS *dataspace,
+                                              OPCODE_CALLBACK_SCOPE *scope) {
+  if(scope != NULL)
+    opcode_native_scope_leave(csound, dataspace, scope);
+  else {
+    ATOMIC_INCR(opcode_dataspace_header(dataspace)->callback_epoch);
+    ATOMIC_DECR(opcode_dataspace_header(dataspace)->active_callbacks);
+    ATOMIC_DECR(csound->opcode_active_callbacks);
+  }
+  opcode_dataspace_release_temp(csound, NULL, dataspace, 1);
+}
+
+static void opcode_dataspace_release_read(CSOUND *csound, OPDS *dataspace) {
+  OPCODE_CALLBACK_SCOPE scope;
+  if(opcode_callback_depth == 0 ||
+     !opcode_callback_stack[opcode_callback_depth - 1].readPin ||
+     opcode_callback_stack[opcode_callback_depth - 1].dataspace != dataspace)
+    return;
+  scope = opcode_callback_stack[--opcode_callback_depth];
+  opcode_native_scope_leave(csound, dataspace, &scope);
+  opcode_dataspace_release_temp(csound, NULL, dataspace, scope.readDeinit);
+}
+
+void opcode_dataspace_unwind_to(int32_t depth) {
+  if(depth < 0) depth = 0;
+  while(opcode_callback_depth > depth) {
+    OPCODE_CALLBACK_SCOPE scope =
+      opcode_callback_stack[--opcode_callback_depth];
+    if(scope.readPin) {
+      opcode_native_scope_leave(scope.csound, scope.dataspace, &scope);
+      opcode_dataspace_release_temp(scope.csound, NULL, scope.dataspace,
+                                    scope.readDeinit);
+    }
+    if(scope.readerGuard)
+      opcode_acquire_readers_leave();
+    if(!scope.readPin && !scope.readerGuard) {
+      if(scope.runScope) opcode_run_depth--;
+      opcode_dataspace_release_callback(scope.csound, scope.dataspace,
+                                        &scope);
+    }
+  }
+}
+
+static void opcode_dataspace_release_snapshot(CSOUND *csound,
+                                               OPCODE_SNAPSHOT *snap) {
+  OPCODE_CALLBACK_SCOPE scope, *current = NULL;
+  /* The holder may have moved after its dataspace was pinned. */
+  if(snap == NULL || snap->dataspace == NULL) return;
+  if(opcode_callback_depth > 0 &&
+     !opcode_callback_stack[opcode_callback_depth - 1].readPin &&
+     !opcode_callback_stack[opcode_callback_depth - 1].readerGuard &&
+     opcode_callback_stack[opcode_callback_depth - 1].dataspace ==
+       snap->dataspace) {
+    scope = opcode_callback_stack[--opcode_callback_depth];
+    if(scope.runScope)
+      opcode_run_depth--;
+    current = &scope;
+  }
+  opcode_dataspace_release_callback(csound, snap->dataspace, current);
+}
+
+static void opcode_dataspace_release_run(CSOUND *csound,
+                                         OPCODE_SNAPSHOT *snap) {
+  opcode_dataspace_release_snapshot(csound, snap);
+}
+
+static void opcode_dataspace_release_init(CSOUND *csound,
+                                          OPCODE_SNAPSHOT *snap) {
+  opcode_dataspace_release_snapshot(csound, snap);
+}
+
+static uint32_t *opcode_dataspace_refslot(OPDS *dataspace) {
+  return &opcode_dataspace_header(dataspace)->refcount;
+}
+
+static int32_t opcode_dataspace_mark_initialized(CSOUND *csound,
+                                                  OPDS *dataspace,
+                                                  INSDS *caller) {
+  if(dataspace != NULL) {
+    OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+    if(header->isUdo && caller != NULL && dataspace->optext != NULL &&
+       dataspace->optext->t.oentry != NULL &&
+       dataspace->optext->t.oentry->perf == NULL) {
+      uint64_t *noteToken;
+      /* Init owns this caller while it creates the marker. Allocation may
+         jump on failure, so keep it outside the async spin lock. */
+      noteToken = (uint64_t *) csoundQueryInstanceVariable(
+        csound, caller, OPCODE_INIT_ONLY_NOTE_KEY);
+      if(noteToken == NULL) {
+        if(csoundCreateInstanceVariable(csound, caller,
+                                       OPCODE_INIT_ONLY_NOTE_KEY,
+                                       sizeof(*noteToken)) != CSOUND_SUCCESS)
+          return NOTOK;
+        noteToken = (uint64_t *) csoundQueryInstanceVariable(
+          csound, caller, OPCODE_INIT_ONLY_NOTE_KEY);
+        if(noteToken == NULL) return NOTOK;
+        *noteToken = caller->init_pass;
+      }
+      async_instance_lock(csound);
+      header->init_only_instance_id = caller->instance_id;
+      header->init_only_init_pass = *noteToken;
+      header->init_only_owner = caller;
+      ATOMIC_SET(header->initialized, 1);
+      async_instance_unlock(csound);
+    }
+    else ATOMIC_SET(header->initialized, 1);
+  }
+  return OK;
+}
+
+static void opcode_dataspace_clear_initialized(CSOUND *csound,
+                                                OPDS *dataspace) {
+  if(dataspace != NULL) {
+    OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+    async_instance_lock(csound);
+    header->init_only_owner = NULL;
+    ATOMIC_SET(header->initialized, 0);
+    async_instance_unlock(csound);
+  }
+}
+
+static int32_t opcode_dataspace_was_initialized(OPDS *dataspace) {
+  return dataspace != NULL &&
+    ATOMIC_GET(opcode_dataspace_header(dataspace)->initialized) != 0;
+}
+
+static int32_t opcode_dataspace_init_only_noop(CSOUND *csound,
+                                                OPDS *dataspace,
+                                                uint32_t udo_flag,
+                                                const INSDS *caller) {
+  OPCODE_DATASPACE_HEADER *header;
+  uint64_t *noteToken;
+  int32_t sameNote;
+  if(!udo_flag || caller == NULL ||
+     !user_opcode_recycled_init_only((UOPCODE *) dataspace)) return 0;
+  header = opcode_dataspace_header(dataspace);
+  /* The note marker survives reinit but is reset before a frame is reused. */
+  async_instance_lock(csound);
+  noteToken = (uint64_t *) csoundQueryInstanceVariable(
+    csound, caller, OPCODE_INIT_ONLY_NOTE_KEY);
+  sameNote = ATOMIC_GET(header->initialized) &&
+    !ATOMIC_GET(header->native_ended) && noteToken != NULL &&
+    header->init_only_owner == caller &&
+    header->init_only_instance_id == caller->instance_id &&
+    header->init_only_init_pass == *noteToken;
+  async_instance_unlock(csound);
+  return sameNote;
+}
+
+static int32_t opcode_setp_type_has_fsig(const CS_TYPE *type,
+                                          const cs_float *arg) {
+  CS_VARIABLE variable = {0};
+  if(type == NULL || type == &CS_VAR_TYPE_F) return 0;
+  variable.varType = type;
+  if(type == &CS_VAR_TYPE_ARRAY)
+    variable.subType = ((const ARRAYDAT *) arg)->arrayType;
+  return csound_variable_contains_type(&variable, &CS_VAR_TYPE_F);
+}
+
+static int32_t opcode_setp_fsig_frame_valid(const PVSDAT *src,
+                                             uint32_t frameKsmps) {
+  size_t samples, sampleSize, bins;
+  if(src == NULL || src->N < 2 || (src->N & 1)) return 0;
+  if(src->sliding && (frameKsmps == 0 || src->NB != src->N / 2 + 1))
+    return 0;
+  samples = src->sliding ? (size_t) frameKsmps : 1;
+  sampleSize = src->sliding ? sizeof(cs_float) : sizeof(float);
+  bins = (size_t) src->N + 2;
+  if(bins > SIZE_MAX / sampleSize / samples) return 0;
+  return src->frame.auxp != NULL &&
+    src->frame.size >= bins * sampleSize * samples;
+}
+
+static int32_t opcode_setp_copy_fsig(CSOUND *csound, PVSDAT *dest,
+                                     const PVSDAT *src, uint32_t frameKsmps,
+                                     AUXCH **auxchp) {
+  size_t bytes;
+  void *frame;
+  if(!opcode_setp_fsig_frame_valid(src, frameKsmps)) return NOTOK;
+  bytes = src->frame.size;
+  frame = csound->Calloc(csound, bytes);
+  if(frame == NULL) return NOTOK;
+  memcpy(frame, src->frame.auxp, bytes);
+  memcpy(dest, src, sizeof(PVSDAT) - sizeof(AUXCH));
+  dest->frame.auxp = frame;
+  dest->frame.size = bytes;
+  dest->frame.endp = frame != NULL ? (char *) frame + bytes : NULL;
+  dest->frame.nxtchp = NULL;
+  *auxchp = &dest->frame;
+  return OK;
+}
+
+static CS_VAR_MEM *opcode_setp_storage_new(CSOUND *csound, cs_float *arg,
+                                            INSDS *ctx, uint32_t frameKsmps,
+                                            AUXCH **auxchp) {
+  const CS_TYPE *type = csoundGetTypeForArg(arg);
+  CS_VARIABLE *var;
+  CS_VAR_MEM *storage;
+  cs_float *value;
+  ARRAY_VAR_INIT arrayInit;
+  const void *typeArg = NULL;
+  size_t size;
+  if(type == NULL || type->createVariable == NULL) return NULL;
+  if(opcode_setp_type_has_fsig(type, arg)) return NULL;
+  if(type == &CS_VAR_TYPE_ARRAY) {
+    ARRAYDAT *array = (ARRAYDAT *) arg;
+    arrayInit.dimensions = array->dimensions;
+    arrayInit.type = array->arrayType;
+    typeArg = &arrayInit;
+  }
+  var = csoundCreateVariableForType(csound, type, typeArg, ctx);
+  if(var == NULL) return NULL;
+  size = (size_t) CS_VAR_TYPE_OFFSET + (size_t) var->memBlockSize;
+  size = (size + sizeof(cs_float) - 1) & ~(sizeof(cs_float) - 1);
+  storage = (CS_VAR_MEM *) csound->Calloc(csound, size);
+  if(storage == NULL) {
+    csound->Free(csound, var);
+    return NULL;
+  }
+  storage->varType = var->varType;
+  value = (cs_float *) ((char *) storage + CS_VAR_TYPE_OFFSET);
+  if(var->initializeVariableMemory != NULL)
+    var->initializeVariableMemory(csound, var, value);
+  if(type == &CS_VAR_TYPE_F) {
+    if(opcode_setp_copy_fsig(csound, (PVSDAT *) value,
+                             (const PVSDAT *) arg, frameKsmps,
+                             auxchp) != OK) {
+      opcode_setp_storage_free(csound, storage, *auxchp);
+      csound->Free(csound, var);
+      return NULL;
+    }
+  }
+  else if(type->copyValue != NULL) type->copyValue(csound, type, value, arg, ctx);
+  else memcpy(value, arg, (size_t) var->memBlockSize);
+  csound->Free(csound, var);
+  return storage;
+}
+
+static void opcode_setp_storage_free(CSOUND *csound, CS_VAR_MEM *storage,
+                                      AUXCH *auxchp) {
+  cs_float *value;
+  while(auxchp != NULL) {
+    AUXCH *next = auxchp->nxtchp;
+    if(auxchp->auxp != NULL) csound->Free(csound, auxchp->auxp);
+    memset(auxchp, 0, sizeof(*auxchp));
+    auxchp = next;
+  }
+  if(storage == NULL) return;
+  value = (cs_float *) ((char *) storage + CS_VAR_TYPE_OFFSET);
+  if(storage->varType != NULL && storage->varType->freeVariableMemory != NULL)
+    storage->varType->freeVariableMemory(csound, value);
+  csound->Free(csound, storage);
+}
+
+static OPCODE_SETP_SLOT *opcode_setp_slot_new(CSOUND *csound,
+                                              cs_float *arg, INSDS *ctx,
+                                              uint32_t frameKsmps) {
+  OPCODE_SETP_SLOT *slot;
+  slot = (OPCODE_SETP_SLOT *) csound->Calloc(csound, sizeof(*slot));
+  if(slot == NULL) return NULL;
+  slot->storage = opcode_setp_storage_new(csound, arg, ctx, frameKsmps,
+                                           &slot->auxchp);
+  if(slot->storage == NULL) {
+    csound->Free(csound, slot);
+    return NULL;
+  }
+  slot->value = (cs_float *) ((char *) slot->storage + CS_VAR_TYPE_OFFSET);
+  return slot;
+}
+
+static void opcode_setp_slot_free(CSOUND *csound, OPCODE_SETP_SLOT *slot) {
+  if(slot == NULL) return;
+  opcode_setp_storage_free(csound, slot->storage, slot->auxchp);
+  csound->Free(csound, slot);
+}
+
+static void opcode_setp_slot_retire(CSOUND *csound, OPCODE_SETP_SLOT *slot) {
+  if(slot == NULL) return;
+  slot->retire.kind = OPCODE_RETIRE_SETP_SLOT;
+  slot->retire.ptr = slot;
+  opcode_retired_push(csound, &slot->retire);
+}
+
+static void opcode_dataspace_hold_setp_slot(OPCODE_DATASPACE_HEADER *header,
+                                             OPCODE_SETP_SLOT *slot) {
+  OPCODE_SETP_SLOT *head;
+  if(slot == NULL) return;
+  do {
+    head = (OPCODE_SETP_SLOT *) OPCODE_ATOMIC_LOAD_PTR(header->setp_stale);
+    slot->next = head;
+  } while(!OPCODE_ATOMIC_CAS_PTR(header->setp_stale, slot, head));
+}
+
+static OPCODE_SETP_SLOT *opcode_dataspace_take_stale_slots(OPDS *dataspace) {
+  if(dataspace == NULL) return NULL;
+  return (OPCODE_SETP_SLOT *) OPCODE_ATOMIC_XCHG_PTR(
+    opcode_dataspace_header(dataspace)->setp_stale, NULL);
+}
+
+static void opcode_dataspace_hold_stale_slots(OPDS *dataspace,
+                                               OPCODE_SETP_SLOT *slots) {
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  OPCODE_SETP_SLOT *slot, *next;
+  for(slot = slots; slot != NULL; slot = next) {
+    next = slot->next;
+    opcode_dataspace_hold_setp_slot(header, slot);
+  }
+}
+
+static void opcode_setp_slots_retire(CSOUND *csound, OPCODE_SETP_SLOT *slots) {
+  OPCODE_SETP_SLOT *slot, *next;
+  for(slot = slots; slot != NULL; slot = next) {
+    next = slot->next;
+    opcode_setp_slot_retire(csound, slot);
+  }
+}
+
+static void opcode_dataspace_retire_stale_slots(CSOUND *csound,
+                                                 OPDS *dataspace) {
+  opcode_setp_slots_retire(csound,
+                           opcode_dataspace_take_stale_slots(dataspace));
+}
+
+static int32_t opcode_dataspace_rebind_was_alone(OPDS *dataspace,
+                                                  long epoch,
+                                                  long active) {
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  return ATOMIC_GET(header->active_callbacks) == active &&
+         ATOMIC_GET(header->callback_epoch) == epoch;
+}
+
+/* Leave stale slots on the dataspace until user code returns or jumps. */
+static void opcode_dataspace_finish_rebind(CSOUND *csound, OPDS *dataspace,
+                                            OPCODE_SETP_SLOT *stale,
+                                            long epoch, long active,
+                                            int32_t success) {
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  if(success && opcode_dataspace_rebind_was_alone(dataspace, epoch, active)) {
+    ATOMIC_SET(header->needs_rebind, 0);
+    if(!opcode_dataspace_rebind_was_alone(dataspace, epoch, active))
+      ATOMIC_SET(header->needs_rebind, 1);
+    opcode_setp_slots_retire(csound, stale);
+  }
+  else {
+    opcode_dataspace_hold_stale_slots(dataspace, stale);
+    ATOMIC_SET(header->needs_rebind, 1);
+  }
+}
+
+static void opcode_dataspace_free_setp_nodes(CSOUND *csound,
+                                               OPCODE_SETP_ENTRY *entry) {
+  while(entry != NULL) {
+    OPCODE_SETP_ENTRY *next = entry->next;
+    csound->Free(csound, entry);
+    entry = next;
+  }
+}
+
+static void opcode_dataspace_retire_setp_list(CSOUND *csound,
+                                               OPCODE_SETP_ENTRY *entry) {
+  while(entry != NULL) {
+    OPCODE_SETP_ENTRY *next = entry->next;
+    entry->retire.next = NULL;
+    entry->retire.kind = OPCODE_RETIRE_SETP;
+    entry->retire.runDeinit = 0;
+    entry->retire.freeAfter = 1;
+    entry->retire.ptr = entry;
+    opcode_retired_push(csound, &entry->retire);
+    entry = next;
+  }
+}
+
+static OPCODE_SETP_ENTRY *opcode_dataspace_detach_setp(OPDS *dataspace) {
+  OPCODE_DATASPACE_HEADER *header;
+  OPCODE_SETP_ENTRY *entries;
+  if(dataspace == NULL) return NULL;
+  header = opcode_dataspace_header(dataspace);
+  do {
+    entries = (OPCODE_SETP_ENTRY *) OPCODE_ATOMIC_LOAD_PTR(header->setp);
+  } while(!OPCODE_ATOMIC_CAS_PTR(header->setp, NULL, entries));
+  return entries;
+}
+
+static void opcode_dataspace_hold_setp(CSOUND *csound, OPDS *dataspace) {
+  OPCODE_SETP_ENTRY *entry, *next;
+  OPCODE_DATASPACE_HEADER *header;
+  if(dataspace == NULL) return;
+  header = opcode_dataspace_header(dataspace);
+  entry = opcode_dataspace_detach_setp(dataspace);
+  for(; entry != NULL; entry = next) {
+    next = entry->next;
+    opcode_dataspace_hold_setp_slot(header, entry->slot);
+    entry->next = NULL;
+    opcode_dataspace_retire_setp_list(csound, entry);
+  }
+}
+
+static void opcode_dataspace_free_setp(CSOUND *csound, OPDS *dataspace) {
+  OPCODE_SETP_ENTRY *entry, *next;
+  if(dataspace == NULL) return;
+  entry = opcode_dataspace_detach_setp(dataspace);
+  for(; entry != NULL; entry = next) {
+    next = entry->next;
+    opcode_setp_slot_retire(csound, entry->slot);
+    entry->next = NULL;
+    opcode_dataspace_retire_setp_list(csound, entry);
+  }
+  opcode_dataspace_retire_stale_slots(csound, dataspace);
+}
+
+static OPCODE_SETP_ENTRY *opcode_dataspace_find_setp(OPDS *dataspace,
+                                                       uint32_t ndx) {
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  OPCODE_SETP_ENTRY *entry;
+  for(entry = (OPCODE_SETP_ENTRY *) OPCODE_ATOMIC_LOAD_PTR(header->setp);
+      entry != NULL; entry = entry->next)
+    if(entry->ndx == ndx) return entry;
+  return NULL;
+}
+
+static OPCODE_SETP_ENTRY *opcode_dataspace_clone_setp(CSOUND *csound,
+                                                       OPCODE_SETP_ENTRY *old,
+                                                       uint32_t ndx,
+                                                       OPCODE_SETP_ENTRY *entry) {
+  OPCODE_SETP_ENTRY *copy, *head = NULL, **tail = &head, *next;
+  while(old != NULL) {
+    if(old->ndx != ndx) {
+      copy = (OPCODE_SETP_ENTRY *) csound->Calloc(csound, sizeof(*copy));
+      if(copy == NULL) {
+        opcode_dataspace_free_setp_nodes(csound, head);
+        return NULL;
+      }
+      copy->ndx = old->ndx;
+      copy->slot = old->slot;
+      *tail = copy;
+      tail = &copy->next;
+    }
+    old = old->next;
+  }
+  next = (OPCODE_SETP_ENTRY *) csound->Calloc(csound, sizeof(*next));
+  if(next == NULL) {
+    opcode_dataspace_free_setp_nodes(csound, head);
+    return NULL;
+  }
+  next->ndx = ndx;
+  next->slot = entry->slot;
+  *tail = next;
+  return head;
+}
+
+static int32_t opcode_dataspace_record_setp(CSOUND *csound, OPDS *dataspace,
+                                              uint32_t ndx, cs_float *arg,
+                                              INSDS *ctx,
+                                              OPCODE_SETP_SLOT **replacedSlot) {
+  OPCODE_DATASPACE_HEADER *header;
+  OPCODE_SETP_ENTRY *entry, *old, *copy, *replaced;
+  OPCODE_SETP_SLOT *slot, *oldSlot;
+  if(dataspace == NULL || arg == NULL) return NOTOK;
+  if(replacedSlot != NULL) *replacedSlot = NULL;
+  header = opcode_dataspace_header(dataspace);
+  entry = (OPCODE_SETP_ENTRY *) csound->Calloc(csound, sizeof(*entry));
+  if(entry == NULL) return NOTOK;
+  slot = opcode_setp_slot_new(csound, arg, ctx, header->creator_ksmps);
+  if(slot == NULL) {
+    csound->Free(csound, entry);
+    return NOTOK;
+  }
+  entry->ndx = ndx;
+  entry->slot = slot;
+  for(int32_t attempts = 0; attempts < OPCODE_HOLDER_RETRIES; attempts++) {
+    old = (OPCODE_SETP_ENTRY *) OPCODE_ATOMIC_LOAD_PTR(header->setp);
+    copy = opcode_dataspace_clone_setp(csound, old, ndx, entry);
+    if(copy == NULL) break;
+    if(OPCODE_ATOMIC_CAS_PTR(header->setp, copy, old)) {
+      oldSlot = NULL;
+      for(replaced = old; replaced != NULL; replaced = replaced->next)
+        if(replaced->ndx == ndx) {
+          oldSlot = replaced->slot;
+          break;
+        }
+      if(replacedSlot != NULL) *replacedSlot = oldSlot;
+      opcode_dataspace_retire_setp_list(csound, old);
+      csound->Free(csound, entry);
+      return OK;
+    }
+    opcode_dataspace_free_setp_nodes(csound, copy);
+  }
+  opcode_setp_slot_free(csound, slot);
+  csound->Free(csound, entry);
+  return NOTOK;
+}
+
+static cs_float *opcode_dataspace_setp_arg(OPDS *dataspace, uint32_t ndx) {
+  OPCODE_SETP_ENTRY *entry;
+  if(dataspace == NULL) return NULL;
+  entry = opcode_dataspace_find_setp(dataspace, ndx);
+  return entry != NULL && entry->slot != NULL ? entry->slot->value : NULL;
+}
+
+static void opcode_dataspace_restore_setp(OPDS *dataspace,
+                                           cs_float **inargp) {
+  const TEXT *t;
+  uint32_t slots;
+  OPCODE_SETP_ENTRY *entry;
+  if(dataspace == NULL || inargp == NULL) return;
+  t = &(dataspace->optext->t);
+  slots = input_slots(t->oentry->intypes, t->inArgCount);
+  for(entry = (OPCODE_SETP_ENTRY *)
+        OPCODE_ATOMIC_LOAD_PTR(opcode_dataspace_header(dataspace)->setp);
+      entry != NULL; entry = entry->next)
+    if(entry->slot != NULL && entry->ndx < slots)
+      inargp[entry->ndx] = entry->slot->value;
+}
+
+
 
 /**
- * allocate and initialise opcode dataspace
+ * allocate and initialise opcode dataspace (with hidden refcount prefix)
  */
 static OPDS *opcode_dataspace_new(CSOUND *csound, OENTRY *entry, OPDS *h) {
+    size_t dsblksiz = entry->dsblksiz > sizeof(OPDS) ?
+      (size_t) entry->dsblksiz : sizeof(OPDS);
+    size_t total;
+    char *allocation;
     OPDS *dataspace;
-    dataspace = (OPDS *) csound->Calloc(csound, entry->dsblksiz);
-    if(dataspace != NULL) {
-      // fill OPDS with as much information as we have now, rest on init
-      dataspace->insdshead = h->insdshead;
-      dataspace->optext = csound->Calloc(csound, sizeof(OPTXT));
-      if(dataspace->optext != NULL) {
-        dataspace->optext->t.oentry = entry;
-        dataspace->optext->t.opcod = entry->opname;
-        dataspace->optext->t.inlist =
-          csound->Calloc(csound, sizeof(ARGLST));
-      }
-      dataspace->init = entry->init;
-      dataspace->perf = entry->perf;
-      dataspace->deinit = entry->deinit;
-      return dataspace;
-    } return NULL;
+    OPCODE_DATASPACE_HEADER *header;
+    if(dsblksiz > (size_t) -1 - OPCODE_DATASPACE_PREFIX -
+       (OPCODE_DATASPACE_ALIGNMENT - 1)) return NULL;
+    total = OPCODE_DATASPACE_PREFIX + dsblksiz +
+      (OPCODE_DATASPACE_ALIGNMENT - 1);
+    allocation = (char *) csound->Calloc(csound, total);
+    if(allocation == NULL) return NULL;
+    dataspace = (OPDS *) (((uintptr_t) allocation + OPCODE_DATASPACE_PREFIX +
+                           OPCODE_DATASPACE_ALIGNMENT - 1) &
+                          ~(uintptr_t) (OPCODE_DATASPACE_ALIGNMENT - 1));
+    header = opcode_dataspace_header(dataspace);
+    header->allocation = allocation;
+    header->setp = NULL;
+    header->setp_stale = NULL;
+    memset(&header->retire, 0, sizeof(header->retire));
+    header->retired = 0;
+    header->isUdo = entry->useropinfo != NULL;
+    opcode_dataspace_set_creator_context(csound, dataspace, h->insdshead);
+    header->size = dsblksiz;
+    header->outargp = NULL;
+    header->inargp = NULL;
+    header->pending_deinit = 0;
+    header->deinit_done = 0;
+    header->active_callbacks = 0;
+    header->callback_epoch = 0;
+    header->needs_rebind = 0;
+    *opcode_dataspace_refslot(dataspace) = 1;
+    header->initialized = 0;
+    dataspace->insdshead = h->insdshead;
+    dataspace->optext = csound->Calloc(csound, sizeof(OPTXT));
+    if(dataspace->optext != NULL) {
+      dataspace->optext->t.oentry = entry;
+      dataspace->optext->t.opcod = entry->opname;
+      dataspace->optext->t.inlist =
+        csound->Calloc(csound, sizeof(ARGLST));
+    }
+    dataspace->init = entry->init;
+    dataspace->perf = entry->perf;
+    dataspace->deinit = entry->deinit;
+    return dataspace;
 }
 
 /**
@@ -1355,34 +2830,651 @@ static inline OPCODEOBJ *opcode_array_obj(ARRAYDAT *array, int32_t i) {
                         (size_t) i * array->arrayMemberSize);
 }
 
-/**
- * free opcode dataspace
- */
-static void opcode_dataspace_free(CSOUND *csound, OPDS *dataspace) {
-  csound->Free(csound, dataspace->optext->t.inlist);
-  csound->Free(csound, dataspace->optext);
-  csound->Free(csound, dataspace);
+static void opcode_dataspace_free_now(CSOUND *csound, OPDS *dataspace) {
+  if(dataspace == NULL) return;
+  opcode_dataspace_release_binding_owner(dataspace);
+  opcode_dataspace_free_setp(csound, dataspace);
+  if(dataspace->optext != NULL) {
+    csound->Free(csound, dataspace->optext->t.inlist);
+    csound->Free(csound, dataspace->optext);
+  }
+  csound->Free(csound, opcode_dataspace_base(dataspace));
+}
+
+static int32_t opcode_dataspace_try_incref(OPDS *dataspace) {
+  uint32_t old;
+  uint32_t *ref;
+  if(dataspace == NULL) return 0;
+  ref = opcode_dataspace_refslot(dataspace);
+  for(;;) {
+    old = (uint32_t) ATOMIC_GET(*ref);
+    if(old == 0 || old == 0xffffffffu) return 0;
+    if(OPCODE_ATOMIC_CAS_U32(*ref, old + 1, old)) return (int32_t) (old + 1);
+  }
+  return 0;
+}
+
+/* Reserve the sole owner reference while create resets its dataspace. */
+static int32_t opcode_dataspace_claim_unique(OPDS *dataspace) {
+  uint32_t *ref = opcode_dataspace_refslot(dataspace);
+  uint32_t expected = 1;
+  return OPCODE_ATOMIC_CAS_U32(*ref, 0xffffffffu, expected);
+}
+
+static void opcode_dataspace_unclaim_unique(OPDS *dataspace) {
+  ATOMIC_SET(*opcode_dataspace_refslot(dataspace), 1);
+}
+
+static int32_t opcode_dataspace_decref_cas(OPDS *dataspace) {
+  uint32_t old;
+  uint32_t *ref;
+  if(dataspace == NULL) return 0;
+  ref = opcode_dataspace_refslot(dataspace);
+  for(;;) {
+    old = (uint32_t) ATOMIC_GET(*ref);
+    if(old == 0) return 0;
+    if(old == 0xffffffffu) return -1;
+    if(OPCODE_ATOMIC_CAS_U32(*ref, old - 1, old)) return (int32_t) (old - 1);
+  }
+}
+
+static void opcode_dataspace_setref_unlocked(OPDS *dataspace, uint32_t count) {
+  if(dataspace != NULL) ATOMIC_SET(*opcode_dataspace_refslot(dataspace), count);
+}
+
+static void opcode_dataspace_retire(CSOUND *csound, OPDS *dataspace,
+                                     int32_t runDeinit, int32_t freeAfter) {
+  OPCODE_DATASPACE_HEADER *header;
+  uint32_t old, request, updated;
+  if(dataspace == NULL) return;
+  header = opcode_dataspace_header(dataspace);
+  request = OPCODE_DATASPACE_RETIRING |
+    (runDeinit ? OPCODE_DATASPACE_RUN_DEINIT : 0) |
+    (freeAfter ? OPCODE_DATASPACE_FREE_AFTER : 0);
+  for(;;) {
+    old = (uint32_t) ATOMIC_GET(header->retired);
+    if(old == OPCODE_DATASPACE_FREED) return;
+    if(old != 0) {
+      updated = old | (request &
+        ((old & OPCODE_DATASPACE_DEINIT_STARTED) ?
+          ~OPCODE_DATASPACE_RUN_DEINIT : ~0u)) |
+        (freeAfter && !(old & OPCODE_DATASPACE_FREE_AFTER) ?
+           OPCODE_DATASPACE_FREE_WAIT : 0);
+      if(updated == old ||
+         OPCODE_ATOMIC_CAS_U32(header->retired, updated, old)) return;
+      continue;
+    }
+    if(OPCODE_ATOMIC_CAS_U32(header->retired, request, old)) break;
+  }
+  header->retire.next = NULL;
+  header->retire.kind = OPCODE_RETIRE_DATASPACE;
+  header->retire.ptr = dataspace;
+  opcode_retired_push(csound, &header->retire);
+}
+
+void opcode_dataspace_free(CSOUND *csound, OPDS *dataspace) {
+  opcode_dataspace_retire(csound, dataspace, 0, 1);
+}
+
+void opcode_dataspace_release_spare(CSOUND *csound, OPCODEOBJ *obj) {
+  OPDS *spare;
+  if(obj == NULL) return;
+  opcode_acquire_readers_enter();
+  spare = (OPDS *) OPCODE_ATOMIC_XCHG_PTR(obj->spare, NULL);
+  if(spare != NULL && ((UOPCODE *) spare)->ip == NULL)
+    opcode_dataspace_free(csound, spare);
+  opcode_acquire_readers_leave();
+}
+
+
+int32_t opcode_dataspace_refcount(OPDS *dataspace) {
+  if(dataspace == NULL) return 0;
+  return (int32_t) ATOMIC_GET(*opcode_dataspace_refslot(dataspace));
+}
+
+int32_t opcode_dataspace_incref(OPDS *dataspace) {
+  return opcode_dataspace_try_incref(dataspace);
+}
+
+int32_t opcode_dataspace_decref(OPDS *dataspace) {
+  return opcode_dataspace_decref_cas(dataspace);
+}
+
+void opcode_dataspace_setref(OPDS *dataspace, uint32_t count) {
+  opcode_dataspace_setref_unlocked(dataspace, count);
+}
+
+static void opcode_dataspace_release_last(CSOUND *csound, OPCODEOBJ *owner,
+                                           OPDS *dataspace,
+                                           int32_t runDeinit) {
+  OPDS *spare;
+  int32_t keepSpare = 0, retiredForSpare = 0;
+  runDeinit |= ATOMIC_GET(opcode_dataspace_header(dataspace)->pending_deinit) != 0;
+  if(owner != NULL && opcode_dataspace_is_udo(dataspace)) {
+    opcode_acquire_readers_enter();
+    for(int32_t attempts = 0; attempts < OPCODE_HOLDER_RETRIES; attempts++) {
+      if((OPDS *) OPCODE_ATOMIC_LOAD_PTR(owner->dataspace) != NULL) break;
+      spare = (OPDS *) OPCODE_ATOMIC_LOAD_PTR(owner->spare);
+      if(spare == dataspace) {
+        opcode_dataspace_retire(csound, dataspace, runDeinit, 0);
+        retiredForSpare = 1;
+        keepSpare = 1;
+        break;
+      }
+      if(spare != NULL && ((UOPCODE *) spare)->ip != NULL) break;
+      if(!retiredForSpare) {
+        opcode_dataspace_retire(csound, dataspace, runDeinit, 0);
+        retiredForSpare = 1;
+      }
+      if(OPCODE_ATOMIC_CAS_PTR(owner->spare, dataspace, spare)) {
+        keepSpare = 1;
+        if(spare != NULL) opcode_dataspace_retire(csound, spare, 1, 1);
+        break;
+      }
+    }
+    opcode_acquire_readers_leave();
+  }
+  if(!retiredForSpare || !keepSpare)
+    opcode_dataspace_retire(csound, dataspace, runDeinit, !keepSpare);
+}
+
+static int32_t opcode_dataspace_drop_owner(CSOUND *csound, OPCODEOBJ *owner,
+                                            OPDS *dataspace,
+                                            int32_t runDeinit) {
+  OPCODE_DATASPACE_HEADER *header;
+  uint32_t *ref;
+  uint32_t old;
+  int32_t rc;
+  if(dataspace == NULL) return 0;
+  header = opcode_dataspace_header(dataspace);
+  ref = opcode_dataspace_refslot(dataspace);
+  if(!header->isUdo) {
+    for(;;) {
+      old = (uint32_t) ATOMIC_GET(*ref);
+      if(old == 0) return 0;
+      if(old == 0xffffffffu) return -1;
+      /* Queue end while this ref still pins dataspace. A late reader must
+         recheck the unpublished object before it can use that ref. */
+      if(old == 2 &&
+         OPCODE_ATOMIC_LOAD_PTR(header->native_owner_list) != NULL &&
+         !ATOMIC_GET(header->native_hold_released))
+        opcode_native_end(csound, dataspace, 1);
+      if(OPCODE_ATOMIC_CAS_U32(*ref, old - 1, old)) {
+        rc = (int32_t) (old - 1);
+        break;
+      }
+    }
+  }
+  else rc = opcode_dataspace_decref_cas(dataspace);
+  if(rc == 0)
+    opcode_dataspace_release_last(csound, owner, dataspace, runDeinit);
+  return rc;
+}
+
+static void opcode_native_end(CSOUND *csound, OPDS *dataspace,
+                              int32_t creatorTurnoff) {
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  uint32_t expected = 0;
+  ATOMIC_SET(header->native_ended, 1);
+  if(OPCODE_ATOMIC_CAS_U32(header->native_deinit_queued, 1, expected)) {
+    header->native_deinit_retire.kind = OPCODE_RETIRE_NATIVE_DEINIT;
+    header->native_deinit_retire.ptr = dataspace;
+    opcode_retired_push(csound, &header->native_deinit_retire);
+  }
+  if(!creatorTurnoff) return;
+  ATOMIC_SET(header->native_turnoff, 1);
+  expected = 0;
+  if(OPCODE_ATOMIC_CAS_U32(header->native_owner_queued, 1, expected)) {
+    header->native_owner_retire.kind = OPCODE_RETIRE_NATIVE_OWNER;
+    header->native_owner_retire.ptr = dataspace;
+    opcode_retired_push(csound, &header->native_owner_retire);
+  }
+}
+
+static int32_t opcode_native_register_creator(CSOUND *csound,
+                                               OPDS *dataspace,
+                                               INSDS *creator) {
+  OPCODE_NATIVE_OWNER_LIST *list;
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  if(creator == NULL || creator->csound != csound) return NOTOK;
+  /* The caller's init pass keeps creator alive. Create the named storage
+     before the async lock, since allocation can jump on failure. Turnoff
+     waits for init to finish before it queries this list. */
+  list = (OPCODE_NATIVE_OWNER_LIST *) csoundQueryInstanceVariable(
+    csound, creator, OPCODE_NATIVE_OWNER_KEY);
+  if(list == NULL) {
+    if(csoundCreateInstanceVariable(csound, creator, OPCODE_NATIVE_OWNER_KEY,
+                                   sizeof(*list)) != CSOUND_SUCCESS)
+      return NOTOK;
+    list = (OPCODE_NATIVE_OWNER_LIST *) csoundQueryInstanceVariable(
+      csound, creator, OPCODE_NATIVE_OWNER_KEY);
+    if(list == NULL) return NOTOK;
+  }
+  if(!opcode_dataspace_try_incref(dataspace)) return NOTOK;
+  async_instance_lock(csound);
+  if(list->instance_id != creator->instance_id) {
+    if(list->head != NULL ||
+       (ATOMIC_GET(list->state) & OPCODE_NATIVE_ACTIVE) != 0) {
+      async_instance_unlock(csound);
+      opcode_dataspace_drop_owner(csound, NULL, dataspace, 0);
+      return NOTOK;
+    }
+    ATOMIC_SET(list->state, 0);
+    list->instance_id = creator->instance_id;
+  }
+  if(ATOMIC_GET(list->state) & OPCODE_NATIVE_ENDING) {
+    async_instance_unlock(csound);
+    opcode_dataspace_drop_owner(csound, NULL, dataspace, 0);
+    return NOTOK;
+  }
+  ATOMIC_INCR(creator->async_ref_count);
+  header->native_creator_next = list->head;
+  OPCODE_ATOMIC_STORE_PTR(header->native_owner_list, list);
+  list->head = dataspace;
+  async_instance_unlock(csound);
+  return OK;
+}
+
+static void opcode_native_unlink_creator_locked(OPDS *dataspace) {
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  OPCODE_NATIVE_OWNER_LIST *list = (OPCODE_NATIVE_OWNER_LIST *)
+    OPCODE_ATOMIC_LOAD_PTR(header->native_owner_list);
+  OPDS **link;
+  if(list == NULL) return;
+  for(link = &list->head; *link != NULL;
+      link = &opcode_dataspace_header(*link)->native_creator_next) {
+    if(*link != dataspace) continue;
+    *link = header->native_creator_next;
+    header->native_creator_next = NULL;
+    break;
+  }
+  OPCODE_ATOMIC_STORE_PTR(header->native_owner_list, NULL);
+}
+
+static void opcode_native_unregister_failed(CSOUND *csound,
+                                             OPDS *dataspace) {
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  OPCODE_NATIVE_OWNER_LIST *list = (OPCODE_NATIVE_OWNER_LIST *)
+    OPCODE_ATOMIC_LOAD_PTR(header->native_owner_list);
+  INSDS *creator = dataspace->insdshead;
+  OPDS **link;
+  int32_t removed = 0;
+  if(list == NULL) return;
+  async_instance_lock(csound);
+  for(link = &list->head; *link != NULL;
+      link = &opcode_dataspace_header(*link)->native_creator_next) {
+    if(*link != dataspace) continue;
+    *link = header->native_creator_next;
+    header->native_creator_next = NULL;
+    OPCODE_ATOMIC_STORE_PTR(header->native_owner_list, NULL);
+    ATOMIC_DECR(creator->async_ref_count);
+    removed = 1;
+    break;
+  }
+  async_instance_unlock(csound);
+  if(removed) opcode_dataspace_drop_owner(csound, NULL, dataspace, 0);
+}
+
+static int32_t opcode_native_list_mark_ending(OPCODE_NATIVE_OWNER_LIST *list) {
+  uint32_t old, updated;
+  do {
+    old = (uint32_t) ATOMIC_GET(list->state);
+    updated = old | OPCODE_NATIVE_ENDING;
+  } while(!OPCODE_ATOMIC_CAS_U32(list->state, updated, old));
+  return (old & OPCODE_NATIVE_ACTIVE) != 0;
+}
+
+int32_t opcode_native_creator_begin_turnoff(CSOUND *csound, INSDS *creator) {
+  OPCODE_NATIVE_OWNER_LIST *list =
+    (OPCODE_NATIVE_OWNER_LIST *) csoundQueryInstanceVariable(
+      csound, creator, OPCODE_NATIVE_OWNER_KEY);
+  if(list == NULL || list->instance_id != creator->instance_id) return 0;
+  return opcode_native_list_mark_ending(list);
+}
+
+int32_t opcode_native_creator_active(CSOUND *csound, INSDS *creator) {
+  OPCODE_NATIVE_OWNER_LIST *list =
+    (OPCODE_NATIVE_OWNER_LIST *) csoundQueryInstanceVariable(
+      csound, creator, OPCODE_NATIVE_OWNER_KEY);
+  if(list == NULL || list->instance_id != creator->instance_id) return 0;
+  return (ATOMIC_GET(list->state) & OPCODE_NATIVE_ACTIVE) != 0;
+}
+
+void opcode_native_creator_cancel_turnoff(CSOUND *csound, INSDS *creator) {
+  OPCODE_NATIVE_OWNER_LIST *list =
+    (OPCODE_NATIVE_OWNER_LIST *) csoundQueryInstanceVariable(
+      csound, creator, OPCODE_NATIVE_OWNER_KEY);
+  uint32_t old, updated;
+  if(list == NULL || list->instance_id != creator->instance_id) return;
+  do {
+    old = (uint32_t) ATOMIC_GET(list->state);
+    updated = old & ~OPCODE_NATIVE_ENDING;
+  } while(!OPCODE_ATOMIC_CAS_U32(list->state, updated, old));
+}
+
+void opcode_native_creator_end(CSOUND *csound, INSDS *creator) {
+  OPCODE_NATIVE_OWNER_LIST *list;
+  OPDS *dataspace, *next;
+  async_instance_lock(csound);
+  list = (OPCODE_NATIVE_OWNER_LIST *) csoundQueryInstanceVariable(
+    csound, creator, OPCODE_NATIVE_OWNER_KEY);
+  if(list == NULL) {
+    async_instance_unlock(csound);
+    return;
+  }
+  opcode_native_list_mark_ending(list);
+  dataspace = list->head;
+  list->head = NULL;
+  while(dataspace != NULL) {
+    OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+    next = header->native_creator_next;
+    header->native_creator_next = NULL;
+    opcode_native_end(csound, dataspace, 1);
+    dataspace = next;
+  }
+  async_instance_unlock(csound);
+}
+
+static void opcode_dataspace_release_temp(CSOUND *csound, OPCODEOBJ *owner,
+                                          OPDS *dataspace, int32_t runDeinit) {
+  if(dataspace != NULL)
+    opcode_dataspace_drop_owner(csound, owner, dataspace, runDeinit);
+}
+
+void opcode_dataspace_release_acquired(CSOUND *csound, OPCODEOBJ *owner,
+                                       OPDS *dataspace, int32_t runDeinit) {
+  opcode_dataspace_release_temp(csound, owner, dataspace, runDeinit);
+}
+
+OPCODE_COPY_STATUS opcode_dataspace_acquire_copy(CSOUND *csound,
+                                                  OPCODEOBJ *src, INSDS *ctx,
+                                                  OPDS **dataspace,
+                                                  size_t *size,
+                                                  cs_float ***outargp,
+                                                  cs_float ***inargp,
+                                                  uint32_t *udo_flag) {
+  OPDS *ds, *current;
+  int32_t attempts = 0;
+  size_t copySize;
+  cs_float **copyOutargp, **copyInargp;
+  uint32_t copyUdoFlag;
+  OPCODE_COPY_STATUS status = OPCODE_COPY_EMPTY;
+  OPCODE_CALLBACK_SCOPE *scope;
+  if(src == NULL) return OPCODE_COPY_EMPTY;
+  /* A successful copy must return the reference it acquired. */
+  if(dataspace == NULL) return OPCODE_COPY_BUSY;
+  *dataspace = NULL;
+  if(size != NULL) *size = 0;
+  if(outargp != NULL) *outargp = NULL;
+  if(inargp != NULL) *inargp = NULL;
+  if(udo_flag != NULL) *udo_flag = 0;
+  if(opcode_callback_depth >= OPCODE_CALLBACK_SCOPE_MAX)
+    return OPCODE_COPY_BUSY;
+  scope = &opcode_callback_stack[opcode_callback_depth++];
+  memset(scope, 0, sizeof(*scope));
+  scope->csound = csound;
+  scope->dataspace = NULL;
+  scope->runScope = 0;
+  scope->readPin = 0;
+  scope->readerGuard = 1;
+  scope->readDeinit = 1;
+  opcode_acquire_readers_enter();
+  while(attempts++ < OPCODE_HOLDER_RETRIES) {
+    status = OPCODE_COPY_EMPTY;
+    ds = (OPDS *) OPCODE_ATOMIC_LOAD_PTR(src->dataspace);
+    if(ds == NULL) break;
+    if(opcode_acquire_hook != NULL) opcode_acquire_hook(csound, src, ds);
+    if(!opcode_dataspace_try_incref(ds)) {
+      if((OPDS *) OPCODE_ATOMIC_LOAD_PTR(src->dataspace) == ds) {
+        status = OPCODE_COPY_BUSY;
+        break;
+      }
+      continue;
+    }
+    scope->dataspace = ds;
+    scope->readPin = 1;
+    scope->readDeinit = 1;
+    OPCODE_SNAPSHOT snap;
+    opcode_snapshot_from_dataspace(&snap, ds);
+    copySize = snap.size;
+    copyOutargp = snap.outargp;
+    copyInargp = snap.inargp;
+    copyUdoFlag = snap.udo_flag;
+    if((OPDS *) OPCODE_ATOMIC_LOAD_PTR(src->dataspace) != ds) {
+      scope->readPin = 0;
+      opcode_dataspace_release_temp(csound, NULL, ds, 1);
+      continue;
+    }
+    if(opcode_dataspace_ended(ds, copyUdoFlag))
+      status = OPCODE_COPY_ENDED;
+    else {
+      scope->readDeinit = 0;
+      status = context_check(csound, ds, ctx) != OK
+        ? OPCODE_COPY_CONTEXT : OPCODE_COPY_OK;
+    }
+    current = (OPDS *) OPCODE_ATOMIC_LOAD_PTR(src->dataspace);
+    if(current == ds) {
+      if(status != OPCODE_COPY_OK) {
+        scope->readPin = 0;
+        opcode_dataspace_release_temp(csound, NULL, ds, 0);
+        break;
+      }
+      if(dataspace != NULL) *dataspace = ds;
+      if(size != NULL) *size = copySize;
+      if(outargp != NULL) *outargp = copyOutargp;
+      if(inargp != NULL) *inargp = copyInargp;
+      if(udo_flag != NULL) *udo_flag = copyUdoFlag;
+      scope->readPin = 0;  /* The caller now owns this pin. */
+      break;
+    }
+    scope->readPin = 0;
+    opcode_dataspace_release_temp(csound, NULL, ds, 1);
+  }
+  if(attempts > OPCODE_HOLDER_RETRIES) status = OPCODE_COPY_BUSY;
+  opcode_acquire_readers_leave();
+  opcode_callback_depth--;
+  return status;
+}
+
+static int32_t opcode_dataspace_detach(OPCODEOBJ *obj,
+                                       OPDS *dataspace,
+                                       int32_t runDeinit) {
+  if(!OPCODE_ATOMIC_CAS_PTR(obj->dataspace, NULL, dataspace)) return 0;
+  if(runDeinit)
+    ATOMIC_SET(opcode_dataspace_header(dataspace)->pending_deinit, 1);
+  if(OPCODE_ATOMIC_LOAD_PTR(obj->dataspace) == NULL) {
+    OPCODE_ATOMIC_STORE_PTR(obj->outargp, NULL);
+    OPCODE_ATOMIC_STORE_PTR(obj->inargp, NULL);
+  }
+  return 1;
+}
+
+int32_t opcode_dataspace_release(CSOUND *csound, OPCODEOBJ *obj,
+                                  int32_t runDeinit) {
+  OPDS *dataspace;
+  if(obj == NULL) return 0;
+  opcode_acquire_readers_enter();
+  dataspace = (OPDS *) OPCODE_ATOMIC_XCHG_PTR(obj->dataspace, NULL);
+  if(dataspace == NULL) {
+    opcode_acquire_readers_leave();
+    return 0;
+  }
+  if(runDeinit)
+    ATOMIC_SET(opcode_dataspace_header(dataspace)->pending_deinit, 1);
+  if(OPCODE_ATOMIC_LOAD_PTR(obj->dataspace) == NULL) {
+    OPCODE_ATOMIC_STORE_PTR(obj->outargp, NULL);
+    OPCODE_ATOMIC_STORE_PTR(obj->inargp, NULL);
+  }
+  int32_t rc = opcode_dataspace_drop_owner(csound, obj, dataspace,
+                                            runDeinit);
+  opcode_acquire_readers_leave();
+  return rc;
+}
+
+OPCODE_COPY_STATUS opcode_dataspace_assign_copy(CSOUND *csound,
+                                                 OPCODEOBJ *obj,
+                                                 OPDS *dataspace, size_t size,
+                                                 cs_float **outargp,
+                                                 cs_float **inargp,
+                                                 uint32_t udo_flag) {
+  OPDS *old;
+  int32_t attempts = 0;
+  if(ATOMIC_GET(obj->readonly)) {
+    return OPCODE_COPY_READONLY;
+  }
+  if(dataspace != NULL && opcode_copy_publish_hook != NULL)
+    opcode_copy_publish_hook(csound, obj);
+  opcode_acquire_readers_enter();
+  while(attempts++ < OPCODE_HOLDER_RETRIES) {
+    old = (OPDS *) OPCODE_ATOMIC_LOAD_PTR(obj->dataspace);
+    if(old == dataspace && old != NULL) {
+      opcode_acquire_readers_leave();
+      opcode_dataspace_release_temp(csound, NULL, dataspace, 0);
+      return OPCODE_COPY_OK;
+    }
+    if(OPCODE_ATOMIC_CAS_PTR(obj->dataspace, dataspace, old)) break;
+  }
+  if(attempts > OPCODE_HOLDER_RETRIES) {
+    opcode_acquire_readers_leave();
+    if(dataspace != NULL)
+      opcode_dataspace_release_temp(csound, NULL, dataspace, 0);
+    return OPCODE_COPY_BUSY;
+  }
+  if(old != NULL)
+    ATOMIC_SET(opcode_dataspace_header(old)->pending_deinit, 1);
+  ATOMIC_SET_SIZE(obj->size, dataspace != NULL ? size : 0);
+  OPCODE_ATOMIC_STORE_PTR(obj->outargp, outargp);
+  OPCODE_ATOMIC_STORE_PTR(obj->inargp, inargp);
+  ATOMIC_SET(obj->udo_flag, dataspace != NULL ? udo_flag : 0);
+  ATOMIC_SET(obj->readonly, 0);
+  if(old != NULL)
+    opcode_dataspace_drop_owner(csound, obj, old, 1);
+  opcode_acquire_readers_leave();
+  return dataspace != NULL ? OPCODE_COPY_OK : OPCODE_COPY_EMPTY;
 }
 
 /**
  * take back a UDO dataspace kept by delete: reuse it for the same
  * definition, or free it once its instance has been deactivated
  */
-static void opcode_take_spare(CSOUND *csound, OPCODEOBJ *obj, OENTRY *entry) {
-  UOPCODE *udo = (UOPCODE *) obj->spare;
-  if(udo == NULL) return;
-  obj->spare = NULL;
-  if(obj->dataspace == NULL && udo->h.optext->t.oentry == entry)
-    obj->dataspace = (OPDS *) udo;
-  else if(udo->ip == NULL)
-    opcode_dataspace_free(csound, (OPDS *) udo);
+static OPDS *opcode_take_spare(CSOUND *csound, OPCODEOBJ *obj, OENTRY *entry) {
+  UOPCODE *udo;
+  OPDS *spare, *result = NULL;
+  opcode_acquire_readers_enter();
+  for(;;) {
+    spare = (OPDS *) OPCODE_ATOMIC_LOAD_PTR(obj->spare);
+    if(spare == NULL) goto done;
+    /* Reclaim must finish the old deinit before this dataspace is reused. */
+    if(ATOMIC_GET(opcode_dataspace_header(spare)->retired) != 0) goto done;
+    if(OPCODE_ATOMIC_CAS_PTR(obj->spare, NULL, spare)) break;
+  }
+  /* An earlier holder reader may still have the raw address. It must not
+     observe the same address after we reset and publish this spare. */
+  if(ATOMIC_GET(opcode_acquire_readers) != 1) {
+    opcode_dataspace_retire(csound, spare, 1, 1);
+    goto done;
+  }
+  udo = (UOPCODE *) spare;
+  if(udo->h.optext != NULL && udo->h.optext->t.oentry == entry) {
+    opcode_dataspace_set_binding(spare, NULL, NULL);
+    udo->h.optext->t.outlist = NULL;
+    result = spare;
+  }
+  else opcode_dataspace_retire(csound, spare, 1, 1);
+done:
+  opcode_acquire_readers_leave();
+  return result;
 }
+
 
 /**
  *  create single OpcodeObj from OpcodeDef
  *
  *  opc:Opcode create ref:OpcodeDef[,overload:i]
  */
+static int32_t opcode_create_one(CSOUND *csound, OPCODEOBJ *obj,
+                                 OENTRY *entry, OPDS *call) {
+  OPDS *dataspace;
+  for(;;) {
+    opcode_acquire_readers_enter();
+    dataspace = (OPDS *) OPCODE_ATOMIC_LOAD_PTR(obj->dataspace);
+    if(dataspace != NULL) {
+      if(opcode_reuse_hook != NULL)
+        opcode_reuse_hook(csound, obj, dataspace);
+      if(!opcode_dataspace_detach(obj, dataspace, 0)) {
+        opcode_acquire_readers_leave();
+        continue;
+      }
+      /* Once detached, a new reader cannot find this dataspace. A reader
+         that loaded it earlier must leave before we reset it. */
+      int32_t sameEntry =
+        opcode_dataspace_header(dataspace)->size >= entry->dsblksiz &&
+        dataspace->optext != NULL &&
+        dataspace->optext->t.oentry == entry;
+      /* Native dataspace keeps its creator registration and end state.
+         Reusing it here would publish an ended object without a new pin. */
+      int32_t reuse = sameEntry && opcode_dataspace_is_udo(dataspace) &&
+        ATOMIC_GET(opcode_acquire_readers) == 1 &&
+        opcode_dataspace_claim_unique(dataspace);
+      opcode_acquire_readers_leave();
+      if(reuse) {
+        OPDS *empty = NULL;
+        opcode_dataspace_clear_initialized(csound, dataspace);
+        opcode_dataspace_hold_setp(csound, dataspace);
+        opcode_dataspace_set_binding(dataspace, NULL, NULL);
+        dataspace->optext->t.outlist = NULL;
+        opcode_dataspace_set_creator_context(csound, dataspace,
+                                              call->insdshead);
+        opcode_dataspace_unclaim_unique(dataspace);
+        if(OPCODE_ATOMIC_CAS_PTR(obj->dataspace, dataspace, empty)) {
+          ATOMIC_SET(obj->udo_flag, entry->useropinfo == NULL ? 0 : 1);
+          ATOMIC_SET_SIZE(obj->size, entry->dsblksiz);
+          return OK;
+        }
+        opcode_dataspace_drop_owner(csound, NULL, dataspace, 1);
+        continue;
+      }
+      int32_t requestDeinit = !sameEntry ||
+        opcode_dataspace_was_initialized(dataspace);
+      if(requestDeinit)
+        ATOMIC_SET(opcode_dataspace_header(dataspace)->pending_deinit, 1);
+      opcode_dataspace_drop_owner(csound, NULL, dataspace, requestDeinit);
+    }
+    else opcode_acquire_readers_leave();
+    dataspace = opcode_take_spare(csound, obj, entry);
+    if(dataspace == NULL)
+      dataspace = opcode_dataspace_new(csound, entry, call);
+    if(dataspace == NULL)
+      return csound->InitError(csound,
+                               Str("could not allocate opcode object\n"));
+    opcode_dataspace_set_creator_context(csound, dataspace, call->insdshead);
+    opcode_dataspace_setref_unlocked(dataspace, 1);
+    opcode_dataspace_clear_initialized(csound, dataspace);
+    opcode_dataspace_hold_setp(csound, dataspace);
+    if(entry->useropinfo == NULL &&
+       opcode_native_register_creator(csound, dataspace,
+                                      call->insdshead) != OK) {
+      opcode_dataspace_release_temp(csound, NULL, dataspace, 0);
+      return csound->InitError(csound,
+                               Str("could not retain opcode object creator\n"));
+    }
+    if(opcode_create_publish_hook != NULL)
+      opcode_create_publish_hook(csound, obj);
+    OPDS *empty = NULL;
+    if(!OPCODE_ATOMIC_CAS_PTR(obj->dataspace, dataspace, empty)) {
+      if(entry->useropinfo == NULL)
+        opcode_native_unregister_failed(csound, dataspace);
+      opcode_dataspace_release_temp(csound, NULL, dataspace, 0);
+      continue;
+    }
+    OPCODE_ATOMIC_STORE_PTR(obj->outargp, NULL);
+    OPCODE_ATOMIC_STORE_PTR(obj->inargp, NULL);
+    ATOMIC_SET(obj->udo_flag, entry->useropinfo == NULL ? 0 : 1);
+    ATOMIC_SET_SIZE(obj->size, entry->dsblksiz);
+    return OK;
+  }
+}
+
 int32_t create_opcode_simple(CSOUND *csound, AOP *p) {
   OPCODEREF *ref = (OPCODEREF *) p->a;
   if(ref->entries != NULL) {
@@ -1391,20 +3483,7 @@ int32_t create_opcode_simple(CSOUND *csound, AOP *p) {
     OENTRY *entry =
       ref->entries->entries[n < ref->entries->count ?
                             n : ref->entries->count-1];
-    opcode_take_spare(csound, obj, entry);
-    // a dataspace is kept for the opcode it was made for, and no other;
-    // one too small is not read
-    if(obj->dataspace == NULL || obj->size < entry->dsblksiz ||
-       obj->dataspace->optext->t.oentry != entry) {
-      if((obj->dataspace = opcode_dataspace_new(csound, entry, &(p->h)))
-          == NULL)
-        return csound->InitError(csound, Str("could not allocate opcode object\n"));
-      // the arguments bound before were the other dataspace's
-      obj->outargp = obj->inargp = NULL;
-     }
-      obj->udo_flag = entry->useropinfo == NULL ? 0  : 1;
-      obj->size = entry->dsblksiz;
-      return OK;
+    return opcode_create_one(csound, obj, entry, &(p->h));
   }
   return csound->InitError(csound, Str("invalid opcode reference\n"));
 }
@@ -1426,48 +3505,21 @@ int32_t create_opcode_array(CSOUND *csound, OPARRAY *p) {
       return csound_array_init_resize_error(csound);
     for(i = 0; i < n; i++) {
       obj = opcode_array_obj(p->r, i);
-      opcode_take_spare(csound, obj, entry);
-      // a dataspace is kept for the opcode it was made for, and no other;
-      // one too small is not read
-      if(obj->dataspace == NULL || obj->size < entry->dsblksiz ||
-         obj->dataspace->optext->t.oentry != entry) {
-       if((obj->dataspace = opcode_dataspace_new(csound, entry, &(p->h)))
-          == NULL)
-        return csound->InitError(csound, Str("could not allocate opcode object\n"));
-       // the arguments bound before were the other dataspace's
-       obj->outargp = obj->inargp = NULL;
-      }
-      obj->udo_flag = entry->useropinfo == NULL ? 0  : 1;
-      obj->size = entry->dsblksiz;
-      }
+      if(opcode_create_one(csound, obj, entry, &(p->h)) != OK)
+        return NOTOK;
+    }
     return OK;
   }
   return csound->InitError(csound, Str("invalid opcode reference\n"));
 }
 
 /**
- *  Delete opcode obj dataspace
+ *  Delete opcode obj dataspace (refcounted)
  *
  *  delete obj:Opcode
  */
 int32_t opcode_delete(CSOUND *csound, AOP *p) {
-  OPCODEOBJ *obj = (OPCODEOBJ *) p->r;
-  if(obj->dataspace) {
-    if(obj->dataspace->deinit != NULL)
-      obj->dataspace->deinit(csound, obj->dataspace);
-    // a UDO dataspace is the UOPCODE linked in the instance's opcod_deact
-    // chain, which is walked after deinit, so it is kept for create to reuse
-    if(obj->udo_flag) {
-      // an older spare left here by a copied object has been deactivated
-      if(obj->spare != NULL && ((UOPCODE *) obj->spare)->ip == NULL)
-        opcode_dataspace_free(csound, obj->spare);
-      obj->spare = obj->dataspace;
-    }
-    else
-      opcode_dataspace_free(csound, obj->dataspace);
-    obj->dataspace = NULL;
-    obj->outargp = obj->inargp = NULL;
-  }
+  opcode_dataspace_release(csound, (OPCODEOBJ *) p->r, 1);
   return OK;
 }
 
@@ -1478,11 +3530,13 @@ int32_t opcode_delete(CSOUND *csound, AOP *p) {
  */
 int32_t opcode_object_info(CSOUND *csound, OPINFO *p) {
   OPCODEOBJ *obj = (OPCODEOBJ *) p->ref;
-  if(obj->dataspace != NULL) {
-    OENTRY *ep = obj->dataspace->optext->t.oentry;
+  OPCODE_SNAPSHOT snap;
+  if(opcode_dataspace_acquire_read(csound, obj, &snap, 0, 0) == OK) {
+    OENTRY *ep = snap.dataspace->optext->t.oentry;
     csound->Message(csound, Str("%s %s\tout-types: %s\tin-types: %s \n"),
-                    ep->opname, obj->udo_flag ? "(UDO)" : "",
+                    ep->opname, snap.udo_flag ? "(UDO)" : "",
                     ep->outypes, ep->intypes);
+    opcode_dataspace_release_read(csound, snap.dataspace);
   }
   return OK;
 }
@@ -1503,28 +3557,68 @@ static cs_float **oprun_args(OPRUN *p) {
 int32_t opcode_object_init(CSOUND *csound, OPRUN *p) {
   cs_float **pargs = oprun_args(p);
   OPCODEOBJ *obj = (OPCODEOBJ *) pargs[p->OUTOCOUNT];
-  if(obj->dataspace != NULL) {
-  if(context_check(csound, obj, p->h.insdshead) != OK)
-    return csound->InitError(csound, Str("incompatible context, "
-                             "cannot initialise opcode obj for %s\n"),
-                             obj->dataspace->optext->t.oentry->opname);
-  set_line_num_and_loc(obj, p);
-  if(setup_args(csound, obj, &(p->h), pargs, NULL, p->OUTOCOUNT,
-                p->INOCOUNT - 1) == OK) {
-    if(obj->dataspace->init != NULL) {
-       int32_t ret = obj->dataspace->init(csound, obj->dataspace);
-       return ret;
-    }
-    else return OK;
+  OPCODE_SNAPSHOT snap;
+  int32_t result, acquireStatus;
+  acquireStatus = opcode_dataspace_acquire_init(csound, obj, &snap);
+  if(acquireStatus != OK)
+    return opcode_dataspace_acquire_error(
+      csound, &p->h, acquireStatus, 1,
+      Str("opcode object not initialised\n"));
+  if(opcode_dataspace_ended(snap.dataspace, snap.udo_flag)) {
+    result = csound->InitError(csound,
+                               Str("opcode object UDO instance has ended\n"));
+    goto done;
   }
-  return csound->InitError(csound, Str("mismatching arguments\n"
+  if(context_check(csound, snap.dataspace, p->h.insdshead) != OK) {
+    result = csound->InitError(csound, Str("incompatible context, "
+                              "cannot initialise opcode obj for %s\n"),
+                              snap.dataspace->optext->t.oentry->opname);
+    goto done;
+  }
+  set_line_num_and_loc(snap.dataspace, p);
+  if(setup_args(csound, obj, &(p->h), pargs, NULL, p->OUTOCOUNT,
+                p->INOCOUNT - 1, &snap) == OK) {
+    OPCODE_SETP_SLOT *stale;
+    long rebindEpoch;
+    ATOMIC_SET(opcode_dataspace_header(snap.dataspace)->deinit_done, 0);
+    ATOMIC_SET(opcode_dataspace_header(snap.dataspace)->needs_rebind, 1);
+    rebindEpoch = ATOMIC_GET(opcode_dataspace_header(snap.dataspace)->callback_epoch);
+    if(p->h.perf == NULL)
+      opcode_dataspace_hold_setp(csound, snap.dataspace);
+    opcode_dataspace_restore_setp(snap.dataspace, snap.inargp);
+    if(snap.dataspace->init != NULL) {
+      result = snap.dataspace->init(csound, snap.dataspace);
+      stale = opcode_dataspace_take_stale_slots(snap.dataspace);
+      opcode_dataspace_finish_rebind(csound, snap.dataspace, stale,
+                                     rebindEpoch, 1, result == OK);
+      if(result == OK &&
+         opcode_dataspace_mark_initialized(csound, snap.dataspace,
+                                           p->h.insdshead) != OK)
+        result = csound->InitError(csound,
+                     Str("could not retain opcode object binding\n"));
+      goto done;
+    }
+    if(opcode_dataspace_mark_initialized(csound, snap.dataspace,
+                                        p->h.insdshead) != OK) {
+      result = csound->InitError(csound,
+                     Str("could not retain opcode object binding\n"));
+      goto done;
+    }
+    stale = opcode_dataspace_take_stale_slots(snap.dataspace);
+    opcode_dataspace_finish_rebind(csound, snap.dataspace, stale,
+                                   rebindEpoch, 1, 1);
+    result = OK;
+    goto done;
+  }
+  result = csound->InitError(csound, Str("mismatching arguments\n"
                            "for opcode obj %s\t"
                            "outypes: %s\tintypes: %s\n"),
-                           obj->dataspace->optext->t.oentry->opname,
-                           obj->dataspace->optext->t.oentry->outypes,
-                           obj->dataspace->optext->t.oentry->intypes);
-  }
-  return csound->InitError(csound, Str("opcode object not initialised\n"));
+                           snap.dataspace->optext->t.oentry->opname,
+                           snap.dataspace->optext->t.oentry->outypes,
+                           snap.dataspace->optext->t.oentry->intypes);
+done:
+  opcode_dataspace_release_init(csound, &snap);
+  return result;
 }
 
 /**
@@ -1535,38 +3629,75 @@ int32_t opcode_object_init(CSOUND *csound, OPRUN *p) {
 int32_t opcode_object_perf(CSOUND *csound, OPRUN *p) {
   cs_float **pargs = oprun_args(p);
   OPCODEOBJ *obj = (OPCODEOBJ *) pargs[p->OUTOCOUNT];
-  if(obj->dataspace != NULL) {
-  if(context_check(csound, obj, p->h.insdshead) != OK)
-    return csound->PerfError(csound, &(p->h), Str("incompatible context, "
-                             "cannot perform opcode obj for %s\n"),
-                             obj->dataspace->optext->t.oentry->opname);
-  set_line_num_and_loc(obj, p);
-  if(check_consistency(obj, pargs, p->OUTOCOUNT, p->INOCOUNT - 1) != OK){
-    if(obj->udo_flag)
-      user_opcode_rebind_constants((UOPCODE *) obj->dataspace,
+  OPCODE_SNAPSHOT snap;
+  OPCODE_SETP_SLOT *stale = NULL;
+  long rebindEpoch = 0;
+  int32_t rebindStarted = 0, rebound = 0;
+  int32_t initOnlyNoop;
+  int32_t result, acquireStatus;
+  acquireStatus = opcode_dataspace_acquire_run(csound, obj, &snap);
+  if(acquireStatus != OK)
+    return opcode_dataspace_acquire_error(
+      csound, &p->h, acquireStatus, 0,
+      Str("opcode object not initialised\n"));
+  initOnlyNoop = opcode_dataspace_init_only_noop(
+    csound, snap.dataspace, snap.udo_flag, p->h.insdshead);
+  if(opcode_dataspace_ended(snap.dataspace, snap.udo_flag) && !initOnlyNoop) {
+    result = csound->PerfError(csound, &(p->h),
+                               Str("opcode object UDO instance has ended\n"));
+    goto done;
+  }
+  if(context_check(csound, snap.dataspace, p->h.insdshead) != OK) {
+    result = csound->PerfError(csound, &(p->h), Str("incompatible context, "
+                               "cannot perform opcode obj for %s\n"),
+                               snap.dataspace->optext->t.oentry->opname);
+    goto done;
+  }
+  if(initOnlyNoop) {
+    result = OK;
+    goto done;
+  }
+  set_line_num_and_loc(snap.dataspace, p);
+  if(check_consistency(&snap, p->h.insdshead, pargs,
+                       p->OUTOCOUNT, p->INOCOUNT - 1) != OK) {
+    ATOMIC_SET(opcode_dataspace_header(snap.dataspace)->needs_rebind, 1);
+    rebindEpoch = ATOMIC_GET(opcode_dataspace_header(snap.dataspace)->callback_epoch);
+    rebindStarted = 1;
+    if(snap.udo_flag)
+      user_opcode_rebind_constants((UOPCODE *) snap.dataspace,
                                    pargs + p->OUTOCOUNT + 1, p->INOCOUNT - 1);
     if(setup_args(csound, obj, &(p->h), pargs, NULL, p->OUTOCOUNT,
-                p->INOCOUNT - 1) != OK)
-      return csound->PerfError(csound, &(p->h), Str("mismatching arguments\n"
+                  p->INOCOUNT - 1, &snap) != OK) {
+      result = csound->PerfError(csound, &(p->h), Str("mismatching arguments\n"
                            "for opcode obj %s\t"
                            "outypes: %s\tintypes: %s\n"),
-                           obj->dataspace->optext->t.oentry->opname,
-                           obj->dataspace->optext->t.oentry->outypes,
-                               obj->dataspace->optext->t.oentry->intypes);
-    // a pass-by-ref UDO body still points at the args seen at init
-    if(obj->udo_flag &&
-       user_opcode_rebind_args(csound, (UOPCODE *) obj->dataspace) != OK)
-      return csound->PerfError(csound, &(p->h),
-                               Str("could not rebind arguments "
-                                   "for opcode obj %s\n"),
-                               obj->dataspace->optext->t.oentry->opname);
-   }
-   if(obj->dataspace->perf != NULL)
-       return obj->dataspace->perf(csound, obj->dataspace);
-    else return OK; // nothing to do
+                           snap.dataspace->optext->t.oentry->opname,
+                           snap.dataspace->optext->t.oentry->outypes,
+                           snap.dataspace->optext->t.oentry->intypes);
+      goto done;
+    }
+    // setp overrides must be in the slots before the UDO body is rewired
+    opcode_dataspace_restore_setp(snap.dataspace, snap.inargp);
+    if(snap.udo_flag &&
+       user_opcode_rebind_args(csound, (UOPCODE *) snap.dataspace) != OK) {
+      result = csound->PerfError(csound, &(p->h),
+                                 Str("could not rebind arguments "
+                                     "for opcode obj %s\n"),
+                                  snap.dataspace->optext->t.oentry->opname);
+      goto done;
+    }
+    rebound = 1;
   }
-  return csound->PerfError(csound, &(p->h),
-                           Str("opcode object not initialised\n"));
+  result = snap.dataspace->perf != NULL
+    ? snap.dataspace->perf(csound, snap.dataspace) : OK;
+done:
+  if(rebindStarted) {
+    stale = opcode_dataspace_take_stale_slots(snap.dataspace);
+    opcode_dataspace_finish_rebind(csound, snap.dataspace, stale,
+                                   rebindEpoch, 1, rebound);
+  }
+  opcode_dataspace_release_run(csound, &snap);
+  return result;
 }
 
 /* How many opcode objects op runs, if it is a run or perf call of them. */
@@ -1583,14 +3714,28 @@ int32_t opcode_run_count(OPDS *op)
   return 0;
 }
 
-/* The dataspace of the i-th of the opcode objects op runs. */
-OPDS *opcode_run_dataspace(OPDS *op, int32_t i)
+/* Pin the dataspace of the i-th opcode object until the caller finishes. */
+OPDS *opcode_run_dataspace_acquire(CSOUND *csound, OPDS *op, int32_t i)
 {
   OPRUN *p = (OPRUN *) op;
   cs_float **pargs = oprun_args(p);
-  if (op->perf == (SUBR) opcode_array_perf)
-    return opcode_array_obj((ARRAYDAT *) pargs[p->OUTOCOUNT], i)->dataspace;
-  return ((const OPCODEOBJ *) pargs[p->OUTOCOUNT])->dataspace;
+  OPCODEOBJ *obj;
+  OPCODE_SNAPSHOT snap;
+  if(op->perf == (SUBR) opcode_array_perf) {
+    ARRAYDAT *objects = (ARRAYDAT *) pargs[p->OUTOCOUNT];
+    if(objects == NULL || objects->dimensions <= 0 ||
+       objects->sizes == NULL || objects->data == NULL ||
+       i < 0 || i >= objects->sizes[0]) return NULL;
+    obj = opcode_array_obj(objects, i);
+  }
+  else
+    obj = (OPCODEOBJ *) pargs[p->OUTOCOUNT];
+  if(opcode_dataspace_acquire_read(csound, obj, &snap, 0, 0) != OK) return NULL;
+  return snap.dataspace;
+}
+
+void opcode_run_dataspace_release(CSOUND *csound, OPDS *dataspace) {
+  opcode_dataspace_release_read(csound, dataspace);
 }
 
 /**
@@ -1600,16 +3745,80 @@ OPDS *opcode_run_dataspace(OPDS *op, int32_t i)
 int32_t opcode_run_perf(CSOUND *csound, OPRUN *p) {
   cs_float **pargs = oprun_args(p);
   OPCODEOBJ *obj = (OPCODEOBJ *) pargs[p->OUTOCOUNT];
-  // no call has bound the dataspace: create made it after this init, or
-  // delete in another note took it away
-  if(UNLIKELY(obj->dataspace == NULL ||
-              obj->dataspace->optext->t.outlist == NULL))
-    return csound->PerfError(csound, &(p->h),
-                             Str("opcode object not initialised\n"));
-  set_line_num_and_loc(obj, p);
-  if(obj->dataspace->perf != NULL)
-       return obj->dataspace->perf(csound, obj->dataspace);
-   else return OK; // nothing to do
+  OPCODE_SNAPSHOT snap;
+  OPCODE_SETP_SLOT *stale = NULL;
+  long rebindEpoch = 0;
+  int32_t rebindStarted = 0, rebound = 0;
+  int32_t initOnlyNoop;
+  int32_t result, acquireStatus;
+  acquireStatus = opcode_dataspace_acquire_run(csound, obj, &snap);
+  if(acquireStatus != OK)
+    return opcode_dataspace_acquire_error(
+      csound, &p->h, acquireStatus, 0,
+      Str("opcode object not initialised\n"));
+  if(UNLIKELY(snap.dataspace->optext == NULL ||
+              snap.dataspace->optext->t.outlist == NULL)) {
+    result = csound->PerfError(csound, &(p->h),
+                               Str("opcode object not initialised\n"));
+    goto done;
+  }
+  initOnlyNoop = opcode_dataspace_init_only_noop(
+    csound, snap.dataspace, snap.udo_flag, p->h.insdshead);
+  if(opcode_dataspace_ended(snap.dataspace, snap.udo_flag) && !initOnlyNoop) {
+    result = csound->PerfError(csound, &(p->h),
+                               Str("opcode object UDO instance has ended\n"));
+    goto done;
+  }
+  if(context_check(csound, snap.dataspace, p->h.insdshead) != OK) {
+    result = csound->PerfError(csound, &(p->h), Str("incompatible context, "
+                               "cannot perform opcode obj for %s\n"),
+                               snap.dataspace->optext->t.oentry->opname);
+    goto done;
+  }
+  if(initOnlyNoop) {
+    result = OK;
+    goto done;
+  }
+  set_line_num_and_loc(snap.dataspace, p);
+  if(check_consistency(&snap, p->h.insdshead, pargs,
+                       p->OUTOCOUNT, p->INOCOUNT - 1) != OK) {
+    ATOMIC_SET(opcode_dataspace_header(snap.dataspace)->needs_rebind, 1);
+    rebindEpoch = ATOMIC_GET(opcode_dataspace_header(snap.dataspace)->callback_epoch);
+    rebindStarted = 1;
+    if(snap.udo_flag)
+      user_opcode_rebind_constants((UOPCODE *) snap.dataspace,
+                                   pargs + p->OUTOCOUNT + 1, p->INOCOUNT - 1);
+    if(setup_args(csound, obj, &(p->h), pargs, NULL, p->OUTOCOUNT,
+                   p->INOCOUNT - 1, &snap) != OK) {
+      result = csound->PerfError(csound, &(p->h), Str("mismatching arguments\n"
+                           "for opcode obj %s\t"
+                           "outypes: %s\tintypes: %s\n"),
+                           snap.dataspace->optext->t.oentry->opname,
+                           snap.dataspace->optext->t.oentry->outypes,
+                           snap.dataspace->optext->t.oentry->intypes);
+      goto done;
+    }
+    opcode_dataspace_restore_setp(snap.dataspace, snap.inargp);
+    if(snap.udo_flag &&
+       user_opcode_rebind_args(csound, (UOPCODE *) snap.dataspace) != OK) {
+      result = csound->PerfError(csound, &(p->h),
+                                  Str("could not rebind arguments "
+                                      "for opcode obj %s\n"),
+                                   snap.dataspace->optext->t.oentry->opname);
+      goto done;
+    }
+    rebound = 1;
+  }
+  result = snap.dataspace->perf != NULL
+    ? snap.dataspace->perf(csound, snap.dataspace) : OK;
+done:
+  if(rebindStarted) {
+    stale = opcode_dataspace_take_stale_slots(snap.dataspace);
+    opcode_dataspace_finish_rebind(csound, snap.dataspace, stale,
+                                   rebindEpoch, 1, rebound);
+  }
+  opcode_dataspace_release_run(csound, &snap);
+  return result;
 }
 
 /**
@@ -1630,8 +3839,9 @@ int32_t opcode_delete_array(CSOUND *csound, AOP *p) {
 }
 
 // check whether argument n of the opcode is declared as an array
-static int32_t isTypeArray(OPCODEOBJ *obj, int32_t n, int32_t isInput) {
-  TEXT *t = &(obj->dataspace->optext->t);
+static int32_t isTypeArray_dataspace(OPDS *dataspace, int32_t n,
+                                     int32_t isInput) {
+  TEXT *t = &(dataspace->optext->t);
   OENTRY *ep = t->oentry;
   const char *types = isInput ? ep->intypes : ep->outypes;
   int32_t i = 0;
@@ -1663,19 +3873,20 @@ static int32_t isTypeArray(OPCODEOBJ *obj, int32_t n, int32_t isInput) {
 
 /* Whether run gives each object one element of array argument a, rather
    than passing the whole array to the opcode. */
-static int32_t oprun_splits_arg(OPRUN *p, cs_float **pargs, OPCODEOBJ *obj,
+static int32_t oprun_splits_arg(OPRUN *p, cs_float **pargs, OPDS *dataspace,
                                 int32_t a) {
   int32_t no = (int32_t) p->OUTOCOUNT;
   if (a == no || csoundGetTypeForArg(pargs[a]) != &CS_VAR_TYPE_ARRAY)
     return 0;
-  return a < no ? !isTypeArray(obj, a, 0) : !isTypeArray(obj, a - no - 1, 1);
+  return a < no ? !isTypeArray_dataspace(dataspace, a, 0)
+                : !isTypeArray_dataspace(dataspace, a - no - 1, 1);
 }
 
 /* Point the slot table at storage for every split array argument. Slots
    share one block so that re-initialisation reuses it; nesting AUXCH
    blocks inside p->mem would unlink them when AuxAlloc clears it. */
 static void oprun_alloc_slots(CSOUND *csound, OPRUN *p, cs_float **pargs,
-                              OPCODEOBJ *obj, int32_t n, int32_t argn) {
+                              const int32_t *split, int32_t n, int32_t argn) {
   CS_VAR_MEM **slot;
   size_t total = 0;
   char *base;
@@ -1684,7 +3895,7 @@ static void oprun_alloc_slots(CSOUND *csound, OPRUN *p, cs_float **pargs,
   csound->AuxAlloc(csound, sizeof(CS_VAR_MEM *) * n * argn, &p->mem);
   slot = (CS_VAR_MEM **) p->mem.auxp;
   for (a = 0; a < argn; a++)
-    if (oprun_splits_arg(p, pargs, obj, a))
+    if (split[a])
       total += n * (size_t) CS_FLOAT_ALIGN(CS_VAR_TYPE_OFFSET +
                        ((ARRAYDAT *) pargs[a])->arrayMemberSize);
   if (total == 0)
@@ -1693,7 +3904,7 @@ static void oprun_alloc_slots(CSOUND *csound, OPRUN *p, cs_float **pargs,
   base = (char *) p->slots.auxp;
   for (a = 0; a < argn; a++) {
     size_t size;
-    if (!oprun_splits_arg(p, pargs, obj, a))
+    if (!split[a])
       continue;
     size = (size_t) CS_FLOAT_ALIGN(CS_VAR_TYPE_OFFSET +
                                    ((ARRAYDAT *) pargs[a])->arrayMemberSize);
@@ -1714,63 +3925,125 @@ int32_t opcode_array_init(CSOUND *csound, OPRUN *p) {
   int32_t i, j, n = 0, m;
   cs_float *args[VARGMAX] = {0};
   const CS_TYPE *types[VARGMAX] = {0};
+  int32_t split[VARGMAX] = {0};
   ARRAYDAT  *array, *objects;
   OPCODEOBJ *obj;
   CS_VAR_MEM *argmem = NULL;
   CS_VAR_MEM **slot;
-  int32_t ndx, argn;
+  OPCODE_SNAPSHOT first, other;
+  OPCODEOBJ *firstObj;
+  int32_t prepassError = OK;
+  int32_t ndx, argn, acquireStatus;
   objects = (ARRAYDAT *) pargs[p->OUTOCOUNT];
   n = objects->sizes[0];
   argn = p->INOCOUNT + p->OUTOCOUNT;
   if (n == 0)
     return OK;
-  for(i = 0; i < n; i++)
-    if(opcode_array_obj(objects, i)->dataspace == NULL)
-      return csound->InitError(csound, Str("opcode object not initialised\n"));
+  firstObj = opcode_array_obj(objects, 0);
+  acquireStatus = opcode_dataspace_acquire_init(csound, firstObj, &first);
+  if(acquireStatus != OK)
+    return opcode_dataspace_acquire_error(
+      csound, &p->h, acquireStatus, 1,
+      Str("opcode object not initialised\n"));
+  if(opcode_dataspace_ended(first.dataspace, first.udo_flag)) {
+    prepassError = csound->InitError(csound,
+                                    Str("opcode object UDO instance has ended\n"));
+    opcode_dataspace_release_init(csound, &first);
+    goto array_prepass_done;
+  }
+  for(j = 0; j < argn; j++)
+    split[j] = oprun_splits_arg(p, pargs, first.dataspace, j);
+  /* The array may hold this same native object again. Check each holder
+     after releasing the last one's exclusive scope. */
+  opcode_dataspace_release_init(csound, &first);
   // slots are laid out from objects[0], so every object must split the
   // same array arguments
-  for(i = 1; i < n; i++)
-    for(j = 0; j < argn; j++)
-      if(oprun_splits_arg(p, pargs, opcode_array_obj(objects, i), j) !=
-         oprun_splits_arg(p, pargs, opcode_array_obj(objects, 0), j))
-        return csound->InitError(csound,
-                 Str("opcode object %d has a different signature from "
-                     "object 0\n"), i);
+  for(i = 1; i < n; i++) {
+    obj = opcode_array_obj(objects, i);
+    acquireStatus = opcode_dataspace_acquire_init(csound, obj, &other);
+    if(acquireStatus != OK) {
+      prepassError = opcode_dataspace_acquire_error(
+        csound, &p->h, acquireStatus, 1,
+        Str("opcode object not initialised\n"));
+      goto array_prepass_done;
+    }
+    if(opcode_dataspace_ended(other.dataspace, other.udo_flag)) {
+      prepassError = csound->InitError(csound,
+                                      Str("opcode object UDO instance has ended\n"));
+    }
+    else for(j = 0; j < argn; j++)
+      if(oprun_splits_arg(p, pargs, other.dataspace, j) != split[j]) {
+        prepassError = csound->InitError(csound,
+                   Str("opcode object %d has a different signature from "
+                       "object 0\n"), i);
+        break;
+      }
+    opcode_dataspace_release_init(csound, &other);
+    if(prepassError != OK) goto array_prepass_done;
+  }
   // check that array args split across obj[] are 1-dim and large enough
   for(i = 0; i < argn; i++)
-    if(oprun_splits_arg(p, pargs, opcode_array_obj(objects, 0), i)) {
+    if(split[i]) {
       array = (ARRAYDAT *) pargs[i];
-      if(array->dimensions > 1)
-        return csound->InitError(csound, Str("only 1-dim arrays are allowed\n"));
+      if(array->dimensions > 1) {
+        prepassError = csound->InitError(csound,
+                                        Str("only 1-dim arrays are allowed\n"));
+        goto array_prepass_done;
+      }
       if (array->dimensions == 0 || n > array->sizes[0]) {
-        if (UNLIKELY(tabinit(csound, array, n, p->h.insdshead) != OK))
-          return csound_array_init_resize_error(csound);
+        if (UNLIKELY(tabinit(csound, array, n, p->h.insdshead) != OK)) {
+          prepassError = csound_array_init_resize_error(csound);
+          goto array_prepass_done;
+        }
       }
   }
-  oprun_alloc_slots(csound, p, pargs, opcode_array_obj(objects, 0),
-                    n, argn);
+  oprun_alloc_slots(csound, p, pargs, split, n, argn);
+array_prepass_done:
+  if(prepassError != OK) return prepassError;
   slot = (CS_VAR_MEM **) p->mem.auxp;
   for(i = 0; i < n; i++) {
     size_t size;
+    OPCODE_SNAPSHOT snap;
+    int32_t initError = OK;
     obj = opcode_array_obj(objects, i);
-    set_line_num_and_loc(obj, p);
-    if(context_check(csound, obj, p->h.insdshead) != OK)
-      return csound->InitError(csound, Str("incompatible context, "
-                               "cannot initialise opcode obj for %s\n"),
-                               obj->dataspace->optext->t.oentry->opname);
+    acquireStatus = opcode_dataspace_acquire_init(csound, obj, &snap);
+    if(acquireStatus != OK)
+      return opcode_dataspace_acquire_error(
+        csound, &p->h, acquireStatus, 1,
+        Str("opcode object not initialised\n"));
+    if(opcode_dataspace_ended(snap.dataspace, snap.udo_flag)) {
+      initError = csound->InitError(csound,
+                                   Str("opcode object UDO instance has ended\n"));
+      goto array_init_done;
+    }
+    set_line_num_and_loc(snap.dataspace, p);
+    if(context_check(csound, snap.dataspace, p->h.insdshead) != OK) {
+      initError = csound->InitError(csound, Str("incompatible context, "
+                                   "cannot initialise opcode obj for %s\n"),
+                                   snap.dataspace->optext->t.oentry->opname);
+      goto array_init_done;
+    }
+    for(j = 0; j < argn; j++)
+      if(oprun_splits_arg(p, pargs, snap.dataspace, j) != split[j]) {
+        initError = csound->InitError(csound,
+                   Str("opcode object %d has a different signature from "
+                       "object 0\n"), i);
+        goto array_init_done;
+      }
     for(j = 0; j < (int32_t) p->OUTOCOUNT; j++) {
       // if passed an array, check that the outype is not
       // an array first and deal with it 
       if((types[j] = csoundGetTypeForArg(pargs[j]))
           == &CS_VAR_TYPE_ARRAY &&
-         !isTypeArray(obj,j, 0)) {
+         !isTypeArray_dataspace(snap.dataspace,j, 0)) {
         /* Scalarize fixed-layout array elements into per-object arguments.
            Managed elements cannot be transferred safely as raw bytes. */
         array = (ARRAYDAT *)pargs[j];
         if (UNLIKELY(csound_array_has_managed_elements(array))) {
-          return csound->InitError(
+          initError = csound->InitError(
             csound,
             Str("Opcode[] run does not support managed array output elements\n"));
+          goto array_init_done;
         }
         size = array->arrayMemberSize;
         ndx = i + j*n;
@@ -1788,13 +4061,14 @@ int32_t opcode_array_init(CSOUND *csound, OPRUN *p) {
       // an array first and deal with it  
       if((types[m] = csoundGetTypeForArg(pargs[m]))
          == &CS_VAR_TYPE_ARRAY &&
-         !isTypeArray(obj,j, 1)) {
+         !isTypeArray_dataspace(snap.dataspace,j, 1)) {
         char *data;
         array = (ARRAYDAT *)pargs[m];
         if (UNLIKELY(csound_array_has_managed_elements(array))) {
-          return csound->InitError(
+          initError = csound->InitError(
             csound,
             Str("Opcode[] run does not support managed array input elements\n"));
+          goto array_init_done;
         }
         ndx = i + n*m;
         size = array->arrayMemberSize;
@@ -1813,9 +4087,23 @@ int32_t opcode_array_init(CSOUND *csound, OPRUN *p) {
    
     // call setup_args with array flag checked, passing assigned args
     if(setup_args(csound, obj, &(p->h), args, types,
-                  p->OUTOCOUNT, p->INOCOUNT - 1) == OK) {
-      if(obj->dataspace->init != NULL) {
-        obj->dataspace->init(csound, obj->dataspace);
+                   p->OUTOCOUNT, p->INOCOUNT - 1, &snap) == OK) {
+      OPCODE_SETP_SLOT *stale;
+      long rebindEpoch;
+      ATOMIC_SET(opcode_dataspace_header(snap.dataspace)->deinit_done, 0);
+      ATOMIC_SET(opcode_dataspace_header(snap.dataspace)->needs_rebind, 1);
+      rebindEpoch = ATOMIC_GET(opcode_dataspace_header(snap.dataspace)->callback_epoch);
+      opcode_dataspace_restore_setp(snap.dataspace, snap.inargp);
+      if(snap.dataspace->init != NULL) {
+        int32_t initResult = snap.dataspace->init(csound, snap.dataspace);
+        stale = opcode_dataspace_take_stale_slots(snap.dataspace);
+        opcode_dataspace_finish_rebind(csound, snap.dataspace, stale,
+                                       rebindEpoch, 1, initResult == OK);
+        if(initResult == OK &&
+           opcode_dataspace_mark_initialized(csound, snap.dataspace,
+                                             p->h.insdshead) != OK)
+          initError = csound->InitError(csound,
+                     Str("could not retain opcode object binding\n"));
         // copy array args data out
         for(j = 0; j < GetOutputArgCnt(&p->h); j++) {
            if(csoundGetTypeForArg(pargs[j]) == &CS_VAR_TYPE_ARRAY) {
@@ -1833,91 +4121,203 @@ int32_t opcode_array_init(CSOUND *csound, OPRUN *p) {
              }
         }
       }
-    } else return csound->InitError(csound, Str("mismatching arguments\n"
+      else {
+        stale = opcode_dataspace_take_stale_slots(snap.dataspace);
+        opcode_dataspace_finish_rebind(csound, snap.dataspace, stale,
+                                       rebindEpoch, 1, 1);
+      }
+    } else initError = csound->InitError(csound, Str("mismatching arguments\n"
                                     "for opcode obj %s\t"
                                     "outypes: %s\tintypes: %s\n"),
-                                    obj->dataspace->optext->t.oentry->opname,
-                                    obj->dataspace->optext->t.oentry->outypes,
-                                    obj->dataspace->optext->t.oentry->intypes);
+                                    snap.dataspace->optext->t.oentry->opname,
+                                    snap.dataspace->optext->t.oentry->outypes,
+                                    snap.dataspace->optext->t.oentry->intypes);
+array_init_done:
+    opcode_dataspace_release_init(csound, &snap);
+    if(initError != OK) return initError;
   }
   return OK;
 }
 
-/**
- *  Perf function for run on Opcode array
- *  no checks required
- */
+/** Run each array element with this caller's current arguments. */
 int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
   cs_float **pargs = oprun_args(p);
-  ARRAYDAT  *objects = (ARRAYDAT *) pargs[p->OUTOCOUNT], *array;
-  int32_t   n = objects->sizes[0], i, j, ndx, argn = p->OUTOCOUNT + p->INOCOUNT;
-  OPCODEOBJ *obj;
+  int32_t no = (int32_t) p->OUTOCOUNT;
+  int32_t ni = (int32_t) p->INOCOUNT - 1;
+  int32_t argn = no + (int32_t) p->INOCOUNT;
+  ARRAYDAT *objects = (ARRAYDAT *) pargs[no];
   CS_VAR_MEM **slot = (CS_VAR_MEM **) p->mem.auxp;
-  CS_VAR_MEM *argmem = NULL;
-  char *data;
+  int32_t n = objects->sizes[0];
+  int32_t count = (int32_t) (p->mem.size / (argn * sizeof(*slot)));
+  int32_t i, j;
 
-  // init made the slot table for the count of objects it saw, which
-  // create may have changed since: the slots are found by that count, and
-  // objects past it have none for an array argument
-  int32_t count = (int32_t) (p->mem.size / (argn * sizeof(CS_VAR_MEM *)));
+  /* Init made slots for count objects. A later create can change that count. */
   if(UNLIKELY(n > count))
     for(j = 0; j < argn; j++)
-      if(j != (int32_t) p->OUTOCOUNT &&
-         csoundGetTypeForArg(pargs[j]) == &CS_VAR_TYPE_ARRAY)
+      if(j != no && csoundGetTypeForArg(pargs[j]) == &CS_VAR_TYPE_ARRAY)
         return csound->PerfError(csound, &(p->h),
                                  Str("opcode object array resized since init\n"));
+
   for(i = 0; i < n; i++) {
-   size_t size;
-  // copy array args data in
-  for(j = p->OUTOCOUNT + 1; j < argn; j++) {
-    if(csoundGetTypeForArg(pargs[j]) == &CS_VAR_TYPE_ARRAY) {
-      array = (ARRAYDAT *)  pargs[j]; // each inarg is an array
-      size = array->arrayMemberSize;
-      data = (char *) array->data; // copy loc pointer to args
-      ndx = i + j*count;
-      argmem = slot[ndx];
-      // unallocated: the opcode takes this array whole
-      if (argmem == NULL) continue;
-      // only perf-time data
-      if(array->arrayType != &CS_VAR_TYPE_I)
-       memcpy(&argmem->value, data+i*size, size);
+    OPCODEOBJ *obj = opcode_array_obj(objects, i);
+    OPCODE_SNAPSHOT snap;
+    OPCODE_SETP_SLOT *stale = NULL;
+    cs_float *args[VARGMAX] = {0};
+    const CS_TYPE *types[VARGMAX] = {0};
+    long rebindEpoch = 0;
+    int32_t rebindStarted = 0, rebound = 0;
+    int32_t initOnlyNoop;
+    int32_t result = OK;
+
+    int32_t acquireStatus = opcode_dataspace_acquire_run(csound, obj, &snap);
+    if(acquireStatus != OK)
+      return opcode_dataspace_acquire_error(
+        csound, &p->h, acquireStatus, 0,
+        Str("opcode object not initialised\n"));
+    if(UNLIKELY(snap.outargp == NULL || snap.inargp == NULL ||
+                snap.dataspace->optext == NULL ||
+                snap.dataspace->optext->t.outlist == NULL)) {
+      result = csound->PerfError(csound, &(p->h),
+                                 Str("opcode object not initialised\n"));
+      goto array_perf_done;
     }
-  }
+    initOnlyNoop = opcode_dataspace_init_only_noop(
+      csound, snap.dataspace, snap.udo_flag, p->h.insdshead);
+    if(opcode_dataspace_ended(snap.dataspace, snap.udo_flag) && !initOnlyNoop) {
+      result = csound->PerfError(csound, &(p->h),
+                                 Str("opcode object UDO instance has ended\n"));
+      goto array_perf_done;
+    }
+    if(context_check(csound, snap.dataspace, p->h.insdshead) != OK) {
+      result = csound->PerfError(csound, &(p->h),
+                                 Str("incompatible context, cannot perform "
+                                     "opcode obj for %s\n"),
+                                 snap.dataspace->optext->t.oentry->opname);
+      goto array_perf_done;
+    }
 
-  obj = opcode_array_obj(objects, i);
-  // no call has bound the dataspace: create made it after this init, or
-  // delete in another note took it away
-  if(UNLIKELY(obj->dataspace == NULL ||
-              obj->dataspace->optext->t.outlist == NULL))
-    return csound->PerfError(csound, &(p->h),
-                             Str("opcode object not initialised\n"));
-  set_line_num_and_loc(obj, p);
-  if(obj->dataspace->perf != NULL)
-    obj->dataspace->perf(csound, obj->dataspace);
+    args[no] = pargs[no];
+    for(j = 0; j < argn; j++) {
+      CS_VAR_MEM *argmem = i < count && j != no ? slot[i + j*count] : NULL;
+      ARRAYDAT *array;
+      size_t size;
+      int32_t split;
 
-   // copy array args data out
-   for(j = 0; j < GetOutputArgCnt(&p->h); j++) {
-     if(csoundGetTypeForArg(pargs[j]) == &CS_VAR_TYPE_ARRAY) {
-       array = (ARRAYDAT *)  pargs[j]; // each inarg is an array
-       size = array->arrayMemberSize;
-       ndx = i + j*count;
-       data = (char *) array->data; // copy loc pointer to args
-       argmem = slot[ndx];
-       // unallocated: the opcode takes this array whole
-       if (argmem == NULL) continue;
-       // only perf-time data
-       if(array->arrayType != &CS_VAR_TYPE_I)
-          memcpy(data+i*size, &argmem->value, size);
-     }
-     } 
+      if(j == no) continue;
+      types[j] = csoundGetTypeForArg(pargs[j]);
+      split = oprun_splits_arg(p, pargs, snap.dataspace, j);
+      if(UNLIKELY((argmem != NULL) != split)) {
+        result = csound->PerfError(csound, &(p->h),
+                     Str("opcode object array signature changed since init\n"));
+        goto array_perf_done;
+      }
+      if(!split) {
+        args[j] = pargs[j];
+        continue;
+      }
+      array = (ARRAYDAT *) pargs[j];
+      size = (size_t) array->arrayMemberSize;
+      if(UNLIKELY(array->dimensions <= 0 || array->sizes == NULL ||
+                  array->sizes[0] <= i || array->data == NULL ||
+                  array->arrayMemberSize <= 0 ||
+                  argmem->varType != array->arrayType)) {
+        result = csound->PerfError(csound, &(p->h),
+                        Str("opcode object array argument resized since init\n"));
+        goto array_perf_done;
+      }
+      types[j] = array->arrayType;
+      args[j] = &argmem->value;
+      if(j > no && types[j] != &CS_VAR_TYPE_I)
+        memcpy(&argmem->value, (char *) array->data + i*size, size);
+    }
+
+    if(initOnlyNoop) goto array_perf_done;
+    set_line_num_and_loc(snap.dataspace, p);
+    if(check_consistency(&snap, p->h.insdshead, args, no, ni) != OK) {
+      ATOMIC_SET(opcode_dataspace_header(snap.dataspace)->needs_rebind, 1);
+      rebindEpoch = ATOMIC_GET(
+        opcode_dataspace_header(snap.dataspace)->callback_epoch);
+      rebindStarted = 1;
+      if(snap.udo_flag)
+        user_opcode_rebind_constants((UOPCODE *) snap.dataspace,
+                                     args + no + 1, ni);
+      if(setup_args(csound, obj, &p->h, args, types, no, ni, &snap) != OK) {
+        result = csound->PerfError(csound, &(p->h),
+                          Str("mismatching arguments for opcode obj %s\n"),
+                          snap.dataspace->optext->t.oentry->opname);
+        goto array_perf_done;
+      }
+      opcode_dataspace_restore_setp(snap.dataspace, snap.inargp);
+      if(snap.udo_flag &&
+         user_opcode_rebind_args(csound, (UOPCODE *) snap.dataspace) != OK) {
+        result = csound->PerfError(csound, &(p->h),
+                          Str("could not rebind arguments for opcode obj %s\n"),
+                          snap.dataspace->optext->t.oentry->opname);
+        goto array_perf_done;
+      }
+      rebound = 1;
+    }
+    result = snap.dataspace->perf != NULL
+      ? snap.dataspace->perf(csound, snap.dataspace) : OK;
+
+array_perf_done:
+    if(rebindStarted) {
+      stale = opcode_dataspace_take_stale_slots(snap.dataspace);
+      opcode_dataspace_finish_rebind(csound, snap.dataspace, stale,
+                                     rebindEpoch, 1, rebound);
+    }
+    opcode_dataspace_release_run(csound, &snap);
+    if(result != OK) return result;
+
+    for(j = 0; j < no; j++) {
+      CS_VAR_MEM *argmem;
+      ARRAYDAT *array;
+      size_t size;
+      if(csoundGetTypeForArg(pargs[j]) != &CS_VAR_TYPE_ARRAY) continue;
+      argmem = slot[i + j*count];
+      if(argmem == NULL) continue;
+      array = (ARRAYDAT *) pargs[j];
+      if(array->arrayType == &CS_VAR_TYPE_I) continue;
+      size = (size_t) array->arrayMemberSize;
+      memcpy((char *) array->data + i*size, &argmem->value, size);
+    }
   }
   return OK;
 }
 
 
 int32_t copy_opcode_obj(CSOUND *csound, ASSIGN *p) {
-  CS_VAR_TYPE_OPCODEOBJ.copyValue(csound, &CS_VAR_TYPE_OPCODEOBJ, p->r,
-                                  p->a, p->h.insdshead);
+  OPCODEOBJ *dst = (OPCODEOBJ *) p->r;
+  OPCODEOBJ *src = (OPCODEOBJ *) p->a;
+  OPCODE_COPY_STATUS status;
+  if(dst == NULL || src == NULL) return OK;
+  status = opcode_copy_value_checked(csound, dst, src, p->h.insdshead);
+  if(status == OPCODE_COPY_ENDED) {
+    if(csound->mode == 1)
+      return csound->InitError(csound,
+                               Str("opcode object UDO instance has ended\n"));
+    return csound->PerfError(csound, &(p->h),
+                             Str("opcode object UDO instance has ended\n"));
+  }
+  if(status == OPCODE_COPY_CONTEXT) {
+    if(csound->mode == 1)
+      return csound->InitError(csound, Str("could not copy opcode object: "
+                                           "incompatible context\n"));
+    return csound->PerfError(csound, &(p->h),
+                             Str("could not copy opcode object: "
+                                 "incompatible context\n"));
+  }
+  if(status == OPCODE_COPY_BUSY) {
+    if(csound->mode == 1)
+      return csound->InitError(csound,
+                               Str("opcode object changed during copy\n"));
+    return csound->PerfError(csound, &(p->h),
+                             Str("opcode object changed during copy\n"));
+  }
+  if(status == OPCODE_COPY_READONLY) {
+    csound->Warning(csound, Str("opcode instance var is read-only:"
+                                " copy value bypassed\n"));
+  }
   return OK;
 }
 
@@ -1926,71 +4326,171 @@ int32_t set_opcode_param(CSOUND *csound, AOP *p) {
   cs_float index = *p->a;
   uint32_t ndx;
   cs_float *arg  = p->b;
+  cs_float *previousArg = NULL;
+  uint32_t slots;
+  OPCODE_SNAPSHOT snap;
+  OPCODE_SETP_SLOT *replacedSlot = NULL, *stale = NULL;
+  long rebindEpoch = 0;
+  int32_t published = 0;
+  int32_t result, acquireStatus;
   // Defensive: object not initialised yet (e.g., wrong overload picked or missing 'create')
   if (UNLIKELY(obj == NULL || obj->dataspace == NULL)) {
     return csound->PerfError(csound, &(p->h), Str("opcode object not initialised (setp)\n"));
   }
-  if(context_check(csound, obj, p->h.insdshead) != OK)
-    return csound->PerfError(csound, &(p->h), Str("incompatible context for opcode %s \n"),
-                             obj->dataspace->optext->t.oentry->opname);
   // a negative index selects the first input; a NaN is none, and no
   // opcode has VARGMAX inputs: refused before it is converted, as a
   // larger index might not convert
   if(index < 0) index = 0;
   if(UNLIKELY(index != index || index >= VARGMAX))
     return csound->PerfError(csound, &(p->h), Str("argument index out of range\n"));
+  if(opcode_dataspace_is_running(
+       (OPDS *) OPCODE_ATOMIC_LOAD_PTR(obj->dataspace)))
+    return csound->PerfError(csound, &(p->h),
+                             Str("cannot set an opcode object from its own run\n"));
+  acquireStatus = opcode_dataspace_acquire_init(csound, obj, &snap);
+  if(acquireStatus != OK)
+    return opcode_dataspace_acquire_error(
+      csound, &p->h, acquireStatus, 0,
+      Str("opcode object not initialised (setp)\n"));
+  if(opcode_dataspace_is_running(snap.dataspace)) {
+    result = csound->PerfError(csound, &(p->h),
+                               Str("cannot set an opcode object from its own run\n"));
+    goto done;
+  }
+  if(opcode_dataspace_ended(snap.dataspace, snap.udo_flag)) {
+    result = csound->PerfError(csound, &(p->h),
+                               Str("opcode object UDO instance has ended\n"));
+    goto done;
+  }
+  if(context_check(csound, snap.dataspace, p->h.insdshead) != OK) {
+    result = csound->PerfError(csound, &(p->h),
+                               Str("incompatible context for opcode %s \n"),
+                               snap.dataspace->optext->t.oentry->opname);
+    goto done;
+  }
   ndx = (uint32_t) index;
-  if(check_and_set_arg(csound, obj, ndx, arg) != 0)
-    return csound->PerfError(csound, &(p->h), Str("could not set arg %u \n"), ndx);
-  return OK;
+  slots = input_slots(snap.dataspace->optext->t.oentry->intypes,
+                      snap.dataspace->optext->t.inArgCount);
+  if(opcode_setp_type_has_fsig(csoundGetTypeForArg(arg), arg)) {
+    result = csound->PerfError(csound, &(p->h),
+      Str("setp cannot copy arrays or structs containing f-signals\n"));
+    goto done;
+  }
+  if(csoundGetTypeForArg(arg) == &CS_VAR_TYPE_F &&
+     !opcode_setp_fsig_frame_valid((const PVSDAT *) arg,
+       opcode_dataspace_header(snap.dataspace)->creator_ksmps)) {
+    result = csound->PerfError(csound, &(p->h),
+      Str("setp cannot copy an uninitialised or invalid f-signal frame\n"));
+    goto done;
+  }
+  if(snap.inargp != NULL && ndx < slots) previousArg = snap.inargp[ndx];
+  if(check_and_set_arg(csound, &snap, ndx, arg) != 0) {
+    result = csound->PerfError(csound, &(p->h), Str("could not set arg %u \n"), ndx);
+    goto done;
+  }
+  if(opcode_dataspace_record_setp(csound, snap.dataspace, ndx, arg,
+                                  p->h.insdshead, &replacedSlot) != OK) {
+    if(previousArg != NULL && snap.inargp != NULL && ndx < slots)
+      snap.inargp[ndx] = previousArg;
+    opcode_dataspace_restore_setp(snap.dataspace, snap.inargp);
+    result = csound->PerfError(csound, &(p->h), Str("could not set arg %u \n"), ndx);
+    goto done;
+  }
+  published = 1;
+  ATOMIC_SET(opcode_dataspace_header(snap.dataspace)->needs_rebind, 1);
+  opcode_dataspace_hold_setp_slot(opcode_dataspace_header(snap.dataspace),
+                                   replacedSlot);
+  rebindEpoch = ATOMIC_GET(opcode_dataspace_header(snap.dataspace)->callback_epoch);
+  opcode_dataspace_restore_setp(snap.dataspace, snap.inargp);
+  if(snap.udo_flag &&
+     user_opcode_rebind_args(csound, (UOPCODE *) snap.dataspace) != OK) {
+    result = csound->PerfError(csound, &(p->h),
+                               Str("could not rebind arguments "
+                                   "for opcode obj %s\n"),
+                               snap.dataspace->optext->t.oentry->opname);
+    goto done;
+  }
+  result = OK;
+done:
+  if(published) {
+    stale = opcode_dataspace_take_stale_slots(snap.dataspace);
+    opcode_dataspace_finish_rebind(csound, snap.dataspace, stale,
+                                   rebindEpoch, 1, result == OK);
+  }
+  opcode_dataspace_release_run(csound, &snap);
+  return result;
 }
 
 static int32_t copy_opcode_output(CSOUND *csound, AOP *p,
                                   int32_t initializing) {
   OPCODEOBJ *obj = (OPCODEOBJ *) p->a;
+  OPCODE_SNAPSHOT snap;
+  OPDS *dataspace;
   cs_float index = *p->b;
   uint32_t ndx;
   cs_float **outargs;
   const CS_TYPE *destinationType;
   const CS_TYPE *sourceType;
-  int32_t result;
+  int32_t result, acquireStatus;
 
-  if (UNLIKELY(obj == NULL || obj->dataspace == NULL)) {
-    return initializing
-      ? csound->InitError(csound, Str("object not initialised\n"))
-      : csound->PerfError(csound, &p->h, Str("object not initialised\n"));
-  }
-  outargs = obj->outargp;
+  acquireStatus = opcode_dataspace_acquire_read(csound, obj, &snap, 1, 1);
+  if (UNLIKELY(acquireStatus != OK))
+    return opcode_dataspace_acquire_error(
+      csound, &p->h, acquireStatus, initializing,
+      Str("object not initialised\n"));
+  dataspace = snap.dataspace;
+  outargs = snap.outargp;
   if (UNLIKELY(outargs == NULL)) {
     /* A perf-only Opcode object binds its argument pointers on the first
        performance call. Defer getp validation until that call has run. */
-    OENTRY *entry = obj->dataspace->optext != NULL
-      ? obj->dataspace->optext->t.oentry : NULL;
+    OENTRY *entry = dataspace->optext != NULL
+      ? dataspace->optext->t.oentry : NULL;
     if (initializing && entry != NULL && entry->init == NULL &&
         entry->perf != NULL) {
-      return OK;
+      result = OK;
+      goto done;
     }
-    return initializing
+    result = initializing
       ? csound->InitError(csound, Str("object not initialised\n"))
       : csound->PerfError(csound, &p->h,
                           Str("object not initialised\n"));
+    goto done;
   }
-  if (UNLIKELY(context_check(csound, obj, p->h.insdshead) != OK)) {
-    return initializing
+  if (UNLIKELY(opcode_dataspace_ended(dataspace, snap.udo_flag))) {
+    result = initializing
+      ? csound->InitError(csound,
+                          Str("opcode object UDO instance has ended\n"))
+      : csound->PerfError(csound, &p->h,
+                          Str("opcode object UDO instance has ended\n"));
+    goto done;
+  }
+  if(UNLIKELY(!opcode_dataspace_binding_matches(dataspace,
+                                                 p->h.insdshead))) {
+    result = initializing
+      ? csound->InitError(csound,
+                          Str("opcode object is bound to another note\n"))
+      : csound->PerfError(csound, &p->h,
+                          Str("opcode object is bound to another note\n"));
+    goto done;
+  }
+  if (UNLIKELY(context_check(csound, dataspace, p->h.insdshead) != OK)) {
+    result = initializing
       ? csound->InitError(csound, Str("incompatible context for opcode %s\n"),
-                          obj->dataspace->optext->t.oentry->opname)
+                          dataspace->optext->t.oentry->opname)
       : csound->PerfError(csound, &p->h,
                           Str("incompatible context for opcode %s\n"),
-                          obj->dataspace->optext->t.oentry->opname);
+                          dataspace->optext->t.oentry->opname);
+    goto done;
   }
   // a negative index selects the first output, as the manual says; a NaN
   // is none, and a larger index is refused before it is converted
   if (index < 0) index = 0;
   if (UNLIKELY(index != index ||
-               index >= obj->dataspace->optext->t.outArgCount)) {
-    return initializing
+               index >= dataspace->optext->t.outArgCount)) {
+    result = initializing
       ? csound->InitError(csound, Str("argument index out of range\n"))
       : csound->PerfError(csound, &p->h, Str("argument index out of range\n"));
+    goto done;
   }
   ndx = (uint32_t) index;
 
@@ -2000,13 +4500,14 @@ static int32_t copy_opcode_output(CSOUND *csound, AOP *p,
   if (sourceType == &CS_VAR_TYPE_P) sourceType = &CS_VAR_TYPE_I;
   if (destinationType == &CS_VAR_TYPE_P) destinationType = &CS_VAR_TYPE_I;
   if (UNLIKELY(sourceType == NULL || destinationType == NULL)) {
-    return initializing
+    result = initializing
       ? csound->InitError(csound, Str("could not resolve getp argument types\n"))
       : csound->PerfError(csound, &p->h,
                           Str("could not resolve getp argument types\n"));
+    goto done;
   }
   if (UNLIKELY(sourceType != destinationType)) {
-    return initializing
+    result = initializing
       ? csound->InitError(csound, Str("mismatching argument types: need %s, got %s\n"),
                           sourceType->varTypeName,
                           destinationType->varTypeName)
@@ -2014,45 +4515,53 @@ static int32_t copy_opcode_output(CSOUND *csound, AOP *p,
                           Str("mismatching argument types: need %s, got %s\n"),
                           sourceType->varTypeName,
                           destinationType->varTypeName);
+    goto done;
   }
 
   if (destinationType == &CS_VAR_TYPE_ARRAY) {
     ARRAYDAT *destination = (ARRAYDAT *)p->r;
     ARRAYDAT *source = (ARRAYDAT *)outargs[ndx];
     if (UNLIKELY(csound_array_has_managed_elements(source))) {
-      return initializing
+      result = initializing
         ? csound->InitError(
             csound, Str("getp does not support managed array outputs\n"))
         : csound->PerfError(
             csound, &p->h,
             Str("getp does not support managed array outputs\n"));
+      goto done;
     }
     result = csound_array_copy_independent(
       csound, destination, source, p->h.insdshead,
       initializing ? CSOUND_ARRAY_COPY_ALLOW_ALLOCATION
                    : CSOUND_ARRAY_COPY_NO_ALLOCATION);
     if (UNLIKELY(result != OK)) {
-      return initializing
+      result = initializing
         ? csound->InitError(csound,
                             Str("could not prepare getp array output\n"))
         : csound->PerfError(
             csound, &p->h,
             Str("getp array output changed capacity during performance\n"));
+      goto done;
     }
-    return OK;
+    result = OK;
+    goto done;
   }
   if (UNLIKELY(destinationType->userDefinedType ||
                destinationType->freeVariableMemory != NULL ||
                destinationType->copyValue == NULL)) {
-    return initializing
+    result = initializing
       ? csound->InitError(csound,
                           Str("getp does not support managed outputs\n"))
       : csound->PerfError(csound, &p->h,
                           Str("getp does not support managed outputs\n"));
+    goto done;
   }
   destinationType->copyValue(csound, destinationType, p->r,
                              outargs[ndx], p->h.insdshead);
-  return OK;
+  result = OK;
+done:
+  opcode_dataspace_release_read(csound, snap.dataspace);
+  return result;
 }
 
 int32_t get_opcode_output_init(CSOUND *csound, AOP *p) {

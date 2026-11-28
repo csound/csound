@@ -45,6 +45,10 @@ typedef struct _oparray {
   cs_float  *ovl;
 } OPARRAY;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 int32_t opcode_info(CSOUND *csound, OPINFO *p);
 int32_t opcode_ref(CSOUND *csound, ASSIGN *p);
 int32_t opcode_object_info(CSOUND *csound, OPINFO *p);
@@ -56,12 +60,69 @@ int32_t opcode_object_init(CSOUND *csound, OPRUN *p);
 int32_t opcode_object_perf(CSOUND *csound, OPRUN *p);
 int32_t opcode_run_perf(CSOUND *csound, OPRUN *p);
 int32_t opcode_array_perf(CSOUND *csound, OPRUN *p);
+typedef enum {
+  OPCODE_COPY_OK = 0,
+  OPCODE_COPY_EMPTY = 1,
+  OPCODE_COPY_ENDED = 2,
+  OPCODE_COPY_CONTEXT = 3,
+  OPCODE_COPY_READONLY = 4,
+  OPCODE_COPY_BUSY = 5
+} OPCODE_COPY_STATUS;
+
+int32_t opcode_dataspace_refcount(OPDS *dataspace);
+int32_t opcode_dataspace_incref(OPDS *dataspace);
+int32_t opcode_dataspace_decref(OPDS *dataspace);
+void opcode_dataspace_setref(OPDS *dataspace, uint32_t count);
+void opcode_dataspace_free(CSOUND *csound, OPDS *dataspace);
+void opcode_dataspace_release_spare(CSOUND *csound, OPCODEOBJ *obj);
+int32_t opcode_dataspace_release(CSOUND *csound, OPCODEOBJ *obj,
+                                 int32_t runDeinit);
+void opcode_dataspace_reclaim(CSOUND *csound);
+void opcode_dataspace_drain(CSOUND *csound);
+void opcode_dataspace_unwind_reclaim(CSOUND *csound);
+void opcode_native_creator_end(CSOUND *csound, INSDS *creator);
+int32_t opcode_native_creator_begin_turnoff(CSOUND *csound, INSDS *creator);
+int32_t opcode_native_creator_active(CSOUND *csound, INSDS *creator);
+void opcode_native_creator_cancel_turnoff(CSOUND *csound, INSDS *creator);
+void opcode_dataspace_release_acquired(CSOUND *csound, OPCODEOBJ *owner,
+                                       OPDS *dataspace, int32_t runDeinit);
+OPCODE_COPY_STATUS opcode_dataspace_assign_copy(CSOUND *csound,
+                                                 OPCODEOBJ *obj,
+                                                 OPDS *dataspace, size_t size,
+                                                 cs_float **outargp,
+                                                 cs_float **inargp,
+                                                 uint32_t udo_flag);
+void opcode_set_copy_publish_hook(void (*hook)(CSOUND *, OPCODEOBJ *));
+void opcode_set_create_publish_hook(void (*hook)(CSOUND *, OPCODEOBJ *));
+typedef void (*OPCODE_ACQUIRE_HOOK)(CSOUND *, OPCODEOBJ *, OPDS *);
+void opcode_set_acquire_hook(OPCODE_ACQUIRE_HOOK hook);
+void opcode_set_reuse_hook(OPCODE_ACQUIRE_HOOK hook);
+typedef void (*OPCODE_RECLAIM_HOOK)(CSOUND *, void *);
+void opcode_set_reclaim_hook(OPCODE_RECLAIM_HOOK hook);
+OPCODE_COPY_STATUS opcode_dataspace_acquire_copy(CSOUND *csound,
+                                                 OPCODEOBJ *src, INSDS *ctx,
+                                                 OPDS **dataspace,
+                                                 size_t *size,
+                                                 cs_float ***outargp,
+                                                 cs_float ***inargp,
+                                                 uint32_t *udo_flag);
+OPCODE_COPY_STATUS opcode_copy_value_checked(CSOUND *csound, OPCODEOBJ *dest,
+                                             OPCODEOBJ *src, INSDS *ctx);
+int32_t context_check(CSOUND *csound, OPDS *dataspace, INSDS *insds);
+int32_t opcode_udo_ended(OPCODEOBJ *obj);
 /* the opcode objects a run or perf call runs: how many, and each one's
    dataspace */
 int32_t opcode_run_count(OPDS *op);
-OPDS *opcode_run_dataspace(OPDS *op, int32_t i);
+OPDS *opcode_run_dataspace_acquire(CSOUND *csound, OPDS *op, int32_t i);
+void opcode_run_dataspace_release(CSOUND *csound, OPDS *dataspace);
+int32_t opcode_dataspace_callback_depth(void);
+void opcode_dataspace_unwind_to(int32_t depth);
 int32_t opcode_array_init(CSOUND *csound, OPRUN *p);
 int32_t copy_opcode_obj(CSOUND *csound, ASSIGN *p);
 int32_t set_opcode_param(CSOUND *csound, AOP *p);
 int32_t get_opcode_output_init(CSOUND *csound, AOP *p);
 int32_t get_opcode_output(CSOUND *csound, AOP *p); 
+
+#ifdef __cplusplus
+}
+#endif

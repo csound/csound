@@ -16,6 +16,8 @@ typedef enum {
 int32_t csound_array_copy_independent(CSOUND *csound, ARRAYDAT *destination,
                                       const ARRAYDAT *source, INSDS *ctx,
                                       CSOUND_ARRAY_COPY_MODE mode);
+int32_t csound_array_copy_shared(CSOUND *csound, ARRAYDAT *destination,
+                                 const ARRAYDAT *source, INSDS *ctx);
 int32_t csound_array_prepare_write_impl(CSOUND *csound, ARRAYDAT *array,
                                         INSDS *ctx, int32_t allowAllocation);
 int32_t csound_array_prepare_opcode_write_impl(
