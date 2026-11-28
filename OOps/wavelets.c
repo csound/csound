@@ -916,10 +916,21 @@ int32_t swtaddsynset(CSOUND *csound, SWT_ADDSYN *p) {
   p->bands = bands;
   p->framesize = framesize;
   p->hopsize = p->in->hopsize;
+  p->latency = p->in->latency > 0 ? p->in->latency : framesize;
   p->generation = p->in->generation;
-  p->nextFrame = p->in->framecount;
+  p->streamStart = p->in->startSample;
+  p->nextFrame = 0;
   p->outpos = (int64_t) csound->GetCurrentTimeSamples(csound) +
               (int64_t) p->h.insdshead->ksmps_offset;
+  p->frameStart = p->streamStart + p->latency;
+  if (p->in->framecount > (uint64_t) (INT64_MAX / p->hopsize)) {
+    csound->InitError(csound, Str("swtaddsyn: SWT frame count is too large\n"));
+    return NOTOK;
+  }
+  while (p->nextFrame < p->in->framecount && p->frameStart < p->outpos) {
+    p->nextFrame++;
+    p->frameStart += p->hopsize;
+  }
   p->framePos = p->hopsize;
 
   csound->AuxAlloc(csound, 12 * sizeof(cs_float), &p->coef);
@@ -977,6 +988,7 @@ int32_t swtaddsyn(CSOUND *csound, SWT_ADDSYN *p) {
       bandScale == NULL || p->in->frame.auxp == NULL) return NOTOK;
   if (p->in->framesize != p->framesize ||
       p->in->hopsize != p->hopsize ||
+      (p->in->latency > 0 ? p->in->latency : p->framesize) != p->latency ||
       (int64_t) p->in->levels + 1 != p->bands ||
       (int64_t) p->in->levels * p->framesize + p->framesize !=
           p->in->capacity) {
@@ -1000,7 +1012,17 @@ int32_t swtaddsyn(CSOUND *csound, SWT_ADDSYN *p) {
     memset(prevPhase, 0, bandBytes);
     memset(oscPhase, 0, bandBytes);
     p->generation = p->in->generation;
-    p->nextFrame = p->in->framecount;
+    p->streamStart = p->in->startSample;
+    p->nextFrame = 0;
+    p->frameStart = p->streamStart + p->latency;
+    if (p->in->framecount > (uint64_t) (INT64_MAX / p->hopsize)) {
+      return csound->PerfError(csound, &p->h,
+                               Str("swtaddsyn: SWT frame count is too large\n"));
+    }
+    while (p->nextFrame < p->in->framecount && p->frameStart < p->outpos) {
+      p->nextFrame++;
+      p->frameStart += p->hopsize;
+    }
     p->framePos = p->hopsize;
   }
   if (swt_history_overrun(p->in, p->nextFrame)) {
@@ -1010,8 +1032,9 @@ int32_t swtaddsyn(CSOUND *csound, SWT_ADDSYN *p) {
   history = (const cs_float *) p->in->history.auxp;
   for (n = offset; n < nsmps; n++) {
     cs_float sum = 0.0;
+    int64_t pos = p->outpos + (int64_t) n;
     if (p->framePos >= p->hopsize) {
-      if (p->nextFrame >= p->in->framecount) {
+      if (p->nextFrame >= p->in->framecount || pos < p->frameStart) {
         aout[n] = 0.0;
         continue;
       }
@@ -1052,7 +1075,10 @@ int32_t swtaddsyn(CSOUND *csound, SWT_ADDSYN *p) {
     }
     aout[n] = sum;
     p->framePos++;
-    if (p->framePos >= p->hopsize) p->nextFrame++;
+    if (p->framePos >= p->hopsize) {
+      p->nextFrame++;
+      p->frameStart += p->hopsize;
+    }
   }
   p->outpos += (int64_t) CS_KSMPS;
   return OK;

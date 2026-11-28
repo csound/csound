@@ -103,9 +103,12 @@ typedef struct {
   int32_t bands;
   int32_t framesize;
   int32_t hopsize;
+  int32_t latency;
   uint64_t generation;
   uint64_t nextFrame;
+  int64_t frameStart;
   int64_t framePos;
+  int64_t streamStart;
   int64_t outpos;
   AUXCH coef;
   AUXCH xnm1;
