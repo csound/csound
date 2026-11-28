@@ -2149,6 +2149,8 @@ struct CSOUND_ {
   int32_t preserve_subnormals;                              /* preserve subnormal inputs and results on x86 */
   volatile long opcode_active_callbacks;                    /* opcode object callbacks that may read setp slots */
   void *opcode_retired_head;                                 /* opcode storage awaiting reclamation */
+  void *opcode_retired_backlog;                              /* retired nodes left by a bounded pass */
+  uint32_t opcode_reclaim_busy;                              /* one consumer per Csound instance */
   /*struct CSOUND_ **self;*/
   /**@}*/
 #endif /* __BUILDING_LIBCSOUND */

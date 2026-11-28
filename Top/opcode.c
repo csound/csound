@@ -1823,10 +1823,13 @@ static int32_t opcode_dataspace_needs_rebind(OPDS *dataspace) {
 }
 
 static int32_t opcode_dataspace_process_retired(CSOUND *csound,
-                                                OPCODE_RETIRED *list) {
+                                                OPCODE_RETIRED *list,
+                                                size_t limit,
+                                                OPCODE_RETIRED **remaining) {
   OPCODE_RETIRED *next, *other = NULL;
   int32_t processed = 0;
-  while(list != NULL) {
+  size_t visited = 0;
+  while(list != NULL && visited++ < limit) {
     next = list->next;
     if(list->kind == OPCODE_RETIRE_SETP) {
       opcode_reclaim_pending = next;
@@ -1958,6 +1961,7 @@ static int32_t opcode_dataspace_process_retired(CSOUND *csound,
     opcode_reclaim_pending = next;
     list = next;
   }
+  *remaining = list;
   opcode_retired_repush(csound, other);
   opcode_reclaim_deferred = NULL;
   return processed;
@@ -1973,52 +1977,88 @@ void opcode_dataspace_unwind_reclaim(CSOUND *csound) {
     ATOMIC_SET(header->native_deinit_complete, 2);
     opcode_native_deinit_current = NULL;
   }
-  opcode_retired_repush(csound, opcode_reclaim_pending);
+  /* The consumer owns the unvisited suffix. Keep it as one list so a jump
+     cannot turn a large backlog into a long sequence of atomic pushes. */
+  csound->opcode_retired_backlog = opcode_reclaim_pending;
   opcode_retired_repush(csound, opcode_reclaim_deferred);
   opcode_reclaim_pending = NULL;
   opcode_reclaim_deferred = NULL;
   opcode_reclaim_csound = NULL;
   opcode_reclaiming = 0;
+  ATOMIC_SET(csound->opcode_reclaim_busy, 0);
 }
 
+#define OPCODE_RECLAIM_BATCH 64u
+
 void opcode_dataspace_reclaim(CSOUND *csound) {
-  OPCODE_RETIRED *list;
+  OPCODE_RETIRED *list, *remaining;
+  uint32_t expected = 0;
   if(csound == NULL || opcode_reclaiming) return;
   if(ATOMIC_GET(opcode_acquire_readers) != 0 ||
      ATOMIC_GET(csound->opcode_active_callbacks) != 0) return;
+  if(!OPCODE_ATOMIC_CAS_U32(csound->opcode_reclaim_busy, 1, expected)) return;
   opcode_reclaiming = 1;
   opcode_reclaim_csound = csound;
-  list = opcode_retired_take(csound);
+  list = (OPCODE_RETIRED *) csound->opcode_retired_backlog;
+  csound->opcode_retired_backlog = NULL;
+  if(list == NULL) list = opcode_retired_take(csound);
   opcode_reclaim_pending = list;
   if(opcode_reclaim_hook != NULL)
     opcode_reclaim_hook(csound, list);
   if(ATOMIC_GET(opcode_acquire_readers) != 0 ||
      ATOMIC_GET(csound->opcode_active_callbacks) != 0) {
-    opcode_retired_repush(csound, list);
+    csound->opcode_retired_backlog = list;
     opcode_reclaim_pending = NULL;
     opcode_reclaim_csound = NULL;
     opcode_reclaiming = 0;
+    ATOMIC_SET(csound->opcode_reclaim_busy, 0);
     return;
   }
-  opcode_dataspace_process_retired(csound, list);
+  opcode_dataspace_process_retired(csound, list, OPCODE_RECLAIM_BATCH,
+                                    &remaining);
+  csound->opcode_retired_backlog = remaining;
   opcode_reclaim_pending = NULL;
   opcode_reclaim_csound = NULL;
   opcode_reclaiming = 0;
+  ATOMIC_SET(csound->opcode_reclaim_busy, 0);
 }
 
 void opcode_dataspace_drain(CSOUND *csound) {
-  OPCODE_RETIRED *list;
+  OPCODE_RETIRED *list, *remaining;
+  uint32_t expected;
   if(csound == NULL || opcode_reclaiming) return;
+  do {
+    expected = 0;
+    if(OPCODE_ATOMIC_CAS_U32(csound->opcode_reclaim_busy, 1, expected)) break;
+    csoundSleep(1);
+  } while(1);
   opcode_reclaiming = 1;
   opcode_reclaim_csound = csound;
   for(;;) {
-    list = opcode_retired_take(csound);
+    list = (OPCODE_RETIRED *) csound->opcode_retired_backlog;
+    csound->opcode_retired_backlog = NULL;
+    int32_t fromBacklog = list != NULL;
+    if(!fromBacklog) list = opcode_retired_take(csound);
     opcode_reclaim_pending = list;
-    if(!opcode_dataspace_process_retired(csound, list)) break;
+    int32_t processed = opcode_dataspace_process_retired(csound, list,
+                                                         SIZE_MAX, &remaining);
+    csound->opcode_retired_backlog = remaining;
+    if(processed) continue;
+    if(fromBacklog) {
+      /* A deferred backlog may hide new, processable nodes on the head. */
+      list = opcode_retired_take(csound);
+      opcode_reclaim_pending = list;
+      processed = opcode_dataspace_process_retired(csound, list,
+                                                   SIZE_MAX, &remaining);
+      csound->opcode_retired_backlog = remaining;
+      if(processed) continue;
+    }
+    break;
   }
   opcode_reclaim_pending = NULL;
   opcode_reclaim_csound = NULL;
   opcode_reclaiming = 0;
+  ATOMIC_SET(csound->opcode_reclaim_busy, 0);
 }
 
 static char *opcode_dataspace_base(OPDS *dataspace) {

@@ -112,6 +112,15 @@ CSOUND *reclaimTarget = nullptr;
 bool reclaimTaken = false;
 bool reclaimResume = false;
 bool reclaimHadNode = false;
+CSOUND *reclaimCountTarget = nullptr;
+int reclaimNonemptyCalls = 0;
+int reclaimEmptyCalls = 0;
+
+void countReclaimList(CSOUND *csound, void *list) {
+  if(csound != reclaimCountTarget) return;
+  if(list != nullptr) ++reclaimNonemptyCalls;
+  else ++reclaimEmptyCalls;
+}
 
 void pauseReclaim(CSOUND *csound, void *list) {
   if(csound != reclaimTarget) return;
@@ -1223,6 +1232,38 @@ TEST_F(OpcodeRefcountTests, RepeatedSetpKeepsLiveAllocationsBounded) {
   for(int i = 0; i < 4000; ++i)
     ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
   EXPECT_LE(liveCallocs.size(), afterWarmup + 64);
+  EXPECT_EQ(csoundErrCnt(csound), 0) << messages();
+}
+
+TEST_F(OpcodeRefcountTests, ReclaimProcessesRetiredSetpEntriesInBatches) {
+  std::string code = std::string(header) +
+    "object@global:Opcode = create(opcoderef(\"lincos\"))\n"
+    "instr 1\n"
+    "  input:k init 1\n"
+    "  start:k init 0\n"
+    "  limit:k init 10\n"
+    "  override:k init 5\n"
+    "  result:k run object, input, start, limit\n";
+  for(int i = 0; i < 256; ++i)
+    code += "  setp object, 0, override\n";
+  code += "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, code.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 1\n", 0);
+  ReclaimHookGuard guard;
+  reclaimCountTarget = csound;
+  reclaimNonemptyCalls = 0;
+  reclaimEmptyCalls = 0;
+  opcode_set_reclaim_hook(countReclaimList);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  ASSERT_GE(reclaimNonemptyCalls, 1);
+  const int before = reclaimNonemptyCalls;
+  opcode_dataspace_reclaim(csound);
+  EXPECT_EQ(reclaimNonemptyCalls, before + 1);
+  for(int i = 0; i < 20 && reclaimEmptyCalls == 0; ++i)
+    opcode_dataspace_reclaim(csound);
+  EXPECT_GE(reclaimNonemptyCalls, 4);
+  EXPECT_GT(reclaimEmptyCalls, 0);
   EXPECT_EQ(csoundErrCnt(csound), 0) << messages();
 }
 
