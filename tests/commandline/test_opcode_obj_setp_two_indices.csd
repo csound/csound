@@ -3,7 +3,7 @@ description = "setp overrides on two distinct indices stay stable across three c
 
 [expect]
 exit = 0
-output = ["sum: 3"]
+output_regex = ['(?m)^sum: 3\r?$']
 output_excludes = ["could not set arg", "Segmentation fault", "AddressSanitizer"]
 </CsTest>
 <CsoundSynthesizer>

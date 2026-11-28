@@ -33,6 +33,7 @@
 #include "corfile.h"
 #include "fgens.h"
 #include "csdebug.h"
+#include "opcode.h"
 
 /* The line readers' list, which a host's first line links a reader into from
    its own thread (linevent.c): taken with acquire loads */
@@ -807,6 +808,9 @@ int32_t csound_cleanup(CSOUND *csound)
     diskin2_async_shutdown(csound);
     /* Unlinked deletes can wait non-blockingly for the final diskin2 borrow. */
     instance_process_pending_turnoffs(csound);
+    /* Native opcode deinit can still use its last bound note. Finish it
+       before freeing inactive instances and their locks. */
+    opcode_dataspace_drain(csound);
     delete_pending_rt_events(csound);
     /* kept for a rewind that was never made */
     rt_events_drop(csound, csound->rewind_events);

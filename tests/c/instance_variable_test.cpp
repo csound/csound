@@ -243,6 +243,18 @@ endin
     EXPECT_EQ(observed.deinits, (std::vector<cs_float>{11, 22}));
 }
 
+TEST_F(InstanceVariableTests, NativeObjectDeinitCanReadItsCreatorState)
+{
+    ASSERT_NO_FATAL_FAILURE(start(R"(
+instr 1
+ object:Opcode = create(opcoderef("test_state_store"))
+ init object, 17
+endin
+)", "i 1 0 .02\nf 0 .06"));
+    ASSERT_NO_FATAL_FAILURE(performBlocks(5));
+    EXPECT_EQ(observed.deinits, (std::vector<cs_float>{17})) << messages();
+}
+
 TEST_F(InstanceVariableTests, ReaderOnlyReinitKeepsTheSource)
 {
     ASSERT_NO_FATAL_FAILURE(start(R"(

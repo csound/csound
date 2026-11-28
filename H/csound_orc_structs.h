@@ -68,6 +68,10 @@ int32_t csound_copy_struct_value(CSOUND *csound,
                                    const CS_TYPE *structType,
                                    void *dest, const void *src, INSDS *ctx,
                                    CSOUND_STRUCT_COPY_MODE mode);
+int32_t csound_struct_opcode_sources_copyable(CSOUND *csound,
+                                               const CS_TYPE *structType,
+                                               const CS_STRUCT_VAR *var,
+                                               INSDS *ctx);
 int32_t csound_opcode_array_sources_copyable(CSOUND *csound,
                                              const ARRAYDAT *source,
                                              INSDS *ctx);

@@ -17,7 +17,7 @@ ksmps = 10
 object@global:Opcode = create(opcoderef("lincos"))
 
 instr 1
-  input:k init 1
+  input:k init 0
   start:k init 0
   end:k init 10
   override:k init 5
@@ -28,7 +28,7 @@ instr 1
 endin
 
 instr 2
-  input:k init 1
+  input:k init 0
   start:k init 0
   end:k init 10
   later:k run object, input, start, end

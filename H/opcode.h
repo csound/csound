@@ -74,10 +74,16 @@ int32_t opcode_dataspace_incref(OPDS *dataspace);
 int32_t opcode_dataspace_decref(OPDS *dataspace);
 void opcode_dataspace_setref(OPDS *dataspace, uint32_t count);
 void opcode_dataspace_free(CSOUND *csound, OPDS *dataspace);
+void opcode_dataspace_release_spare(CSOUND *csound, OPCODEOBJ *obj);
 int32_t opcode_dataspace_release(CSOUND *csound, OPCODEOBJ *obj,
                                  int32_t runDeinit);
 void opcode_dataspace_reclaim(CSOUND *csound);
 void opcode_dataspace_drain(CSOUND *csound);
+void opcode_dataspace_unwind_reclaim(CSOUND *csound);
+void opcode_native_creator_end(CSOUND *csound, INSDS *creator);
+int32_t opcode_native_creator_begin_turnoff(CSOUND *csound, INSDS *creator);
+int32_t opcode_native_creator_active(CSOUND *csound, INSDS *creator);
+void opcode_native_creator_cancel_turnoff(CSOUND *csound, INSDS *creator);
 void opcode_dataspace_release_acquired(CSOUND *csound, OPCODEOBJ *owner,
                                        OPDS *dataspace, int32_t runDeinit);
 OPCODE_COPY_STATUS opcode_dataspace_assign_copy(CSOUND *csound,
@@ -107,6 +113,8 @@ int32_t opcode_udo_ended(OPCODEOBJ *obj);
 int32_t opcode_run_count(OPDS *op);
 OPDS *opcode_run_dataspace_acquire(CSOUND *csound, OPDS *op, int32_t i);
 void opcode_run_dataspace_release(CSOUND *csound, OPDS *dataspace);
+int32_t opcode_dataspace_callback_depth(void);
+void opcode_dataspace_unwind_to(int32_t depth);
 int32_t opcode_array_init(CSOUND *csound, OPRUN *p);
 int32_t copy_opcode_obj(CSOUND *csound, ASSIGN *p);
 int32_t set_opcode_param(CSOUND *csound, AOP *p);

@@ -537,9 +537,11 @@ typedef struct {
        async_ref_spinlock. A terminal turnoff remains sticky until the
        outermost finish publishes this instance to the performance-thread
        handoff. free_pending transfers unlinked deletion to that handoff, and
-       RECLAIM records that deinit is complete while an async reader exits. */
+       RECLAIM records that deinit is complete while an async reader exits.
+       turnoff_allow_release lets a queued normal turnoff keep xtratim. */
     volatile int32_t init_running;
     volatile int32_t turnoff_pending;
+    volatile int32_t turnoff_allow_release;
     volatile int32_t free_pending;
     struct insds *init_turnoff_next;
     int32_t  tieflag;
@@ -2003,7 +2005,6 @@ struct CSOUND_ {
 
   /* -------- Memory management -------- */
   void *memalloc_db;                                         /* memory allocation database */
-  void *opcode_retired_head;                                 /* opcode storage awaiting reclamation */
   ALLOC_DATA *alloc_queue;                                   /* queue of allocations pending free */
   volatile long alloc_queue_items;                          /* number of entries in the allocation queue */
   unsigned long alloc_queue_active;                          /* allocations currently active */
@@ -2147,6 +2148,7 @@ struct CSOUND_ {
   int32_t alloc_queue_work_note;                             /* that request has a p1: it starts or ties a note, it is no reinit */
   int32_t preserve_subnormals;                              /* preserve subnormal inputs and results on x86 */
   volatile long opcode_active_callbacks;                    /* opcode object callbacks that may read setp slots */
+  void *opcode_retired_head;                                 /* opcode storage awaiting reclamation */
   /*struct CSOUND_ **self;*/
   /**@}*/
 #endif /* __BUILDING_LIBCSOUND */

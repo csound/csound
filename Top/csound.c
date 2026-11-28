@@ -1153,6 +1153,7 @@ void csoundLongJmp(CSOUND *csound, int32_t retval) {
 
 static void jump_to_landing(CSOUND *csound, int32_t n) {
   API_CALL *call;
+  opcode_dataspace_unwind_reclaim(csound);
   init_pass_unwind(csound, n);
   /* An API call on this thread takes the jump as its error, and the init
      pass that made the call, if one did, goes on: its context stays. So

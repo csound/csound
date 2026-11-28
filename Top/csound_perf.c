@@ -430,8 +430,10 @@ static int32_t perform_control_period(CSOUND *csound)
 }
 
 /* Where a jump out of a performance's k-cycles lands: what it gives. */
-static int32_t performance_jumped(CSOUND *csound, int32_t returnValue)
+static int32_t performance_jumped(CSOUND *csound, int32_t returnValue,
+                                  int32_t callbackDepth)
 {
+  opcode_dataspace_unwind_to(callbackDepth);
   long epoch = ATOMIC_GET(csound->performance_epoch);
   if (epoch & 1L)
     ATOMIC_SET(csound->performance_epoch,
@@ -444,6 +446,7 @@ static int32_t performance_jumped(CSOUND *csound, int32_t returnValue)
 
  int32_t csoundPerformKsmps(CSOUND *csound) {
   int32_t done, returnValue;
+  int32_t callbackDepth = opcode_dataspace_callback_depth();
   API_CALL call;
   if (UNLIKELY(ATOMIC_GET(csound->performance_epoch) & 1L))
     return CSOUND_ERROR;
@@ -461,7 +464,7 @@ static int32_t performance_jumped(CSOUND *csound, int32_t returnValue)
   api_call_catch(csound, &call);
   if (UNLIKELY((returnValue = setjmp(call.target)))) {
     api_call_end(&call);
-    return performance_jumped(csound, returnValue);
+    return performance_jumped(csound, returnValue, callbackDepth);
   }
   if (!csound->oparms->realtime) // no API lock in realtime mode
     csoundLockMutex(csound->API_lock);
@@ -498,6 +501,7 @@ static int32_t performance_jumped(CSOUND *csound, int32_t returnValue)
 int32_t perform_buffer(CSOUND *csound) {
   int32_t returnValue;
   int32_t done;
+  int32_t callbackDepth = opcode_dataspace_callback_depth();
   API_CALL call;
   if (UNLIKELY(ATOMIC_GET(csound->performance_epoch) & 1L))
     return CSOUND_ERROR;
@@ -514,7 +518,7 @@ int32_t perform_buffer(CSOUND *csound) {
   api_call_catch(csound, &call);
   if (UNLIKELY((returnValue = setjmp(call.target)))) {
     api_call_end(&call);
-    returnValue = performance_jumped(csound, returnValue);
+    returnValue = performance_jumped(csound, returnValue, callbackDepth);
 #ifndef MACOSX
     csoundMessage(csound, Str("Early return from csoundPerformBuffer().\n"));
 #endif

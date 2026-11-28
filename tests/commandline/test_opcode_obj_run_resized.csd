@@ -1,11 +1,11 @@
 <CsTest>
-description = "An Opcode[] run whose array create resized after the run's init finds its slots by the count its init saw: fewer objects run on, more are refused under an array argument"
+description = "create after an Opcode[] run init leaves recreated objects unbound; a larger split array also exceeds the run's slots"
 
 [expect]
-exit = 2
-stderr = ["opcode object array resized since init"]
-output = ["fewer ran on 5", "kept printing|", "a whole array kept running|", "a whole array of 4 kept running|", "the next note ran"]
-output_excludes = ["more ran on", "Segmentation fault", "AddressSanitizer"]
+exit = 6
+stderr = ["opcode object array resized since init", "opcode object not initialised"]
+output = ["the next note ran"]
+output_excludes = ["fewer ran on", "more ran on", "kept printing|", "a whole array kept running|", "a whole array of 4 kept running|", "Segmentation fault", "AddressSanitizer"]
 </CsTest>
 <CsoundSynthesizer>
 <CsOptions>
@@ -15,8 +15,8 @@ output_excludes = ["more ran on", "Segmentation fault", "AddressSanitizer"]
 sr = 1000
 ksmps = 10
 
-; run's init made a slot table for two objects, split x and results
-; across them, and create then gave the array three, or one
+; run's init made a slot table for two objects and split x and results.
+; create then replaces the objects, so their old bindings are no longer valid.
 instr 1
   objects:Opcode[] = create(opcoderef("lincos"), 2)
   x:k[] fillarray 0.5, 0.25
@@ -35,7 +35,8 @@ endin
 ; no array argument
 instr 3
   objects:Opcode[] = create(opcoderef("printks"), 2)
-  run objects, "kept printing|\n", 1
+  Smessage init "kept printing|\n"
+  run objects, Smessage, 1
   objects = create(opcoderef("printks"), 1)
 endin
 

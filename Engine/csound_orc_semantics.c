@@ -4032,6 +4032,13 @@ int32_t initStructVar(CSOUND* csound, void* p) {
         return csound->InitError(csound, Str("could not initialise struct member\n"));
       }
     }
+    else if (mem->varType == &CS_VAR_TYPE_OPCODEOBJ) {
+      OPCODE_COPY_STATUS status = opcode_copy_value_checked(
+        csound, (OPCODEOBJ *) &mem->value,
+        (OPCODEOBJ *) init->inArgs[i], init->h.insdshead);
+      if (status != OPCODE_COPY_OK && status != OPCODE_COPY_EMPTY)
+        return csound->InitError(csound, Str("could not initialise struct member\n"));
+    }
     else if (mem->varType->copyValue != NULL) {
       mem->varType->copyValue(csound, mem->varType, &mem->value,
                               init->inArgs[i], init->h.insdshead);
@@ -4114,7 +4121,7 @@ CS_VARIABLE* createStructVar(void* cs, const CS_TYPE* type,
   return var;
 }
 
-static int32_t struct_opcode_sources_copyable(CSOUND *csound,
+int32_t csound_struct_opcode_sources_copyable(CSOUND *csound,
                                                const CS_TYPE *structType,
                                                const CS_STRUCT_VAR *var,
                                                INSDS *ctx) {
@@ -4142,9 +4149,9 @@ static int32_t struct_opcode_sources_copyable(CSOUND *csound,
       }
     }
     else if (member->varType->userDefinedType &&
-             struct_opcode_sources_copyable(csound, member->varType,
-                                            (const CS_STRUCT_VAR *) &member->value,
-                                            ctx) != OK) {
+             csound_struct_opcode_sources_copyable(
+               csound, member->varType,
+               (const CS_STRUCT_VAR *) &member->value, ctx) != OK) {
       return NOTOK;
     }
   }
@@ -4159,7 +4166,7 @@ int32_t csound_copy_struct_value(CSOUND *csound,
   const CS_STRUCT_VAR* varSrc = (const CS_STRUCT_VAR*)src;
   int32_t i, count;
 
-  if (struct_opcode_sources_copyable(csound, structType, varSrc, ctx) != OK)
+  if (csound_struct_opcode_sources_copyable(csound, structType, varSrc, ctx) != OK)
     return NOTOK;
 
   if (dest == src) {
@@ -4186,30 +4193,33 @@ int32_t csound_copy_struct_value(CSOUND *csound,
     if (d == s) {
       continue;
     }
-    if (mode == CSOUND_STRUCT_COPY_SHARED_ARRAYS &&
-        d->varType == &CS_VAR_TYPE_ARRAY &&
-        csound_opcode_array_sources_copyable(
-          csound, (const ARRAYDAT *) &s->value, ctx) != OK) {
-      return NOTOK;
-    }
-    if (mode != CSOUND_STRUCT_COPY_SHARED_ARRAYS &&
-        d->varType == &CS_VAR_TYPE_ARRAY) {
-      if (csound_array_copy_independent(
-            csound, (ARRAYDAT *)&d->value,
-            (const ARRAYDAT *)&s->value, ctx,
+    if (d->varType == &CS_VAR_TYPE_ARRAY) {
+      int32_t result = mode == CSOUND_STRUCT_COPY_SHARED_ARRAYS
+        ? csound_array_copy_shared(csound, (ARRAYDAT *) &d->value,
+                                   (const ARRAYDAT *) &s->value, ctx)
+        : csound_array_copy_independent(
+            csound, (ARRAYDAT *) &d->value,
+            (const ARRAYDAT *) &s->value, ctx,
             mode == CSOUND_STRUCT_COPY_INDEPENDENT_ALLOW_ALLOCATION
               ? CSOUND_ARRAY_COPY_ALLOW_ALLOCATION
-              : CSOUND_ARRAY_COPY_NO_ALLOCATION) != OK) {
+              : CSOUND_ARRAY_COPY_NO_ALLOCATION);
+      if (result != OK) {
         return NOTOK;
       }
     }
-    else if (mode != CSOUND_STRUCT_COPY_SHARED_ARRAYS &&
-             d->varType->userDefinedType) {
+    else if (d->varType->userDefinedType) {
       if (csound_copy_struct_value(csound, d->varType,
                                    &d->value, &s->value, ctx,
                                    mode) != OK) {
         return NOTOK;
       }
+    }
+    else if (d->varType == &CS_VAR_TYPE_OPCODEOBJ) {
+      OPCODE_COPY_STATUS status = opcode_copy_value_checked(
+        csound, (OPCODEOBJ *) &d->value,
+        (OPCODEOBJ *) &s->value, ctx);
+      if (status != OPCODE_COPY_OK && status != OPCODE_COPY_EMPTY)
+        return NOTOK;
     }
     else if (d->varType->copyValue != NULL) {
       d->varType->copyValue(csound, d->varType,

@@ -2,19 +2,34 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <vector>
 #include "csound.h"
 #include "csdl.h"
 #include "opcode.h"
+#include "pstream.h"
+#include "csound_standard_types.h"
+#include "csound_type_system.h"
+
+extern "C" int32_t csound_cleanup(CSOUND *);
 
 namespace {
 extern "C" void opcode_set_reclaim_hook(void (*)(CSOUND *, void *));
 OPCODEOBJ *capturedObject = nullptr;
 OPCODEOBJ *capturedSecondObject = nullptr;
+INSDS *capturedCaller = nullptr;
+INSDS *firstBindingNote = nullptr;
+INSDS *secondBindingNote = nullptr;
+int firstBindingRefCount = -1;
+int firstBindingRefCountAfterRebind = -1;
+int secondBindingRefCount = -1;
+int creatorBaselineRefCount = -1;
 OPCODE_COPY_STATUS copyObservedStatus = OPCODE_COPY_OK;
 size_t copyObservedSize = 0;
 cs_float **copyObservedOutargs = nullptr;
@@ -44,10 +59,30 @@ int32_t countRepeatedUdoDeinit(CSOUND *csound, void *dataspace) {
 struct CaptureOpcode { OPDS h; OPCODEOBJ *object; };
 int32_t captureOpcode(CSOUND *, CaptureOpcode *p) {
   capturedObject = p->object;
+  capturedCaller = p->h.insdshead;
   return OK;
 }
 int32_t captureSecondOpcode(CSOUND *, CaptureOpcode *p) {
   capturedSecondObject = p->object;
+  return OK;
+}
+int32_t captureBindingCounts(CSOUND *, CaptureOpcode *p) {
+  capturedObject = p->object;
+  if(firstBindingNote == nullptr) {
+    firstBindingNote = p->h.insdshead;
+    firstBindingRefCount = firstBindingNote->async_ref_count;
+  }
+  else {
+    secondBindingNote = p->h.insdshead;
+    firstBindingRefCountAfterRebind = firstBindingNote->async_ref_count;
+    secondBindingRefCount = secondBindingNote->async_ref_count;
+  }
+  return OK;
+}
+struct CaptureCreatorContext { OPDS h; };
+int32_t captureCreatorBaseline(CSOUND *, CaptureCreatorContext *p) {
+  capturedCaller = p->h.insdshead;
+  creatorBaselineRefCount = capturedCaller->async_ref_count;
   return OK;
 }
 
@@ -87,6 +122,19 @@ void pauseReclaim(CSOUND *csound, void *list) {
   reclaimCv.notify_one();
   reclaimCv.wait(lock, [] { return reclaimResume; });
 }
+OPDS *lateFreeSpare = nullptr;
+bool lateFreeRequested = false;
+void requestSpareFreeDuringReclaim(CSOUND *csound, void *list) {
+  if(list == nullptr || capturedObject == nullptr ||
+     capturedObject->spare == nullptr) return;
+  lateFreeSpare = (OPDS *) capturedObject->spare;
+  opcode_dataspace_release_spare(csound, capturedObject);
+  lateFreeRequested = true;
+  opcode_set_reclaim_hook(nullptr);
+}
+struct ReclaimHookGuard {
+  ~ReclaimHookGuard() { opcode_set_reclaim_hook(nullptr); }
+};
 
 const char *header = "sr = 1000\nksmps = 10\n0dbfs = 1\n";
 
@@ -134,6 +182,78 @@ void spareAcquireHook(CSOUND *csound, OPCODEOBJ *src, OPDS *dataspace) {
   opcode_dataspace_release(csound, src, 1);
 }
 
+int acquireJumpCalls = 0;
+void jumpDuringReadAcquire(CSOUND *csound, OPCODEOBJ *obj, OPDS *) {
+  if(obj != capturedObject) return;
+  opcode_set_acquire_hook(nullptr);
+  ++acquireJumpCalls;
+  csound->LongJmp(csound, 1);
+}
+
+int infoJumpCalls = 0;
+bool infoJumpArmed = false;
+void jumpOnOpcodeInfoMessage(CSOUND *csound, int32_t, const char *format,
+                             va_list args) {
+  if(!infoJumpArmed) return;
+  char message[256];
+  vsnprintf(message, sizeof(message), format, args);
+  if(strstr(message, "out-types:") == nullptr) return;
+  infoJumpArmed = false;
+  ++infoJumpCalls;
+  csound->LongJmp(csound, 1);
+}
+
+int copyContextJumpCalls = 0;
+bool copyContextJumpArmed = false;
+std::string copyContextObservedMessage;
+void jumpOnCopyContextWarning(CSOUND *csound, int32_t, const char *format,
+                              va_list args) {
+  if(!copyContextJumpArmed) return;
+  char message[256];
+  vsnprintf(message, sizeof(message), format, args);
+  copyContextObservedMessage += message;
+  if(strstr(message, "no valid context for opcode object") == nullptr) return;
+  copyContextJumpArmed = false;
+  ++copyContextJumpCalls;
+  csound->LongJmp(csound, 1);
+}
+
+int32_t copy_with_null_context(CSOUND *csound, CaptureOpcode *p) {
+  OPDS *pin = nullptr;
+  OPCODE_COPY_STATUS status = opcode_dataspace_acquire_copy(
+    csound, p->object, nullptr, &pin, nullptr, nullptr, nullptr, nullptr);
+  if(pin != nullptr) opcode_dataspace_release_acquired(csound, nullptr, pin, 0);
+  return status == OPCODE_COPY_CONTEXT ? OK : NOTOK;
+}
+
+int32_t copy_with_valid_context(CSOUND *csound, CaptureOpcode *p) {
+  OPDS *pin = nullptr;
+  OPCODE_COPY_STATUS status = opcode_dataspace_acquire_copy(
+    csound, p->object, p->h.insdshead, &pin,
+    nullptr, nullptr, nullptr, nullptr);
+  if(pin != nullptr) opcode_dataspace_release_acquired(csound, nullptr, pin, 0);
+  return status == OPCODE_COPY_OK ? OK : NOTOK;
+}
+
+int copyBaselineRefcount = 0;
+int32_t capture_copy_baseline(CSOUND *, CaptureOpcode *p) {
+  capturedObject = p->object;
+  copyBaselineRefcount = opcode_dataspace_refcount(p->object->dataspace);
+  return OK;
+}
+
+OPDS *skipPinAcquired = nullptr;
+int32_t jump_with_skip_pin(CSOUND *csound, CaptureOpcode *p) {
+  OPTXT optext{};
+  OPRUN run{};
+  run.h.optext = &optext;
+  run.args[1] = (cs_float *) p->object;
+  skipPinAcquired = opcode_run_dataspace_acquire(csound, &run.h, 0);
+  if(skipPinAcquired == nullptr) return NOTOK;
+  csound->LongJmp(csound, 1);
+  return NOTOK;
+}
+
 void pinBeforeReuseHook(CSOUND *, OPCODEOBJ *owner, OPDS *dataspace) {
   opcode_set_reuse_hook(nullptr);
   reusePinnedOwner = owner;
@@ -165,6 +285,112 @@ struct SetpDeinitProbe {
   OPDS h;
   cs_float *result, *input;
 };
+
+struct JumpProbe {
+  OPDS h;
+  cs_float *code;
+};
+
+int32_t jump_probe(CSOUND *csound, JumpProbe *p) {
+  csound->LongJmp(csound, (int32_t) *p->code);
+  return NOTOK;
+}
+
+int deinitJumpCalls = 0;
+bool deinitJumpArmed = false;
+int32_t deinit_jump_probe(CSOUND *csound, JumpProbe *) {
+  ++deinitJumpCalls;
+  if(deinitJumpArmed) {
+    deinitJumpArmed = false;
+    csound->LongJmp(csound, 1);
+  }
+  return OK;
+}
+
+int32_t init_jump_probe(CSOUND *, JumpProbe *) { return OK; }
+
+struct JumpValueProbe { OPDS h; cs_float *value, *input; };
+void jump_value_init_memory(CSOUND *, CS_VARIABLE *var, cs_float *memblock) {
+  memset(memblock, 0, var->memBlockSize);
+}
+CS_VARIABLE *jump_value_create(void *cs, const CS_TYPE *, const void *,
+                               INSDS *ctx) {
+  CSOUND *csound = (CSOUND *) cs;
+  CS_VARIABLE *var = (CS_VARIABLE *) csound->Calloc(csound, sizeof(*var));
+  if(var == nullptr) return nullptr;
+  var->memBlockSize = CS_FLOAT_ALIGN(sizeof(cs_float));
+  var->initializeVariableMemory = jump_value_init_memory;
+  var->ctx = ctx;
+  return var;
+}
+int jumpValueCopies = 0;
+void jump_value_copy(CSOUND *csound, const CS_TYPE *, void *, const void *,
+                     INSDS *) {
+  ++jumpValueCopies;
+  csound->LongJmp(csound, 1);
+}
+const CS_TYPE jumpValueType = {
+  (char *) "JumpValue", (char *) "jump value", CS_ARG_TYPE_BOTH,
+  jump_value_create, jump_value_copy, NULL, NULL, 0
+};
+int32_t jump_value_probe_init(CSOUND *, JumpValueProbe *p) {
+  *p->value = *p->input;
+  return OK;
+}
+
+struct NativeReadProbe { OPDS h; cs_float *value, *input; };
+std::mutex nativeReadMutex;
+std::condition_variable nativeReadCv;
+bool nativeReadPaused = false;
+bool nativeReadResume = false;
+std::atomic<int> nativeReadDeinitCalls{0};
+std::atomic<int> nativeReadDeinitValue{-1};
+CS_VARIABLE *native_read_create(void *cs, const CS_TYPE *, const void *,
+                                INSDS *ctx) {
+  CSOUND *csound = (CSOUND *) cs;
+  CS_VARIABLE *var = (CS_VARIABLE *) csound->Calloc(csound, sizeof(*var));
+  if(var == nullptr) return nullptr;
+  var->memBlockSize = CS_FLOAT_ALIGN(sizeof(char *));
+  var->initializeVariableMemory = jump_value_init_memory;
+  var->ctx = ctx;
+  return var;
+}
+void native_read_copy(CSOUND *, const CS_TYPE *, void *dest, const void *src,
+                      INSDS *) {
+  {
+    std::unique_lock<std::mutex> lock(nativeReadMutex);
+    nativeReadPaused = true;
+    nativeReadCv.notify_all();
+    nativeReadCv.wait(lock, [] { return nativeReadResume; });
+  }
+  char *payload;
+  memcpy(&payload, src, sizeof(payload));
+  EXPECT_EQ(*payload, 42);
+  memcpy(dest, &payload, sizeof(payload));
+}
+const CS_TYPE nativeReadType = {
+  (char *) "NativeRead", (char *) "native read", CS_ARG_TYPE_BOTH,
+  native_read_create, native_read_copy, NULL, NULL, 0
+};
+int32_t native_read_probe_init(CSOUND *csound, NativeReadProbe *p) {
+  char *payload = (char *) csound->Malloc(csound, 1);
+  if(payload == nullptr) return NOTOK;
+  *payload = 42;
+  memcpy(p->value, &payload, sizeof(payload));
+  return OK;
+}
+int32_t native_read_probe_end(CSOUND *csound, NativeReadProbe *p) {
+  char *payload;
+  memcpy(&payload, p->value, sizeof(payload));
+  if(payload == nullptr) {
+    nativeReadDeinitValue.store(-2);
+    return NOTOK;
+  }
+  nativeReadDeinitValue.store(*payload);
+  csound->Free(csound, payload);
+  nativeReadDeinitCalls.fetch_add(1);
+  return OK;
+}
 
 int setpDeinitCalls = 0;
 cs_float setpDeinitValue = 0;
@@ -308,7 +534,7 @@ TEST_F(OpcodeRefcountTests, CopyPublishesArgumentsWithDataspace) {
     "  capture_opcode_object shared\n"
     "endin\n";
   ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
-  csoundEventString(csound, "i 1 0 0.01\ne\n", 0);
+  csoundEventString(csound, "i 1 0 1\ne\n", 0);
   ASSERT_EQ(csoundStart(csound), 0) << messages();
   capturedObject = nullptr;
   ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
@@ -496,7 +722,8 @@ TEST_F(OpcodeRefcountTests, ConcurrentCreateWritersPublishOneDataspace) {
   EXPECT_EQ(udoFlag, publishedEntry->useropinfo != nullptr);
   if(pinned != nullptr)
     opcode_dataspace_release_acquired(csound, &created, pinned, 0);
-  EXPECT_EQ(opcode_dataspace_refcount(created.dataspace), 1);
+  EXPECT_EQ(opcode_dataspace_refcount(created.dataspace),
+            publishedEntry->useropinfo != nullptr ? 1 : 2);
   opcode_dataspace_release(csound, &created, 0);
 }
 
@@ -749,11 +976,11 @@ TEST_F(OpcodeRefcountTests, CreateDoesNotResetDataspacePinnedAfterReuseRead) {
     ASSERT_TRUE(result == 0 || result == 1 || result == 2) << result;
   }
   const std::string output = messages();
-  EXPECT_EQ(reusePinCount, 2) << output;
+  EXPECT_EQ(reusePinCount, 3) << output;
   ASSERT_NE(reusePinnedOwner, nullptr);
   ASSERT_NE(reusePinnedDataspace, nullptr);
   EXPECT_NE(reusePinnedOwner->dataspace, reusePinnedDataspace);
-  EXPECT_EQ(opcode_dataspace_refcount(reusePinnedDataspace), 1);
+  EXPECT_EQ(opcode_dataspace_refcount(reusePinnedDataspace), 2);
   opcode_dataspace_release_acquired(csound, reusePinnedOwner,
                                     reusePinnedDataspace, 1);
   reusePinnedOwner = nullptr;
@@ -789,6 +1016,40 @@ TEST_F(OpcodeRefcountTests, CreateReusesUnsharedUdoDataspace) {
   ASSERT_NE(reuseSeenDataspace, nullptr) << output;
   EXPECT_EQ(reuseSeenOwner->dataspace, reuseSeenDataspace) << output;
   EXPECT_EQ(csoundErrCnt(csound), 0) << output;
+}
+
+TEST_F(OpcodeRefcountTests, RecreateEndedNativeObjectGetsNewCreator) {
+  capturedObject = nullptr;
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, NULL, NULL), OK);
+  const std::string orchestra = std::string(header) +
+    "instr 1\n"
+    "  shared@global:Opcode = create(opcoderef(\"lincos\"))\n"
+    "  capture_opcode_object shared\n"
+    "endin\n"
+    "instr 2\n"
+    "  shared = create(opcoderef(\"lincos\"))\n"
+    "  result:k run shared, 0.5, 0, 10\n"
+    "  printks \"recreated native: %g\\n\", 0, result\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.01\ni 2 0.05 0.02\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  for(int i = 0; i < 4; ++i)
+    ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  ASSERT_NE(capturedObject, nullptr);
+  opcode_dataspace_drain(csound);
+  ASSERT_EQ(opcode_dataspace_refcount(capturedObject->dataspace), 1);
+  EXPECT_EQ(opcode_udo_ended(capturedObject), 1);
+  for(int i = 0; i < 5; ++i) {
+    int result = csoundPerformKsmps(csound);
+    ASSERT_TRUE(result == 0 || result == 1 || result == 2)
+      << result << messages();
+  }
+  const std::string output = messages();
+  EXPECT_EQ(csoundErrCnt(csound), 0) << output;
+  EXPECT_NE(output.find("recreated native:"), std::string::npos) << output;
 }
 
 TEST_F(OpcodeRefcountTests, EndedUdoInstanceFailsClearly) {
@@ -885,7 +1146,7 @@ TEST_F(OpcodeRefcountTests, DeleteKeepsDeinitRequestAcrossAcquiredRead) {
     csound, capturedObject, capturedObject->dataspace->insdshead,
     &dataspace, nullptr, nullptr, nullptr, nullptr), OPCODE_COPY_OK);
   ASSERT_NE(dataspace, nullptr);
-  EXPECT_EQ(opcode_dataspace_release(csound, capturedObject, 1), 1);
+  EXPECT_EQ(opcode_dataspace_release(csound, capturedObject, 1), 2);
   opcode_dataspace_release_acquired(csound, capturedObject, dataspace, 0);
   opcode_dataspace_reclaim(csound);
   EXPECT_EQ(setpDeinitCalls, 1);
@@ -1142,8 +1403,9 @@ TEST(OpcodeRetiredQueueTests, ForeignReclaimCannotTakeRetiredNode) {
   for(int i = 0; i < 5 && capturedObject == nullptr; ++i)
     csoundPerformKsmps(other);
   ASSERT_NE(capturedObject, nullptr);
-  EXPECT_EQ(opcode_dataspace_refcount(capturedObject->dataspace), 1);
-  EXPECT_EQ(opcode_dataspace_release(other, capturedObject, 1), 0);
+  EXPECT_EQ(opcode_dataspace_refcount(capturedObject->dataspace), 2);
+  opcode_native_creator_end(other, capturedObject->dataspace->insdshead);
+  EXPECT_EQ(opcode_dataspace_release(other, capturedObject, 1), 1);
 
   CSOUND *first = csoundCreate(nullptr, nullptr);
   ASSERT_NE(first, nullptr);
@@ -1353,6 +1615,745 @@ TEST_F(OpcodeRefcountTests, ContendedCopiesKeepStableSource) {
   int failed = 0;
   for(int count : failures) failed += count;
   EXPECT_EQ(failed, 0);
+}
+
+TEST_F(OpcodeRefcountTests, ContextCheckUsesCreatingRatesAfterInstanceReuse) {
+  capturedObject = nullptr;
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, NULL, NULL), OK);
+  const std::string orchestra = std::string(header) +
+    "instr 1\n"
+    "  setksmps 5\n"
+    "  shared@global:Opcode = create(opcoderef(\"lincos\"))\n"
+    "  capture_opcode_object shared\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.1\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  ASSERT_NE(capturedObject, nullptr);
+  OPDS *dataspace = capturedObject->dataspace;
+  ASSERT_NE(dataspace, nullptr);
+  INSDS *creator = dataspace->insdshead;
+  ASSERT_NE(creator, nullptr);
+  const cs_float originalEsr = creator->esr;
+  const uint32_t originalKsmps = creator->ksmps;
+  INSDS matching = {};
+  matching.esr = originalEsr;
+  matching.ksmps = originalKsmps;
+  creator->esr = originalEsr * 2;
+  creator->ksmps = originalKsmps + 1;
+  EXPECT_EQ(context_check(csound, dataspace, &matching), OK);
+  EXPECT_EQ(context_check(csound, dataspace, creator), NOTOK);
+  creator->esr = originalEsr;
+  creator->ksmps = originalKsmps;
+}
+
+TEST_F(OpcodeRefcountTests, SetpFSignalKeepsAuxiliaryChainWithStorage) {
+  capturedObject = nullptr;
+  capturedCaller = nullptr;
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, NULL, NULL), OK);
+  const std::string orchestra =
+    "sr = 44100\nksmps = 32\n0dbfs = 1\n"
+    "object@global:Opcode = create(opcoderef(\"pvsynth\"))\n"
+    "instr 1\n"
+    "  aSig oscili 0.1, 440\n"
+    "  fSig pvsanal aSig, 128, 32, 128, 1\n"
+    "  aOut run object, fSig\n"
+    "  setp object, 0, fSig\n"
+    "  capture_opcode_object object\n"
+    "endin\n"
+    "instr 2\n"
+    "  aSig oscili 0.1, 440\n"
+    "  fSig pvsanal aSig, 128, 32, 128, 1\n"
+    "  aOut run object, fSig\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.01\ni 2 0.02 0.01\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  CallocCountGuard count(csound);
+  ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  ASSERT_NE(capturedObject, nullptr);
+  ASSERT_NE(capturedCaller, nullptr);
+  ASSERT_NE(capturedObject->inargp, nullptr);
+  ASSERT_NE(capturedObject->inargp[0], nullptr);
+  const PVSDAT *saved = (const PVSDAT *) capturedObject->inargp[0];
+  ASSERT_NE(saved->frame.auxp, nullptr);
+  for(AUXCH *aux = capturedCaller->auxchp; aux != nullptr;
+      aux = aux->nxtchp)
+    EXPECT_NE(aux, &saved->frame);
+  for(int i = 1; i < 20; ++i)
+    ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  opcode_dataspace_reclaim(csound);
+  saved = (const PVSDAT *) capturedObject->inargp[0];
+  ASSERT_NE(saved, nullptr);
+  void *savedFrame = saved->frame.auxp;
+  ASSERT_NE(savedFrame, nullptr);
+  ASSERT_EQ(liveCallocs.count(savedFrame), 1u);
+  ASSERT_GE(saved->frame.size, (size_t)(saved->N + 2) * sizeof(float));
+  const std::vector<uint8_t> frameBefore((const uint8_t *) savedFrame,
+                                          (const uint8_t *) savedFrame +
+                                            saved->frame.size);
+  for(int i = 20; i < 35; ++i)
+    ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  EXPECT_EQ(csoundErrCnt(csound), 0) << messages();
+  ASSERT_EQ(capturedObject->inargp[0], (const cs_float *) saved);
+  ASSERT_EQ(liveCallocs.count(savedFrame), 1u);
+  EXPECT_EQ(memcmp(savedFrame, frameBefore.data(), frameBefore.size()), 0);
+}
+
+TEST_F(OpcodeRefcountTests, SetpRejectsShortFSignalFrameBeforeRebinding) {
+  capturedObject = nullptr;
+  capturedCaller = nullptr;
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, NULL, NULL), OK);
+  const std::string orchestra =
+    "sr = 44100\nksmps = 32\n0dbfs = 1\n"
+    "object@global:Opcode = create(opcoderef(\"pvsynth\"))\n"
+    "instr 1\n"
+    "  aSig oscili 0.1, 440\n"
+    "  fSig pvsanal aSig, 128, 32, 128, 1\n"
+    "  aOut run object, fSig\n"
+    "  setp object, 0, fSig\n"
+    "  capture_opcode_object object\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.1\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  ASSERT_NE(capturedObject, nullptr);
+  ASSERT_NE(capturedCaller, nullptr);
+  cs_float *bound = capturedObject->inargp[0];
+  ASSERT_NE(bound, nullptr);
+
+  struct FArgument { const CS_TYPE *type; PVSDAT value; };
+  static_assert(offsetof(FArgument, value) == CS_VAR_TYPE_OFFSET);
+  FArgument source = {};
+  source.type = &CS_VAR_TYPE_F;
+  source.value = *(const PVSDAT *) bound;
+  cs_float index = 0;
+  AOP call = {};
+  call.h.insdshead = capturedCaller;
+  call.h.optext = capturedObject->dataspace->optext;
+  call.r = (cs_float *) capturedObject;
+  call.a = &index;
+  call.b = (cs_float *) &source.value;
+
+  source.value.sliding = 1;
+  source.value.NB = source.value.N / 2 + 1;
+  source.value.frame.size = (size_t)(source.value.N + 2) * sizeof(float);
+  EXPECT_NE(set_opcode_param(csound, &call), OK);
+  EXPECT_EQ(capturedObject->inargp[0], bound);
+  EXPECT_NE(messages().find("invalid f-signal frame"), std::string::npos);
+}
+
+TEST_F(OpcodeRefcountTests, LateSpareFreeNeedsFreshReclaimPass) {
+  capturedObject = nullptr;
+  lateFreeSpare = nullptr;
+  lateFreeRequested = false;
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, NULL, NULL), OK);
+  const std::string orchestra = std::string(header) +
+    "opcode Twice(x:k):k\n"
+    "  xout x * 2\n"
+    "endop\n"
+    "shared@global:Opcode = create(opcoderef(\"Twice\"))\n"
+    "instr 1\n"
+    "  capture_opcode_object shared\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.1\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  ASSERT_NE(capturedObject, nullptr);
+  ASSERT_NE(capturedObject->dataspace, nullptr);
+  EXPECT_EQ(opcode_dataspace_release(csound, capturedObject, 0), 0);
+  ASSERT_NE(capturedObject->spare, nullptr);
+  ReclaimHookGuard guard;
+  opcode_set_reclaim_hook(requestSpareFreeDuringReclaim);
+  opcode_dataspace_reclaim(csound);
+  ASSERT_TRUE(lateFreeRequested) << messages();
+  ASSERT_NE(lateFreeSpare, nullptr);
+  EXPECT_EQ(opcode_dataspace_refcount(lateFreeSpare), 0);
+  opcode_dataspace_reclaim(csound);
+}
+
+TEST_F(OpcodeRefcountTests, PerformanceJumpReleasesOpcodeCallback) {
+  capturedObject = nullptr;
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, NULL, NULL), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "jump_perf_probe",
+                               sizeof(JumpProbe), 0, "", "k",
+                               NULL, (SUBR) jump_probe, NULL), OK);
+  const std::string orchestra = std::string(header) +
+    "shared@global:Opcode = create(opcoderef(\"jump_perf_probe\"))\n"
+    "instr 1\n"
+    "  capture_opcode_object shared\n"
+    "  run shared, 1\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.05\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  EXPECT_NE(csoundPerformKsmps(csound), 0);
+  ASSERT_NE(capturedObject, nullptr);
+  EXPECT_EQ(opcode_dataspace_callback_depth(), 0);
+  EXPECT_EQ(opcode_dataspace_refcount(capturedObject->dataspace), 2);
+}
+
+TEST_F(OpcodeRefcountTests, InitJumpReleasesOpcodeCallback) {
+  capturedObject = nullptr;
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, NULL, NULL), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "jump_init_probe",
+                               sizeof(JumpProbe), 0, "", "i",
+                               (SUBR) jump_probe, NULL, NULL), OK);
+  const std::string orchestra = std::string(header) +
+    "shared@global:Opcode = create(opcoderef(\"jump_init_probe\"))\n"
+    "instr 1\n"
+    "  capture_opcode_object shared\n"
+    "  init shared, 1\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.05\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  csoundPerformKsmps(csound);
+  ASSERT_NE(capturedObject, nullptr);
+  EXPECT_EQ(opcode_dataspace_callback_depth(), 0);
+  EXPECT_EQ(opcode_dataspace_refcount(capturedObject->dataspace), 2);
+}
+
+TEST_F(OpcodeRefcountTests, DeinitJumpRequeuesRetiredDataspace) {
+  deinitJumpCalls = 0;
+  deinitJumpArmed = false;
+  capturedObject = nullptr;
+  CallocCountGuard allocationGuard(csound);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, NULL, NULL), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "jump_deinit_probe",
+                               sizeof(JumpProbe), 0, "", "i",
+                               (SUBR) init_jump_probe, NULL,
+                               (SUBR) deinit_jump_probe), OK);
+  const std::string orchestra = std::string(header) +
+    "shared@global:Opcode = create(opcoderef(\"jump_deinit_probe\"))\n"
+    "instr 1\n"
+    "  init shared, 1\n"
+    "  capture_opcode_object shared\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 1\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  ASSERT_NE(capturedObject, nullptr);
+  ASSERT_EQ(opcode_dataspace_refcount(capturedObject->dataspace), 2);
+  INSDS *creator = capturedObject->dataspace->insdshead;
+  ASSERT_NE(creator, nullptr);
+  opcode_dataspace_release(csound, capturedObject, 1);
+  deinitJumpArmed = true;
+  const int result = csoundPerformKsmps(csound);
+  deinitJumpArmed = false;
+  EXPECT_NE(result, 0);
+  EXPECT_EQ(deinitJumpCalls, 1);
+  const size_t allocationsAfterJump = liveCallocs.size();
+  EXPECT_GT(allocationsAfterJump, 0u);
+  opcode_native_creator_end(csound, creator);
+  opcode_dataspace_drain(csound);
+  EXPECT_LT(liveCallocs.size(), allocationsAfterJump);
+  EXPECT_EQ(deinitJumpCalls, 1);
+}
+
+TEST_F(OpcodeRefcountTests, GetpJumpReleasesReadPin) {
+  capturedObject = nullptr;
+  jumpValueCopies = 0;
+  ASSERT_EQ(csoundAddVariableType(csound, csoundGetTypePool(csound),
+                                  &jumpValueType), 1);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, NULL, NULL), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "jump_value_probe",
+                               sizeof(JumpValueProbe), 0, ":JumpValue;", "i",
+                               (SUBR) jump_value_probe_init, NULL, NULL), OK);
+  const std::string orchestra = std::string(header) +
+    "shared@global:Opcode = create(opcoderef(\"jump_value_probe\"))\n"
+    "instr 1\n"
+    "  capture_opcode_object shared\n"
+    "  value0:JumpValue init shared, 42\n"
+    "  value:JumpValue getp shared, 0\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.05\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  csoundPerformKsmps(csound);
+  ASSERT_NE(capturedObject, nullptr);
+  ASSERT_EQ(jumpValueCopies, 1);
+  EXPECT_EQ(opcode_dataspace_callback_depth(), 0);
+  EXPECT_EQ(opcode_dataspace_refcount(capturedObject->dataspace), 2);
+}
+
+TEST_F(OpcodeRefcountTests, GetpReadHoldsNativeDeinitUntilCopyEnds) {
+  capturedObject = nullptr;
+  nativeReadDeinitCalls.store(0);
+  nativeReadDeinitValue.store(-1);
+  {
+    std::lock_guard<std::mutex> lock(nativeReadMutex);
+    nativeReadPaused = false;
+    nativeReadResume = false;
+  }
+  ASSERT_EQ(csoundAddVariableType(csound, csoundGetTypePool(csound),
+                                  &nativeReadType), 1);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, NULL, NULL), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "native_read_probe",
+                               sizeof(NativeReadProbe), 0, ":NativeRead;", "i",
+                               (SUBR) native_read_probe_init, NULL,
+                               (SUBR) native_read_probe_end), OK);
+  const std::string orchestra = std::string(header) +
+    "shared@global:Opcode = create(opcoderef(\"native_read_probe\"))\n"
+    "instr 1\n"
+    "  capture_opcode_object shared\n"
+    "  value0:NativeRead init shared, 1\n"
+    "  value:NativeRead getp shared, 0\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.05\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+
+  int performResult = NOTOK;
+  std::thread worker([&] { performResult = csoundPerformKsmps(csound); });
+  bool paused;
+  {
+    std::unique_lock<std::mutex> lock(nativeReadMutex);
+    paused = nativeReadCv.wait_for(lock, std::chrono::seconds(5),
+                                   [] { return nativeReadPaused; });
+  }
+  if(paused && capturedObject != nullptr) {
+    INSDS *creator = capturedObject->dataspace->insdshead;
+    EXPECT_NE(creator, nullptr);
+    if(creator != nullptr) {
+      EXPECT_EQ(opcode_native_creator_begin_turnoff(csound, creator), 1);
+      opcode_native_creator_end(csound, creator);
+      opcode_dataspace_reclaim(csound);
+      EXPECT_EQ(nativeReadDeinitCalls.load(), 0);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(nativeReadMutex);
+    nativeReadResume = true;
+  }
+  nativeReadCv.notify_all();
+  worker.join();
+  ASSERT_TRUE(paused) << messages();
+  ASSERT_NE(capturedObject, nullptr);
+  EXPECT_EQ(performResult, 0) << messages();
+  opcode_dataspace_reclaim(csound);
+  EXPECT_EQ(nativeReadDeinitCalls.load(), 1);
+  EXPECT_EQ(nativeReadDeinitValue.load(), 42);
+}
+
+TEST_F(OpcodeRefcountTests, NativeDeinitKeepsLastBindingNoteAlive) {
+  capturedObject = nullptr;
+  capturedCaller = nullptr;
+  nativeReadDeinitCalls.store(0);
+  nativeReadDeinitValue.store(-1);
+  ASSERT_EQ(csoundAddVariableType(csound, csoundGetTypePool(csound),
+                                  &nativeReadType), 1);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, NULL, NULL), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "native_read_probe",
+                               sizeof(NativeReadProbe), 0, ":NativeRead;", "i",
+                               (SUBR) native_read_probe_init, NULL,
+                               (SUBR) native_read_probe_end), OK);
+  const std::string orchestra = std::string(header) +
+    "shared@global:Opcode = create(opcoderef(\"native_read_probe\"))\n"
+    "instr 1\n"
+    "  if p4 == 1 then\n"
+    "    value:NativeRead init shared, 1\n"
+    "  endif\n"
+    "  capture_opcode_object shared\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.01 1\ni 1 0.05 0.01 0\ne 0.09\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  for(int i = 0; i < 4; ++i)
+    ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  ASSERT_NE(capturedObject, nullptr);
+  INSDS *firstBinder = capturedCaller;
+  ASSERT_NE(firstBinder, nullptr);
+  EXPECT_EQ(firstBinder->actflg, 0);
+  for(int i = 0; i < 4; ++i) {
+    int result = csoundPerformKsmps(csound);
+    ASSERT_TRUE(result == 0 || result == 1 || result == 2)
+      << result << messages();
+  }
+  ASSERT_NE(capturedCaller, nullptr);
+  EXPECT_NE(capturedCaller, firstBinder);
+  INSDS *creator = capturedObject->dataspace->insdshead;
+  ASSERT_NE(creator, nullptr);
+  opcode_native_creator_end(csound, creator);
+  opcode_dataspace_drain(csound);
+  EXPECT_EQ(nativeReadDeinitCalls.load(), 1);
+  EXPECT_EQ(nativeReadDeinitValue.load(), 42);
+  EXPECT_EQ(csoundErrCnt(csound), 0) << messages();
+}
+
+TEST_F(OpcodeRefcountTests, NativeBindingPinMovesOnRebindAndDropsAfterDeinit) {
+  capturedObject = nullptr;
+  firstBindingNote = nullptr;
+  secondBindingNote = nullptr;
+  firstBindingRefCount = -1;
+  firstBindingRefCountAfterRebind = -1;
+  secondBindingRefCount = -1;
+  setpDeinitCalls = 0;
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_binding_counts",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureBindingCounts, NULL, NULL), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "setp_deinit_probe",
+                               sizeof(SetpDeinitProbe), 0, "k", "k",
+                               (SUBR) setp_deinit_probe_run,
+                               (SUBR) setp_deinit_probe_run,
+                               (SUBR) setp_deinit_probe_end), OK);
+  const std::string orchestra = std::string(header) +
+    "shared@global:Opcode = create(opcoderef(\"setp_deinit_probe\"))\n"
+    "instr 1\n"
+    "  given:k init p4\n"
+    "  value:k init shared, given\n"
+    "  capture_binding_counts shared\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.01 1\ni 1 0.05 0.1 2\ne 0.2\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  ASSERT_NE(firstBindingNote, nullptr);
+  EXPECT_EQ(firstBindingRefCount, 1);
+  for(int i = 0; i < 10 && secondBindingNote == nullptr; ++i)
+    ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  ASSERT_NE(secondBindingNote, nullptr) << messages();
+  ASSERT_NE(capturedObject, nullptr);
+  EXPECT_NE(secondBindingNote, firstBindingNote);
+  EXPECT_EQ(firstBindingRefCountAfterRebind, firstBindingRefCount - 1);
+  EXPECT_EQ(secondBindingRefCount, 1);
+  EXPECT_EQ(opcode_dataspace_release(csound, capturedObject, 1), 1);
+  opcode_dataspace_drain(csound);
+  EXPECT_EQ(setpDeinitCalls, 1);
+  EXPECT_EQ(secondBindingNote->async_ref_count,
+            secondBindingRefCount - 1);
+  EXPECT_EQ(csoundErrCnt(csound), 0) << messages();
+}
+
+TEST_F(OpcodeRefcountTests, CleanupRunsNativeDeinitBeforeReset) {
+  setpDeinitCalls = 0;
+  setpDeinitValue = 0;
+  ASSERT_EQ(csoundAppendOpcode(csound, "setp_deinit_probe",
+                               sizeof(SetpDeinitProbe), 0, "k", "k",
+                               (SUBR) setp_deinit_probe_run,
+                               (SUBR) setp_deinit_probe_run,
+                               (SUBR) setp_deinit_probe_end), OK);
+  const std::string orchestra = std::string(header) +
+    "shared@global:Opcode = create(opcoderef(\"setp_deinit_probe\"))\n"
+    "instr 1\n"
+    "  given:k init 7\n"
+    "  value:k init shared, given\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 1\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  EXPECT_EQ(setpDeinitCalls, 0);
+  EXPECT_EQ(csound_cleanup(csound), 0) << messages();
+  EXPECT_EQ(setpDeinitCalls, 1);
+  EXPECT_DOUBLE_EQ(setpDeinitValue, 7);
+  EXPECT_EQ(csoundErrCnt(csound), 0) << messages();
+}
+
+TEST_F(OpcodeRefcountTests, DeleteReleasesNativeCreatorBeforeNoteTurnoff) {
+  capturedObject = nullptr;
+  capturedCaller = nullptr;
+  creatorBaselineRefCount = -1;
+  setpDeinitCalls = 0;
+  setpDeinitValue = 0;
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_creator_baseline",
+                               sizeof(CaptureCreatorContext), 0, "", "",
+                               (SUBR) captureCreatorBaseline, NULL, NULL), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, NULL, NULL), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "setp_deinit_probe",
+                               sizeof(SetpDeinitProbe), 0, "k", "k",
+                               (SUBR) setp_deinit_probe_run,
+                               (SUBR) setp_deinit_probe_run,
+                               (SUBR) setp_deinit_probe_end), OK);
+  const std::string orchestra = std::string(header) +
+    "instr 1\n"
+    "  capture_creator_baseline\n"
+    "  object:Opcode = create(opcoderef(\"setp_deinit_probe\"))\n"
+    "  given:k init 7\n"
+    "  value:k init object, given\n"
+    "  capture_opcode_object object\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 1\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  ASSERT_NE(capturedObject, nullptr);
+  ASSERT_NE(capturedCaller, nullptr);
+  ASSERT_NE(capturedObject->dataspace, nullptr);
+  OPDS *dataspace = capturedObject->dataspace;
+  EXPECT_EQ(capturedCaller->actflg, 1);
+  EXPECT_EQ(creatorBaselineRefCount, 0);
+  EXPECT_EQ(capturedCaller->async_ref_count, creatorBaselineRefCount + 2);
+  EXPECT_EQ(opcode_dataspace_refcount(dataspace), 2);
+
+  AOP deletion{};
+  deletion.r = (cs_float *) capturedObject;
+  ASSERT_EQ(opcode_delete(csound, &deletion), OK);
+  EXPECT_EQ(opcode_dataspace_refcount(dataspace), 1);
+  opcode_dataspace_reclaim(csound);
+  opcode_dataspace_reclaim(csound);
+  EXPECT_EQ(setpDeinitCalls, 1);
+  EXPECT_DOUBLE_EQ(setpDeinitValue, 7);
+  EXPECT_EQ(capturedCaller->actflg, 1);
+  EXPECT_EQ(capturedCaller->async_ref_count, creatorBaselineRefCount);
+  EXPECT_EQ(opcode_dataspace_refcount(dataspace), 0);
+  opcode_dataspace_drain(csound);
+  EXPECT_EQ(csoundErrCnt(csound), 0) << messages();
+}
+
+TEST_F(OpcodeRefcountTests, RepeatedNativeCreateDeleteReclaimsBeforeTurnoff) {
+  capturedObject = nullptr;
+  capturedCaller = nullptr;
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, NULL, NULL), OK);
+  const std::string orchestra = std::string(header) +
+    "instr 1\n"
+    "  object:Opcode = create(opcoderef(\"lincos\"))\n"
+    "  capture_opcode_object object\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 100\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  ASSERT_NE(capturedObject, nullptr);
+  ASSERT_NE(capturedCaller, nullptr);
+  ASSERT_NE(capturedObject->dataspace, nullptr);
+  OENTRY *entry = capturedObject->dataspace->optext->t.oentry;
+  struct OneEntry { int32_t count; OENTRY *entries[1]; } table{1, {entry}};
+  OPCODEREF ref{reinterpret_cast<OENTRIES *>(&table), 0};
+  cs_float overload = 0;
+  AOP call{};
+  call.r = reinterpret_cast<cs_float *>(capturedObject);
+  call.a = reinterpret_cast<cs_float *>(&ref);
+  call.b = &overload;
+  call.h.insdshead = capturedCaller;
+  AOP deletion{};
+  deletion.r = reinterpret_cast<cs_float *>(capturedObject);
+
+  CallocCountGuard allocationGuard(csound);
+  size_t afterWarmup = 0;
+  for(int i = 0; i < 128; ++i) {
+    ASSERT_EQ(opcode_delete(csound, &deletion), OK) << messages();
+    opcode_dataspace_reclaim(csound);
+    opcode_dataspace_reclaim(csound);
+    ASSERT_EQ(create_opcode_simple(csound, &call), OK) << messages();
+    ASSERT_EQ(capturedCaller->actflg, 1);
+    if(i == 15) afterWarmup = liveCallocs.size();
+  }
+  EXPECT_LE(liveCallocs.size(), afterWarmup + 8);
+  EXPECT_EQ(csoundErrCnt(csound), 0) << messages();
+}
+
+TEST_F(OpcodeRefcountTests, NativeObjectRunsDuringReleaseStage) {
+  const std::string orchestra = std::string(header) +
+    "instr 1\n"
+    "  xtratim 0.04\n"
+    "  object:Opcode = create(opcoderef(\"lincos\"))\n"
+    "  result:k run object, 0.5, 0, 10\n"
+    "  printks \"native release run: %g\\n\", 0, result\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.02\ne 0.08\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  int result = 0;
+  for(int i = 0; i < 12 && result == 0; ++i)
+    result = csoundPerformKsmps(csound);
+  const std::string output = messages();
+  EXPECT_EQ(csoundErrCnt(csound), 0) << output;
+  EXPECT_NE(output.find("native release run:"), std::string::npos) << output;
+}
+
+TEST_F(OpcodeRefcountTests, OpcodeInfoMessageJumpReleasesReadPin) {
+  capturedObject = nullptr;
+  infoJumpCalls = 0;
+  infoJumpArmed = false;
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, NULL, NULL), OK);
+  const std::string orchestra = std::string(header) +
+    "shared@global:Opcode = create(opcoderef(\"lincos\"))\n"
+    "instr 1\n"
+    "  capture_opcode_object shared\n"
+    "  opcodeinfo shared\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.05\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  csoundSetMessageCallback(csound, jumpOnOpcodeInfoMessage);
+  infoJumpArmed = true;
+  const int result = csoundPerformKsmps(csound);
+  infoJumpArmed = false;
+  csoundSetMessageCallback(csound, nullptr);
+  EXPECT_NE(result, 0);
+  ASSERT_NE(capturedObject, nullptr);
+  EXPECT_EQ(infoJumpCalls, 1);
+  EXPECT_EQ(opcode_dataspace_callback_depth(), 0);
+  EXPECT_EQ(opcode_dataspace_refcount(capturedObject->dataspace), 2);
+}
+
+TEST_F(OpcodeRefcountTests, UdoSkipPinJumpReleasesReadPin) {
+  capturedObject = nullptr;
+  skipPinAcquired = nullptr;
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, NULL, NULL), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "jump_with_skip_pin",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) jump_with_skip_pin, NULL, NULL), OK);
+  const std::string orchestra = std::string(header) +
+    "shared@global:Opcode = create(opcoderef(\"lincos\"))\n"
+    "instr 1\n"
+    "  capture_opcode_object shared\n"
+    "  jump_with_skip_pin shared\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.05\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  EXPECT_NE(csoundPerformKsmps(csound), 0);
+  ASSERT_NE(capturedObject, nullptr);
+  EXPECT_NE(skipPinAcquired, nullptr);
+  EXPECT_EQ(opcode_dataspace_callback_depth(), 0);
+  EXPECT_EQ(opcode_dataspace_refcount(capturedObject->dataspace), 2);
+}
+
+TEST_F(OpcodeRefcountTests, AcquireHookJumpReleasesReaderGuard) {
+  capturedObject = nullptr;
+  acquireJumpCalls = 0;
+  CallocCountGuard allocationGuard(csound);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, NULL, NULL), OK);
+  const std::string orchestra = std::string(header) +
+    "shared@global:Opcode = create(opcoderef(\"lincos\"))\n"
+    "instr 1\n"
+    "  capture_opcode_object shared\n"
+    "  opcodeinfo shared\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.05\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  AcquireHookGuard hookGuard;
+  opcode_set_acquire_hook(jumpDuringReadAcquire);
+  EXPECT_NE(csoundPerformKsmps(csound), 0);
+  ASSERT_NE(capturedObject, nullptr);
+  ASSERT_NE(capturedObject->dataspace, nullptr);
+  EXPECT_EQ(acquireJumpCalls, 1);
+  EXPECT_EQ(opcode_dataspace_callback_depth(), 0);
+  EXPECT_EQ(opcode_dataspace_refcount(capturedObject->dataspace), 2);
+  opcode_native_creator_end(csound, capturedObject->dataspace->insdshead);
+  opcode_dataspace_release(csound, capturedObject, 1);
+  const size_t allocationsAfterJump = liveCallocs.size();
+  opcode_dataspace_drain(csound);
+  EXPECT_LT(liveCallocs.size(), allocationsAfterJump);
+}
+
+TEST_F(OpcodeRefcountTests, CopyContextWarningJumpReleasesPinAndReader) {
+  capturedObject = nullptr;
+  copyBaselineRefcount = 0;
+  copyContextJumpCalls = 0;
+  copyContextJumpArmed = false;
+  copyContextObservedMessage.clear();
+  ASSERT_EQ(csoundSetOption(csound, "-m4"), CSOUND_SUCCESS);
+  CallocCountGuard allocationGuard(csound);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_copy_baseline",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) capture_copy_baseline, NULL, NULL), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "copy_with_null_context",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) copy_with_null_context, NULL, NULL), OK);
+  const std::string orchestra = std::string(header) +
+    "shared@global:Opcode = create(opcoderef(\"lincos\"))\n"
+    "instr 1\n"
+    "  capture_copy_baseline shared\n"
+    "  copy_with_null_context shared\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.05\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  csoundSetMessageCallback(csound, jumpOnCopyContextWarning);
+  copyContextJumpArmed = true;
+  const int result = csoundPerformKsmps(csound);
+  copyContextJumpArmed = false;
+  csoundSetMessageCallback(csound, nullptr);
+  EXPECT_NE(result, 0) << copyContextObservedMessage;
+  ASSERT_NE(capturedObject, nullptr);
+  EXPECT_EQ(copyContextJumpCalls, 1) << copyContextObservedMessage;
+  EXPECT_EQ(opcode_dataspace_callback_depth(), 0);
+  ASSERT_GT(copyBaselineRefcount, 0);
+  EXPECT_EQ(opcode_dataspace_refcount(capturedObject->dataspace),
+            copyBaselineRefcount);
+  INSDS *creator = capturedObject->dataspace->insdshead;
+  ASSERT_NE(creator, nullptr);
+  opcode_native_creator_end(csound, creator);
+  opcode_dataspace_release(csound, capturedObject, 1);
+  const size_t allocationsAfterJump = liveCallocs.size();
+  opcode_dataspace_drain(csound);
+  EXPECT_LT(liveCallocs.size(), allocationsAfterJump);
+}
+
+TEST_F(OpcodeRefcountTests, CopyAcquireHookJumpReleasesReader) {
+  capturedObject = nullptr;
+  copyBaselineRefcount = 0;
+  acquireJumpCalls = 0;
+  CallocCountGuard allocationGuard(csound);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_copy_baseline",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) capture_copy_baseline, NULL, NULL), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "copy_with_valid_context",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) copy_with_valid_context, NULL, NULL), OK);
+  const std::string orchestra = std::string(header) +
+    "shared@global:Opcode = create(opcoderef(\"lincos\"))\n"
+    "instr 1\n"
+    "  capture_copy_baseline shared\n"
+    "  copy_with_valid_context shared\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.05\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  AcquireHookGuard hookGuard;
+  opcode_set_acquire_hook(jumpDuringReadAcquire);
+  EXPECT_NE(csoundPerformKsmps(csound), 0);
+  ASSERT_NE(capturedObject, nullptr);
+  EXPECT_EQ(acquireJumpCalls, 1);
+  EXPECT_EQ(opcode_dataspace_callback_depth(), 0);
+  ASSERT_GT(copyBaselineRefcount, 0);
+  EXPECT_EQ(opcode_dataspace_refcount(capturedObject->dataspace),
+            copyBaselineRefcount);
+  INSDS *creator = capturedObject->dataspace->insdshead;
+  ASSERT_NE(creator, nullptr);
+  opcode_native_creator_end(csound, creator);
+  opcode_dataspace_release(csound, capturedObject, 1);
+  const size_t allocationsAfterJump = liveCallocs.size();
+  opcode_dataspace_drain(csound);
+  EXPECT_LT(liveCallocs.size(), allocationsAfterJump);
 }
 
 }
