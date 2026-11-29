@@ -86,7 +86,7 @@ instr 1
 endin
 
 instr 9
-  if i(gkChecks) != 25 then
+  if i(gkChecks) != 30 then
     prints "swtfilter mode checks did not complete: %d\n", i(gkChecks)
     exitnow(-1)
   endif
@@ -98,7 +98,8 @@ i 1 0.03 0.02 1 0 1
 i 1 0.06 0.02 2 1 1
 i 1 0.09 0.02 3 1 1
 i 1 0.12 0.02 99 -5 0
-i 9 0.16 0.01
+i 1 0.15 0.01 1e30 1 1
+i 9 0.17 0.01
 e
 </CsScore>
 </CsoundSynthesizer>
