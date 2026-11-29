@@ -147,6 +147,7 @@ typedef struct {
   AUXCH snapMode;
   AUXCH snapBand;
   AUXCH snapSlope;
+  int32_t pendingFallback;
 } SWTFILTER;
 
 int32_t swt_alloc_aux(CSOUND *csound, size_t nbytes, SWT_AUXCH *aux);

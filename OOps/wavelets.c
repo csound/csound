@@ -1308,12 +1308,27 @@ static void swt_filter_apply_frame(const SWTFILTER *p, cs_float *frame,
   }
 }
 
+static void swt_filter_apply_existing(const SWTFILTER *p) {
+  SWTFILTERRAW fallback;
+  int32_t slot;
+  fallback.mode = p->modeFallback;
+  fallback.band = p->bandFallback;
+  fallback.slope = p->slopeFallback;
+  for (slot = 0; slot < p->historyCount; slot++) {
+    cs_float *history = (cs_float *) p->out->history.auxp +
+                        (size_t) slot * (size_t) p->capacity;
+    swt_filter_apply_frame(p, history, (uint64_t) slot, &fallback, 0);
+  }
+  swt_filter_apply_frame(p, (cs_float *) p->out->frame.auxp,
+                         p->in->framecount > 0 ? p->in->framecount - 1 : 0,
+                         &fallback, 0);
+}
+
 int32_t swtfilterset(CSOUND *csound, SWTFILTER *p) {
   int64_t inputOffset = 0;
   int32_t fullOffset;
   int32_t localKsmps;
   size_t snapCount;
-  SWTFILTERRAW fallback;
 
   if (p == NULL || p->in == NULL || p->out == NULL) return NOTOK;
   if (p->in == p->out) {
@@ -1355,6 +1370,7 @@ int32_t swtfilterset(CSOUND *csound, SWTFILTER *p) {
   p->modeFallback = 0.0f;
   p->bandFallback = 0.0f;
   p->slopeFallback = 1.0f;
+  p->pendingFallback = 0;
 
   localKsmps = (int32_t) CS_KSMPS;
   if (localKsmps <= 0) {
@@ -1400,23 +1416,18 @@ int32_t swtfilterset(CSOUND *csound, SWTFILTER *p) {
   swt_filter_clear_snaps(p);
 
   swt_copy_frame(csound, p->out, p->in);
+  if (p->out->frame.auxp == NULL || p->out->history.auxp == NULL) {
+    csound->InitError(csound,
+                      Str("swtfilter: output memory allocation failed\n"));
+    return NOTOK;
+  }
   if (p->modeAudio || p->bandAudio || p->slopeAudio) {
     p->out->latency += p->in->framesize;
+    p->pendingFallback = 1;
+  } else {
+    swt_filter_update_fallback(p, 0);
+    swt_filter_apply_existing(p);
   }
-  fallback.mode = p->modeFallback;
-  fallback.band = p->bandFallback;
-  fallback.slope = p->slopeFallback;
-  {
-    int32_t slot;
-    for (slot = 0; slot < p->historyCount; slot++) {
-      cs_float *history = (cs_float *) p->out->history.auxp +
-                          (size_t) slot * (size_t) p->capacity;
-      swt_filter_apply_frame(p, history, (uint64_t) slot, &fallback, 0);
-    }
-  }
-  swt_filter_apply_frame(p, (cs_float *) p->out->frame.auxp,
-                         p->in->framecount > 0 ? p->in->framecount - 1 : 0,
-                         &fallback, 0);
   p->out->revision++;
   return OK;
 }
@@ -1470,6 +1481,14 @@ int32_t swtfilter(CSOUND *csound, SWTFILTER *p) {
                              Str("swtfilter: SWT history overrun\n"));
   }
   capturedEnd = (int64_t) p->controlBase + (int64_t) nsmps - 1;
+  if (p->pendingFallback) {
+    int32_t first = (int32_t) offset;
+    if (nsmps == 0) first = 0;
+    else if (first >= (int32_t) nsmps) first = (int32_t) nsmps - 1;
+    swt_filter_update_fallback(p, first);
+    swt_filter_apply_existing(p);
+    p->pendingFallback = 0;
+  }
   if (anyAudio && offset < nsmps) {
     swt_filter_update_fallback(p, (int32_t) offset);
     swt_filter_capture(p, (int32_t) offset, (int32_t) nsmps);
