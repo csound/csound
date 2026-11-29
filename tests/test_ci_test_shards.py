@@ -42,6 +42,22 @@ class ShardCoverageTests(unittest.TestCase):
             shards.partition(list(reversed(self.ctest)), list(reversed(self.csd)), 4),
         )
 
+    def test_historical_costs_spread_long_tests_between_shards(self):
+        """Spread long tests across runners even when their names sort together."""
+        costs = {
+            "ctest": {f"unit-{index}": 20 for index in range(4)},
+            "csd": {f"test-{index}.csd": 20 for index in range(4)},
+        }
+        plan = shards.partition(self.ctest, self.csd, 4, costs)
+        for suite, names in costs.items():
+            totals = []
+            for group in plan["shards"]:
+                self.assertEqual(len(names.keys() & set(group[suite])), 1)
+                totals.append(sum(names.get(name, 1) for name in group[suite]))
+            self.assertLessEqual(max(totals) - min(totals), 1)
+        self.assertEqual(plan, shards.partition(
+            list(reversed(self.ctest)), list(reversed(self.csd)), 4, costs))
+
     def test_transitive_fixtures_stay_together(self):
         """Keep setup, consumers and cleanup together across linked fixtures."""
         self.ctest[0]["properties"] = [{"name": "FIXTURES_SETUP", "value": ["a"]}]
@@ -51,7 +67,8 @@ class ShardCoverageTests(unittest.TestCase):
         ]
         self.ctest[2]["properties"] = [{"name": "FIXTURES_REQUIRED", "value": ["b"]}]
         self.ctest[3]["properties"] = [{"name": "FIXTURES_CLEANUP", "value": ["a"]}]
-        plan = shards.partition(self.ctest, self.csd, 4)
+        plan = shards.partition(self.ctest, self.csd, 4,
+                                {"ctest": {"unit-0": 20, "unit-1": 15}})
         group = next(group for group in plan["shards"] if "unit-0" in group["ctest"])
         self.assertTrue({"unit-0", "unit-1", "unit-2", "unit-3"} <= set(group["ctest"]))
 
@@ -124,6 +141,38 @@ class ShardCoverageTests(unittest.TestCase):
                         reports[1][suite][0], reports[0][suite][0])
                 with self.subTest(suite=suite, change=change), self.assertRaises(ValueError):
                     self.audit(reports)
+
+
+class TimingTests(unittest.TestCase):
+    def test_invalid_cost_entries_leave_other_costs_usable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "timings.json"
+            shards.write_json(path, {"ctest": {"long": 2.5, "bad": "20",
+                                               "infinite": float("inf")},
+                                     "csd": {"zero": 0, "boolean": True}})
+            self.assertEqual(shards.load_timings(path), {"ctest": {"long": 2.5}, "csd": {}})
+
+    def test_timing_costs_account_for_runner_speed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for index, scale in enumerate((1, 4)):
+                report = root / str(index)
+                report.mkdir()
+                (report / "executed.json").write_text("{}")
+                xml = []
+                csd = []
+                for name, cost in (("short", 1), ("typical", 2), ("long", 10)):
+                    xml.append(f'<testcase name="{name}-{index}" time="{cost * scale}"/>')
+                    csd.append(f'Test 1: {name} ({name}-{index}.csd)\nReturn Code: 0\n'
+                               f'Execution Time: {cost * scale:.2f}s\n')
+                (report / "ctest.xml").write_text("<testsuite>" + "".join(xml) + "</testsuite>")
+                (report / "csd-results.txt").write_text("".join(csd))
+            output = root / "timings.json"
+            shards.record_timings(SimpleNamespace(results=root, output=output))
+            self.assertEqual(shards.load_timings(output), {
+                "ctest": {"long-0": 5, "long-1": 5},
+                "csd": {"long-0.csd": 5, "long-1.csd": 5},
+            })
 
 
 if __name__ == "__main__":

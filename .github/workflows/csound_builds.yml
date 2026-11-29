@@ -72,6 +72,8 @@ jobs:
   linux_ubuntu_build:
     name: Linux/Ubuntu - build
     runs-on: ubuntu-latest
+    outputs:
+      wasi-sdk-shard: ${{ steps.wasi-sdk-shard.outputs.shard }}
     env:
       CC: clang
       CXX: clang++
@@ -140,23 +142,44 @@ jobs:
           cd build
           ninja
 
-      - name: Require the Wasmtime opcode cache test
-        shell: bash
-        run: |
-          ctest --test-dir build -R '^commandline_wasmtime_opcode_cache$' --show-only=json-v1 | python3 -c '
-          import json
-          import sys
+      - name: Restore Ubuntu test timings
+        uses: actions/cache/restore@v6.1.0
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/linux-ubuntu-timings.json
+          key: ubuntu-test-timings-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ubuntu-test-timings-v1-
 
-          if not any(test["name"] == "commandline_wasmtime_opcode_cache"
-                     for test in json.load(sys.stdin)["tests"]):
-              sys.exit("Wasmtime opcode cache test was not registered")
-          '
+      - name: Use baseline timings when the cache is cold
+        run: |
+          if [[ ! -s "$RUNNER_TEMP/linux-ubuntu-timings.json" ]]; then
+            cp .github/scripts/linux-ubuntu-test-timings.json "$RUNNER_TEMP/linux-ubuntu-timings.json"
+          fi
 
       - name: Publish test build
         uses: ./.github/actions/publish-test-build
         with:
           build: build
           name: linux-ubuntu
+          timings: ${{ runner.temp }}/linux-ubuntu-timings.json
+
+      - name: Find the Wasmtime fixture shard
+        id: wasi-sdk-shard
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          plan = json.loads(Path('.ci-test-plans/linux-ubuntu.json').read_text())
+          required = {'commandline_wasmtime_opcode_fixture', 'commandline_wasmtime_opcode_cache'}
+          matches = [index for index, shard in enumerate(plan['shards'])
+                     if required.issubset(shard['ctest'])]
+          if len(matches) != 1:
+              raise SystemExit('The Wasmtime cache test and its fixture must share a shard')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'shard={matches[0]}', file=output)
+          PY
 
   linux_ubuntu_tests:
     name: Linux/Ubuntu - tests ${{ matrix.part }} of 4
@@ -178,6 +201,8 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: ./.github/actions/native-test-deps
       - uses: ./.github/actions/setup-wasm-test-toolchain
+        with:
+          install-wasi-sdk: ${{ format('{0}', matrix.shard) == needs.linux_ubuntu_build.outputs.wasi-sdk-shard }}
       - uses: ./.github/actions/run-test-shard
         with:
           build: build
@@ -199,6 +224,19 @@ jobs:
       - uses: ./.github/actions/audit-test-shards
         with:
           name: linux-ubuntu
+      - name: Record Ubuntu test timings
+        id: record-timings
+        continue-on-error: true
+        run: |
+          python3 .github/scripts/ci-test-shards.py timings \
+            --results .ci-test-results --output "$RUNNER_TEMP/linux-ubuntu-timings.json"
+      - name: Save Ubuntu test timings
+        if: steps.record-timings.outcome == 'success'
+        uses: actions/cache/save@v6.1.0
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/linux-ubuntu-timings.json
+          key: ubuntu-test-timings-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
   linux_sanitizer_build:
     name: Linux ASan + UBSan - build
