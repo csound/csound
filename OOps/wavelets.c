@@ -906,6 +906,11 @@ int32_t swtaddsynset(CSOUND *csound, SWT_ADDSYN *p) {
     csound->InitError(csound, Str("swtaddsyn: uninitialised SWT frame\n"));
     return NOTOK;
   }
+  if (p->in->olaMode != SWT_OLA_DIRECT) {
+    csound->InitError(csound,
+                      Str("swtaddsyn: overlap-add SWT frames not supported\n"));
+    return NOTOK;
+  }
   bands = p->in->levels + 1;
   if ((size_t) bands > SIZE_MAX / 12 / sizeof(cs_float)) {
     csound->InitError(csound, Str("swtaddsyn: subband state is too large\n"));
@@ -920,8 +925,7 @@ int32_t swtaddsynset(CSOUND *csound, SWT_ADDSYN *p) {
   p->generation = p->in->generation;
   p->streamStart = p->in->startSample;
   p->nextFrame = 0;
-  p->outpos = (int64_t) csound->GetCurrentTimeSamples(csound) +
-              (int64_t) p->h.insdshead->ksmps_offset;
+  p->outpos = (int64_t) csound->GetCurrentTimeSamples(csound);
   p->frameStart = p->streamStart + p->latency;
   if (p->in->framecount > (uint64_t) (INT64_MAX / p->hopsize)) {
     csound->InitError(csound, Str("swtaddsyn: SWT frame count is too large\n"));
@@ -940,12 +944,15 @@ int32_t swtaddsynset(CSOUND *csound, SWT_ADDSYN *p) {
   csound->AuxAlloc(csound, bandBytes, &p->prevPhase);
   csound->AuxAlloc(csound, bandBytes, &p->oscPhase);
   csound->AuxAlloc(csound, bandBytes, &p->bandScale);
+  csound->AuxAlloc(csound, bandBytes, &p->freqReady);
   if (p->coef.auxp == NULL || p->xnm1.auxp == NULL || p->ynm1.auxp == NULL ||
       p->filtFreq.auxp == NULL || p->prevPhase.auxp == NULL ||
-      p->oscPhase.auxp == NULL || p->bandScale.auxp == NULL) {
+      p->oscPhase.auxp == NULL || p->bandScale.auxp == NULL ||
+      p->freqReady.auxp == NULL) {
     csound->InitError(csound, Str("swtaddsyn: memory allocation failed\n"));
     return NOTOK;
   }
+  memset(p->freqReady.auxp, 0, bandBytes);
   coef = (cs_float *) p->coef.auxp;
   for (i = 0; i < 12; i++) {
     cs_double polefreq = swtaddsyn_poles[i] * 15.0;
@@ -971,6 +978,7 @@ int32_t swtaddsyn(CSOUND *csound, SWT_ADDSYN *p) {
   cs_float *prevPhase = (cs_float *) p->prevPhase.auxp;
   cs_float *oscPhase = (cs_float *) p->oscPhase.auxp;
   cs_float *bandScale = (cs_float *) p->bandScale.auxp;
+  cs_float *freqReady = (cs_float *) p->freqReady.auxp;
   const cs_float *frame;
   const cs_float *history;
   cs_double sr = (cs_double) CS_ESR;
@@ -985,10 +993,12 @@ int32_t swtaddsyn(CSOUND *csound, SWT_ADDSYN *p) {
 
   if (aout == NULL || coef == NULL || xnm1 == NULL || ynm1 == NULL ||
       filtFreq == NULL || prevPhase == NULL || oscPhase == NULL ||
-      bandScale == NULL || p->in->frame.auxp == NULL) return NOTOK;
+      bandScale == NULL || freqReady == NULL ||
+      p->in->frame.auxp == NULL) return NOTOK;
   if (p->in->framesize != p->framesize ||
       p->in->hopsize != p->hopsize ||
       (p->in->latency > 0 ? p->in->latency : p->framesize) != p->latency ||
+      p->in->olaMode != SWT_OLA_DIRECT ||
       (int64_t) p->in->levels + 1 != p->bands ||
       (int64_t) p->in->levels * p->framesize + p->framesize !=
           p->in->capacity) {
@@ -1011,6 +1021,7 @@ int32_t swtaddsyn(CSOUND *csound, SWT_ADDSYN *p) {
     memset(filtFreq, 0, bandBytes);
     memset(prevPhase, 0, bandBytes);
     memset(oscPhase, 0, bandBytes);
+    memset(freqReady, 0, bandBytes);
     p->generation = p->in->generation;
     p->streamStart = p->in->startSample;
     p->nextFrame = 0;
@@ -1062,9 +1073,11 @@ int32_t swtaddsyn(CSOUND *csound, SWT_ADDSYN *p) {
       else if (delta <= -PI) delta += TWOPI;
       prevPhase[b] = phase;
       if (amp >= (cs_float) thresh) {
+        freqReady[b] = 1;
         filtFreq[b] += (cs_float) (slew * (delta * sr / TWOPI -
                                            (cs_double) filtFreq[b]));
       }
+      if (freqReady[b] == 0) continue;
       freq = (cs_double) filtFreq[b] * (cs_double) bandScale[b] + shift;
       if (freq > sr * 0.49) freq = sr * 0.49;
       else if (freq < -sr * 0.49) freq = -sr * 0.49;

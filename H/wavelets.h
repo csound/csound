@@ -117,6 +117,7 @@ typedef struct {
   AUXCH prevPhase;
   AUXCH oscPhase;
   AUXCH bandScale;
+  AUXCH freqReady;
 } SWT_ADDSYN;
 
 int32_t swt_alloc_aux(CSOUND *csound, size_t nbytes, SWT_AUXCH *aux);
