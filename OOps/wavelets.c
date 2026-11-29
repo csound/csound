@@ -872,3 +872,227 @@ int32_t swtsynth(CSOUND *csound, SWTSYNTH *p) {
   }
   return OK;
 }
+
+static const cs_double swtaddsyn_poles[12] = {
+  0.3609, 2.7412, 11.1573, 44.7581, 179.6242, 798.4578,
+  1.2524, 5.5671, 22.3423, 89.6271, 364.7914, 2770.1114
+};
+
+static cs_float swtaddsyn_allpass(cs_float input, const cs_float *coef,
+                                   cs_float *xnm1, cs_float *ynm1,
+                                   int32_t count) {
+  cs_float xn = input;
+  int32_t j;
+  for (j = 0; j < count; j++) {
+    cs_float yn = coef[j] * (xn - ynm1[j]) + xnm1[j];
+    xnm1[j] = xn;
+    ynm1[j] = yn;
+    xn = yn;
+  }
+  return xn;
+}
+
+int32_t swtaddsynset(CSOUND *csound, SWT_ADDSYN *p) {
+  int32_t framesize, bands, i;
+  size_t bandBytes, stateBytes;
+  cs_float *coef;
+
+  if (p == NULL || p->in == NULL) return NOTOK;
+  framesize = p->in->framesize;
+  if (framesize < 2 || p->in->hopsize < 1 || p->in->hopsize > framesize ||
+      p->in->levels < 0 || p->in->capacity < framesize ||
+      p->in->frame.auxp == NULL ||
+      ((int64_t) p->in->levels + 1) * framesize != p->in->capacity) {
+    csound->InitError(csound, Str("swtaddsyn: uninitialised SWT frame\n"));
+    return NOTOK;
+  }
+  if (p->in->olaMode != SWT_OLA_DIRECT) {
+    csound->InitError(csound,
+                      Str("swtaddsyn: overlap-add SWT frames not supported\n"));
+    return NOTOK;
+  }
+  bands = p->in->levels + 1;
+  if ((size_t) bands > SIZE_MAX / 12 / sizeof(cs_float)) {
+    csound->InitError(csound, Str("swtaddsyn: subband state is too large\n"));
+    return NOTOK;
+  }
+  bandBytes = (size_t) bands * sizeof(cs_float);
+  stateBytes = bandBytes * 12;
+  p->bands = bands;
+  p->framesize = framesize;
+  p->hopsize = p->in->hopsize;
+  p->latency = p->in->latency > 0 ? p->in->latency : framesize;
+  p->generation = p->in->generation;
+  p->streamStart = p->in->startSample;
+  p->nextFrame = 0;
+  p->outpos = (int64_t) csound->GetCurrentTimeSamples(csound);
+  p->frameStart = p->streamStart + p->latency;
+  if (p->in->framecount > (uint64_t) (INT64_MAX / p->hopsize)) {
+    csound->InitError(csound, Str("swtaddsyn: SWT frame count is too large\n"));
+    return NOTOK;
+  }
+  while (p->nextFrame < p->in->framecount && p->frameStart < p->outpos) {
+    p->nextFrame++;
+    p->frameStart += p->hopsize;
+  }
+  p->framePos = p->hopsize;
+
+  csound->AuxAlloc(csound, 12 * sizeof(cs_float), &p->coef);
+  csound->AuxAlloc(csound, stateBytes, &p->xnm1);
+  csound->AuxAlloc(csound, stateBytes, &p->ynm1);
+  csound->AuxAlloc(csound, bandBytes, &p->filtFreq);
+  csound->AuxAlloc(csound, bandBytes, &p->prevPhase);
+  csound->AuxAlloc(csound, bandBytes, &p->oscPhase);
+  csound->AuxAlloc(csound, bandBytes, &p->bandScale);
+  csound->AuxAlloc(csound, bandBytes, &p->freqReady);
+  if (p->coef.auxp == NULL || p->xnm1.auxp == NULL || p->ynm1.auxp == NULL ||
+      p->filtFreq.auxp == NULL || p->prevPhase.auxp == NULL ||
+      p->oscPhase.auxp == NULL || p->bandScale.auxp == NULL ||
+      p->freqReady.auxp == NULL) {
+    csound->InitError(csound, Str("swtaddsyn: memory allocation failed\n"));
+    return NOTOK;
+  }
+  memset(p->freqReady.auxp, 0, bandBytes);
+  coef = (cs_float *) p->coef.auxp;
+  for (i = 0; i < 12; i++) {
+    cs_double polefreq = swtaddsyn_poles[i] * 15.0;
+    cs_double alpha = TWOPI * polefreq * 0.5 *
+                      (cs_double) p->h.insdshead->onedsr;
+    cs_double beta = (1.0 - alpha) / (1.0 + alpha);
+    coef[i] = (cs_float) -beta;
+  }
+  return OK;
+}
+
+int32_t swtaddsyn(CSOUND *csound, SWT_ADDSYN *p) {
+  uint32_t offset = p->h.insdshead->ksmps_offset;
+  uint32_t early = p->h.insdshead->ksmps_no_end;
+  uint32_t nsmps = CS_KSMPS - early;
+  uint32_t n;
+  int32_t b;
+  cs_float *aout = p->aout;
+  cs_float *coef = (cs_float *) p->coef.auxp;
+  cs_float *xnm1 = (cs_float *) p->xnm1.auxp;
+  cs_float *ynm1 = (cs_float *) p->ynm1.auxp;
+  cs_float *filtFreq = (cs_float *) p->filtFreq.auxp;
+  cs_float *prevPhase = (cs_float *) p->prevPhase.auxp;
+  cs_float *oscPhase = (cs_float *) p->oscPhase.auxp;
+  cs_float *bandScale = (cs_float *) p->bandScale.auxp;
+  cs_float *freqReady = (cs_float *) p->freqReady.auxp;
+  const cs_float *frame;
+  const cs_float *history;
+  cs_double sr = (cs_double) CS_ESR;
+  cs_double phaseStep = TWOPI / sr;
+  cs_double ratio = (cs_double) *p->kratio;
+  cs_double stretch = (cs_double) *p->kstretch;
+  cs_double shift = (cs_double) *p->kshift;
+  cs_double thresh = (cs_double) *p->kthresh;
+  cs_double slew = (cs_double) *p->kslew;
+  size_t stateBytes = (size_t) p->bands * 12 * sizeof(cs_float);
+  size_t bandBytes = (size_t) p->bands * sizeof(cs_float);
+
+  if (aout == NULL || coef == NULL || xnm1 == NULL || ynm1 == NULL ||
+      filtFreq == NULL || prevPhase == NULL || oscPhase == NULL ||
+      bandScale == NULL || freqReady == NULL ||
+      p->in->frame.auxp == NULL) return NOTOK;
+  if (p->in->framesize != p->framesize ||
+      p->in->hopsize != p->hopsize ||
+      (p->in->latency > 0 ? p->in->latency : p->framesize) != p->latency ||
+      p->in->olaMode != SWT_OLA_DIRECT ||
+      (int64_t) p->in->levels + 1 != p->bands ||
+      (int64_t) p->in->levels * p->framesize + p->framesize !=
+          p->in->capacity) {
+    return csound->PerfError(csound, &p->h,
+                             Str("swtaddsyn: SWT frame layout changed\n"));
+  }
+  if (UNLIKELY(offset)) memset(aout, 0, offset * sizeof(cs_float));
+  if (UNLIKELY(early)) memset(aout + nsmps, 0, early * sizeof(cs_float));
+  if (slew < 0.0) slew = 0.0;
+  else if (slew > 1.0) slew = 1.0;
+  if (thresh < 0.0) thresh = -thresh;
+  if (stretch < 0.0) stretch = -stretch;
+  for (b = 0; b < p->bands; b++) {
+    bandScale[b] = (cs_float) (ratio * pow(stretch, (cs_double) b));
+  }
+  if (p->in->generation != p->generation ||
+      p->in->framecount < p->nextFrame) {
+    memset(xnm1, 0, stateBytes);
+    memset(ynm1, 0, stateBytes);
+    memset(filtFreq, 0, bandBytes);
+    memset(prevPhase, 0, bandBytes);
+    memset(oscPhase, 0, bandBytes);
+    memset(freqReady, 0, bandBytes);
+    p->generation = p->in->generation;
+    p->streamStart = p->in->startSample;
+    p->nextFrame = 0;
+    p->frameStart = p->streamStart + p->latency;
+    if (p->in->framecount > (uint64_t) (INT64_MAX / p->hopsize)) {
+      return csound->PerfError(csound, &p->h,
+                               Str("swtaddsyn: SWT frame count is too large\n"));
+    }
+    while (p->nextFrame < p->in->framecount && p->frameStart < p->outpos) {
+      p->nextFrame++;
+      p->frameStart += p->hopsize;
+    }
+    p->framePos = p->hopsize;
+  }
+  if (swt_history_overrun(p->in, p->nextFrame)) {
+    return csound->PerfError(csound, &p->h,
+                             Str("swtaddsyn: SWT history overrun\n"));
+  }
+  history = (const cs_float *) p->in->history.auxp;
+  for (n = offset; n < nsmps; n++) {
+    cs_float sum = 0.0;
+    int64_t pos = p->outpos + (int64_t) n;
+    if (p->framePos >= p->hopsize) {
+      if (p->nextFrame >= p->in->framecount || pos < p->frameStart) {
+        aout[n] = 0.0;
+        continue;
+      }
+      p->framePos = 0;
+    }
+    if (history != NULL && p->in->historyCount > 0) {
+      size_t slot = (size_t) (p->nextFrame % (uint64_t) p->in->historyCount);
+      frame = history + slot * (size_t) p->in->capacity;
+    } else {
+      frame = (const cs_float *) p->in->frame.auxp;
+    }
+    for (b = 0; b < p->bands; b++) {
+      cs_float *bxnm1 = xnm1 + (size_t) b * 12;
+      cs_float *bynm1 = ynm1 + (size_t) b * 12;
+      cs_float x = frame[(size_t) b * p->framesize + (size_t) p->framePos];
+      cs_float realPart = swtaddsyn_allpass(x, coef + 6, bxnm1 + 6,
+                                             bynm1 + 6, 6);
+      cs_float quadPart = swtaddsyn_allpass(x, coef, bxnm1, bynm1, 6);
+      cs_float amp = SQRT(realPart * realPart + quadPart * quadPart);
+      cs_float phase = (cs_float) ATAN2((cs_double) quadPart,
+                                        (cs_double) realPart);
+      cs_double delta = (cs_double) phase - (cs_double) prevPhase[b];
+      cs_double freq;
+      if (delta > PI) delta -= TWOPI;
+      else if (delta <= -PI) delta += TWOPI;
+      prevPhase[b] = phase;
+      if (amp >= (cs_float) thresh) {
+        freqReady[b] = 1;
+        filtFreq[b] += (cs_float) (slew * (delta * sr / TWOPI -
+                                           (cs_double) filtFreq[b]));
+      }
+      if (freqReady[b] == 0) continue;
+      freq = (cs_double) filtFreq[b] * (cs_double) bandScale[b] + shift;
+      if (freq > sr * 0.49) freq = sr * 0.49;
+      else if (freq < -sr * 0.49) freq = -sr * 0.49;
+      oscPhase[b] += (cs_float) (phaseStep * freq);
+      if (oscPhase[b] > (cs_float) TWOPI) oscPhase[b] -= (cs_float) TWOPI;
+      else if (oscPhase[b] < -(cs_float) TWOPI) oscPhase[b] += (cs_float) TWOPI;
+      sum += amp * (cs_float) COS((cs_double) oscPhase[b]);
+    }
+    aout[n] = sum;
+    p->framePos++;
+    if (p->framePos >= p->hopsize) {
+      p->nextFrame++;
+      p->frameStart += p->hopsize;
+    }
+  }
+  p->outpos += (int64_t) CS_KSMPS;
+  return OK;
+}

@@ -91,6 +91,35 @@ typedef struct {
   AUXCH outbuf;
 } SWTSYNTH;
 
+typedef struct {
+  OPDS h;
+  cs_float *aout;
+  SWTDAT *in;
+  cs_float *kratio;
+  cs_float *kstretch;
+  cs_float *kshift;
+  cs_float *kthresh;
+  cs_float *kslew;
+  int32_t bands;
+  int32_t framesize;
+  int32_t hopsize;
+  int32_t latency;
+  uint64_t generation;
+  uint64_t nextFrame;
+  int64_t frameStart;
+  int64_t framePos;
+  int64_t streamStart;
+  int64_t outpos;
+  AUXCH coef;
+  AUXCH xnm1;
+  AUXCH ynm1;
+  AUXCH filtFreq;
+  AUXCH prevPhase;
+  AUXCH oscPhase;
+  AUXCH bandScale;
+  AUXCH freqReady;
+} SWT_ADDSYN;
+
 int32_t swt_alloc_aux(CSOUND *csound, size_t nbytes, SWT_AUXCH *aux);
 void swt_free_aux(CSOUND *csound, SWT_AUXCH *aux);
 void swt_free_var_mem(void *csound, void *varMem);
@@ -116,6 +145,8 @@ int32_t swtsetset(CSOUND *csound, SWTSET *p);
 int32_t swtset(CSOUND *csound, SWTSET *p);
 int32_t swtsynthset(CSOUND *csound, SWTSYNTH *p);
 int32_t swtsynth(CSOUND *csound, SWTSYNTH *p);
+int32_t swtaddsynset(CSOUND *csound, SWT_ADDSYN *p);
+int32_t swtaddsyn(CSOUND *csound, SWT_ADDSYN *p);
 
 #ifdef __cplusplus
 }
