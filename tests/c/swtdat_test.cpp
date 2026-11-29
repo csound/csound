@@ -45,6 +45,20 @@ void freeFrame(SWTDAT &frame) {
   std::free(frame.history.auxp);
 }
 
+struct AllocationFailureState {
+  void *(*allocate)(CSOUND *, size_t);
+  int32_t (*initError)(CSOUND *, const char *, ...);
+  bool reached = false;
+  bool errorReported = false;
+  size_t target = 0;
+};
+
+int32_t recordInitError(CSOUND *cs, const char *, ...) {
+  auto &state = *static_cast<AllocationFailureState *>(csoundGetHostData(cs));
+  state.errorReported = true;
+  return 1;
+}
+
 TEST(SwtDataAccessors, ReturnsMetadataAndBandLayout) {
   SWTDAT frame = makeFrame();
 
@@ -184,29 +198,30 @@ TEST(SwtFilterInit, ReportsOutputAllocationFailure) {
   filter.kslope = &slope;
   filter.h.insdshead = &insds;
 
-  struct AllocationFailure {
-    void *(*allocate)(CSOUND *, size_t);
-    bool reached = false;
-    size_t target = 0;
-  } failure{csound->Calloc, false, source.frame.size};
+  AllocationFailureState failure{csound->Calloc, csound->InitError, false,
+                                 false, source.frame.size};
   INSDS *curip = csound->curip;
   csound->curip = &insds;
   csoundSetHostData(csound, &failure);
   csound->Calloc = [](CSOUND *cs, size_t size) -> void * {
-    auto &state = *static_cast<AllocationFailure *>(csoundGetHostData(cs));
+    auto &state =
+        *static_cast<AllocationFailureState *>(csoundGetHostData(cs));
     if (!state.reached && size == state.target) {
       state.reached = true;
       return nullptr;
     }
     return state.allocate(cs, size);
   };
+  csound->InitError = recordInitError;
 
   EXPECT_EQ(swtfilterset(csound, &filter), NOTOK);
 
   csound->Calloc = failure.allocate;
+  csound->InitError = failure.initError;
   csoundSetHostData(csound, nullptr);
   csound->curip = curip;
   EXPECT_TRUE(failure.reached);
+  EXPECT_TRUE(failure.errorReported);
   EXPECT_EQ(output.frame.auxp, nullptr);
   EXPECT_NE(output.history.auxp, nullptr);
 
