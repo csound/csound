@@ -188,14 +188,22 @@ TEST(SwtFilterInit, ReportsOutputAllocationFailure) {
   INSDS insds;
   std::memset(&insds, 0, sizeof(insds));
   insds.ksmps = 32;
-  cs_float mode = 0.0f;
-  cs_float band = 0.0f;
-  cs_float slope = 1.0f;
+  const CS_TYPE *kType = csound->GetType(csound, "k");
+  ASSERT_NE(kType, nullptr);
+  CS_VAR_MEM modeSlot{};
+  modeSlot.varType = kType;
+  modeSlot.value = 0.0f;
+  CS_VAR_MEM bandSlot{};
+  bandSlot.varType = kType;
+  bandSlot.value = 0.0f;
+  CS_VAR_MEM slopeSlot{};
+  slopeSlot.varType = kType;
+  slopeSlot.value = 1.0f;
   filter.in = &source;
   filter.out = &output;
-  filter.kmode = &mode;
-  filter.kband = &band;
-  filter.kslope = &slope;
+  filter.kmode = &modeSlot.value;
+  filter.kband = &bandSlot.value;
+  filter.kslope = &slopeSlot.value;
   filter.h.insdshead = &insds;
 
   AllocationFailureState failure{csound->Calloc, csound->InitError, false,
