@@ -194,7 +194,7 @@ TEST(SwtFilterInit, ReportsOutputAllocationFailure) {
   csoundSetHostData(csound, &failure);
   csound->Calloc = [](CSOUND *cs, size_t size) -> void * {
     auto &state = *static_cast<AllocationFailure *>(csoundGetHostData(cs));
-    if (size == state.target) {
+    if (!state.reached && size == state.target) {
       state.reached = true;
       return nullptr;
     }
