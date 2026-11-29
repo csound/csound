@@ -1231,14 +1231,22 @@ jobs:
 
       - name: Adjust link paths in libraries
         run: |
-          install_name_tool -id /Applications/Csound/CsoundLib64.framework/CsoundLib64 csound_install/CsoundLib64.framework/CsoundLib64
-          install_name_tool -delete_rpath /Users/runner/work/csound/csound/csound_install csound_install/CsoundLib64.framework/CsoundLib64
-          install_name_tool -change @rpath/CsoundLib64.framework/Versions/7.0/CsoundLib64 /Applications/Csound/CsoundLib64.framework/Versions/7.0/CsoundLib64 csound_install/bin/csound
-          install_name_tool -change @rpath/libportmidi.2.dylib @loader_path/../../../../libs/libportmidi.dylib csound_install/CsoundLib64.framework/Versions/7.0/Resources/Opcodes64/libpmidi.dylib
+          framework=CsoundLib64.framework
+          staged_framework="csound_install/$framework"
+          version=$(readlink "$staged_framework/Versions/Current")
+          framework_library="$framework/Versions/$version/CsoundLib64"
+          installed_library="/Applications/Csound/$framework_library"
+          opcodes="$staged_framework/Resources/Opcodes64"
+
+          install_name_tool -id "/Applications/Csound/$framework/CsoundLib64" "$staged_framework/CsoundLib64"
+          install_name_tool -delete_rpath "$PWD/csound_install" "$staged_framework/CsoundLib64"
+          install_name_tool -change "@rpath/$framework_library" "$installed_library" csound_install/bin/csound
+          otool -L csound_install/bin/csound | grep -F "$installed_library"
+          install_name_tool -change @rpath/libportmidi.2.dylib @loader_path/../../../../libs/libportmidi.dylib "$opcodes/libpmidi.dylib"
           install_name_tool -add_rpath /Applications/Csound/CsoundLib64.framework/libs portmidi_install/lib/libportmidi.dylib
-          install_name_tool -change @rpath/libportaudio.2.dylib @loader_path/../../../../libs/libportaudio.dylib csound_install/CsoundLib64.framework/Versions/7.0/Resources/Opcodes64/librtpa.dylib
+          install_name_tool -change @rpath/libportaudio.2.dylib @loader_path/../../../../libs/libportaudio.dylib "$opcodes/librtpa.dylib"
           install_name_tool -add_rpath /Applications/Csound/CsoundLib64.framework/libs portaudio_install/lib/libportaudio.dylib
-          install_name_tool -change @rpath/liblo.7.dylib @loader_path/../../../../libs/liblo.dylib csound_install/CsoundLib64.framework/Versions/7.0/Resources/Opcodes64/libosc.dylib
+          install_name_tool -change @rpath/liblo.7.dylib @loader_path/../../../../libs/liblo.dylib "$opcodes/libosc.dylib"
           install_name_tool -add_rpath /Applications/Csound/CsoundLib64.framework/libs liblo_install/lib/liblo.dylib
 
       - name: Import macOS signing certificates
@@ -1294,18 +1302,17 @@ jobs:
 
       - name: Prepare installer contents
         run: |
-          mkdir csound_install/CsoundLib64.framework/Versions/7.0/Resources/Python
-          cp languages/python/ctcsound.py csound_install/CsoundLib64.framework/Versions/7.0/Resources/Python
+          resources=csound_install/CsoundLib64.framework/Resources
+          mkdir "$resources/Python"
+          cp languages/python/ctcsound.py "$resources/Python"
 
           mkdir csound_install/CsoundLib64.framework/libs
           cp portmidi_install/lib/*.dylib csound_install/CsoundLib64.framework/libs
           cp portaudio_install/lib/*.dylib csound_install/CsoundLib64.framework/libs
           cp liblo_install/lib/*.dylib csound_install/CsoundLib64.framework/libs
 
-          mkdir -p csound_install/CsoundLib64.framework/Versions/7.0/Resources/cmake
-          cp csound_install/share/csound/CsoundConfig.cmake csound_install/CsoundLib64.framework/Versions/7.0/Resources/cmake/
-          cp csound_install/share/csound/CsoundConfigVersion.cmake csound_install/CsoundLib64.framework/Versions/7.0/Resources/cmake/
-          cp csound_install/share/csound/FindCsound.cmake csound_install/CsoundLib64.framework/Versions/7.0/Resources/cmake/
+          mkdir -p "$resources/cmake"
+          cp csound_install/share/csound/{CsoundConfig,CsoundConfigVersion,FindCsound}.cmake "$resources/cmake/"
 
           mkdir -p csound_install/PkgContents/Applications/Csound
           mv csound_install/bin/csound csound_install/PkgContents/Applications/Csound/.
