@@ -120,6 +120,35 @@ typedef struct {
   AUXCH freqReady;
 } SWT_ADDSYN;
 
+typedef struct {
+  OPDS h;
+  SWTDAT *out;
+  SWTDAT *in;
+  cs_float *kmode;
+  cs_float *kband;
+  cs_float *kslope;
+  int32_t modeAudio;
+  int32_t bandAudio;
+  int32_t slopeAudio;
+  int32_t N;
+  int32_t H;
+  int32_t J;
+  int32_t bands;
+  int32_t capacity;
+  int32_t historyCount;
+  uint64_t lastFrame;
+  uint64_t generation;
+  int64_t streamStart;
+  int64_t controlBase;
+  cs_float modeFallback;
+  cs_float bandFallback;
+  cs_float slopeFallback;
+  AUXCH snapFrame;
+  AUXCH snapMode;
+  AUXCH snapBand;
+  AUXCH snapSlope;
+} SWTFILTER;
+
 int32_t swt_alloc_aux(CSOUND *csound, size_t nbytes, SWT_AUXCH *aux);
 void swt_free_aux(CSOUND *csound, SWT_AUXCH *aux);
 void swt_free_var_mem(void *csound, void *varMem);
@@ -147,6 +176,8 @@ int32_t swtsynthset(CSOUND *csound, SWTSYNTH *p);
 int32_t swtsynth(CSOUND *csound, SWTSYNTH *p);
 int32_t swtaddsynset(CSOUND *csound, SWT_ADDSYN *p);
 int32_t swtaddsyn(CSOUND *csound, SWT_ADDSYN *p);
+int32_t swtfilterset(CSOUND *csound, SWTFILTER *p);
+int32_t swtfilter(CSOUND *csound, SWTFILTER *p);
 
 #ifdef __cplusplus
 }
