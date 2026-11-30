@@ -734,7 +734,10 @@ else()
     endif()
 endif()
 
-# set default user plugin directory (independent of CS_OPCODE_DIR)
+# Keep user plugins in an API-versioned directory so separate Csound versions
+# do not load two installed copies of the same plugin. See the 7.01 release
+# notes for the upgrade path from 7.0.
+# This directory is independent of CS_OPCODE_DIR.
 if(APPLE)
     # dir relative to $HOME
     if(USE_DOUBLE)
