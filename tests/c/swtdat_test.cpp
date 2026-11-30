@@ -530,9 +530,7 @@ TEST(SwtVocInit, ReportsAllocationFailure) {
   voc.h.insdshead = &insds;
 
   AllocationFailureState failure{csound->Calloc, csound->InitError, false,
-                                 false,
-                                 static_cast<size_t>(car.levels + 1) *
-                                     sizeof(double)};
+                                  false, car.frame.size};
   INSDS *curip = csound->curip;
   csound->curip = &insds;
   csoundSetHostData(csound, &failure);
@@ -555,7 +553,7 @@ TEST(SwtVocInit, ReportsAllocationFailure) {
   csound->curip = curip;
   EXPECT_TRUE(failure.reached);
   EXPECT_TRUE(failure.errorReported);
-  EXPECT_EQ(voc.emaMod.auxp, nullptr);
+  EXPECT_EQ(voc.out->frame.auxp, nullptr);
 
   freeVocState(csound, voc);
   CS_VAR_TYPE_SWT.freeVariableMemory(csound, &output);
