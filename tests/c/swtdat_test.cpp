@@ -45,6 +45,20 @@ void freeFrame(SWTDAT &frame) {
   std::free(frame.history.auxp);
 }
 
+struct AllocationFailureState {
+  void *(*allocate)(CSOUND *, size_t);
+  int32_t (*initError)(CSOUND *, const char *, ...);
+  bool reached = false;
+  bool errorReported = false;
+  size_t target = 0;
+};
+
+int32_t recordInitError(CSOUND *cs, const char *, ...) {
+  auto &state = *static_cast<AllocationFailureState *>(csoundGetHostData(cs));
+  state.errorReported = true;
+  return 1;
+}
+
 TEST(SwtDataAccessors, ReturnsMetadataAndBandLayout) {
   SWTDAT frame = makeFrame();
 
@@ -155,6 +169,75 @@ TEST(SwtDataHistory, NoHistoryAllowsOnlyCurrentFrame) {
   EXPECT_NE(swt_history_overrun(&frame, 1), 0);
 
   freeFrame(frame);
+}
+
+TEST(SwtFilterInit, ReportsOutputAllocationFailure) {
+  CSOUND *csound = csoundCreate(nullptr, nullptr);
+  ASSERT_NE(csound, nullptr);
+  ASSERT_EQ(csoundSetOption(csound, "-n -d -m0"), CSOUND_SUCCESS);
+  ASSERT_EQ(csoundCompileOrc(csound,
+                             "sr = 44100\nksmps = 32\nnchnls = 1\n0dbfs = 1\n",
+                             0), CSOUND_SUCCESS);
+  ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+
+  SWTDAT source = makeFrame();
+  SWTDAT output;
+  std::memset(&output, 0, sizeof(output));
+  SWTFILTER filter;
+  std::memset(&filter, 0, sizeof(filter));
+  INSDS insds;
+  std::memset(&insds, 0, sizeof(insds));
+  insds.ksmps = 32;
+  const CS_TYPE *kType = csound->GetType(csound, "k");
+  ASSERT_NE(kType, nullptr);
+  CS_VAR_MEM modeSlot{};
+  modeSlot.varType = kType;
+  modeSlot.value = 0.0f;
+  CS_VAR_MEM bandSlot{};
+  bandSlot.varType = kType;
+  bandSlot.value = 0.0f;
+  CS_VAR_MEM slopeSlot{};
+  slopeSlot.varType = kType;
+  slopeSlot.value = 1.0f;
+  filter.in = &source;
+  filter.out = &output;
+  filter.kmode = &modeSlot.value;
+  filter.kband = &bandSlot.value;
+  filter.kslope = &slopeSlot.value;
+  filter.h.insdshead = &insds;
+
+  AllocationFailureState failure{csound->Calloc, csound->InitError, false,
+                                 false, source.frame.size};
+  INSDS *curip = csound->curip;
+  csound->curip = &insds;
+  csoundSetHostData(csound, &failure);
+  csound->Calloc = [](CSOUND *cs, size_t size) -> void * {
+    auto &state =
+        *static_cast<AllocationFailureState *>(csoundGetHostData(cs));
+    if (!state.reached && size == state.target) {
+      state.reached = true;
+      return nullptr;
+    }
+    return state.allocate(cs, size);
+  };
+  csound->InitError = recordInitError;
+
+  EXPECT_EQ(swtfilterset(csound, &filter), NOTOK);
+
+  csound->Calloc = failure.allocate;
+  csound->InitError = failure.initError;
+  csoundSetHostData(csound, nullptr);
+  csound->curip = curip;
+  EXPECT_TRUE(failure.reached);
+  EXPECT_TRUE(failure.errorReported);
+  EXPECT_EQ(output.frame.auxp, nullptr);
+  EXPECT_NE(output.history.auxp, nullptr);
+
+  csound->Free(csound, filter.snapFrame.auxp);
+  filter.snapFrame.auxp = nullptr;
+  CS_VAR_TYPE_SWT.freeVariableMemory(csound, &output);
+  freeFrame(source);
+  csoundDestroy(csound);
 }
 
 }
