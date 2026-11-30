@@ -1640,11 +1640,30 @@ static void swt_voc_clear_aux(AUXCH *aux) {
 static void swt_voc_reset_state(SWTVOC *p) {
   swt_voc_clear_aux(&p->emaMod);
   swt_voc_clear_aux(&p->emaCar);
+  swt_voc_clear_aux(&p->emaModValid);
+  swt_voc_clear_aux(&p->emaCarValid);
   swt_voc_clear_aux(&p->gains);
   p->haveGains = 0;
-  p->haveEmaMod = 0;
-  p->haveEmaCar = 0;
   p->activeWindow = -1;
+}
+
+static void swt_voc_align_cursors(SWTVOC *p) {
+  uint64_t carFirst = swt_restart_cursor(p->car);
+  uint64_t modFirst = swt_restart_cursor(p->mod);
+  uint64_t carPending;
+  uint64_t modPending;
+  uint64_t common;
+  if (p->lastFrame < carFirst) p->lastFrame = carFirst;
+  if (p->modFrame < modFirst) p->modFrame = modFirst;
+  carPending = p->car->framecount > p->lastFrame
+                 ? p->car->framecount - p->lastFrame
+                 : 0;
+  modPending = p->mod->framecount > p->modFrame
+                 ? p->mod->framecount - p->modFrame
+                 : 0;
+  common = carPending < modPending ? carPending : modPending;
+  if (carPending > common) p->lastFrame = p->car->framecount - common;
+  if (modPending > common) p->modFrame = p->mod->framecount - common;
 }
 
 static void swt_voc_clear_output(SWTVOC *p) {
@@ -1714,9 +1733,9 @@ static double swt_voc_rms(const SWTDAT *src, int32_t band,
       double alpha = params->winSize <= 1
                        ? 1.0
                        : 2.0 / ((double) params->winSize + 1.0);
-      if (emaState == NULL || emaValid == NULL || !*emaValid) {
+      if (emaState == NULL || emaValid == NULL || !emaValid[band]) {
         meanSq = swt_voc_finite(meanSq, 1e-12);
-        if (emaValid != NULL) *emaValid = 1;
+        if (emaValid != NULL) emaValid[band] = 1;
       } else {
         meanSq = swt_voc_finite(*emaState, meanSq) +
                  alpha * (meanSq - swt_voc_finite(*emaState, meanSq));
@@ -1749,6 +1768,8 @@ static void swt_voc_apply_frame(SWTVOC *p, cs_float *frame,
                                 const SWTVOC_PARAMS *params) {
   double *emaMod = (double *) p->emaMod.auxp;
   double *emaCar = (double *) p->emaCar.auxp;
+  int32_t *emaModValid = (int32_t *) p->emaModValid.auxp;
+  int32_t *emaCarValid = (int32_t *) p->emaCarValid.auxp;
   double *gains = (double *) p->gains.auxp;
   int32_t b;
 
@@ -1763,13 +1784,12 @@ static void swt_voc_apply_frame(SWTVOC *p, cs_float *frame,
 
     if (offset < 0 || count <= 0) continue;
     modRms = swt_voc_rms(p->mod, b, modFrameIndex, params,
-                         emaMod != NULL ? &emaMod[b] : NULL,
-                         &p->haveEmaMod);
+                         emaMod != NULL ? &emaMod[b] : NULL, emaModValid);
     raw = swt_voc_gain(params, modRms,
                        params->mode == 1
-                         ? swt_voc_rms(p->car, b, carFrameIndex, params,
-                                       emaCar != NULL ? &emaCar[b] : NULL,
-                                       &p->haveEmaCar)
+                          ? swt_voc_rms(p->car, b, carFrameIndex, params,
+                                        emaCar != NULL ? &emaCar[b] : NULL,
+                                        emaCarValid)
                          : 0.0);
     gain = raw;
     if (params->smooth > 0.0 && p->haveGains && gains != NULL) {
@@ -1807,6 +1827,10 @@ static int32_t swt_voc_process_ready(CSOUND *csound, SWTVOC *p, int32_t perf) {
   if (p == NULL || p->car == NULL || p->mod == NULL || p->out == NULL) {
     return NOTOK;
   }
+  if (p->emaModValid.auxp == NULL || p->emaCarValid.auxp == NULL) {
+    return NOTOK;
+  }
+  swt_voc_align_cursors(p);
   if (swt_history_overrun(p->car, p->lastFrame) ||
       swt_history_overrun(p->mod, p->modFrame)) {
     if (perf) {
@@ -1820,8 +1844,8 @@ static int32_t swt_voc_process_ready(CSOUND *csound, SWTVOC *p, int32_t perf) {
   swt_voc_params(p, &params);
   if (params.window != p->activeWindow) {
     p->activeWindow = params.window;
-    p->haveEmaMod = 0;
-    p->haveEmaCar = 0;
+    swt_voc_clear_aux(&p->emaModValid);
+    swt_voc_clear_aux(&p->emaCarValid);
   }
   while (p->lastFrame < p->car->framecount &&
          p->modFrame < p->mod->framecount) {
@@ -1848,8 +1872,6 @@ static int32_t swt_voc_process_ready(CSOUND *csound, SWTVOC *p, int32_t perf) {
 }
 
 int32_t swtvocset(CSOUND *csound, SWTVOC *p) {
-  uint64_t carFirst;
-  uint64_t modFirst;
   size_t stateCount;
 
   if (p == NULL || p->out == NULL || p->car == NULL || p->mod == NULL) {
@@ -1895,8 +1917,11 @@ int32_t swtvocset(CSOUND *csound, SWTVOC *p) {
   }
   csound->AuxAlloc(csound, stateCount * sizeof(double), &p->emaMod);
   csound->AuxAlloc(csound, stateCount * sizeof(double), &p->emaCar);
+  csound->AuxAlloc(csound, stateCount * sizeof(int32_t), &p->emaModValid);
+  csound->AuxAlloc(csound, stateCount * sizeof(int32_t), &p->emaCarValid);
   csound->AuxAlloc(csound, stateCount * sizeof(double), &p->gains);
   if (p->emaMod.auxp == NULL || p->emaCar.auxp == NULL ||
+      p->emaModValid.auxp == NULL || p->emaCarValid.auxp == NULL ||
       p->gains.auxp == NULL) {
     csound->InitError(csound, Str("swtvoc: memory allocation failed\n"));
     return NOTOK;
@@ -1911,14 +1936,8 @@ int32_t swtvocset(CSOUND *csound, SWTVOC *p) {
   }
   swt_voc_clear_output(p);
 
-  carFirst = p->car->framecount > (uint64_t) p->historyCount
-               ? p->car->framecount - (uint64_t) p->historyCount
-               : 0;
-  modFirst = p->mod->framecount > (uint64_t) p->historyCount
-               ? p->mod->framecount - (uint64_t) p->historyCount
-               : 0;
-  p->lastFrame = carFirst;
-  p->modFrame = modFirst;
+  p->lastFrame = 0;
+  p->modFrame = 0;
   p->out->framecount = p->lastFrame;
   p->out->latency = p->car->latency;
   p->out->generation = p->car->generation;
@@ -1951,16 +1970,10 @@ int32_t swtvoc(CSOUND *csound, SWTVOC *p) {
       p->mod->startSample != p->modStart ||
       p->car->framecount < p->lastFrame ||
       p->mod->framecount < p->modFrame) {
-    uint64_t carFirst = p->car->framecount > (uint64_t) p->historyCount
-                          ? p->car->framecount - (uint64_t) p->historyCount
-                          : 0;
-    uint64_t modFirst = p->mod->framecount > (uint64_t) p->historyCount
-                          ? p->mod->framecount - (uint64_t) p->historyCount
-                          : 0;
     swt_voc_reset_state(p);
     swt_voc_clear_output(p);
-    p->lastFrame = carFirst;
-    p->modFrame = modFirst;
+    p->lastFrame = 0;
+    p->modFrame = 0;
     p->carGeneration = p->car->generation;
     p->modGeneration = p->mod->generation;
     p->carStart = p->car->startSample;

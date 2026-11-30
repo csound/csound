@@ -174,10 +174,10 @@ typedef struct {
   int64_t modStart;
   AUXCH emaMod;
   AUXCH emaCar;
+  AUXCH emaModValid;
+  AUXCH emaCarValid;
   AUXCH gains;
   int32_t haveGains;
-  int32_t haveEmaMod;
-  int32_t haveEmaCar;
   int32_t activeWindow;
 } SWTVOC;
 
