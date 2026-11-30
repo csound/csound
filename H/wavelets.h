@@ -150,6 +150,34 @@ typedef struct {
   int32_t pendingFallback;
 } SWTFILTER;
 
+typedef struct {
+  OPDS h;
+  SWTDAT *out;
+  SWTDAT *car;
+  SWTDAT *mod;
+  cs_float *kmode;
+  cs_float *kdepth;
+  cs_float *kwinmode;
+  cs_float *kwinsize;
+  cs_float *ksmooth;
+  int32_t N;
+  int32_t H;
+  int32_t J;
+  int32_t bands;
+  int32_t capacity;
+  int32_t historyCount;
+  uint64_t lastFrame;
+  uint64_t modFrame;
+  uint64_t carGeneration;
+  uint64_t modGeneration;
+  int64_t carStart;
+  int64_t modStart;
+  AUXCH emaMod;
+  AUXCH emaCar;
+  AUXCH gains;
+  int32_t haveGains;
+} SWTVOC;
+
 int32_t swt_alloc_aux(CSOUND *csound, size_t nbytes, SWT_AUXCH *aux);
 void swt_free_aux(CSOUND *csound, SWT_AUXCH *aux);
 void swt_free_var_mem(void *csound, void *varMem);
@@ -179,6 +207,8 @@ int32_t swtaddsynset(CSOUND *csound, SWT_ADDSYN *p);
 int32_t swtaddsyn(CSOUND *csound, SWT_ADDSYN *p);
 int32_t swtfilterset(CSOUND *csound, SWTFILTER *p);
 int32_t swtfilter(CSOUND *csound, SWTFILTER *p);
+int32_t swtvocset(CSOUND *csound, SWTVOC *p);
+int32_t swtvoc(CSOUND *csound, SWTVOC *p);
 
 #ifdef __cplusplus
 }
