@@ -1662,8 +1662,18 @@ static void swt_voc_align_cursors(SWTVOC *p) {
                  ? p->mod->framecount - p->modFrame
                  : 0;
   common = carPending < modPending ? carPending : modPending;
-  if (carPending > common) p->lastFrame = p->car->framecount - common;
-  if (modPending > common) p->modFrame = p->mod->framecount - common;
+  if (carPending > common) {
+    p->lastFrame = p->car->framecount - common;
+    if (p->lastFrame < p->out->framecount) {
+      p->lastFrame = p->out->framecount;
+    }
+  }
+  if (modPending > common) {
+    p->modFrame = p->mod->framecount - common;
+    if (p->modFrame < p->out->framecount) {
+      p->modFrame = p->out->framecount;
+    }
+  }
 }
 
 static void swt_voc_clear_output(SWTVOC *p) {
