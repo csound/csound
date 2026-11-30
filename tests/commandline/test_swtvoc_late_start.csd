@@ -32,7 +32,7 @@ instr 2
   kOut:k[] swtget gwOut, -1
   kCycle init 0
   kCycle += 1
-  if kCycle >= 3 && kCycle <= 10 then
+  if kCycle >= 3 && timeinsts() <= 0.07 then
     kEnergy = 0
     kIndex = 0
     while kIndex < 64 do

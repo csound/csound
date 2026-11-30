@@ -176,6 +176,9 @@ typedef struct {
   AUXCH emaCar;
   AUXCH gains;
   int32_t haveGains;
+  int32_t haveEmaMod;
+  int32_t haveEmaCar;
+  int32_t activeWindow;
 } SWTVOC;
 
 int32_t swt_alloc_aux(CSOUND *csound, size_t nbytes, SWT_AUXCH *aux);

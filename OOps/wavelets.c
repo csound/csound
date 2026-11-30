@@ -51,6 +51,13 @@ int32_t swt_history_overrun(const SWTDAT *frame, uint64_t cursor) {
   return pending > (uint64_t) frame->historyCount;
 }
 
+static uint64_t swt_restart_cursor(const SWTDAT *frame) {
+  if (frame == NULL || frame->historyCount <= 0) return 0;
+  return frame->framecount > (uint64_t) frame->historyCount
+           ? frame->framecount - (uint64_t) frame->historyCount
+           : 0;
+}
+
 void swt_free_aux(CSOUND *csound, SWT_AUXCH *aux) {
   if (aux == NULL) return;
   if (aux->auxp != NULL) csound->Free(csound, aux->auxp);
@@ -602,11 +609,11 @@ int32_t swtset(CSOUND *csound, SWTSET *p) {
   if (p->in->generation != p->generation ||
       p->in->startSample != p->streamStart ||
       p->in->framecount < p->lastFrame) {
-    p->lastFrame = 0;
+    p->lastFrame = swt_restart_cursor(p->in);
     p->generation = p->in->generation;
     p->streamStart = p->in->startSample;
     if (p->out != p->in) {
-      p->out->framecount = 0;
+      p->out->framecount = p->lastFrame;
       p->out->revision = p->in->revision;
       p->out->generation = p->in->generation;
       p->out->startSample = p->in->startSample;
@@ -828,8 +835,8 @@ int32_t swtsynth(CSOUND *csound, SWTSYNTH *p) {
   if (p->in->generation != p->generation ||
       p->in->startSample != p->streamStart ||
       p->in->framecount < p->nextFrame) {
-    p->firstFrame = 0;
-    p->nextFrame = 0;
+    p->nextFrame = swt_restart_cursor(p->in);
+    p->firstFrame = p->nextFrame;
     p->generation = p->in->generation;
     p->streamStart = p->in->startSample;
     p->timeBase = p->streamStart - p->synthStart + p->originOffset;
@@ -1027,12 +1034,14 @@ int32_t swtaddsyn(CSOUND *csound, SWT_ADDSYN *p) {
     memset(freqReady, 0, bandBytes);
     p->generation = p->in->generation;
     p->streamStart = p->in->startSample;
-    p->nextFrame = 0;
-    p->frameStart = p->streamStart + p->latency;
+    p->nextFrame = swt_restart_cursor(p->in);
     if (p->in->framecount > (uint64_t) (INT64_MAX / p->hopsize)) {
       return csound->PerfError(csound, &p->h,
                                Str("swtaddsyn: SWT frame count is too large\n"));
     }
+    p->frameStart = p->streamStart +
+                    (int64_t) (p->nextFrame * (uint64_t) p->hopsize) +
+                    p->latency;
     while (p->nextFrame < p->in->framecount && p->frameStart < p->outpos) {
       p->nextFrame++;
       p->frameStart += p->hopsize;
@@ -1457,10 +1466,10 @@ int32_t swtfilter(CSOUND *csound, SWTFILTER *p) {
   if (p->in->generation != p->generation ||
       p->in->startSample != p->streamStart ||
       p->in->framecount < p->lastFrame) {
-    p->lastFrame = 0;
+    p->lastFrame = swt_restart_cursor(p->in);
     p->generation = p->in->generation;
     p->streamStart = p->in->startSample;
-    p->out->framecount = 0;
+    p->out->framecount = p->lastFrame;
     p->out->revision = p->in->revision;
     p->out->generation = p->in->generation;
     p->out->startSample = p->in->startSample;
@@ -1633,6 +1642,9 @@ static void swt_voc_reset_state(SWTVOC *p) {
   swt_voc_clear_aux(&p->emaCar);
   swt_voc_clear_aux(&p->gains);
   p->haveGains = 0;
+  p->haveEmaMod = 0;
+  p->haveEmaCar = 0;
+  p->activeWindow = -1;
 }
 
 static void swt_voc_clear_output(SWTVOC *p) {
@@ -1671,9 +1683,9 @@ static double swt_voc_square_sum(const cs_float *frame, int32_t offset,
   return sum;
 }
 
-static double swt_voc_rms(const SWTVOC *p, const SWTDAT *src, int32_t band,
+static double swt_voc_rms(const SWTDAT *src, int32_t band,
                           uint64_t frameIndex, const SWTVOC_PARAMS *params,
-                          double *emaState) {
+                          double *emaState, int32_t *emaValid) {
   const cs_float *frame;
   int32_t offset = swt_band_offset(src, band);
   int32_t count = swt_band_size(src, band);
@@ -1684,6 +1696,10 @@ static double swt_voc_rms(const SWTVOC *p, const SWTDAT *src, int32_t band,
     int64_t first = (int64_t) frameIndex - (int64_t) params->winSize + 1;
     int64_t f;
     int32_t used = 0;
+    if (src->historyCount > 0) {
+      int64_t oldest = (int64_t) src->framecount - (int64_t) src->historyCount;
+      if (first < oldest) first = oldest;
+    }
     if (first < 0) first = 0;
     for (f = first; f <= (int64_t) frameIndex; f++) {
       frame = swt_voc_frame_at(src, (uint64_t) f);
@@ -1698,8 +1714,9 @@ static double swt_voc_rms(const SWTVOC *p, const SWTDAT *src, int32_t band,
       double alpha = params->winSize <= 1
                        ? 1.0
                        : 2.0 / ((double) params->winSize + 1.0);
-      if (emaState == NULL || !p->haveGains) {
+      if (emaState == NULL || emaValid == NULL || !*emaValid) {
         meanSq = swt_voc_finite(meanSq, 1e-12);
+        if (emaValid != NULL) *emaValid = 1;
       } else {
         meanSq = swt_voc_finite(*emaState, meanSq) +
                  alpha * (meanSq - swt_voc_finite(*emaState, meanSq));
@@ -1745,12 +1762,14 @@ static void swt_voc_apply_frame(SWTVOC *p, cs_float *frame,
     int32_t i;
 
     if (offset < 0 || count <= 0) continue;
-    modRms = swt_voc_rms(p, p->mod, b, modFrameIndex, params,
-                         emaMod != NULL ? &emaMod[b] : NULL);
+    modRms = swt_voc_rms(p->mod, b, modFrameIndex, params,
+                         emaMod != NULL ? &emaMod[b] : NULL,
+                         &p->haveEmaMod);
     raw = swt_voc_gain(params, modRms,
                        params->mode == 1
-                         ? swt_voc_rms(p, p->car, b, carFrameIndex, params,
-                                       emaCar != NULL ? &emaCar[b] : NULL)
+                         ? swt_voc_rms(p->car, b, carFrameIndex, params,
+                                       emaCar != NULL ? &emaCar[b] : NULL,
+                                       &p->haveEmaCar)
                          : 0.0);
     gain = raw;
     if (params->smooth > 0.0 && p->haveGains && gains != NULL) {
@@ -1799,6 +1818,11 @@ static int32_t swt_voc_process_ready(CSOUND *csound, SWTVOC *p, int32_t perf) {
   }
   bytes = (size_t) p->capacity * sizeof(cs_float);
   swt_voc_params(p, &params);
+  if (params.window != p->activeWindow) {
+    p->activeWindow = params.window;
+    p->haveEmaMod = 0;
+    p->haveEmaCar = 0;
+  }
   while (p->lastFrame < p->car->framecount &&
          p->modFrame < p->mod->framecount) {
     const cs_float *carFrame = swt_voc_frame_at(p->car, p->lastFrame);
