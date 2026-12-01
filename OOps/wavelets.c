@@ -51,6 +51,13 @@ int32_t swt_history_overrun(const SWTDAT *frame, uint64_t cursor) {
   return pending > (uint64_t) frame->historyCount;
 }
 
+static uint64_t swt_restart_cursor(const SWTDAT *frame) {
+  if (frame == NULL || frame->historyCount <= 0) return 0;
+  return frame->framecount > (uint64_t) frame->historyCount
+           ? frame->framecount - (uint64_t) frame->historyCount
+           : 0;
+}
+
 void swt_free_aux(CSOUND *csound, SWT_AUXCH *aux) {
   if (aux == NULL) return;
   if (aux->auxp != NULL) csound->Free(csound, aux->auxp);
@@ -602,11 +609,11 @@ int32_t swtset(CSOUND *csound, SWTSET *p) {
   if (p->in->generation != p->generation ||
       p->in->startSample != p->streamStart ||
       p->in->framecount < p->lastFrame) {
-    p->lastFrame = 0;
+    p->lastFrame = swt_restart_cursor(p->in);
     p->generation = p->in->generation;
     p->streamStart = p->in->startSample;
     if (p->out != p->in) {
-      p->out->framecount = 0;
+      p->out->framecount = p->lastFrame;
       p->out->revision = p->in->revision;
       p->out->generation = p->in->generation;
       p->out->startSample = p->in->startSample;
@@ -828,8 +835,8 @@ int32_t swtsynth(CSOUND *csound, SWTSYNTH *p) {
   if (p->in->generation != p->generation ||
       p->in->startSample != p->streamStart ||
       p->in->framecount < p->nextFrame) {
-    p->firstFrame = 0;
-    p->nextFrame = 0;
+    p->nextFrame = swt_restart_cursor(p->in);
+    p->firstFrame = p->nextFrame;
     p->generation = p->in->generation;
     p->streamStart = p->in->startSample;
     p->timeBase = p->streamStart - p->synthStart + p->originOffset;
@@ -1027,12 +1034,14 @@ int32_t swtaddsyn(CSOUND *csound, SWT_ADDSYN *p) {
     memset(freqReady, 0, bandBytes);
     p->generation = p->in->generation;
     p->streamStart = p->in->startSample;
-    p->nextFrame = 0;
-    p->frameStart = p->streamStart + p->latency;
+    p->nextFrame = swt_restart_cursor(p->in);
     if (p->in->framecount > (uint64_t) (INT64_MAX / p->hopsize)) {
       return csound->PerfError(csound, &p->h,
                                Str("swtaddsyn: SWT frame count is too large\n"));
     }
+    p->frameStart = p->streamStart +
+                    (int64_t) (p->nextFrame * (uint64_t) p->hopsize) +
+                    p->latency;
     while (p->nextFrame < p->in->framecount && p->frameStart < p->outpos) {
       p->nextFrame++;
       p->frameStart += p->hopsize;
@@ -1457,10 +1466,10 @@ int32_t swtfilter(CSOUND *csound, SWTFILTER *p) {
   if (p->in->generation != p->generation ||
       p->in->startSample != p->streamStart ||
       p->in->framecount < p->lastFrame) {
-    p->lastFrame = 0;
+    p->lastFrame = swt_restart_cursor(p->in);
     p->generation = p->in->generation;
     p->streamStart = p->in->startSample;
-    p->out->framecount = 0;
+    p->out->framecount = p->lastFrame;
     p->out->revision = p->in->revision;
     p->out->generation = p->in->generation;
     p->out->startSample = p->in->startSample;
@@ -1551,6 +1560,144 @@ int32_t swtfilter(CSOUND *csound, SWTFILTER *p) {
   p->out->revision++;
   return OK;
 }
+
+typedef struct {
+  int32_t mode;
+  double depth;
+  int32_t window;
+  int32_t winSize;
+  double smooth;
+} SWTVOC_PARAMS;
+
+static double swt_voc_finite(double value, double fallback) {
+  if (value != value || value < -1e300 || value > 1e300) return fallback;
+  return value;
+}
+
+static double swt_voc_clamp_gain(double gain) {
+  gain = swt_voc_finite(gain, 0.0);
+  if (gain < 0.0) return 0.0;
+  if (gain > 16.0) return 16.0;
+  return gain;
+}
+
+static void swt_voc_params(const SWTVOC *p, SWTVOC_PARAMS *out) {
+  double mode = swt_voc_finite((double) *p->kmode, 0.0);
+  double depth = swt_voc_finite((double) *p->kdepth, 0.0);
+  double window = swt_voc_finite((double) *p->kwinmode, 0.0);
+  double winSize = swt_voc_finite((double) *p->kwinsize, 1.0);
+  double smooth = swt_voc_finite((double) *p->ksmooth, 0.0);
+  int32_t modeInt = 0;
+  int32_t windowInt = 0;
+  int32_t sizeInt = 1;
+
+  if (mode >= 0.0 && mode <= 1.0 && mode == floor(mode)) {
+    modeInt = (int32_t) mode;
+  }
+  if (window >= 0.0 && window <= 2.0 && window == floor(window)) {
+    windowInt = (int32_t) window;
+  }
+  if (winSize >= 1.0 && winSize <= (double) INT32_MAX &&
+      winSize == floor(winSize)) {
+    sizeInt = (int32_t) winSize;
+  }
+  if (sizeInt < 1) sizeInt = 1;
+  if (p->historyCount > 0 && sizeInt > p->historyCount) {
+    sizeInt = p->historyCount;
+  }
+  if (depth < 0.0) depth = 0.0;
+  else if (depth > 1.0) depth = 1.0;
+  if (smooth < 0.0) smooth = 0.0;
+  else if (smooth > 0.99) smooth = 0.99;
+  out->mode = modeInt;
+  out->depth = depth;
+  out->window = windowInt;
+  out->winSize = sizeInt;
+  out->smooth = smooth;
+}
+
+static int32_t swt_voc_valid_stream(const SWTDAT *frame) {
+  if (frame == NULL) return 0;
+  return frame->framesize >= 2 && frame->hopsize >= 1 &&
+         frame->hopsize <= frame->framesize && frame->levels >= 0 &&
+         (int64_t) (frame->levels + 1) * (int64_t) frame->framesize ==
+             (int64_t) frame->capacity &&
+         frame->historyCount > 0 && frame->frame.auxp != NULL &&
+         frame->history.auxp != NULL;
+}
+
+static int32_t swt_voc_streams_match(const SWTDAT *a, const SWTDAT *b) {
+  return swt_layout_equal_core(a, b) && a != NULL && b != NULL &&
+         a->latency == b->latency && a->historyCount == b->historyCount;
+}
+
+static void swt_voc_clear_aux(AUXCH *aux) {
+  if (aux != NULL && aux->auxp != NULL && aux->size > 0) {
+    memset(aux->auxp, 0, aux->size);
+  }
+}
+
+static void swt_voc_reset_state(SWTVOC *p) {
+  swt_voc_clear_aux(&p->emaMod);
+  swt_voc_clear_aux(&p->emaCar);
+  swt_voc_clear_aux(&p->emaModValid);
+  swt_voc_clear_aux(&p->emaCarValid);
+  swt_voc_clear_aux(&p->gains);
+  p->haveGains = 0;
+  p->activeWindow = -1;
+}
+
+static void swt_voc_align_cursors(SWTVOC *p) {
+  uint64_t carFirst = swt_restart_cursor(p->car);
+  uint64_t modFirst = swt_restart_cursor(p->mod);
+  uint64_t carPending;
+  uint64_t modPending;
+  uint64_t common;
+  if (p->lastFrame < carFirst) p->lastFrame = carFirst;
+  if (p->modFrame < modFirst) p->modFrame = modFirst;
+  carPending = p->car->framecount > p->lastFrame
+                 ? p->car->framecount - p->lastFrame
+                 : 0;
+  modPending = p->mod->framecount > p->modFrame
+                 ? p->mod->framecount - p->modFrame
+                 : 0;
+  common = carPending < modPending ? carPending : modPending;
+  if (carPending > common) {
+    p->lastFrame = p->car->framecount - common;
+    if (p->lastFrame < p->out->framecount) {
+      p->lastFrame = p->out->framecount;
+    }
+  }
+  if (modPending > common) {
+    p->modFrame = p->mod->framecount - common;
+    if (p->modFrame < p->out->framecount) {
+      p->modFrame = p->out->framecount;
+    }
+  }
+}
+
+static void swt_voc_clear_output(SWTVOC *p) {
+  size_t bytes;
+  if (p == NULL || p->out == NULL || p->capacity <= 0 ||
+      p->historyCount <= 0) return;
+  bytes = (size_t) p->capacity * sizeof(cs_float);
+  if (p->out->frame.auxp != NULL) memset(p->out->frame.auxp, 0, bytes);
+  if (p->out->history.auxp != NULL &&
+      (size_t) p->historyCount <= SIZE_MAX / bytes) {
+    memset(p->out->history.auxp, 0,
+           (size_t) p->historyCount * bytes);
+  }
+}
+
+static const cs_float *swt_voc_frame_at(const SWTDAT *src, uint64_t index) {
+  size_t slot;
+  if (src == NULL || src->history.auxp == NULL || src->historyCount <= 0 ||
+      src->capacity <= 0) return NULL;
+  slot = (size_t) (index % (uint64_t) src->historyCount);
+  return (const cs_float *) src->history.auxp +
+         slot * (size_t) src->capacity;
+}
+
 /* ------------------------------------------------------------------ */
 /* swtmix / swtseamix                                                 */
 /* ------------------------------------------------------------------ */
@@ -1608,7 +1755,309 @@ static const cs_float *swt_mix_frame_at(const SWTDAT *src, uint64_t index) {
   if (src == NULL || src->history.auxp == NULL || src->historyCount <= 0 ||
       src->capacity <= 0) return NULL;
   slot = (size_t) (index % (uint64_t) src->historyCount);
-  return (const cs_float *) src->history.auxp + slot * (size_t) src->capacity;
+  return (const cs_float *) src->history.auxp +
+         slot * (size_t) src->capacity;
+}
+
+static double swt_voc_square_sum(const cs_float *frame, int32_t offset,
+                                 int32_t count) {
+  double sum = 0.0;
+  int32_t i;
+  if (frame == NULL || offset < 0 || count <= 0) return 0.0;
+  for (i = 0; i < count; i++) {
+    double x = swt_voc_finite((double) frame[offset + i], 0.0);
+    if (x > 1e150) x = 1e150;
+    else if (x < -1e150) x = -1e150;
+    sum += x * x;
+  }
+  return sum;
+}
+
+static double swt_voc_rms(const SWTDAT *src, int32_t band,
+                          uint64_t frameIndex, const SWTVOC_PARAMS *params,
+                          double *emaState, int32_t *emaValid) {
+  const cs_float *frame;
+  int32_t offset = swt_band_offset(src, band);
+  int32_t count = swt_band_size(src, band);
+  double meanSq = 0.0;
+
+  if (offset < 0 || count <= 0) return sqrt(1e-12);
+  if (params->window == 1) {
+    int64_t first = (int64_t) frameIndex - (int64_t) params->winSize + 1;
+    int64_t f;
+    int32_t used = 0;
+    if (src->historyCount > 0) {
+      int64_t oldest = (int64_t) src->framecount - (int64_t) src->historyCount;
+      if (first < oldest) first = oldest;
+    }
+    if (first < 0) first = 0;
+    for (f = first; f <= (int64_t) frameIndex; f++) {
+      frame = swt_voc_frame_at(src, (uint64_t) f);
+      meanSq += swt_voc_square_sum(frame, offset, count) / (double) count;
+      used++;
+    }
+    if (used > 0) meanSq /= (double) used;
+  } else {
+    frame = swt_voc_frame_at(src, frameIndex);
+    meanSq = swt_voc_square_sum(frame, offset, count) / (double) count;
+    if (params->window == 2) {
+      double alpha = params->winSize <= 1
+                       ? 1.0
+                       : 2.0 / ((double) params->winSize + 1.0);
+      if (emaState == NULL || emaValid == NULL || !emaValid[band]) {
+        meanSq = swt_voc_finite(meanSq, 1e-12);
+        if (emaValid != NULL) emaValid[band] = 1;
+      } else {
+        meanSq = swt_voc_finite(*emaState, meanSq) +
+                 alpha * (meanSq - swt_voc_finite(*emaState, meanSq));
+      }
+      if (emaState != NULL) {
+        *emaState = swt_voc_finite(meanSq, 1e-12);
+      }
+    }
+  }
+  meanSq = swt_voc_finite(meanSq, 1e-12);
+  if (meanSq < 1e-12) meanSq = 1e-12;
+  return sqrt(meanSq);
+}
+
+static double swt_voc_gain(const SWTVOC_PARAMS *params, double modRms,
+                           double carRms) {
+  double raw;
+  if (params->mode == 0) {
+    raw = modRms;
+  } else {
+    double ratio = modRms / (carRms + 1e-12);
+    raw = 1.0 + params->depth * (ratio - 1.0);
+  }
+  return swt_voc_clamp_gain(raw);
+}
+
+static void swt_voc_apply_frame(SWTVOC *p, cs_float *frame,
+                                uint64_t carFrameIndex,
+                                uint64_t modFrameIndex,
+                                const SWTVOC_PARAMS *params) {
+  double *emaMod = (double *) p->emaMod.auxp;
+  double *emaCar = (double *) p->emaCar.auxp;
+  int32_t *emaModValid = (int32_t *) p->emaModValid.auxp;
+  int32_t *emaCarValid = (int32_t *) p->emaCarValid.auxp;
+  double *gains = (double *) p->gains.auxp;
+  int32_t b;
+
+  if (frame == NULL) return;
+  for (b = 0; b < p->bands; b++) {
+    int32_t offset = swt_band_offset(p->out, b);
+    int32_t count = swt_band_size(p->out, b);
+    double modRms;
+    double raw;
+    double gain;
+    int32_t i;
+
+    if (offset < 0 || count <= 0) continue;
+    modRms = swt_voc_rms(p->mod, b, modFrameIndex, params,
+                         emaMod != NULL ? &emaMod[b] : NULL, emaModValid);
+    raw = swt_voc_gain(params, modRms,
+                       params->mode == 1
+                          ? swt_voc_rms(p->car, b, carFrameIndex, params,
+                                        emaCar != NULL ? &emaCar[b] : NULL,
+                                        emaCarValid)
+                         : 0.0);
+    gain = raw;
+    if (params->smooth > 0.0 && p->haveGains && gains != NULL) {
+      gain = params->smooth * gains[b] + (1.0 - params->smooth) * raw;
+    }
+    gain = swt_voc_clamp_gain(gain);
+    if (gains != NULL) gains[b] = gain;
+    for (i = 0; i < count; i++) {
+      frame[offset + i] = (cs_float) (gain * (double) frame[offset + i]);
+    }
+  }
+}
+
+static void swt_voc_copy_latest(SWTVOC *p) {
+  size_t bytes;
+  size_t slot;
+  if (p == NULL || p->out == NULL || p->out->frame.auxp == NULL ||
+      p->out->history.auxp == NULL || p->capacity <= 0 ||
+      p->historyCount <= 0) return;
+  bytes = (size_t) p->capacity * sizeof(cs_float);
+  if (p->lastFrame == 0) {
+    memset(p->out->frame.auxp, 0, bytes);
+    return;
+  }
+  slot = (size_t) ((p->lastFrame - 1) % (uint64_t) p->historyCount);
+  memcpy(p->out->frame.auxp,
+         (const cs_float *) p->out->history.auxp + slot * (size_t) p->capacity,
+         bytes);
+}
+
+static int32_t swt_voc_process_ready(CSOUND *csound, SWTVOC *p, int32_t perf) {
+  SWTVOC_PARAMS params;
+  size_t bytes;
+
+  if (p == NULL || p->car == NULL || p->mod == NULL || p->out == NULL) {
+    return NOTOK;
+  }
+  if (p->emaModValid.auxp == NULL || p->emaCarValid.auxp == NULL) {
+    return NOTOK;
+  }
+  swt_voc_align_cursors(p);
+  if (swt_history_overrun(p->car, p->lastFrame) ||
+      swt_history_overrun(p->mod, p->modFrame)) {
+    if (perf) {
+      return csound->PerfError(csound, &p->h,
+                               Str("swtvoc: SWT history overrun\n"));
+    }
+    csound->InitError(csound, Str("swtvoc: SWT history overrun\n"));
+    return NOTOK;
+  }
+  bytes = (size_t) p->capacity * sizeof(cs_float);
+  swt_voc_params(p, &params);
+  if (params.window != p->activeWindow) {
+    p->activeWindow = params.window;
+    swt_voc_clear_aux(&p->emaModValid);
+    swt_voc_clear_aux(&p->emaCarValid);
+  }
+  while (p->lastFrame < p->car->framecount &&
+         p->modFrame < p->mod->framecount) {
+    const cs_float *carFrame = swt_voc_frame_at(p->car, p->lastFrame);
+    const cs_float *modFrame = swt_voc_frame_at(p->mod, p->modFrame);
+    cs_float *outFrame = (cs_float *) swt_voc_frame_at(p->out, p->lastFrame);
+    if (carFrame == NULL || modFrame == NULL || outFrame == NULL) {
+      if (perf) {
+        return csound->PerfError(csound, &p->h,
+                                 Str("swtvoc: missing SWT frame data\n"));
+      }
+      csound->InitError(csound, Str("swtvoc: missing SWT frame data\n"));
+      return NOTOK;
+    }
+    memcpy(outFrame, carFrame, bytes);
+    swt_voc_apply_frame(p, outFrame, p->lastFrame, p->modFrame, &params);
+    p->lastFrame++;
+    p->modFrame++;
+    p->haveGains = 1;
+  }
+  p->out->framecount = p->lastFrame;
+  swt_voc_copy_latest(p);
+  return OK;
+}
+
+int32_t swtvocset(CSOUND *csound, SWTVOC *p) {
+  size_t stateCount;
+
+  if (p == NULL || p->out == NULL || p->car == NULL || p->mod == NULL) {
+    return NOTOK;
+  }
+  if (p->out == p->car || p->out == p->mod) {
+    csound->InitError(csound,
+                      Str("swtvoc: in-place processing is not supported\n"));
+    return NOTOK;
+  }
+  if (!swt_voc_valid_stream(p->car) || !swt_voc_valid_stream(p->mod)) {
+    csound->InitError(csound, Str("swtvoc: uninitialised SWT frame\n"));
+    return NOTOK;
+  }
+  if (!swt_voc_streams_match(p->car, p->mod)) {
+    csound->InitError(csound,
+                      Str("swtvoc: carrier/modulator SWT layout mismatch\n"));
+    return NOTOK;
+  }
+  if ((p->out->frame.auxp != NULL || p->out->history.auxp != NULL) &&
+      !swt_voc_streams_match(p->car, p->out)) {
+    csound->InitError(csound, Str("swtvoc: output SWT layout mismatch\n"));
+    return NOTOK;
+  }
+
+  p->N = p->car->framesize;
+  p->H = p->car->hopsize;
+  p->J = p->car->levels;
+  p->bands = p->J + 1;
+  p->capacity = p->car->capacity;
+  p->historyCount = p->car->historyCount;
+  p->lastFrame = 0;
+  p->modFrame = 0;
+  p->carGeneration = p->car->generation;
+  p->modGeneration = p->mod->generation;
+  p->carStart = p->car->startSample;
+  p->modStart = p->mod->startSample;
+
+  stateCount = (size_t) p->bands;
+  if (stateCount > SIZE_MAX / sizeof(double)) {
+    csound->InitError(csound, Str("swtvoc: state storage is too large\n"));
+    return NOTOK;
+  }
+  csound->AuxAlloc(csound, stateCount * sizeof(double), &p->emaMod);
+  csound->AuxAlloc(csound, stateCount * sizeof(double), &p->emaCar);
+  csound->AuxAlloc(csound, stateCount * sizeof(int32_t), &p->emaModValid);
+  csound->AuxAlloc(csound, stateCount * sizeof(int32_t), &p->emaCarValid);
+  csound->AuxAlloc(csound, stateCount * sizeof(double), &p->gains);
+  if (p->emaMod.auxp == NULL || p->emaCar.auxp == NULL ||
+      p->emaModValid.auxp == NULL || p->emaCarValid.auxp == NULL ||
+      p->gains.auxp == NULL) {
+    csound->InitError(csound, Str("swtvoc: memory allocation failed\n"));
+    return NOTOK;
+  }
+  swt_voc_reset_state(p);
+
+  swt_copy_frame(csound, p->out, p->car);
+  if (p->out->frame.auxp == NULL || p->out->history.auxp == NULL) {
+    csound->InitError(csound,
+                      Str("swtvoc: output memory allocation failed\n"));
+    return NOTOK;
+  }
+  swt_voc_clear_output(p);
+
+  p->lastFrame = 0;
+  p->modFrame = 0;
+  p->out->framecount = p->lastFrame;
+  p->out->latency = p->car->latency;
+  p->out->generation = p->car->generation;
+  p->out->startSample = p->car->startSample;
+  if (swt_voc_process_ready(csound, p, 0) != OK) return NOTOK;
+  p->out->revision++;
+  return OK;
+}
+
+int32_t swtvoc(CSOUND *csound, SWTVOC *p) {
+  if (p == NULL || p->car == NULL || p->mod == NULL || p->out == NULL) {
+    return NOTOK;
+  }
+  if (!swt_layout_equal_core(p->car, p->mod) ||
+      !swt_layout_equal_core(p->car, p->out) ||
+      p->car->latency != p->mod->latency ||
+      p->car->latency != p->out->latency ||
+      p->car->historyCount != p->historyCount ||
+      p->mod->historyCount != p->historyCount ||
+      p->out->historyCount != p->historyCount ||
+      p->car->capacity != p->capacity || p->mod->capacity != p->capacity ||
+      p->out->capacity != p->capacity || p->out->frame.auxp == NULL ||
+      p->out->history.auxp == NULL) {
+    return csound->PerfError(csound, &p->h,
+                             Str("swtvoc: SWT frame layout changed\n"));
+  }
+  if (p->car->generation != p->carGeneration ||
+      p->mod->generation != p->modGeneration ||
+      p->car->startSample != p->carStart ||
+      p->mod->startSample != p->modStart ||
+      p->car->framecount < p->lastFrame ||
+      p->mod->framecount < p->modFrame) {
+    swt_voc_reset_state(p);
+    swt_voc_clear_output(p);
+    p->lastFrame = 0;
+    p->modFrame = 0;
+    p->carGeneration = p->car->generation;
+    p->modGeneration = p->mod->generation;
+    p->carStart = p->car->startSample;
+    p->modStart = p->mod->startSample;
+    p->out->framecount = p->lastFrame;
+    p->out->revision = p->car->revision;
+    p->out->generation = p->car->generation;
+    p->out->startSample = p->car->startSample;
+    p->out->latency = p->car->latency;
+  }
+  if (swt_voc_process_ready(csound, p, 1) != OK) return NOTOK;
+  p->out->revision++;
+  return OK;
 }
 
 static int32_t swt_mix_common_init(CSOUND *csound, SWTDAT *out, SWTDAT *in1, SWTDAT *in2,

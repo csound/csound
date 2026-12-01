@@ -1763,6 +1763,8 @@ const OENTRY opcodlst_1[] = {
     (SUBR)swtmixaddset, (SUBR)swtmixadd },
   { "swtseamix", S(SWTSEAMIX), 0, ":swt;", ":swt;:swt;kk",
     (SUBR)swtseamixset, (SUBR)swtseamix },
+  { "swtvoc", S(SWTVOC), 0, ":swt;", ":swt;:swt;kkkkk",
+    (SUBR)swtvocset, (SUBR)swtvoc },
   { "pvsanal",  S(PVSANAL), 0,    "f",   "aiiiioo", pvsanalset, pvsanal   },
   { "pvsynth",  S(PVSYNTH),0,     "a",   "fo",     pvsynthset, pvsynth },
   { "pvsadsyn", S(PVADS),0,       "a",   "fikopo", pvadsynset, pvadsyn, NULL },
