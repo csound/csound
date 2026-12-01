@@ -1654,27 +1654,38 @@ static void swt_voc_align_cursors(SWTVOC *p) {
   if (p->modFrame < modFirst) p->modFrame = modFirst;
 }
 
-static void swt_voc_clear_output(SWTVOC *p) {
-  size_t bytes;
-  if (p == NULL || p->out == NULL || p->capacity <= 0 ||
-      p->historyCount <= 0) return;
-  bytes = (size_t) p->capacity * sizeof(cs_float);
-  if (p->out->frame.auxp != NULL) memset(p->out->frame.auxp, 0, bytes);
-  if (p->out->history.auxp != NULL &&
-      (size_t) p->historyCount <= SIZE_MAX / bytes) {
-    memset(p->out->history.auxp, 0,
-           (size_t) p->historyCount * bytes);
-  }
-}
-
-static const cs_float *swt_voc_frame_at(const SWTDAT *src, uint64_t index) {
+static const cs_float *swt_frame_at(const SWTDAT *src, uint64_t index) {
   size_t slot;
   if (src == NULL || src->history.auxp == NULL || src->historyCount <= 0 ||
       src->capacity <= 0) return NULL;
   slot = (size_t) (index % (uint64_t) src->historyCount);
-  return (const cs_float *) src->history.auxp +
-         slot * (size_t) src->capacity;
+  return (const cs_float *) src->history.auxp + slot * (size_t) src->capacity;
 }
+
+static void swt_clear_output(SWTDAT *out) {
+  size_t bytes;
+  if (out == NULL || out->capacity <= 0 || out->historyCount <= 0) return;
+  bytes = (size_t) out->capacity * sizeof(cs_float);
+  if (out->frame.auxp != NULL) memset(out->frame.auxp, 0, bytes);
+  if (out->history.auxp != NULL &&
+      (size_t) out->historyCount <= SIZE_MAX / bytes) {
+    memset(out->history.auxp, 0, (size_t) out->historyCount * bytes);
+  }
+}
+
+static void swt_copy_latest(SWTDAT *out, uint64_t lastFrame) {
+  size_t bytes;
+  size_t slot;
+  if (out == NULL || out->frame.auxp == NULL || out->history.auxp == NULL ||
+      out->capacity <= 0 || out->historyCount <= 0) return;
+  bytes = (size_t) out->capacity * sizeof(cs_float);
+  if (lastFrame == 0) { memset(out->frame.auxp, 0, bytes); return; }
+  slot = (size_t) ((lastFrame - 1) % (uint64_t) out->historyCount);
+  memcpy(out->frame.auxp,
+         (const cs_float *) out->history.auxp + slot * (size_t) out->capacity,
+         bytes);
+}
+
 
 static double swt_voc_square_sum(const cs_float *frame, int32_t offset,
                                  int32_t count) {
@@ -1709,13 +1720,13 @@ static double swt_voc_rms(const SWTDAT *src, int32_t band,
     }
     if (first < 0) first = 0;
     for (f = first; f <= (int64_t) frameIndex; f++) {
-      frame = swt_voc_frame_at(src, (uint64_t) f);
+      frame = swt_frame_at(src, (uint64_t) f);
       meanSq += swt_voc_square_sum(frame, offset, count) / (double) count;
       used++;
     }
     if (used > 0) meanSq /= (double) used;
   } else {
-    frame = swt_voc_frame_at(src, frameIndex);
+    frame = swt_frame_at(src, frameIndex);
     meanSq = swt_voc_square_sum(frame, offset, count) / (double) count;
     if (params->window == 2) {
       double alpha = params->winSize <= 1
@@ -1791,22 +1802,7 @@ static void swt_voc_apply_frame(SWTVOC *p, cs_float *frame,
   }
 }
 
-static void swt_voc_copy_latest(SWTVOC *p) {
-  size_t bytes;
-  size_t slot;
-  if (p == NULL || p->out == NULL || p->out->frame.auxp == NULL ||
-      p->out->history.auxp == NULL || p->capacity <= 0 ||
-      p->historyCount <= 0) return;
-  bytes = (size_t) p->capacity * sizeof(cs_float);
-  if (p->lastFrame == 0) {
-    memset(p->out->frame.auxp, 0, bytes);
-    return;
-  }
-  slot = (size_t) ((p->lastFrame - 1) % (uint64_t) p->historyCount);
-  memcpy(p->out->frame.auxp,
-         (const cs_float *) p->out->history.auxp + slot * (size_t) p->capacity,
-         bytes);
-}
+/* swt_voc_copy_latest replaced by swt_copy_latest */
 
 static int32_t swt_voc_process_ready(CSOUND *csound, SWTVOC *p, int32_t perf) {
   SWTVOC_PARAMS params;
@@ -1844,12 +1840,12 @@ static int32_t swt_voc_process_ready(CSOUND *csound, SWTVOC *p, int32_t perf) {
     const cs_float *modFrame;
     cs_float *outFrame;
     if (outputGap) {
-      swt_voc_clear_output(p);
+      swt_clear_output(p->out);
       outputGap = 0;
     }
-    carFrame = swt_voc_frame_at(p->car, p->lastFrame);
-    modFrame = swt_voc_frame_at(p->mod, p->modFrame);
-    outFrame = (cs_float *) swt_voc_frame_at(p->out, p->lastFrame);
+    carFrame = swt_frame_at(p->car, p->lastFrame);
+    modFrame = swt_frame_at(p->mod, p->modFrame);
+    outFrame = (cs_float *) swt_frame_at(p->out, p->lastFrame);
     if (carFrame == NULL || modFrame == NULL || outFrame == NULL) {
       if (perf) {
         return csound->PerfError(csound, &p->h,
@@ -1871,7 +1867,7 @@ static int32_t swt_voc_process_ready(CSOUND *csound, SWTVOC *p, int32_t perf) {
       p->out->startSample = p->car->startSample;
     }
     p->out->framecount = p->lastFrame;
-    swt_voc_copy_latest(p);
+    swt_copy_latest(p->out, p->lastFrame);
   }
   return OK;
 }
@@ -1939,7 +1935,7 @@ int32_t swtvocset(CSOUND *csound, SWTVOC *p) {
                       Str("swtvoc: output memory allocation failed\n"));
     return NOTOK;
   }
-  swt_voc_clear_output(p);
+  swt_clear_output(p->out);
 
   p->lastFrame = 0;
   p->modFrame = 0;
@@ -1976,7 +1972,7 @@ int32_t swtvoc(CSOUND *csound, SWTVOC *p) {
       p->car->framecount < p->lastFrame ||
       p->mod->framecount < p->modFrame) {
     swt_voc_reset_state(p);
-    swt_voc_clear_output(p);
+    swt_clear_output(p->out);
     p->lastFrame = 0;
     p->modFrame = 0;
     p->carGeneration = p->car->generation;
@@ -2024,35 +2020,7 @@ static int32_t swt_mix_validate_streams(CSOUND *csound, OPDS *h,
   return OK;
 }
 
-static void swt_mix_clear_output(SWTDAT *out) {
-  size_t bytes;
-  if (out == NULL || out->capacity <= 0 || out->historyCount <= 0) return;
-  bytes = (size_t) out->capacity * sizeof(cs_float);
-  if (out->frame.auxp != NULL) memset(out->frame.auxp, 0, bytes);
-  if (out->history.auxp != NULL)
-    memset(out->history.auxp, 0, (size_t) out->historyCount * bytes);
-}
-
-static void swt_mix_copy_latest(SWTDAT *out, uint64_t lastFrame) {
-  size_t bytes;
-  size_t slot;
-  if (out == NULL || out->frame.auxp == NULL || out->history.auxp == NULL ||
-      out->capacity <= 0 || out->historyCount <= 0) return;
-  bytes = (size_t) out->capacity * sizeof(cs_float);
-  if (lastFrame == 0) { memset(out->frame.auxp, 0, bytes); return; }
-  slot = (size_t) ((lastFrame - 1) % (uint64_t) out->historyCount);
-  memcpy(out->frame.auxp,
-         (const cs_float *) out->history.auxp + slot * (size_t) out->capacity,
-         bytes);
-}
-
-static const cs_float *swt_mix_frame_at(const SWTDAT *src, uint64_t index) {
-  size_t slot;
-  if (src == NULL || src->history.auxp == NULL || src->historyCount <= 0 ||
-      src->capacity <= 0) return NULL;
-  slot = (size_t) (index % (uint64_t) src->historyCount);
-  return (const cs_float *) src->history.auxp + slot * (size_t) src->capacity;
-}
+/* swt_mix helpers replaced by swt_clear_output/swt_copy_latest/swt_frame_at */
 
 static int32_t swt_mix_common_init(CSOUND *csound, SWTDAT *out, SWTDAT *in1, SWTDAT *in2,
                                     uint64_t *lastFrame,
@@ -2070,7 +2038,7 @@ static int32_t swt_mix_common_init(CSOUND *csound, SWTDAT *out, SWTDAT *in1, SWT
   if (out->frame.auxp == NULL || out->history.auxp == NULL) {
     return csound->InitError(csound, Str("%s: output memory allocation failed\n"), name);
   }
-  swt_mix_clear_output(out);
+  swt_clear_output(out);
   out->framecount = 0;
   out->latency = in1->latency > in2->latency ? in1->latency : in2->latency;
   out->generation = in1->generation;
@@ -2109,7 +2077,7 @@ static int32_t swt_mix_common_check(CSOUND *csound, OPDS *h,
     *generation2 = in2->generation;
     *streamStart1 = in1->startSample;
     *streamStart2 = in2->startSample;
-    swt_mix_clear_output(out);
+    swt_clear_output(out);
     out->framecount = 0;
     out->revision = in1->revision;
     out->generation = in1->generation;
@@ -2148,8 +2116,8 @@ int32_t swtmix(CSOUND *csound, SWTMIX *p) {
 
   readyCount = p->in1->framecount < p->in2->framecount ? p->in1->framecount : p->in2->framecount;
   while (p->lastFrame < readyCount) {
-    const cs_float *f1 = swt_mix_frame_at(p->in1, p->lastFrame);
-    const cs_float *f2 = swt_mix_frame_at(p->in2, p->lastFrame);
+    const cs_float *f1 = swt_frame_at(p->in1, p->lastFrame);
+    const cs_float *f2 = swt_frame_at(p->in2, p->lastFrame);
     size_t outSlot = (size_t) (p->lastFrame % (uint64_t) p->out->historyCount);
     cs_float *fo = (cs_float *) p->out->history.auxp + outSlot * (size_t) p->capacity;
     int32_t i;
@@ -2160,7 +2128,7 @@ int32_t swtmix(CSOUND *csound, SWTMIX *p) {
     p->lastFrame++;
   }
   p->out->framecount = p->lastFrame;
-  swt_mix_copy_latest(p->out, p->lastFrame);
+  swt_copy_latest(p->out, p->lastFrame);
   p->out->revision++;
   return OK;
 }
@@ -2183,8 +2151,8 @@ int32_t swtmixadd(CSOUND *csound, SWTMIXADD *p) {
     return NOTOK;
   readyCount = p->in1->framecount < p->in2->framecount ? p->in1->framecount : p->in2->framecount;
   while (p->lastFrame < readyCount) {
-    const cs_float *f1 = swt_mix_frame_at(p->in1, p->lastFrame);
-    const cs_float *f2 = swt_mix_frame_at(p->in2, p->lastFrame);
+    const cs_float *f1 = swt_frame_at(p->in1, p->lastFrame);
+    const cs_float *f2 = swt_frame_at(p->in2, p->lastFrame);
     size_t outSlot = (size_t) (p->lastFrame % (uint64_t) p->out->historyCount);
     cs_float *fo = (cs_float *) p->out->history.auxp + outSlot * (size_t) p->capacity;
     int32_t i;
@@ -2195,7 +2163,7 @@ int32_t swtmixadd(CSOUND *csound, SWTMIXADD *p) {
     p->lastFrame++;
   }
   p->out->framecount = p->lastFrame;
-  swt_mix_copy_latest(p->out, p->lastFrame);
+  swt_copy_latest(p->out, p->lastFrame);
   p->out->revision++;
   return OK;
 }
@@ -2266,7 +2234,7 @@ int32_t swtseamixset(CSOUND *csound, SWTSEAMIX *p) {
   if (p->out->frame.auxp == NULL || p->out->history.auxp == NULL) {
     return csound->InitError(csound, Str("swtseamix: output memory allocation failed\n"));
   }
-  swt_mix_clear_output(p->out);
+  swt_clear_output(p->out);
   p->out->framecount = 0;
   p->out->latency = p->in1->latency > p->in2->latency ? p->in1->latency : p->in2->latency;
   p->out->generation = p->in1->generation;
@@ -2306,7 +2274,7 @@ int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p) {
     p->streamStart1 = p->in1->startSample;
     p->streamStart2 = p->in2->startSample;
     swt_seamix_reset_state(p);
-    swt_mix_clear_output(p->out);
+    swt_clear_output(p->out);
     p->out->framecount = 0;
     p->out->revision = p->in1->revision;
     p->out->generation = p->in1->generation;
@@ -2343,8 +2311,8 @@ int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p) {
   readyCount = p->in1->framecount < p->in2->framecount ? p->in1->framecount : p->in2->framecount;
 
   while (p->lastFrame < readyCount) {
-    const cs_float *f1 = swt_mix_frame_at(p->in1, p->lastFrame);
-    const cs_float *f2 = swt_mix_frame_at(p->in2, p->lastFrame);
+    const cs_float *f1 = swt_frame_at(p->in1, p->lastFrame);
+    const cs_float *f2 = swt_frame_at(p->in2, p->lastFrame);
     size_t outSlot = (size_t) (p->lastFrame % (uint64_t) p->out->historyCount);
     cs_float *fo = (cs_float *) p->out->history.auxp + outSlot * (size_t) p->capacity;
     int32_t *prevWin = (int32_t *) p->prevWin.auxp;
@@ -2405,7 +2373,7 @@ int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p) {
   }
 
   p->out->framecount = p->lastFrame;
-  swt_mix_copy_latest(p->out, p->lastFrame);
+  swt_copy_latest(p->out, p->lastFrame);
   (void) bytes;
   p->out->revision++;
   return OK;
