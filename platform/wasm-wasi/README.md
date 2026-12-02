@@ -42,9 +42,18 @@ package settings. See the [npm trusted publishing guide](https://docs.npmjs.com/
 
 On GitHub, open **Actions → Publish WASM npm packages → Run workflow** and select
 the `develop` branch. Choose `both`, `wasm-bin`, or `browser` in the `package`
-field. The two packages can publish in parallel because the browser bundle uses
-the WASM built from the same checkout. If only one publish fails, run the workflow
-again for that package.
+field.
+
+With `both`, the workflow publishes `@csound/wasm-bin` first and waits for npm to
+serve that exact version with the same checksum as the built tarball. It then
+pins the new version in the browser manifest and lockfile, installs it from npm,
+and builds and publishes the browser package. Download `npm-browser-lockfile`
+from the workflow run to commit the updated `package.json` and `package-lock.json`
+separately. If the wasm-bin publish job succeeds and a browser job fails, use
+**Re-run failed jobs** on the same run to reuse the published wasm-bin version.
+
+With `browser` alone, the workflow uses the checked-in lockfile and bundles the
+local WASM built from the same checkout.
 
 Each package takes its major and minor version from `CS_VERSION` and `CS_SUBVER`
 in the root `CMakeLists.txt`. Its patch starts at `CS_PATCHLEVEL` and rises above
