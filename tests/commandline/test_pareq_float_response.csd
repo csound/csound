@@ -113,7 +113,7 @@ instr 3
 endin
 
 instr 99
-  if i(gkChecks) != 30 then
+  if i(gkChecks) != 36 then
     prints "FAIL pareq response checks did not complete: %g\n", i(gkChecks)
     exitnow -1
   endif
@@ -144,6 +144,13 @@ i 1 0 10.1 2 4095 0.25 0.70710678
 i 1 0 10.1 2 4095 0.25 2
 i 1 0 10.1 2 4095 4 0.70710678
 i 1 0 10.1 2 4095 4 2
+; Also cover the region that uses the transposed recurrence on RISC-V.
+i 1 0 10.1 0 20 4 0.70710678
+i 1 0 10.1 0 4076 4 0.70710678
+i 1 0 10.1 1 20 4 0.70710678
+i 1 0 10.1 1 4076 4 0.70710678
+i 1 0 10.1 2 20 4 0.70710678
+i 1 0 10.1 2 4076 4 0.70710678
 i 2 0 .1 0
 i 2 0 .1 1
 i 2 0 .1 2

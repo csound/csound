@@ -987,6 +987,95 @@ static int32_t vco(CSOUND *csound, VCO *p)
 } while (0)
 #endif
 
+#ifdef PAREQ_TRANSPOSED
+    static int32_t pareq_transposed(PAREQ *p, uint32_t offset, uint32_t nsmps)
+    {
+      const cs_double damping = p->a1, stiffness = p->a2, margin = FL(0x1p-18);
+      /* Retain the compensated recurrence close to a unit pole or with
+         very small damping. The guard keeps the effect of rounding 1-damping
+         and each state update small in the transposed recurrence. */
+      if (!(damping >= FL(0x1p-12) && damping <= FL(2.0) - FL(0x1p-8) &&
+            stiffness >= margin && FL(4.0) - FL(2.0)*damping - stiffness >= margin &&
+            p->prv_fc > FL(0.0) && p->prv_fc < FL(0.5)*CS_ESR &&
+            p->prv_v >= FL(0.0) && p->prv_v <= FL(8.0)))
+        return 0;
+
+      const cs_float *in = p->in;
+      cs_float *out = p->out;
+      /* Leave ample headroom for the internal states, including after a
+         coefficient change. Use the scaled recurrence for very large input. */
+      const cs_double limit = FLT_MAX * FL(0x1p-64);
+      if (UNLIKELY(!(FABS(p->xnm1) <= limit && FABS(p->xnm2) <= limit &&
+                     FABS(p->ynm1) <= limit && FABS(p->ynm2) <= limit)))
+        return 0;
+      cs_double peak = FL(0.0);
+#pragma GCC unroll 4
+      for (uint32_t n = offset; n < nsmps; n++)
+        peak = __builtin_fmaxf(peak, FABS(in[n]));
+      if (UNLIKELY(peak > limit))
+        return 0;
+
+      const cs_double sign = p->sign, low = p->b2, band = p->b1;
+      const cs_double wet = band + low, direct = p->b0 + wet;
+      const cs_double tail = PAREQ_ROUND(sign * (FL(1.0) - damping));
+      const cs_double tail_change = PAREQ_ROUND(tail - sign);
+      const cs_double r_to_d = -sign * stiffness;
+      const cs_double d_input = sign * (FL(4.0)*low - stiffness*wet);
+      const cs_double r_input = sign * (FL(2.0)*band - damping*wet);
+      cs_double r = p->zr, d = p->zd;
+      if (!p->transposed) {
+        /* Convert the saved direct histories without forming two nearly
+           equal outputs and subtracting them to initialise the difference. */
+        const cs_double history_r = PAREQ_ROUND(p->ynm1 - p->rerror);
+        const cs_double history_d = PAREQ_ROUND(p->ynm2 - p->derror);
+        const cs_double common = __builtin_fmaf(tail, history_d, (low-band)*p->xnm2);
+        d = __builtin_fmaf(sign*(damping-stiffness), history_r,
+                           __builtin_fmaf(sign*(FL(3.0)*low-band), p->xnm1, common));
+        r = __builtin_fmaf(r_to_d, history_r,
+                           __builtin_fmaf(sign, history_r,
+                                          __builtin_fmaf(FL(2.0)*sign*low, p->xnm1, common)));
+      }
+
+      /* Transposed direct form II with r = z1 and d = z1 + sign*z2.
+         Keep the small stiffness term explicit rather than rounding it
+         into the feedback coefficients. */
+#define PAREQ_TRANSPOSE_SAMPLE(x) do {                                    \
+  out[n] = __builtin_fmaf(direct, (x), r);                                  \
+  d = __builtin_fmaf(sign, d, __builtin_fmaf(r_to_d, r, d_input*(x)));        \
+  step = PAREQ_ROUND(__builtin_fmaf(r_input, (x), d));                     \
+  r_next = __builtin_fmaf(tail, r, step);                                 \
+} while (0)
+      uint32_t n = offset;
+      const uint32_t penultimate = nsmps - 2;
+      cs_double step, r_next;
+#pragma GCC unroll 2
+      for (; n < penultimate; n++) {
+        const cs_double x = in[n];
+        PAREQ_TRANSPOSE_SAMPLE(x);
+        r = r_next;
+      }
+      const cs_double previous_x = in[n];
+      PAREQ_TRANSPOSE_SAMPLE(previous_x);
+      const cs_double dr = __builtin_fmaf(tail_change, r, step);
+      r = r_next;
+      ++n;
+      /* Save the residual and its difference before the final update.
+         This also preserves history when the output reuses the input. */
+      const cs_double x = in[n];
+      p->ynm1 = __builtin_fmaf(wet, x, r);
+      p->ynm2 = __builtin_fmaf(wet, PAREQ_ROUND(x-sign*previous_x), dr);
+      p->rerror = p->derror = FL(0.0);
+      PAREQ_TRANSPOSE_SAMPLE(x);
+      p->zr = r_next;
+      p->zd = d;
+      p->xnm1 = x; p->xnm2 = previous_x;
+      p->large_samples = 0;
+      p->transposed = 1;
+#undef PAREQ_TRANSPOSE_SAMPLE
+      return 1;
+    }
+#endif
+
     static int32_t pareqset(CSOUND *csound, PAREQ *p)
     {
       IGN(csound);
@@ -997,6 +1086,10 @@ static int32_t vco(CSOUND *csound, VCO *p)
         p->rerror = p->derror = p->b0 = FL(0.0);
         p->sign = 1;
         p->large_samples = 0;
+#endif
+#ifdef PAREQ_TRANSPOSED
+        p->zr = p->zd = FL(0.0);
+        p->transposed = 0;
 #endif
         p->prv_fc = p->prv_v = p->prv_q = FL(-1.0);
         p->imode = (int32_t) CS_FLOAT2LONG(*p->mode);
@@ -1011,6 +1104,9 @@ static int32_t vco(CSOUND *csound, VCO *p)
       uint32_t offset = p->h.insdshead->ksmps_offset;
       uint32_t early = p->h.insdshead->ksmps_no_end;
       uint32_t n, nsmps = CS_KSMPS;
+#ifdef PAREQ_TRANSPOSED
+      int32_t try_transposed = 1;
+#endif
       if (*p->fc != p->prv_fc || *p->v != p->prv_v || *p->q != p->prv_q) {
         cs_double fs = CS_ESR, frequency = FMOD(*p->fc, fs);
         if (frequency > fs * FL(0.5)) frequency -= fs;
@@ -1057,16 +1153,37 @@ static int32_t vco(CSOUND *csound, VCO *p)
         PAREQ_ADD(p->ynm2, p->derror,
                   gain_change * (p->xnm1 - sign * p->xnm2));
         p->sign = sign;
-        p->a1 = FL(2.0) * normalized_damping;
-        p->a2 = FL(4.0) * kk * norm;
+        const cs_double damping = FL(2.0) * normalized_damping;
+        const cs_double stiffness = FL(4.0) * kk * norm;
+#ifdef PAREQ_TRANSPOSED
+        /* Preserve the compensated update for the first block after a
+           large change in the pole frequency or damping. */
+        try_transposed = p->prv_fc < FL(0.0) ||
+          (damping <= FL(2.0)*p->a1 && p->a1 <= FL(2.0)*damping &&
+           stiffness <= FL(2.0)*p->a2 && p->a2 <= FL(2.0)*stiffness);
+#endif
+        p->a1 = damping;
+        p->a2 = stiffness;
         p->b0 = dry; p->b1 = band; p->b2 = low * kk * norm;
         p->prv_fc = *p->fc; p->prv_v = *p->v; p->prv_q = *p->q;
+#ifdef PAREQ_TRANSPOSED
+        p->transposed = 0;
+#endif
       }
       if (UNLIKELY(offset)) memset(p->out, 0, offset * sizeof(cs_float));
       if (UNLIKELY(early)) {
         nsmps -= early;
         memset(p->out + nsmps, 0, early * sizeof(cs_float));
       }
+#ifdef PAREQ_TRANSPOSED
+      if (offset >= nsmps)
+        return OK;
+      /* Small blocks cannot amortize the scan and state conversion. */
+      if (nsmps - offset >= 32 && try_transposed &&
+          pareq_transposed(p, offset, nsmps))
+        return OK;
+      p->transposed = 0;
+#endif
       /* Expanding the denominator in differences gives
          d[n] = sign*d[n-1] + force - 2*k/Q/a0*sign*d[n-1]
                 - 4*k*k/a0*sign*r[n-1], r[n] = sign*r[n-1] + d[n].
