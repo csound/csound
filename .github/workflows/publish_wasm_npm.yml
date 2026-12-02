@@ -1,0 +1,130 @@
+name: Publish WASM npm packages
+run-name: Publish WASM npm packages (${{ inputs.package }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Packages to publish
+        type: choice
+        required: true
+        default: both
+        options:
+          - both
+          - wasm-bin
+          - browser
+
+permissions: {}
+
+# Keep version selection and publishing in the same concurrency group.
+concurrency:
+  group: publish-wasm-npm
+  queue: max
+
+jobs:
+  build:
+    if: github.repository == 'csound/csound' && github.ref == 'refs/heads/develop'
+    name: Build and pack
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - name: Build WASM
+        working-directory: platform/wasm-wasi
+        run: npm run build
+      - name: Build browser bundles with the WASM from this run
+        if: inputs.package != 'wasm-bin'
+        working-directory: platform/wasm-wasi/browser
+        shell: bash
+        run: |
+          source ../scripts/nixpkgs-pin.sh
+          JAVA_HOME=$(nix-build '<nixpkgs>' -A openjdk --no-out-link)
+          export JAVA_HOME
+          export PATH="$JAVA_HOME/bin:$PATH"
+          npm ci
+          npm link --no-save --ignore-scripts ..
+          npm run build:prod
+          npm run build:tools
+      - name: Set npm versions and pack selected packages
+        env:
+          PACKAGE_SELECTION: ${{ inputs.package }}
+        shell: bash
+        run: |
+          case "$PACKAGE_SELECTION" in
+            both) packages=(wasm-bin browser) ;;
+            wasm-bin|browser) packages=("$PACKAGE_SELECTION") ;;
+            *) exit 1 ;;
+          esac
+          wasm_dir=platform/wasm-wasi
+          node --test "$wasm_dir/scripts/npm-release-version.test.mjs"
+          for package in "${packages[@]}"; do
+            package_dir=$wasm_dir
+            if [[ "$package" == browser ]]; then
+              package_dir=$wasm_dir/browser
+            fi
+            version=$(node "$wasm_dir/scripts/npm-release-version.mjs" CMakeLists.txt "@csound/$package")
+            (
+              cd "$package_dir"
+              npm version "$version" --no-git-tag-version --ignore-scripts --allow-same-version
+              npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+            )
+            archive="$RUNNER_TEMP/$package.tgz"
+            mv "$RUNNER_TEMP/csound-$package-$version.tgz" "$archive"
+            if [[ "$package" == browser ]]; then
+              tar -tf "$archive" package/dist/csound.js package/dist/csound-no-audio.js
+            else
+              tar -tf "$archive" package/lib/csound.wasm package/lib/csound-cli.wasm package/lib/csound-plugin-sdk.tar.gz
+            fi
+          done
+      - name: Upload wasm-bin package
+        if: inputs.package != 'browser'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-wasm-bin
+          path: ${{ runner.temp }}/wasm-bin.tgz
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+      - name: Upload browser package
+        if: inputs.package != 'wasm-bin'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-browser
+          path: ${{ runner.temp }}/browser.tgz
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    name: Publish @csound/${{ matrix.package }}
+    needs: build
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(inputs.package == 'both' && '["wasm-bin", "browser"]' || format('["{0}"]', inputs.package)) }}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-${{ matrix.package }}
+          path: ${{ runner.temp }}
+      - name: Publish with npm trusted publishing
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: npm publish "$RUNNER_TEMP/$PACKAGE.tgz" --access public --ignore-scripts

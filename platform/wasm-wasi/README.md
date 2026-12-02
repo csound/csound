@@ -1,7 +1,7 @@
-# @csound/wasm — Local Development Guide
+# @csound/wasm — Development and Releases
 
-This guide explains how to build Csound WASM locally and link it into the
-[Csound Web IDE](https://github.com/csound/web-ide).
+This guide covers npm releases, local Csound WASM builds, and linking those
+builds into the [Csound Web IDE](https://github.com/csound/web-ide).
 
 ---
 
@@ -14,9 +14,42 @@ The WASM stack is split across two packages inside this directory:
 | Binary (`.wasm` files) | `platform/wasm-wasi/`         | `@csound/wasm-bin` |
 | Browser wrapper        | `platform/wasm-wasi/browser/` | `@csound/browser`  |
 
-The Web IDE depends on `@csound/browser`, which in turn depends on
-`@csound/wasm-bin`. Linking works by replacing the installed npm packages with
-symlinks that point at your local builds.
+The Web IDE depends on `@csound/browser`, which bundles the engine from
+`@csound/wasm-bin`. For local development, npm linking replaces the installed
+packages with symlinks to your local builds.
+
+## Publish to npm
+
+Before the first release, create the `npm` environment in GitHub under
+**Settings → Environments**. Under **Deployment branches and tags**, select
+**Selected branches and tags** and add `develop` as the only deployment branch.
+Then set up a GitHub Actions trusted publisher in the npm settings for both
+`@csound/wasm-bin` and `@csound/browser`.
+
+| npm setting          | Value                  |
+| -------------------- | ---------------------- |
+| Organization or user | `csound`               |
+| Repository           | `csound`               |
+| Workflow filename    | `publish_wasm_npm.yml` |
+| Environment name     | `npm`                  |
+| Allowed actions      | `npm publish`          |
+
+GitHub and npm exchange short-lived credentials for each publish. You do not
+need to create an npm token or add a GitHub secret. Complete the first publish
+within two days of setting up the trusted publisher. After it works, you can
+enable **Require two-factor authentication and disallow tokens** in the npm
+package settings. See the [npm trusted publishing guide](https://docs.npmjs.com/trusted-publishers/).
+
+On GitHub, open **Actions → Publish WASM npm packages → Run workflow** and select
+the `develop` branch. Choose `both`, `wasm-bin`, or `browser` in the `package`
+field. The two packages can publish in parallel because the browser bundle uses
+the WASM built from the same checkout. If only one publish fails, run the workflow
+again for that package.
+
+Each package takes its major and minor version from `CS_VERSION` and `CS_SUBVER`
+in the root `CMakeLists.txt`. Its patch starts at `CS_PATCHLEVEL` and rises above
+the package's highest stable patch on that major and minor line. The workflow
+rejects a major or minor line older than a stable release of that package on npm.
 
 ---
 
@@ -118,10 +151,6 @@ asynchronous file-writing tests use the same expectations as native builds.
 CI reuses `test-artifacts/csound-realtime.wasm` from
 `scripts/compile-test-fixtures.sh`. This is a private test artifact; the
 published `csound-cli.wasm` remains the non-threaded command.
-
-For releases, publish a new `@csound/wasm-bin` version before updating and
-publishing `@csound/browser`; older binary packages do not contain the new
-`csound-cli.wasm` command artifact.
 
 ---
 
