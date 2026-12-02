@@ -9,7 +9,7 @@ exit = 0
 </CsOptions>
 <CsInstruments>
 sr = 8192
-ksmps = 16
+ksmps = 64
 nchnls = 1
 0dbfs = 1
 gkChecks init 0
