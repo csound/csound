@@ -116,7 +116,7 @@ jobs:
         run: npm run build
       - name: Verify the npm WASM release and update the browser lockfile
         if: inputs.package == 'both'
-        timeout-minutes: 8
+        timeout-minutes: 33
         env:
           WASM_VERSION: ${{ needs.build-wasm-bin.outputs.version }}
           WASM_INTEGRITY: ${{ needs.build-wasm-bin.outputs.integrity }}
@@ -124,14 +124,14 @@ jobs:
           test -n "$WASM_VERSION"
           test -n "$WASM_INTEGRITY"
           package="@csound/wasm-bin@$WASM_VERSION"
-          deadline=$((SECONDS + 360))
+          deadline=$((SECONDS + 30 * 60))
           until npm install --package-lock-only --save-dev --save-exact --ignore-scripts \
             --no-audit --prefer-online --fetch-retries=0 --fetch-timeout=10000 "$package"; do
             if (( SECONDS >= deadline )); then
-              echo "npm did not make $package available in time" >&2
+              echo "npm did not make $package available within 30 minutes" >&2
               exit 1
             fi
-            sleep 10
+            sleep 30
           done
           node --input-type=commonjs -e '
             const wasm = require("./package-lock.json").packages["node_modules/@csound/wasm-bin"];

@@ -44,13 +44,14 @@ On GitHub, open **Actions → Publish WASM npm packages → Run workflow** and s
 the `develop` branch. Choose `both`, `wasm-bin`, or `browser` in the `package`
 field.
 
-With `both`, the workflow publishes `@csound/wasm-bin` first and waits for npm to
-serve that exact version with the same checksum as the built tarball. It then
-pins the new version in the browser manifest and lockfile, installs it from npm,
-and builds and publishes the browser package. Download `npm-browser-lockfile`
-from the workflow run to commit the updated `package.json` and `package-lock.json`
-separately. If the wasm-bin publish job succeeds and a browser job fails, use
-**Re-run failed jobs** on the same run to reuse the published wasm-bin version.
+With `both`, the workflow publishes `@csound/wasm-bin` first and checks npm for
+that exact version every 30 seconds for up to 30 minutes. It verifies the
+checksum against the built tarball, pins the version in the browser manifest and
+lockfile, and installs it to build and publish the browser package. Download
+`npm-browser-lockfile` from the workflow run to commit the updated `package.json`
+and `package-lock.json` separately. If the wasm-bin publish job succeeds and a
+browser job fails, use **Re-run failed jobs** on the same run to reuse the
+published wasm-bin version.
 
 With `browser` alone, the workflow uses the checked-in lockfile and bundles the
 local WASM built from the same checkout.
