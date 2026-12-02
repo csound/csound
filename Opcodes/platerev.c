@@ -33,6 +33,29 @@
 
 #define PLATEREV_MAX_OUTPUTS 40
 
+/* Keep the diagonal pairs rounded separately without spilling on RISC-V. */
+#if defined(USE_FLOAT) && defined(__riscv_flen) && __riscv_flen >= 32 && \
+    defined(__GNUC__) && !defined(__clang__) && defined(__has_builtin)
+# if __has_builtin(__builtin_assoc_barrier)
+#  define PLATE_DIAGONAL_SUM(name, sum)                                    \
+    const cs_double name = __builtin_assoc_barrier(sum)
+#  define PLATE_GRID_UNROLL _Pragma("GCC unroll 2")
+# endif
+#endif
+#ifndef PLATE_DIAGONAL_SUM
+# if defined(__clang__)
+#  define PLATE_DIAGONAL_SUM(name, sum)                                  \
+    cs_double name;                                                       \
+    {                                                                     \
+      _Pragma("clang fp reassociate(off)")                                 \
+      name = (sum);                                                        \
+    }
+# else
+#  define PLATE_DIAGONAL_SUM(name, sum) volatile cs_double name = (sum)
+# endif
+# define PLATE_GRID_UNROLL
+#endif
+
 typedef struct {
     OPDS        h;
     cs_float       *aout[PLATEREV_MAX_OUTPUTS];
@@ -223,12 +246,13 @@ static int32_t platerev(CSOUND *csound, PLATE *p)
       /* interior grid points*/
       /*u = conv2(u1,S,'same')+conv2(u2,T,'same'); */
       for (j=2; j<Ny+3; j++)  /* Loop from 2,3,...Nf, Nf+1, Nf+2 */
+        PLATE_GRID_UNROLL
         for (i=2; i<Nx+3; i++) {
           size_t ij = (size_t)i + Nx5*j;
           /* Pair horizontal neighbours before summing rows, so reflecting
              the grid does not change the order of floating-point sums. */
-          volatile cs_double diagonal_top = u1[ij-1-Nx5] + u1[ij+1-Nx5];
-          volatile cs_double diagonal_bottom = u1[ij-1+Nx5] + u1[ij+1+Nx5];
+          PLATE_DIAGONAL_SUM(diagonal_top, u1[ij-1-Nx5] + u1[ij+1-Nx5]);
+          PLATE_DIAGONAL_SUM(diagonal_bottom, u1[ij-1+Nx5] + u1[ij+1+Nx5]);
           u[ij] = s00*u1[ij]+
                   s10*(u1[ij-Nx5]+u1[ij+Nx5])+
                   s20*(u1[ij-2*Nx5]+u1[ij+2*Nx5])+
