@@ -1384,6 +1384,7 @@ set(stdopcod_SRCS
     Opcodes/savgol.c
     Opcodes/remap.c
     Opcodes/stm.c
+    Opcodes/strlosc.c
     )
 
 set(sock_ops_SRCS
