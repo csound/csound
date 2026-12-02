@@ -26,9 +26,12 @@ opcode dphase(re0:k, im0:k, re1:k, im1:k):k
     xout(taninv2(im1 * re0 - re1 * im0, re1 * re0 + im1 * im0))
 endop
 
-; mean frequency of every oscillator over [t0, t0 + 1] s
+; mean frequency of every oscillator over [t0, t0 + 1] s.
+; Kahan-compensated sum: with float samples a plain running sum
+; of ~1500 equal phase steps drifts by several mHz
 opcode meanfreq(re:a[], im:a[], N:i, t0:i):k[]
     acc:k[] init N
+    comp:k[] init N
     px:k[] init N
     py:k[] init N
     t:k = timeinsts()
@@ -37,7 +40,10 @@ opcode meanfreq(re:a[], im:a[], N:i, t0:i):k[]
         x:k = vaget(0, re[n])
         y:k = vaget(0, im[n])
         if t > t0 && t <= t0 + 1 then
-            acc[n] = acc[n] + dphase(px[n], py[n], x, y)
+            dy:k = dphase(px[n], py[n], x, y) - comp[n]
+            sum:k = acc[n] + dy
+            comp[n] = (sum - acc[n]) - dy
+            acc[n] = sum
         endif
         px[n] = x
         py[n] = y
@@ -142,7 +148,7 @@ instr 4
     if t < 0.5 && t > 0.01 then
         x:k = vaget(0, re[0])
         y:k = vaget(0, im[0])
-        if abs(sqrt(x * x + y * y) - 1) > 1e-9 then
+        if abs(sqrt(x * x + y * y) - 1) > 1e-6 then
             printks("[FAIL] forced before gain was set: radius %f\n", 0, sqrt(x * x + y * y))
             exitnowk(-1)
         endif

@@ -84,7 +84,7 @@ instr 3
     x:k = downsamp(re)
     y:k = downsamp(im)
     r:k = sqrt(x * x + y * y)
-    if abs(r - 0.5) > 1e-9 then
+    if abs(r - 0.5) > 1e-6 then
         printks("[FAIL] lambda 0 radius %f, expected 0.5\n", 0, r)
         exitnowk(-1)
     endif

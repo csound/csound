@@ -182,8 +182,8 @@ instr 5
     x1:k = downsamp(re[1])
     y1:k = downsamp(im[1])
     if kreset == 1 && prev == 0 then
-        if abs(x0 - 0.5) > 1e-12 || abs(y0) > 1e-12 ||
-           abs(x1 - 0.8 * cos(1)) > 1e-12 || abs(y1 - 0.8 * sin(1)) > 1e-12 then
+        if abs(x0 - 0.5) > 1e-6 || abs(y0) > 1e-6 ||
+           abs(x1 - 0.8 * cos(1)) > 1e-6 || abs(y1 - 0.8 * sin(1)) > 1e-6 then
             printks("[FAIL] reset state (%f, %f) (%f, %f)\n", 0, x0, y0, x1, y1)
             exitnowk(-1)
         endif

@@ -26,16 +26,22 @@ opcode dphase(re0:k, im0:k, re1:k, im1:k):k
     xout(taninv2(im1 * re0 - re1 * im0, re1 * re0 + im1 * im0))
 endop
 
-; mean frequency of (re, im) over [1, 2] s, valid after 2 s
+; mean frequency of (re, im) over [1, 2] s, valid after 2 s.
+; Kahan-compensated sum: with float samples a plain running sum
+; of ~1500 equal phase steps drifts by several mHz
 opcode meanfreq(re:a, im:a):k
     x:k = downsamp(re)
     y:k = downsamp(im)
     px:k init 1
     py:k init 0
     acc:k init 0
+    comp:k init 0
     t:k = timeinsts()
     if t > 1 && t <= 2 then
-        acc += dphase(px, py, x, y)
+        dy:k = dphase(px, py, x, y) - comp
+        sum:k = acc + dy
+        comp = (sum - acc) - dy
+        acc = sum
     endif
     px = x
     py = y
