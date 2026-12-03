@@ -100,6 +100,7 @@ int32_t stdopc_ModuleInit(CSOUND *csound)
     err |= savgol_init_(csound);
     err |= remap_init_(csound);
     err |= stm_init_(csound);
+    err |= strlosc_init_(csound);
 
     return (err ? CSOUND_ERROR : CSOUND_SUCCESS);
 }
