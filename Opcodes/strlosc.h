@@ -29,9 +29,10 @@
        dz/dt = lambda * (1 - |z|^2 / A^2) * z + i * (2*pi*freq + beta * (A^2 - |z|^2)) * z
 
    where A is the target amplitude. This is a normalised form: on the limit
-   cycle (|z| = A) both the radial term and the beta term vanish, so the
-   steady-state radius is exactly A and the steady-state frequency is exactly
-   freq. lambda and beta only shape how the oscillator gets there.
+   cycle (|z| = A) both the radial term and the beta term vanish, so with
+   lambda > 0 the steady-state radius is exactly A and the steady-state
+   frequency is exactly freq. lambda and beta only shape how the oscillator
+   gets there.
 
    SINGLE OSCILLATOR
 
@@ -45,8 +46,10 @@
    freq:x   frequency in Hz on the limit cycle. Not range-checked: keeping it
             below Nyquist is up to the user.
    lambda:x radial attraction rate (1/s). lambda > 0: z converges to the
-            limit cycle; lambda = 0: the radius is held; lambda < 0: z decays
-            towards 0 (damped oscillation).
+            limit cycle; lambda = 0: the radius is held; lambda < 0: the
+            limit cycle repels. Then z decays towards 0 (damped
+            oscillation) only while |z| < A; at |z| = A the radius is held,
+            and with |z| > A it grows without bound (see INTEGRATION).
    beta:x   amplitude/frequency coupling (non-isochronicity). Away from the
             limit cycle the instantaneous frequency is
             freq + beta * (A^2 - |z|^2) / (2*pi), so beta bends the pitch
@@ -58,7 +61,8 @@
    enable:k when 0 the state is frozen and the output holds its last value
             (default 1).
    reset:k  on a 0 -> non-zero transition the state is set back to amp0 and
-            phs (default 0). A non-finite state is also reset automatically.
+            phs (default 0). A state that has become non-finite is also set
+            back, at the start of the next k-cycle (see INTEGRATION).
 
    COUPLED OSCILLATORS
 
@@ -147,26 +151,42 @@
 
    INTEGRATION
 
-   Each sample is advanced in three steps: an explicit Euler step for the
-   radial term, a norm-preserving rotation for the beta shear (Cayley form,
-   no trigonometry per sample) and an exact rotation by 2*pi*freq/sr,
-   computed once per k-cycle. Since only the radial step is approximated and
-   it vanishes on the limit cycle, the steady-state radius is exactly A.
+   Each sample is advanced in three steps: an exact step for the radial
+   term, a norm-preserving rotation for the beta shear (Cayley form, no
+   trigonometry per sample) and an exact rotation by 2*pi*freq/sr, computed
+   once per k-cycle. The radial term alone makes |z|^2 follow a logistic
+   equation, whose closed-form solution over one sample is
+
+       |z'|^2 = A^2 * |z|^2 / (|z|^2 + (A^2 - |z|^2) * exp(-2 * lambda / sr))
+
+   The exponential is computed once per k-cycle (per oscillator in the array
+   variant), so the step costs one division and one square root per sample.
+   It has no stability limit: with lambda > 0 the radius moves monotonically
+   towards A from any starting radius, whatever lambda, amp0 or a sudden
+   change of amp.
 
    In the coupled variant the coupling terms of all oscillators are first
    computed from the state at the start of the sample, so the result does
    not depend on the order of the oscillators. Each oscillator then adds its
-   coupling as an extra Euler step before the radial step. The cost is
+   coupling as an explicit Euler step before the radial step. The cost is
    O(N^2) per sample; zero weights are skipped.
 
    The forcing is added in the same way, as an Euler step after the coupling
    and before the radial step, so a forcing sample shows up in the output one
    sample later. In the array variant it costs O(N*M) per sample; zero gains
-   are skipped.
+   are skipped. With both coupling and forcing (array strlfosc) the cost is
+   O(N^2 + N*M) per sample: the forcing term dominates when there are more
+   sources than oscillators (M > N).
 
-   The Euler steps become unstable when (|lambda| + K * max_j sum_k |W[j][k]|)
-   approaches sr. Keeping it well below is up to the user; a state that
-   becomes non-finite is reset automatically.
+   The coupling step becomes unstable when K * max_j sum_k |W[j][k]|
+   approaches sr; keeping it well below is up to the user. The forcing does
+   not depend on the state, so it adds no stability limit.
+
+   With lambda < 0 and |z| > A the model itself diverges in finite time, and
+   the radial step yields a non-finite state. A diverging oscillator outputs
+   very large, then non-finite samples. Once its state is non-finite it is
+   set back to amp0 and phs at the start of the next k-cycle, and in the
+   array variant only that oscillator is.
 */
 
 #ifndef __STRLOSC_H

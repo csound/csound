@@ -29,9 +29,10 @@
        dz/dt = lambda * (1 - |z|^2 / A^2) * z + i * (2*pi*freq + beta * (A^2 - |z|^2)) * z
 
    where A is the target amplitude. This is a normalised form: on the limit
-   cycle (|z| = A) both the radial term and the beta term vanish, so the
-   steady-state radius is exactly A and the steady-state frequency is exactly
-   freq. lambda and beta only shape how the oscillator gets there.
+   cycle (|z| = A) both the radial term and the beta term vanish, so with
+   lambda > 0 the steady-state radius is exactly A and the steady-state
+   frequency is exactly freq. lambda and beta only shape how the oscillator
+   gets there.
 
    SINGLE OSCILLATOR
 
@@ -45,8 +46,10 @@
    freq:x   frequency in Hz on the limit cycle. Not range-checked: keeping it
             below Nyquist is up to the user.
    lambda:x radial attraction rate (1/s). lambda > 0: z converges to the
-            limit cycle; lambda = 0: the radius is held; lambda < 0: z decays
-            towards 0 (damped oscillation).
+            limit cycle; lambda = 0: the radius is held; lambda < 0: the
+            limit cycle repels. Then z decays towards 0 (damped
+            oscillation) only while |z| < A; at |z| = A the radius is held,
+            and with |z| > A it grows without bound (see INTEGRATION).
    beta:x   amplitude/frequency coupling (non-isochronicity). Away from the
             limit cycle the instantaneous frequency is
             freq + beta * (A^2 - |z|^2) / (2*pi), so beta bends the pitch
@@ -58,7 +61,8 @@
    enable:k when 0 the state is frozen and the output holds its last value
             (default 1).
    reset:k  on a 0 -> non-zero transition the state is set back to amp0 and
-            phs (default 0). A non-finite state is also reset automatically.
+            phs (default 0). A state that has become non-finite is also set
+            back, at the start of the next k-cycle (see INTEGRATION).
 
    COUPLED OSCILLATORS
 
@@ -147,26 +151,42 @@
 
    INTEGRATION
 
-   Each sample is advanced in three steps: an explicit Euler step for the
-   radial term, a norm-preserving rotation for the beta shear (Cayley form,
-   no trigonometry per sample) and an exact rotation by 2*pi*freq/sr,
-   computed once per k-cycle. Since only the radial step is approximated and
-   it vanishes on the limit cycle, the steady-state radius is exactly A.
+   Each sample is advanced in three steps: an exact step for the radial
+   term, a norm-preserving rotation for the beta shear (Cayley form, no
+   trigonometry per sample) and an exact rotation by 2*pi*freq/sr, computed
+   once per k-cycle. The radial term alone makes |z|^2 follow a logistic
+   equation, whose closed-form solution over one sample is
+
+       |z'|^2 = A^2 * |z|^2 / (|z|^2 + (A^2 - |z|^2) * exp(-2 * lambda / sr))
+
+   The exponential is computed once per k-cycle (per oscillator in the array
+   variant), so the step costs one division and one square root per sample.
+   It has no stability limit: with lambda > 0 the radius moves monotonically
+   towards A from any starting radius, whatever lambda, amp0 or a sudden
+   change of amp.
 
    In the coupled variant the coupling terms of all oscillators are first
    computed from the state at the start of the sample, so the result does
    not depend on the order of the oscillators. Each oscillator then adds its
-   coupling as an extra Euler step before the radial step. The cost is
+   coupling as an explicit Euler step before the radial step. The cost is
    O(N^2) per sample; zero weights are skipped.
 
    The forcing is added in the same way, as an Euler step after the coupling
    and before the radial step, so a forcing sample shows up in the output one
    sample later. In the array variant it costs O(N*M) per sample; zero gains
-   are skipped.
+   are skipped. With both coupling and forcing (array strlfosc) the cost is
+   O(N^2 + N*M) per sample: the forcing term dominates when there are more
+   sources than oscillators (M > N).
 
-   The Euler steps become unstable when (|lambda| + K * max_j sum_k |W[j][k]|)
-   approaches sr. Keeping it well below is up to the user; a state that
-   becomes non-finite is reset automatically.
+   The coupling step becomes unstable when K * max_j sum_k |W[j][k]|
+   approaches sr; keeping it well below is up to the user. The forcing does
+   not depend on the state, so it adds no stability limit.
+
+   With lambda < 0 and |z| > A the model itself diverges in finite time, and
+   the radial step yields a non-finite state. A diverging oscillator outputs
+   very large, then non-finite samples. Once its state is non-finite it is
+   set back to amp0 and phs at the start of the next k-cycle, and in the
+   array variant only that oscillator is.
 */
 
 #include "csound.h"
@@ -254,6 +274,10 @@ static int32_t strlosc_perf_helper(OPDS *h, cs_float *real, cs_float *imag, cons
         forced = fdt != 0.0;
     }
 
+    /* exact radial step: |z|^2 follows a logistic equation, solved in
+       closed form; e is constant over the block */
+    double e = exp(-2.0 * lam * dt);
+
     for (size_t i = offset; i < n_samples; i++) {
         re[i] = (cs_float) x;
         im[i] = (cs_float) y;
@@ -263,7 +287,7 @@ static int32_t strlosc_perf_helper(OPDS *h, cs_float *real, cs_float *imag, cons
             }
 
             double r_square = x * x + y * y;
-            double g = 1.0 + lam * (1.0 - r_square / a_square) * dt;
+            double g = sqrt(a_square / (r_square * (1.0 - e) + a_square * e));
             x *= g;
             y *= g;
             /* (Cayley form, no trig per sample) */
@@ -352,7 +376,7 @@ static int32_t strlosc_arr_init_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
         }
     }
 
-    double *buffer = csound->Calloc(csound, sizeof(double) * (n * 8));
+    double *buffer = csound->Calloc(csound, sizeof(double) * (n * 9));
     if (buffer == NULL) {
         return csound->InitError(csound, "[strlosc] internal error: memory allocation failed\n");
     }
@@ -443,9 +467,12 @@ static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
     cs_float *betas = beta->data;
 
     size_t r_offset = n_osc * 4;
+    /* per-oscillator factor of the exact radial step, see the scalar variant */
+    size_t e_offset = n_osc * 8;
     for (size_t n = 0; n < n_osc; n++) {
         buffer[r_offset + n * 2] = cos(TWOPI * (double) freqs[n] * dt);
         buffer[r_offset + n * 2 + 1] = sin(TWOPI * (double) freqs[n] * dt);
+        buffer[e_offset + n] = exp(-2.0 * (double) lam[n] * dt);
     }
 
     bool coupled = advance && k != 0.0;
@@ -481,6 +508,7 @@ static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
         for (size_t n = 0; n < n_osc; n++) {
             double rot_c = buffer[r_offset + n * 2];
             double rot_s = buffer[r_offset + n * 2 + 1];
+            double e = buffer[e_offset + n];
             double x = buffer[n * 2];
             double y = buffer[n * 2 + 1];
 
@@ -511,7 +539,7 @@ static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
                 }
 
                 double r_square = x * x + y * y;
-                double g = 1.0 + lam[n] * (1.0 - r_square / a_square) * dt;
+                double g = sqrt(a_square / (r_square * (1.0 - e) + a_square * e));
                 x *= g;
                 y *= g;
                 /* (Cayley form, no trig per sample) */
