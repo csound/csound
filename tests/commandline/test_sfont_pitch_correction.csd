@@ -55,14 +55,16 @@ instr 1
   aJL, aJR sfinstr 100, 67, 1, 1, 1, giFont
   aI sfinstrm 100, 67, 1, 1, 0, giFont
   aJ sfinstrm 100, 67, 1, 1, 1, giFont
-  aLL, aLR sflooper 100, 67, 1, 1, 0, .01, .05, .005
-  aKL, aKR sflooper 100, 67, 1, 1, 1, .01, .05, .005
+  ; Scale the 16-bit samples to full scale for the looper comparison.
+  iLoopAmp = 1 / 32768
+  aLL, aLR sflooper 100, 67, iLoopAmp, 1, 0, .01, .05, .005
+  aKL, aKR sflooper 100, 67, iLoopAmp, 1, 1, .01, .05, .005
   kPlay = abs(k(aPL) - k(aQL)) + abs(k(aPR) - k(aQR))
   kFreq = abs(k(aFL) - k(aGL)) + abs(k(aFR) - k(aGR))
   kMono = abs(k(aM) - k(aN))
   kInstr = abs(k(aIL) - k(aJL)) + abs(k(aIR) - k(aJR)) + abs(k(aI) - k(aJ))
-  ; sflooper reads from positions counted from each sample's start, which
-  ; differ between the two copies: allow for rounding.
+  ; The sample copies start at different offsets in the bank, so their
+  ; fractional positions can round differently.
   kLoop = abs(k(aLL) - k(aKL)) + abs(k(aLR) - k(aKR))
   ; The ramp is never 0, so a zone that plays is never silent.
   kSound = min(abs(k(aQL)) + abs(k(aQR)), abs(k(aN)), abs(k(aJ)))

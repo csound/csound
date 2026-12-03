@@ -83,12 +83,28 @@ typedef struct {
     cs_float   x, y, z, vx, vy, vz, ax, ay, az, hstep;
 } PLANET;
 
+#if defined(USE_FLOAT) && defined(__riscv_flen) && __riscv_flen >= 32 && \
+    defined(__GNUC__) && !defined(__clang__) && defined(__has_builtin)
+# if __has_builtin(__builtin_assoc_barrier)
+#  define PAREQ_TRANSPOSED 1
+# endif
+#endif
+
 typedef struct {
     OPDS   h;
     cs_float  *out, *in, *fc, *v, *q, *mode, *iskip;
     cs_double xnm1, xnm2, ynm1, ynm2;
     cs_float  prv_fc, prv_v, prv_q;
     cs_double b0, b1, b2, a1, a2;
+#ifdef USE_FLOAT
+    /* ynm1/ynm2 hold the residual and its first difference in float builds. */
+    cs_double rerror, derror;
+    int32_t sign, large_samples;
+#endif
+#ifdef PAREQ_TRANSPOSED
+    cs_double zr, zd;
+    int32_t transposed;
+#endif
     int32_t imode, initialized;
 } PAREQ;
 
