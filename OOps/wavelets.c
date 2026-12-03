@@ -1985,7 +1985,7 @@ int32_t swtvoc(CSOUND *csound, SWTVOC *p) {
     p->modStart = p->mod->startSample;
     p->out->framecount = p->lastFrame;
     p->out->revision = p->car->revision;
-    p->out->generation = p->car->generation;
+    p->out->generation++;
     p->out->startSample = p->car->startSample;
     p->out->latency = p->car->latency;
   }
