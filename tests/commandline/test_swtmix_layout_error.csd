@@ -2,6 +2,7 @@
 description = "swtmix rejects mismatched SWT layouts"
 [expect]
 exit = 1
+stderr = ["swtmix: input SWT layouts must match"]
 </CsTest>
 <CsoundSynthesizer>
 <CsOptions>

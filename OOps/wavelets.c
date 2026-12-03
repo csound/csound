@@ -2022,6 +2022,24 @@ static int32_t swt_mix_validate_streams(CSOUND *csound, OPDS *h,
 
 /* swt_mix helpers replaced by swt_clear_output/swt_copy_latest/swt_frame_at */
 
+static uint64_t swt_mix_restart_cursor(const SWTDAT *in1, const SWTDAT *in2) {
+  uint64_t first1 = swt_restart_cursor(in1);
+  uint64_t first2 = swt_restart_cursor(in2);
+  return first1 > first2 ? first1 : first2;
+}
+
+static void swt_mix_publish(SWTDAT *out, uint64_t firstFrame,
+                            uint64_t lastFrame, int64_t startSample) {
+  if (lastFrame > firstFrame) {
+    if (firstFrame > out->framecount) {
+      out->generation++;
+      out->startSample = startSample;
+    }
+    out->framecount = lastFrame;
+    swt_copy_latest(out, lastFrame);
+  }
+}
+
 static int32_t swt_mix_common_init(CSOUND *csound, SWTDAT *out, SWTDAT *in1, SWTDAT *in2,
                                     uint64_t *lastFrame,
                                     uint64_t *generation1, uint64_t *generation2,
@@ -2029,7 +2047,7 @@ static int32_t swt_mix_common_init(CSOUND *csound, SWTDAT *out, SWTDAT *in1, SWT
                                     const char *name) {
   if (swt_mix_validate_streams(csound, NULL, in1, in2, out, name) != OK)
     return NOTOK;
-  *lastFrame = 0;
+  *lastFrame = swt_mix_restart_cursor(in1, in2);
   *generation1 = in1->generation;
   *generation2 = in2->generation;
   *streamStart1 = in1->startSample;
@@ -2054,8 +2072,10 @@ static int32_t swt_mix_common_check(CSOUND *csound, OPDS *h,
                                     uint64_t *lastFrame,
                                     uint64_t *generation1, uint64_t *generation2,
                                     int64_t *streamStart1, int64_t *streamStart2,
-                                    const char *name) {
+                                    int32_t *outputGap, const char *name) {
+  uint64_t restart;
   (void) N; (void) H; (void) J; (void) bands;
+  *outputGap = 0;
   if (!swt_layout_equal_core(in1, in2) ||
       !swt_layout_equal_core(in1, out) ||
       in1->historyCount != historyCount ||
@@ -2072,7 +2092,7 @@ static int32_t swt_mix_common_check(CSOUND *csound, OPDS *h,
       in2->startSample != *streamStart2 ||
       in1->framecount < *lastFrame ||
       in2->framecount < *lastFrame) {
-    *lastFrame = 0;
+    *lastFrame = swt_mix_restart_cursor(in1, in2);
     *generation1 = in1->generation;
     *generation2 = in2->generation;
     *streamStart1 = in1->startSample;
@@ -2082,6 +2102,12 @@ static int32_t swt_mix_common_check(CSOUND *csound, OPDS *h,
     out->revision = in1->revision;
     out->generation = in1->generation;
     out->startSample = in1->startSample;
+  } else {
+    restart = swt_mix_restart_cursor(in1, in2);
+    if (*lastFrame < restart) {
+      *lastFrame = restart;
+      *outputGap = 1;
+    }
   }
   if (swt_history_overrun(in1, *lastFrame) ||
       swt_history_overrun(in2, *lastFrame)) {
@@ -2100,13 +2126,16 @@ int32_t swtmixset(CSOUND *csound, SWTMIX *p) {
 
 int32_t swtmix(CSOUND *csound, SWTMIX *p) {
   cs_double bal, g1, g2;
-  uint64_t readyCount;
+  uint64_t firstFrame, readyCount;
+  int32_t outputGap;
   if (p == NULL || p->in1 == NULL || p->in2 == NULL || p->out == NULL) return NOTOK;
   if (swt_mix_common_check(csound, &p->h, p->in1, p->in2, p->out,
                            p->N, p->H, p->J, p->bands, p->capacity, p->historyCount,
                            &p->lastFrame, &p->generation1, &p->generation2,
-                           &p->streamStart1, &p->streamStart2, "swtmix") != OK)
+                           &p->streamStart1, &p->streamStart2, &outputGap,
+                           "swtmix") != OK)
     return NOTOK;
+  firstFrame = p->lastFrame;
 
   bal = (cs_double) *p->kbal;
   if (!(bal == bal)) bal = 0.5;
@@ -2115,6 +2144,7 @@ int32_t swtmix(CSOUND *csound, SWTMIX *p) {
   g1 = 1.0 - bal; g2 = bal;
 
   readyCount = p->in1->framecount < p->in2->framecount ? p->in1->framecount : p->in2->framecount;
+  if (outputGap && p->lastFrame < readyCount) swt_clear_output(p->out);
   while (p->lastFrame < readyCount) {
     const cs_float *f1 = swt_frame_at(p->in1, p->lastFrame);
     const cs_float *f2 = swt_frame_at(p->in2, p->lastFrame);
@@ -2127,8 +2157,7 @@ int32_t swtmix(CSOUND *csound, SWTMIX *p) {
       fo[i] = (cs_float) (g1 * (cs_double) f1[i] + g2 * (cs_double) f2[i]);
     p->lastFrame++;
   }
-  p->out->framecount = p->lastFrame;
-  swt_copy_latest(p->out, p->lastFrame);
+  swt_mix_publish(p->out, firstFrame, p->lastFrame, p->in1->startSample);
   p->out->revision++;
   return OK;
 }
@@ -2142,14 +2171,18 @@ int32_t swtmixaddset(CSOUND *csound, SWTMIXADD *p) {
 }
 
 int32_t swtmixadd(CSOUND *csound, SWTMIXADD *p) {
-  uint64_t readyCount;
+  uint64_t firstFrame, readyCount;
+  int32_t outputGap;
   if (p == NULL || p->in1 == NULL || p->in2 == NULL || p->out == NULL) return NOTOK;
   if (swt_mix_common_check(csound, &p->h, p->in1, p->in2, p->out,
                            p->N, p->H, p->J, p->bands, p->capacity, p->historyCount,
                            &p->lastFrame, &p->generation1, &p->generation2,
-                           &p->streamStart1, &p->streamStart2, "swtmix") != OK)
+                           &p->streamStart1, &p->streamStart2, &outputGap,
+                           "swtmix") != OK)
     return NOTOK;
+  firstFrame = p->lastFrame;
   readyCount = p->in1->framecount < p->in2->framecount ? p->in1->framecount : p->in2->framecount;
+  if (outputGap && p->lastFrame < readyCount) swt_clear_output(p->out);
   while (p->lastFrame < readyCount) {
     const cs_float *f1 = swt_frame_at(p->in1, p->lastFrame);
     const cs_float *f2 = swt_frame_at(p->in2, p->lastFrame);
@@ -2162,8 +2195,7 @@ int32_t swtmixadd(CSOUND *csound, SWTMIXADD *p) {
       fo[i] = (cs_float) (0.5 * ((cs_double) f1[i] + (cs_double) f2[i]));
     p->lastFrame++;
   }
-  p->out->framecount = p->lastFrame;
-  swt_copy_latest(p->out, p->lastFrame);
+  swt_mix_publish(p->out, firstFrame, p->lastFrame, p->in1->startSample);
   p->out->revision++;
   return OK;
 }
@@ -2214,7 +2246,7 @@ int32_t swtseamixset(CSOUND *csound, SWTSEAMIX *p) {
   p->bands = p->J + 1;
   p->capacity = p->in1->capacity;
   p->historyCount = p->in1->historyCount;
-  p->lastFrame = 0;
+  p->lastFrame = swt_mix_restart_cursor(p->in1, p->in2);
   p->generation1 = p->in1->generation;
   p->generation2 = p->in2->generation;
   p->streamStart1 = p->in1->startSample;
@@ -2248,8 +2280,8 @@ int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p) {
   cs_double param;
   int32_t metric = 0; /* 0=rms, 1=peak */
   size_t bytes;
-  uint64_t readyCount;
-  int32_t b;
+  uint64_t firstFrame, readyCount;
+  int32_t b, outputGap = 0;
 
   if (p == NULL || p->in1 == NULL || p->in2 == NULL || p->out == NULL) return NOTOK;
   if (!swt_layout_equal_core(p->in1, p->in2) ||
@@ -2268,7 +2300,7 @@ int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p) {
       p->in2->startSample != p->streamStart2 ||
       p->in1->framecount < p->lastFrame ||
       p->in2->framecount < p->lastFrame) {
-    p->lastFrame = 0;
+    p->lastFrame = swt_mix_restart_cursor(p->in1, p->in2);
     p->generation1 = p->in1->generation;
     p->generation2 = p->in2->generation;
     p->streamStart1 = p->in1->startSample;
@@ -2279,7 +2311,14 @@ int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p) {
     p->out->revision = p->in1->revision;
     p->out->generation = p->in1->generation;
     p->out->startSample = p->in1->startSample;
+  } else {
+    uint64_t restart = swt_mix_restart_cursor(p->in1, p->in2);
+    if (p->lastFrame < restart) {
+      p->lastFrame = restart;
+      outputGap = 1;
+    }
   }
+  firstFrame = p->lastFrame;
   if (swt_history_overrun(p->in1, p->lastFrame) ||
       swt_history_overrun(p->in2, p->lastFrame)) {
     return csound->PerfError(csound, &p->h, Str("swtseamix: SWT history overrun\n"));
@@ -2309,6 +2348,7 @@ int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p) {
 
   bytes = (size_t) p->capacity * sizeof(cs_float);
   readyCount = p->in1->framecount < p->in2->framecount ? p->in1->framecount : p->in2->framecount;
+  if (outputGap && p->lastFrame < readyCount) swt_clear_output(p->out);
 
   while (p->lastFrame < readyCount) {
     const cs_float *f1 = swt_frame_at(p->in1, p->lastFrame);
@@ -2372,8 +2412,7 @@ int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p) {
     p->lastFrame++;
   }
 
-  p->out->framecount = p->lastFrame;
-  swt_copy_latest(p->out, p->lastFrame);
+  swt_mix_publish(p->out, firstFrame, p->lastFrame, p->in1->startSample);
   (void) bytes;
   p->out->revision++;
   return OK;
