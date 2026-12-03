@@ -184,6 +184,7 @@ jobs:
   publish-browser:
     name: Publish @csound/browser
     needs: build-browser
+    if: ${{ !cancelled() && needs.build-browser.result == 'success' }}
     runs-on: ubuntu-latest
     environment: npm
     permissions:
