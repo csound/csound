@@ -1836,6 +1836,7 @@ static int32_t swt_voc_process_ready(CSOUND *csound, SWTVOC *p, int32_t perf) {
     swt_voc_clear_aux(&p->emaCarValid);
   }
   int32_t wrote = 0;
+  uint64_t firstOutFrame = p->lastFrame;
   while (p->lastFrame < p->car->framecount &&
          p->modFrame < p->mod->framecount) {
     const cs_float *carFrame = swt_voc_frame_at(p->car, p->lastFrame);
@@ -1857,7 +1858,12 @@ static int32_t swt_voc_process_ready(CSOUND *csound, SWTVOC *p, int32_t perf) {
     wrote = 1;
   }
   if (wrote) {
+    if (firstOutFrame > p->out->framecount) {
+      p->out->generation++;
+      p->out->startSample = p->car->startSample;
+    }
     p->out->framecount = p->lastFrame;
+    p->out->revision++;
     swt_voc_copy_latest(p);
   }
   return OK;
