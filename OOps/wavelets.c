@@ -1837,11 +1837,19 @@ static int32_t swt_voc_process_ready(CSOUND *csound, SWTVOC *p, int32_t perf) {
   }
   int32_t wrote = 0;
   uint64_t firstOutFrame = p->lastFrame;
+  int32_t outputGap = firstOutFrame > p->out->framecount;
   while (p->lastFrame < p->car->framecount &&
          p->modFrame < p->mod->framecount) {
-    const cs_float *carFrame = swt_voc_frame_at(p->car, p->lastFrame);
-    const cs_float *modFrame = swt_voc_frame_at(p->mod, p->modFrame);
-    cs_float *outFrame = (cs_float *) swt_voc_frame_at(p->out, p->lastFrame);
+    const cs_float *carFrame;
+    const cs_float *modFrame;
+    cs_float *outFrame;
+    if (outputGap) {
+      swt_voc_clear_output(p);
+      outputGap = 0;
+    }
+    carFrame = swt_voc_frame_at(p->car, p->lastFrame);
+    modFrame = swt_voc_frame_at(p->mod, p->modFrame);
+    outFrame = (cs_float *) swt_voc_frame_at(p->out, p->lastFrame);
     if (carFrame == NULL || modFrame == NULL || outFrame == NULL) {
       if (perf) {
         return csound->PerfError(csound, &p->h,
@@ -1863,7 +1871,6 @@ static int32_t swt_voc_process_ready(CSOUND *csound, SWTVOC *p, int32_t perf) {
       p->out->startSample = p->car->startSample;
     }
     p->out->framecount = p->lastFrame;
-    p->out->revision++;
     swt_voc_copy_latest(p);
   }
   return OK;
