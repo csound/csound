@@ -4,9 +4,65 @@ inputs:
   name:
     description: Artifact name suffix.
     required: true
+  build-job:
+    description: Display name of the build job.
+    required: true
+  build-result:
+    description: Result of the build job.
+    required: true
+  test-job-prefix:
+    description: Common display name prefix of the test jobs.
+    required: true
+  test-result:
+    description: Result of the test matrix.
+    required: true
 runs:
   using: composite
   steps:
+    - name: Require every test group to pass
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        BUILD_JOB: ${{ inputs.build-job }}
+        BUILD_RESULT: ${{ inputs.build-result }}
+        TEST_JOB_PREFIX: ${{ inputs.test-job-prefix }}
+        TEST_RESULT: ${{ inputs.test-result }}
+      run: |
+        if [[ "$BUILD_RESULT" == success && "$TEST_RESULT" == success ]]; then
+          exit 0
+        fi
+
+        if [[ "$BUILD_RESULT" != success ]]; then
+          message="The build job did not pass (${BUILD_RESULT:-unknown}). The test groups depend on that build."
+        elif [[ "$TEST_RESULT" == abandoned ]]; then
+          message="GitHub marked the test matrix abandoned. At least one group did not complete."
+        else
+          message="The test matrix did not pass (${TEST_RESULT:-unknown})."
+        fi
+        echo "::error title=Native test groups did not pass::$message See the job summary for details."
+
+        run_path="$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+        {
+          printf '### Native test groups did not pass\n\n%s\n\n' "$message"
+          if details=$(gh api --paginate "repos/$run_path/jobs?per_page=100" |
+            jq -r --arg build "$BUILD_JOB" --arg result "$BUILD_RESULT" --arg prefix "$TEST_JOB_PREFIX" '
+              .jobs[]
+              | select(if $result == "success" then (.name | startswith($prefix)) else .name == $build end)
+              | select(.conclusion != "success")
+              | "- [\(.name)](\(.html_url)) returned `\(.conclusion // .status)`"
+                + (if .runner_id == 0 and (.conclusion == "cancelled" or .conclusion == "abandoned")
+                   then " (GitHub did not assign a runner)" else "" end)
+                + ([.steps[]? | select(.conclusion == "failure") | .name]
+                   | if length > 0 then " (failed step: \(join(", ")))" else "" end)
+            '); then
+            printf '%s\n\n' "${details:-GitHub did not list a matching unsuccessful job for this attempt.}"
+          else
+            printf 'Could not retrieve individual job results.\n\n'
+          fi
+          printf '[Open the workflow attempt](%s/%s)\n' "$GITHUB_SERVER_URL" "$run_path"
+        } | tee -a "$GITHUB_STEP_SUMMARY"
+        exit 1
+
     - uses: actions/download-artifact@v8.0.1
       with:
         name: native-plan-${{ inputs.name }}

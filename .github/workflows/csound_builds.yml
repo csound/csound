@@ -321,16 +321,20 @@ jobs:
     if: always()
     needs: [linux_sanitizer_build, linux_sanitizer_tests]
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
-      - name: Require every test group to pass
-        env:
-          BUILD_RESULT: ${{ needs.linux_sanitizer_build.result }}
-          TEST_RESULT: ${{ needs.linux_sanitizer_tests.result }}
-        run: test "$BUILD_RESULT" = success && test "$TEST_RESULT" = success
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/audit-test-shards
         with:
           name: linux-sanitizer
+          build-job: Linux ASan + UBSan - build
+          build-result: ${{ needs.linux_sanitizer_build.result }}
+          test-job-prefix: 'Linux ASan + UBSan - tests '
+          test-result: ${{ needs.linux_sanitizer_tests.result }}
 
   linux64_float_ubsan:
     name: 64-bit Linux / USE_FLOAT=${{ matrix.use_float }} (UBSan)
@@ -1077,16 +1081,20 @@ jobs:
     if: always()
     needs: [macos_build_brew_build, macos_build_brew_tests]
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
-      - name: Require every test group to pass
-        env:
-          BUILD_RESULT: ${{ needs.macos_build_brew_build.result }}
-          TEST_RESULT: ${{ needs.macos_build_brew_tests.result }}
-        run: test "$BUILD_RESULT" = success && test "$TEST_RESULT" = success
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/audit-test-shards
         with:
           name: macos-brew
+          build-job: macOS ASan - build
+          build-result: ${{ needs.macos_build_brew_build.result }}
+          test-job-prefix: 'macOS ASan - tests '
+          test-result: ${{ needs.macos_build_brew_tests.result }}
 
   bare_arm_brew:
     name: ARM baremetal build (brew)
