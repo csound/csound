@@ -1,0 +1,70 @@
+name: Retry unassigned macOS test shard
+
+on:
+  workflow_run:
+    workflows: [csound_builds]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.path == '.github/workflows/csound_builds.yml' &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    steps:
+      - name: Retry a shard GitHub could not schedule
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          # This job only reads GitHub metadata. It does not check out PR code.
+          run_api="repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          jobs=$(gh api --paginate "$run_api/attempts/$RUN_ATTEMPT/jobs?per_page=100" --jq '
+            .jobs[]
+            | select(.name | test("^macOS ASan - tests [1-4] of 4$"))
+            | select(.runner_id == 0 and (.steps | length) == 0)
+            | select(.conclusion == "cancelled" or .conclusion == "abandoned")
+            | [.id, (.check_run_url | split("/") | last)] | @tsv
+          ')
+          if [[ -z "$jobs" ]]; then
+            echo "No macOS test shard was cancelled before it got a runner."
+            exit 0
+          fi
+
+          expected_state="$RUN_ATTEMPT completed"
+          while IFS=$'\t' read -r job_id check_id; do
+            reason=$(gh api --paginate "repos/$GITHUB_REPOSITORY/check-runs/$check_id/annotations?per_page=100" --jq '
+              .[]
+              | select(.annotation_level == "failure")
+              | select(.message | contains("not acquired by Runner of type hosted"))
+              | .message
+            ')
+            if [[ -z "$reason" ]]; then
+              continue
+            fi
+            state=$(gh api "$run_api" --jq '"\(.run_attempt) \(.status)"')
+            if [[ "$state" != "$expected_state" ]]; then
+              echo "The workflow attempt has already changed."
+              exit 0
+            fi
+            if gh api --method POST "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/rerun"; then
+              echo "Queued a retry for macOS test job $job_id."
+              exit 0
+            fi
+            # A manual retry may have started while this job was checking the run.
+            state=$(gh api "$run_api" --jq '"\(.run_attempt) \(.status)"')
+            if [[ "$state" == "$expected_state" ]]; then
+              echo "::error::GitHub did not accept the retry for macOS test job $job_id."
+              exit 1
+            fi
+            echo "The workflow attempt has already changed."
+            exit 0
+          done <<< "$jobs"
+          echo "GitHub did not report a hosted runner assignment failure for the cancelled shards."
