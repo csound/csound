@@ -587,6 +587,55 @@ TEST(SwtVocProcess, ClearsSkippedOutputFrames) {
   csoundDestroy(csound);
 }
 
+TEST(SwtVocProcess, AdvancesOutputGenerationOnModulatorRestart) {
+  CSOUND *csound = csoundCreate(nullptr, nullptr);
+  ASSERT_NE(csound, nullptr);
+  ASSERT_EQ(csoundSetOption(csound, "-n -d -m0"), CSOUND_SUCCESS);
+  ASSERT_EQ(csoundCompileOrc(csound,
+                             "sr = 44100\nksmps = 32\nnchnls = 1\n0dbfs = 1\n",
+                             0), CSOUND_SUCCESS);
+  ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+
+  SWTDAT car = makeFrame();
+  SWTDAT mod = makeFrame();
+  SWTDAT output;
+  SWTVOC voc;
+  INSDS insds;
+  std::memset(&output, 0, sizeof(output));
+  std::memset(&voc, 0, sizeof(voc));
+  std::memset(&insds, 0, sizeof(insds));
+  insds.ksmps = 32;
+  CS_VAR_MEM mode = makeKSlot(csound, 0.0);
+  CS_VAR_MEM depth = makeKSlot(csound, 0.0);
+  CS_VAR_MEM window = makeKSlot(csound, 0.0);
+  CS_VAR_MEM winSize = makeKSlot(csound, 1.0);
+  CS_VAR_MEM smooth = makeKSlot(csound, 0.0);
+  voc.car = &car;
+  voc.mod = &mod;
+  voc.out = &output;
+  voc.kmode = &mode.value;
+  voc.kdepth = &depth.value;
+  voc.kwinmode = &window.value;
+  voc.kwinsize = &winSize.value;
+  voc.ksmooth = &smooth.value;
+  voc.h.insdshead = &insds;
+
+  fillSwt(car, 0.5f);
+  fillSwt(mod, 0.25f);
+  ASSERT_EQ(swtvocset(csound, &voc), OK);
+  uint64_t generation = output.generation;
+
+  mod.generation++;
+  ASSERT_EQ(swtvoc(csound, &voc), OK);
+  EXPECT_NE(output.generation, generation);
+
+  freeVocState(csound, voc);
+  CS_VAR_TYPE_SWT.freeVariableMemory(csound, &output);
+  freeFrame(car);
+  freeFrame(mod);
+  csoundDestroy(csound);
+}
+
 TEST(SwtVocProcess, MovingWindowUsesRetainedFramesOnly) {
   CSOUND *csound = csoundCreate(nullptr, nullptr);
   ASSERT_NE(csound, nullptr);
