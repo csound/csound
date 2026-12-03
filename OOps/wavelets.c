@@ -1650,30 +1650,8 @@ static void swt_voc_reset_state(SWTVOC *p) {
 static void swt_voc_align_cursors(SWTVOC *p) {
   uint64_t carFirst = swt_restart_cursor(p->car);
   uint64_t modFirst = swt_restart_cursor(p->mod);
-  uint64_t carPending;
-  uint64_t modPending;
-  uint64_t common;
   if (p->lastFrame < carFirst) p->lastFrame = carFirst;
   if (p->modFrame < modFirst) p->modFrame = modFirst;
-  carPending = p->car->framecount > p->lastFrame
-                 ? p->car->framecount - p->lastFrame
-                 : 0;
-  modPending = p->mod->framecount > p->modFrame
-                 ? p->mod->framecount - p->modFrame
-                 : 0;
-  common = carPending < modPending ? carPending : modPending;
-  if (carPending > common) {
-    p->lastFrame = p->car->framecount - common;
-    if (p->lastFrame < p->out->framecount) {
-      p->lastFrame = p->out->framecount;
-    }
-  }
-  if (modPending > common) {
-    p->modFrame = p->mod->framecount - common;
-    if (p->modFrame < p->out->framecount) {
-      p->modFrame = p->out->framecount;
-    }
-  }
 }
 
 static void swt_voc_clear_output(SWTVOC *p) {
@@ -1857,6 +1835,7 @@ static int32_t swt_voc_process_ready(CSOUND *csound, SWTVOC *p, int32_t perf) {
     swt_voc_clear_aux(&p->emaModValid);
     swt_voc_clear_aux(&p->emaCarValid);
   }
+  int32_t wrote = 0;
   while (p->lastFrame < p->car->framecount &&
          p->modFrame < p->mod->framecount) {
     const cs_float *carFrame = swt_voc_frame_at(p->car, p->lastFrame);
@@ -1875,9 +1854,12 @@ static int32_t swt_voc_process_ready(CSOUND *csound, SWTVOC *p, int32_t perf) {
     p->lastFrame++;
     p->modFrame++;
     p->haveGains = 1;
+    wrote = 1;
   }
-  p->out->framecount = p->lastFrame;
-  swt_voc_copy_latest(p);
+  if (wrote) {
+    p->out->framecount = p->lastFrame;
+    swt_voc_copy_latest(p);
+  }
   return OK;
 }
 

@@ -499,15 +499,16 @@ TEST(SwtVocProcess, AlignsLateModulatorStream) {
   fillSwt(mod, 0.25f);
   mod.framecount = 0;
   ASSERT_EQ(swtvocset(csound, &voc), OK);
-  EXPECT_EQ(voc.lastFrame, car.framecount);
+  EXPECT_EQ(voc.lastFrame, car.framecount - car.historyCount);
   EXPECT_EQ(voc.modFrame, 0);
-  EXPECT_EQ(output.framecount, car.framecount);
+  EXPECT_EQ(output.framecount, 0);
 
   car.framecount++;
   mod.framecount++;
   ASSERT_EQ(swtvoc(csound, &voc), OK);
   expectAllBands(output, 0.125f);
-  EXPECT_EQ(output.framecount, car.framecount);
+  EXPECT_EQ(voc.lastFrame, car.framecount - car.historyCount + 1);
+  EXPECT_EQ(output.framecount, car.framecount - car.historyCount + 1);
 
   freeVocState(csound, voc);
   CS_VAR_TYPE_SWT.freeVariableMemory(csound, &output);
