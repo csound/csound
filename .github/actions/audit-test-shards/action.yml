@@ -46,13 +46,16 @@ runs:
           printf '### Native test groups did not pass\n\n%s\n\n' "$message"
           if details=$(gh api --paginate "repos/$run_path/jobs?per_page=100" |
             jq -r --arg build "$BUILD_JOB" --arg result "$BUILD_RESULT" --arg prefix "$TEST_JOB_PREFIX" '
+              def display_name:
+                gsub("[[:cntrl:]]"; " ") | @html
+                | gsub("(?<punct>[\\\\\\[\\]`*_~])"; "\\" + .punct);
               .jobs[]
               | select(if $result == "success" then (.name | startswith($prefix)) else .name == $build end)
               | select(.conclusion != "success")
-              | "- [\(.name)](\(.html_url)) returned `\(.conclusion // .status)`"
-                + (if .runner_id == 0 and (.conclusion == "cancelled" or .conclusion == "abandoned")
-                   then " (GitHub did not assign a runner)" else "" end)
-                + ([.steps[]? | select(.conclusion == "failure") | .name]
+              | "- [\(.name | display_name)](\(.html_url)) returned `\(.conclusion // .status)`"
+                + (if (.runner_id // 0) == 0 and (.conclusion == "cancelled" or .conclusion == "abandoned")
+                   then " (no runner had been assigned)" else "" end)
+                + ([.steps[]? | select(.conclusion == "failure") | .name | display_name]
                    | if length > 0 then " (failed step: \(join(", ")))" else "" end)
             '); then
             printf '%s\n\n' "${details:-GitHub did not list a matching unsuccessful job for this attempt.}"

@@ -1053,7 +1053,8 @@ jobs:
           name: macos-brew
 
   macos_build_brew_tests:
-    name: macOS ASan - tests ${{ matrix.part }} of 4
+    # The retry workflow uses this name to identify runs with isolated retry concurrency.
+    name: macOS ASan - test shard ${{ matrix.part }} of 4
     needs: macos_build_brew_build
     runs-on: macos-latest
     strategy:
@@ -1094,7 +1095,7 @@ jobs:
           name: macos-brew
           build-job: macOS ASan - build
           build-result: ${{ needs.macos_build_brew_build.result }}
-          test-job-prefix: 'macOS ASan - tests '
+          test-job-prefix: 'macOS ASan - test shard '
           test-result: ${{ needs.macos_build_brew_tests.result }}
 
   bare_arm_brew:
