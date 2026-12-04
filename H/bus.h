@@ -29,6 +29,7 @@
 #ifndef CSOUND_BUS_H
 #define CSOUND_BUS_H
 
+#include <string.h>
 #include "pstream.h"
 #include "arrays.h"
 #include "csound_standard_types.h"
@@ -38,11 +39,6 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-  typedef struct {
-    OPDS    h;
-    cs_float   *r, *a;
-  } CHNVAL;
 
   typedef struct {
     OPDS    h;
@@ -72,6 +68,25 @@ extern "C" {
     int32_t     varmem_is_external;
     char        name[1];
   } CHNENTRY;
+
+  typedef struct {
+    OPDS    h;
+    cs_float   *r, *a;
+    CHNENTRY   *channel;
+    int32_t     index;
+  } CHNVAL;
+
+  static inline void channel_copy_audio_block(cs_float *dest,
+                                               const cs_float *src,
+                                               uint32_t size, uint32_t offset,
+                                               uint32_t early)
+  {
+    if (UNLIKELY(offset))
+      memset(dest, 0, offset * sizeof(*dest));
+    memcpy(dest + offset, src + offset, (size - offset - early) * sizeof(*dest));
+    if (UNLIKELY(early))
+      memset(dest + size - early, 0, early * sizeof(*dest));
+  }
 
   typedef struct {
     OPDS        h;
