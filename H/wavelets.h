@@ -9,6 +9,8 @@
 extern "C" {
 #endif
 
+// Full struct definitions for wavelet opcodes
+
 typedef struct {
   OPDS h;
   SWTDAT *out;
@@ -181,11 +183,15 @@ typedef struct {
   int32_t activeWindow;
 } SWTVOC;
 
+// Utility functions
+
 int32_t swt_alloc_aux(CSOUND *csound, size_t nbytes, SWT_AUXCH *aux);
 void swt_free_aux(CSOUND *csound, SWT_AUXCH *aux);
 void swt_free_var_mem(void *csound, void *varMem);
 void swt_copy_frame(CSOUND *csound, SWTDAT *dest, const SWTDAT *src);
 int32_t swt_history_overrun(const SWTDAT *frame, uint64_t cursor);
+
+// Internal wavelet processing functions
 
 const cs_float *swt_get_coefficients(int32_t family, int32_t order,
                                   int32_t *length);
@@ -197,6 +203,8 @@ int32_t swt_forward(const cs_float *low, const cs_float *high, int32_t length,
 int32_t swt_inverse(const cs_float *low, const cs_float *high, int32_t length,
                     int32_t N, int32_t J, const cs_float *frame, cs_float *work,
                     cs_float *tmp);
+
+// Opcode implementations
 
 int32_t swtanalset(CSOUND *csound, SWTANAL *p);
 int32_t swtanal(CSOUND *csound, SWTANAL *p);
@@ -212,81 +220,6 @@ int32_t swtfilterset(CSOUND *csound, SWTFILTER *p);
 int32_t swtfilter(CSOUND *csound, SWTFILTER *p);
 int32_t swtvocset(CSOUND *csound, SWTVOC *p);
 int32_t swtvoc(CSOUND *csound, SWTVOC *p);
-
-typedef struct {
-  OPDS h;
-  SWTDAT *out;
-  SWTDAT *in1;
-  SWTDAT *in2;
-  MYFLT *kbal;
-  int32_t N;
-  int32_t H;
-  int32_t J;
-  int32_t bands;
-  int32_t capacity;
-  int32_t historyCount;
-  uint64_t lastFrame;
-  uint64_t cursor1;
-  uint64_t cursor2;
-  uint64_t generation1;
-  uint64_t generation2;
-  int64_t streamStart1;
-  int64_t streamStart2;
-} SWTMIX;
-
-typedef struct {
-  OPDS h;
-  SWTDAT *out;
-  SWTDAT *in1;
-  SWTDAT *in2;
-  int32_t N;
-  int32_t H;
-  int32_t J;
-  int32_t bands;
-  int32_t capacity;
-  int32_t historyCount;
-  uint64_t lastFrame;
-  uint64_t cursor1;
-  uint64_t cursor2;
-  uint64_t generation1;
-  uint64_t generation2;
-  int64_t streamStart1;
-  int64_t streamStart2;
-} SWTMIXADD;
-
-typedef struct {
-  OPDS h;
-  SWTDAT *out;
-  SWTDAT *in1;
-  SWTDAT *in2;
-  MYFLT *kmode;
-  MYFLT *kparam;
-  int32_t N;
-  int32_t H;
-  int32_t J;
-  int32_t bands;
-  int32_t capacity;
-  int32_t historyCount;
-  uint64_t lastFrame;
-  uint64_t cursor1;
-  uint64_t cursor2;
-  uint64_t generation1;
-  uint64_t generation2;
-  int64_t streamStart1;
-  int64_t streamStart2;
-  int32_t activeMode;
-  int32_t activeMetric;
-  AUXCH prevWin;   /* bands: previous hop winner 0/1 */
-  AUXCH prevG1;    /* bands: previous hop gain for in1 */
-  AUXCH prevG2;    /* bands: previous hop gain for in2 */
-} SWTSEAMIX;
-
-int32_t swtmixset(CSOUND *csound, SWTMIX *p);
-int32_t swtmix(CSOUND *csound, SWTMIX *p);
-int32_t swtmixaddset(CSOUND *csound, SWTMIXADD *p);
-int32_t swtmixadd(CSOUND *csound, SWTMIXADD *p);
-int32_t swtseamixset(CSOUND *csound, SWTSEAMIX *p);
-int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p);
 
 #ifdef __cplusplus
 }
