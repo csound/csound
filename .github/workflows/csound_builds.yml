@@ -215,16 +215,20 @@ jobs:
     if: always()
     needs: [linux_ubuntu_build, linux_ubuntu_tests]
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
-      - name: Require every test group to pass
-        env:
-          BUILD_RESULT: ${{ needs.linux_ubuntu_build.result }}
-          TEST_RESULT: ${{ needs.linux_ubuntu_tests.result }}
-        run: test "$BUILD_RESULT" = success && test "$TEST_RESULT" = success
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/audit-test-shards
         with:
           name: linux-ubuntu
+          build-job: Linux/Ubuntu - build
+          build-result: ${{ needs.linux_ubuntu_build.result }}
+          test-job-prefix: 'Linux/Ubuntu - tests '
+          test-result: ${{ needs.linux_ubuntu_tests.result }}
       - name: Record Ubuntu test timings
         id: record-timings
         continue-on-error: true
