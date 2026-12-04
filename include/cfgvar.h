@@ -70,13 +70,13 @@ typedef struct csCfgVariableBoolean_s {
 typedef struct csCfgVariableFloat_s {
     union csCfgVariable_u *nxt;       /* pointer to next structure in chain */
     unsigned char   *name;            /* name of the variable               */
-    float           *p;               /* pointer to value                   */
+    cs_float32           *p;               /* pointer to value                   */
     int32_t             type;             /* type (CSOUNDCFG_FLOAT)             */
     int32_t             flags;            /* bitwise OR of flags                */
     unsigned char   *shortDesc;       /* short description (NULL if none)   */
     unsigned char   *longDesc;        /* long description (NULL if none)    */
-    float           min;              /* minimum allowed value              */
-    float           max;              /* maximum allowed value              */
+    cs_float32           min;              /* minimum allowed value              */
+    cs_float32           max;              /* maximum allowed value              */
 } csCfgVariableFloat_t;
 
 /* double type */

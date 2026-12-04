@@ -61,7 +61,7 @@ static int32_t partials_init(CSOUND * csound, _PARTS * p)
     int32_t     numbins = N / 2 + 1, i;
     int32_t    *trkid;
     int32_t    *trndx;
-    float      *fout;
+    cs_float32      *fout;
 
     if (UNLIKELY(p->fin1->format != PVS_AMP_FREQ)) {
       return
@@ -171,12 +171,12 @@ static int32_t partials_init(CSOUND * csound, _PARTS * p)
        memset(p->adthresh.auxp, 0, sizeof(cs_double) * maxtracks * 2);
 
      if (p->fout->frame.auxp == NULL ||
-         p->fout->frame.size < sizeof(float) * numbins * 4)
-       csound->AuxAlloc(csound, sizeof(float) * numbins * 4, &p->fout->frame);
+         p->fout->frame.size < sizeof(cs_float32) * numbins * 4)
+       csound->AuxAlloc(csound, sizeof(cs_float32) * numbins * 4, &p->fout->frame);
      else
-       memset(p->fout->frame.auxp, 0,sizeof(float) * numbins * 4);
+       memset(p->fout->frame.auxp, 0,sizeof(cs_float32) * numbins * 4);
 
-    fout = (float *) p->fout->frame.auxp;
+    fout = (cs_float32 *) p->fout->frame.auxp;
     for (i = 3; i < numbins * 4; i += 4)
       fout[i] = -1.0f;
 
@@ -202,11 +202,11 @@ static int32_t partials_init(CSOUND * csound, _PARTS * p)
 static void Analysis(CSOUND * csound, _PARTS * p)
 {
 
-    float   absthresh, logthresh;
+    cs_float32   absthresh, logthresh;
     int32_t     ndx, count = 0, i = 0, n = 0, j = 0;
-    float   dbstep;
+    cs_float32   dbstep;
     cs_double  y1, y2, a, b, dtmp;
-    float   ftmp, ftmp2;
+    cs_float32   ftmp, ftmp2;
     int32_t numbins = p->numbins, maxtracks = p->mtracks;
     int32_t prev = p->prev, cur = p->cur, foundcont;
     uint64_t accum = p->accum;
@@ -232,13 +232,13 @@ static void Analysis(CSOUND * csound, _PARTS * p)
     int32_t     test1 = 1, test2 = 0;
 
     if(*p->kthresh >= 0) {
-    float max = 0.0f;
+    cs_float32 max = 0.0f;
     for (i = 0; i < numbins; i++)
       if (max < mags[i]) {
         max = mags[i];
       }
-    absthresh = (float)(*p->kthresh * max);
-    } else absthresh = (float)(-*p->kthresh * csound->Get0dBFS(csound));
+    absthresh = (cs_float32)(*p->kthresh * max);
+    } else absthresh = (cs_float32)(-*p->kthresh * csound->Get0dBFS(csound));
 
     logthresh = logf(absthresh / 5.0f);
 
@@ -434,9 +434,9 @@ static int32_t partials_process(CSOUND * csound, _PARTS * p)
     int32_t     pos, ndx, end, fftsize = p->fin1->N;
     int32_t     numbins = fftsize / 2 + 1, i, k;
     int32_t     tracks, nophase = p->nophase;
-    float  *fin1 = p->fin1->frame.auxp;
-    float  *fin2 = p->fin2->frame.auxp;
-    float  *fout = p->fout->frame.auxp;
+    cs_float32  *fin1 = p->fin1->frame.auxp;
+    cs_float32  *fin2 = p->fin2->frame.auxp;
+    cs_float32  *fout = p->fout->frame.auxp;
     cs_double  *mags = p->mags.auxp;
     cs_double  *bins = p->bins.auxp;
     int32_t    *trndx = p->trndx.auxp;
@@ -455,19 +455,19 @@ static int32_t partials_process(CSOUND * csound, _PARTS * p)
         if (k < tracks) {
           /* magnitudes */
           ndx = (int32_t) bins[k];
-          fout[i] = (float) mags[k];
+          fout[i] = (cs_float32) mags[k];
           /* fractional part of bin indexes */
           frac = (bins[k] - ndx);
           /* freq interpolation */
           pos = ndx * 2 + 1;
           a = fin1[pos];
           b = (bins[k] < numbins - 1 ? (fin1[pos + 2] - a) : 0);
-          fout[i + 1] = (float) (a + frac * b);
+          fout[i + 1] = (cs_float32) (a + frac * b);
           if (!nophase){
-            float pha0 = fin2[pos];
-            float pha1 = bins[k] < numbins - 1 ? fin2[pos + 2] : fin2[pos];
-            float mag0 = fin2[pos - 1];
-            float mag1 = bins[k] < numbins - 1 ? fin2[pos + 1] : fin2[pos - 1];
+            cs_float32 pha0 = fin2[pos];
+            cs_float32 pha1 = bins[k] < numbins - 1 ? fin2[pos + 2] : fin2[pos];
+            cs_float32 mag0 = fin2[pos - 1];
+            cs_float32 mag1 = bins[k] < numbins - 1 ? fin2[pos + 1] : fin2[pos - 1];
             /* while (pha >= PI_F)
               pha -= TWOPI_F;
             while (pha < -PI_F)
@@ -483,7 +483,7 @@ static int32_t partials_process(CSOUND * csound, _PARTS * p)
           }
           else
             fout[i + 2] = 0.f;
-          fout[i + 3] = (float) trndx[k];  /* trk IDs */
+          fout[i + 3] = (cs_float32) trndx[k];  /* trk IDs */
         }
         else {                 /* empty tracks */
           // VL: 14.07.20
@@ -526,8 +526,8 @@ static int32_t part2txt_init(CSOUND *csound, PARTXT *p){
 
 static int32_t part2txt_perf(CSOUND *csound, PARTXT *p){
      IGN(csound);
-    float *tracks = (float *) p->tracks->frame.auxp;
-    size_t i, end = p->tracks->frame.size / sizeof(float);
+    cs_float32 *tracks = (cs_float32 *) p->tracks->frame.auxp;
+    size_t i, end = p->tracks->frame.size / sizeof(cs_float32);
     size_t logical_end = (size_t) (p->tracks->N / 2 + 1) * 4;
 
     if (end > logical_end)

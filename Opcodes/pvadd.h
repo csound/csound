@@ -39,7 +39,7 @@ typedef struct {
     AUXCH   auxch;
     cs_float   *oscphase, *buf, PvMaxAmp;
     cs_float   frPrtim, asr;
-    float   *frPtr, *pvcopy;
+    cs_float32   *frPtr, *pvcopy;
     int32   maxFr, frSiz, prFlg, mems;
     int32_t maxbin, floatph;
 } PVADD;

@@ -50,10 +50,10 @@
 /* additional definitions for woodworth models */
 //#define c (34400.0)
 
-static const float nonlinitd[5] = {1.570024f, 1.378733f, 1.155164f, 1.101230f,1.0f};
-static const float nonlinitd48k[5] =
+static const cs_float32 nonlinitd[5] = {1.570024f, 1.378733f, 1.155164f, 1.101230f,1.0f};
+static const cs_float32 nonlinitd48k[5] =
   {1.549748f, 1.305457f, 1.124501f, 1.112852f,1.0f};
-static const float nonlinitd96k[5] =
+static const cs_float32 nonlinitd96k[5] =
   {1.550297f, 1.305671f, 1.124456f, 1.112818f,1.0f};
 
 /* number of measurements per elev: mit data const:read only, static:exists
@@ -239,8 +239,8 @@ public:
           cs_float sr = *p->osr;*/
 
       /* pointers into HRTF files */
-      float *fpindexl=NULL;
-      float *fpindexr=NULL;
+      cs_float32 *fpindexl=NULL;
+      cs_float32 *fpindexr=NULL;
 
       /* time domain impulse length, padded, overlap add */
       int32_t irlength=0, irlengthpad=0, overlapsize=0;
@@ -333,8 +333,8 @@ public:
 
       /* start indices at correct value (start of file)/ zero indices.
          (do not need to store here, as only accessing in INIT) */
-      fpindexl = (float *) fpl->beginp;
-      fpindexr = (float *) fpr->beginp;
+      fpindexl = (cs_float32 *) fpl->beginp;
+      fpindexr = (cs_float32 *) fpr->beginp;
       ////
       //    /* buffers */
       if (!insig_p.auxp || insig_p.size < irlength * sizeof(cs_float))
@@ -867,16 +867,16 @@ typedef struct {
   int32_t   ndelay;    /* length of delay line (i.e. filter order) */
 
   // NFC temp variables
-  float fRec2[MAX_INPUTS][2];
-  float fRec0[MAX_INPUTS][2];
-  float fRec3[MAX_INPUTS][2];
-  float fRec5[MAX_INPUTS][2];
-  float fRec6[MAX_INPUTS][2];
-  float fRec8[MAX_INPUTS][2];
-  float fRec9[MAX_INPUTS][2];
-  float fRec11[MAX_INPUTS][2];
-  float fRec12[MAX_INPUTS][2];
-  float fRec14[MAX_INPUTS][2];
+  cs_float32 fRec2[MAX_INPUTS][2];
+  cs_float32 fRec0[MAX_INPUTS][2];
+  cs_float32 fRec3[MAX_INPUTS][2];
+  cs_float32 fRec5[MAX_INPUTS][2];
+  cs_float32 fRec6[MAX_INPUTS][2];
+  cs_float32 fRec8[MAX_INPUTS][2];
+  cs_float32 fRec9[MAX_INPUTS][2];
+  cs_float32 fRec11[MAX_INPUTS][2];
+  cs_float32 fRec12[MAX_INPUTS][2];
+  cs_float32 fRec14[MAX_INPUTS][2];
 
   int32_t order; // order
   bool horizontal; // true if the configuration is horizontal
@@ -1718,7 +1718,7 @@ static int32_t ihoambdec(CSOUND *csound, HOAMBDEC* p)
 
     if (isetup == 21) { //binaural 2D
       int32_t elev = 0;
-      float angle[8] = {-22.5f,-67.5f,-112.5f,-157.5f,157.5f,112.5f,67.5f,22.5f};
+      cs_float32 angle[8] = {-22.5f,-67.5f,-112.5f,-157.5f,157.5f,112.5f,67.5f,22.5f};
       int32_t r = 1;
 
       for (int32_t j = 0; j < 8; j++) {
@@ -1735,10 +1735,10 @@ static int32_t ihoambdec(CSOUND *csound, HOAMBDEC* p)
     }
 
     if (isetup == 31) { //binaural 3D
-      float angle[20] = {-45.0f,45.0f,135.0f,-135.0f,-45.0f,45.0f,135.0f,-135.0f,-20.905157f,
+      cs_float32 angle[20] = {-45.0f,45.0f,135.0f,-135.0f,-45.0f,45.0f,135.0f,-135.0f,-20.905157f,
                          20.905157f,159.094843f,-159.094843f,-90.0f,-90.0f,90.0f,
                          90.0f,0.0f,0.0f,-180.0f,-180.0f};
-      float elev[20] = {35.264390f,35.264390f,35.264390f,35.264390f,
+      cs_float32 elev[20] = {35.264390f,35.264390f,35.264390f,35.264390f,
                         -35.264390f,-35.264390f,-35.264390f,-35.264390f,
                         0.0f,0.0f,0.0f,0.0f,
                         20.905157f,-20.905157f,-20.905157f,20.905157f,
@@ -2042,10 +2042,10 @@ static inline void process_nfc(HOAMBDEC* p, int32_t signal_order, int32_t j,
       cs_double fTemp2 = (d1 * p->fRec3[j][1]);
       p->fRec5[j][0] = (fTemp0 + (fTemp1 + (p->fRec5[j][1] + fTemp2)));
       p->fRec3[j][0] = p->fRec5[j][0];
-      float fRec4 = ((fTemp2 + fTemp1) + fTemp0);
+      cs_float32 fRec4 = ((fTemp2 + fTemp1) + fTemp0);
       p->fRec2[j][0] = (p->fRec3[j][0] + p->fRec2[j][1]);
       p->fRec0[j][0] =  p->fRec2[j][0];
-      float fRec1 = fRec4;
+      cs_float32 fRec1 = fRec4;
       *sample = (cs_float) fRec1;
       p->fRec5[j][1] = p->fRec5[j][0];
       p->fRec3[j][1] = p->fRec3[j][0];
@@ -2076,13 +2076,13 @@ static inline void process_nfc(HOAMBDEC* p, int32_t signal_order, int32_t j,
       cs_double fTemp3 = (d1 * p->fRec6[j][1]);
       p->fRec8[j][0] = (fTemp1 + (fTemp2 + (p->fRec8[j][1] + fTemp3)));
       p->fRec6[j][0] = p->fRec8[j][0];
-      float fRec7 = ((fTemp3 + fTemp2) + fTemp1);
+      cs_float32 fRec7 = ((fTemp3 + fTemp2) + fTemp1);
       p->fRec5[j][0] = (p->fRec6[j][0] + p->fRec5[j][1]);
       p->fRec3[j][0] = p->fRec5[j][0];
-      float fRec4 = fRec7;
+      cs_float32 fRec4 = fRec7;
       p->fRec2[j][0] = (fTemp0 + (fRec4 + p->fRec2[j][1]));
       p->fRec0[j][0] = p->fRec2[j][0];
-      float fRec1 = (fRec4 + fTemp0);
+      cs_float32 fRec1 = (fRec4 + fTemp0);
       *sample = (cs_float) fRec1;
       p->fRec8[j][1] = p->fRec8[j][0];
       p->fRec6[j][1] = p->fRec6[j][0];

@@ -121,7 +121,7 @@ static int32_t check_bounds(int32_t bounds) {
  * on unsorted input.
  * Requires xdata[0] <= x <= xdata[data_size - 1].
  */
-static int32_t find_interval(double x, const cs_float *xdata, int32_t data_size) {
+static int32_t find_interval(cs_float64 x, const cs_float *xdata, int32_t data_size) {
     int32_t base = 0;
     int32_t len = data_size - 1;
 
@@ -134,7 +134,7 @@ static int32_t find_interval(double x, const cs_float *xdata, int32_t data_size)
     return base;
 }
 
-static void find_lerp_interval(LERP_INTERVAL *interval, double x, const cs_float *xdata, const cs_float *ydata, int32_t data_size, INTERP_BOUNDS bounds) {
+static void find_lerp_interval(LERP_INTERVAL *interval, cs_float64 x, const cs_float *xdata, const cs_float *ydata, int32_t data_size, INTERP_BOUNDS bounds) {
 
     if (x < xdata[0] || x > xdata[data_size - 1]) {
         switch (bounds) {
@@ -187,7 +187,7 @@ static void find_lerp_interval(LERP_INTERVAL *interval, double x, const cs_float
  * LINEAR INTERPOLATION
  * y = (y0 (x1 - x) + y1 (x - x0)) / (x1 - x0)
  */
-static double lerp(double x, double x0, double x1, double y0, double y1) {
+static cs_float64 lerp(cs_float64 x, cs_float64 x0, cs_float64 x1, cs_float64 y0, cs_float64 y1) {
     return (y0 * (x1 - x) + y1 * (x - x0)) / (x1 - x0);
 }
 
@@ -197,15 +197,15 @@ static double lerp(double x, double x0, double x1, double y0, double y1) {
  * y = |
  *     | y1 if (x - x0) > (x1 - x)
  */
-static double nearest(double x, double x0, double x1, double y0, double y1) {
+static cs_float64 nearest(cs_float64 x, cs_float64 x0, cs_float64 x1, cs_float64 y0, cs_float64 y1) {
     return ((x - x0) <= (x1 - x)) ? y0 : y1;
 }
 
 /*
  * CUBIC PCHIP
  */
-static double pchip_endpoint(double h0, double h1, double d0, double d1) {
-    double m = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+static cs_float64 pchip_endpoint(cs_float64 h0, cs_float64 h1, cs_float64 d0, cs_float64 d1) {
+    cs_float64 m = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
     if ((m > 0.0) != (d0 > 0.0)) {
         return 0.0;
     }
@@ -225,39 +225,39 @@ static double pchip_endpoint(double h0, double h1, double d0, double d1) {
  * removes the need to tabulate (and re-tabulate) the whole curve whenever the
  * breakpoints change at k-rate.
  */
-static double pchip_slope(const cs_float *x, const cs_float *y, int32_t n, int32_t i) {
-    double h0, h1, d0, d1;
+static cs_float64 pchip_slope(const cs_float *x, const cs_float *y, int32_t n, int32_t i) {
+    cs_float64 h0, h1, d0, d1;
 
     if (n == 2) {
-        return ((double) y[1] - (double) y[0]) / ((double) x[1] - (double) x[0]);
+        return ((cs_float64) y[1] - (cs_float64) y[0]) / ((cs_float64) x[1] - (cs_float64) x[0]);
     }
 
     if (i == 0) {
-        h0 = (double) x[1] - (double) x[0];
-        h1 = (double) x[2] - (double) x[1];
-        d0 = ((double) y[1] - (double) y[0]) / h0;
-        d1 = ((double) y[2] - (double) y[1]) / h1;
+        h0 = (cs_float64) x[1] - (cs_float64) x[0];
+        h1 = (cs_float64) x[2] - (cs_float64) x[1];
+        d0 = ((cs_float64) y[1] - (cs_float64) y[0]) / h0;
+        d1 = ((cs_float64) y[2] - (cs_float64) y[1]) / h1;
         return pchip_endpoint(h0, h1, d0, d1);
     }
 
     if (i == n - 1) {
-        h0 = (double) x[n - 1] - (double) x[n - 2];
-        h1 = (double) x[n - 2] - (double) x[n - 3];
-        d0 = ((double) y[n - 1] - (double) y[n - 2]) / h0;
-        d1 = ((double) y[n - 2] - (double) y[n - 3]) / h1;
+        h0 = (cs_float64) x[n - 1] - (cs_float64) x[n - 2];
+        h1 = (cs_float64) x[n - 2] - (cs_float64) x[n - 3];
+        d0 = ((cs_float64) y[n - 1] - (cs_float64) y[n - 2]) / h0;
+        d1 = ((cs_float64) y[n - 2] - (cs_float64) y[n - 3]) / h1;
         return pchip_endpoint(h0, h1, d0, d1);
     }
 
-    h0 = (double) x[i] - (double) x[i - 1];
-    h1 = (double) x[i + 1] - (double) x[i];
-    d0 = ((double) y[i] - (double) y[i - 1]) / h0;
-    d1 = ((double) y[i + 1] - (double) y[i]) / h1;
+    h0 = (cs_float64) x[i] - (cs_float64) x[i - 1];
+    h1 = (cs_float64) x[i + 1] - (cs_float64) x[i];
+    d0 = ((cs_float64) y[i] - (cs_float64) y[i - 1]) / h0;
+    d1 = ((cs_float64) y[i + 1] - (cs_float64) y[i]) / h1;
     if (d0 == 0.0 || d1 == 0.0 || ((d0 > 0.0) != (d1 > 0.0))) {
         return 0.0;
     }
 
-    const double w1 = 2.0 * h1 + h0;
-    const double w2 = h1 + 2.0 * h0;
+    const cs_float64 w1 = 2.0 * h1 + h0;
+    const cs_float64 w2 = h1 + 2.0 * h0;
     return (w1 + w2) / (w1 / d0 + w2 / d1);
 }
 
@@ -267,9 +267,9 @@ static double pchip_slope(const cs_float *x, const cs_float *y, int32_t n, int32
  * reuse them across every input value falling in the same segment.
  */
 static void pchip_segment(PCHIP_SEGMENT *s, const cs_float *xdata, const cs_float *ydata, int32_t n, int32_t i) {
-    const double x0 = (double) xdata[i];
-    const double y0 = (double) ydata[i];
-    const double h = (double) xdata[i + 1] - x0;
+    const cs_float64 x0 = (cs_float64) xdata[i];
+    const cs_float64 y0 = (cs_float64) ydata[i];
+    const cs_float64 h = (cs_float64) xdata[i + 1] - x0;
 
     s->x0 = x0;
     s->a = y0;
@@ -279,9 +279,9 @@ static void pchip_segment(PCHIP_SEGMENT *s, const cs_float *xdata, const cs_floa
         return;
     }
 
-    const double delta = ((double) ydata[i + 1] - y0) / h;
-    const double m0 = pchip_slope(xdata, ydata, n, i);
-    const double m1 = pchip_slope(xdata, ydata, n, i + 1);
+    const cs_float64 delta = ((cs_float64) ydata[i + 1] - y0) / h;
+    const cs_float64 m0 = pchip_slope(xdata, ydata, n, i);
+    const cs_float64 m1 = pchip_slope(xdata, ydata, n, i + 1);
 
     s->b = m0;
     s->c = (3.0 * delta - 2.0 * m0 - m1) / h;
@@ -291,12 +291,12 @@ static void pchip_segment(PCHIP_SEGMENT *s, const cs_float *xdata, const cs_floa
 /*
  * Outside [x[i], x[i+1]] this extrapolates along the same cubic.
  */
-static double pchip_segment_eval(const PCHIP_SEGMENT *s, double x) {
-    const double t = x - s->x0;
+static cs_float64 pchip_segment_eval(const PCHIP_SEGMENT *s, cs_float64 x) {
+    const cs_float64 t = x - s->x0;
     return ((s->d * t + s->c) * t + s->b) * t + s->a;
 }
 
-static double pchip_eval(double x, const cs_float *xdata, const cs_float *ydata, int32_t n, int32_t i) {
+static cs_float64 pchip_eval(cs_float64 x, const cs_float *xdata, const cs_float *ydata, int32_t n, int32_t i) {
     PCHIP_SEGMENT s;
     pchip_segment(&s, xdata, ydata, n, i);
     return pchip_segment_eval(&s, x);
@@ -350,7 +350,7 @@ static int32_t check_increasing(const ARRAYDAT *vec) {
 int32_t remap_value_init(CSOUND *csound, REMAP_VALUE *p) {
     p->imode = (int32_t) *p->mode;
     p->ibounds = (int32_t) *p->bounds;
-    p->fill_value = (double) *p->fill;
+    p->fill_value = (cs_float64) *p->fill;
 
     if (check_mode(p->imode) == NOTOK) {
         return csound->InitError(csound, "[remap] Invalid interpolation mode\n");
@@ -385,7 +385,7 @@ int32_t remap_value_perf(CSOUND *csound, REMAP_VALUE *p) {
 
     const cs_float *xdata = p->xdata->data;
     const cs_float *ydata = p->ydata->data;
-    const double x = (double) *p->x;
+    const cs_float64 x = (cs_float64) *p->x;
     int32_t size = p->ydata->sizes[0];
 
     LERP_INTERVAL l_interval = {0};
@@ -432,7 +432,7 @@ int32_t remap_value_perf(CSOUND *csound, REMAP_VALUE *p) {
 int32_t remap_vec_init(CSOUND *csound, REMAP_VEC *p) {
     p->imode = (int32_t) *p->mode;
     p->ibounds = (int32_t) *p->bounds;
-    p->fill_value = (double) *p->fill;
+    p->fill_value = (cs_float64) *p->fill;
 
     if (check_mode(p->imode) == NOTOK) {
         return csound->InitError(csound, "[remap] Invalid interpolation mode\n");
@@ -508,7 +508,7 @@ int32_t remap_vec_perf(CSOUND *csound, REMAP_VEC *p) {
     int32_t cached = -1;
 
     for (int32_t k = 0; k < out_size; ++k) {
-        const double xv = (double) x[k];
+        const cs_float64 xv = (cs_float64) x[k];
         LERP_INTERVAL l_interval = {0};
 
         find_lerp_interval(&l_interval, xv, xdata, ydata, size, (INTERP_BOUNDS) p->ibounds);
@@ -592,7 +592,7 @@ int32_t remap_audio_perf(CSOUND *csound, REMAP_VALUE *p) {
     }
 
     for (uint32_t k = offset; k < nsamples; ++k) {
-        const double xv = (double) p->x[k];
+        const cs_float64 xv = (cs_float64) p->x[k];
         LERP_INTERVAL l_interval = {0};
 
         find_lerp_interval(&l_interval, xv, xdata, ydata, size, (INTERP_BOUNDS) p->ibounds);

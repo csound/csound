@@ -35,11 +35,11 @@ typedef struct {
    cs_float *rtime ;         /* Raise/Fall times */
    cs_float *ftime ;
 
-   double rspeed ;
-   double fspeed ;
+   cs_float64 rspeed ;
+   cs_float64 fspeed ;
 
-   double gain ;     /* Preserve per-sample steps during slow gain changes. */
-   double power ;    /* Limit cancellation drift in the running sum. */
+   cs_float64 gain ;     /* Preserve per-sample steps during slow gain changes. */
+   cs_float64 power ;    /* Limit cancellation drift in the running sum. */
    cs_float powerBuffer[POWER_BUFSIZE] ;
    cs_float *powerPos ;
    cs_float kthr;

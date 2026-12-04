@@ -75,7 +75,7 @@ protected:
                         data[index + 1] = second;
                     }
                     else {
-                        auto *data = static_cast<float *>(frame->frame.auxp);
+                        auto *data = static_cast<cs_float32 *>(frame->frame.auxp);
                         data[index] = amplitude;
                         data[index + 1] = second;
                     }
@@ -95,17 +95,17 @@ protected:
         ASSERT_EQ(mixed->format, left->format);
         const size_t values = (left->N + 2) * (left->sliding ? 16 : 1);
         ASSERT_GE(mixed->frame.size, values *
-                  (left->sliding ? sizeof(cs_float) : sizeof(float)));
+                  (left->sliding ? sizeof(cs_float) : sizeof(cs_float32)));
         for (size_t index = 0; index < values; ++index) {
-            const double a = left->sliding
+            const cs_float64 a = left->sliding
                 ? static_cast<cs_float *>(left->frame.auxp)[index]
-                : static_cast<float *>(left->frame.auxp)[index];
-            const double b = right->sliding
+                : static_cast<cs_float32 *>(left->frame.auxp)[index];
+            const cs_float64 b = right->sliding
                 ? static_cast<cs_float *>(right->frame.auxp)[index]
-                : static_cast<float *>(right->frame.auxp)[index];
-            const double actual = mixed->sliding
+                : static_cast<cs_float32 *>(right->frame.auxp)[index];
+            const cs_float64 actual = mixed->sliding
                 ? static_cast<cs_float *>(mixed->frame.auxp)[index]
-                : static_cast<float *>(mixed->frame.auxp)[index];
+                : static_cast<cs_float32 *>(mixed->frame.auxp)[index];
             // Even values are mixed amplitudes; odd values come from the left.
             EXPECT_DOUBLE_EQ(actual, index % 2 ? a : .5 * a + 2 * b) << index;
         }

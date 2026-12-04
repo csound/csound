@@ -1282,14 +1282,14 @@ int32_t graph_current(CSOUND *csound, GRAPH_CURRENT *p) {
    ksmps frames at sr * factor, undersampled ones scale ksmps and sr together;
    rounding only matters for factors that do not divide the unit. */
 static uint64_t stm_period_time_units(CSOUND *csound, const INSDS *ip) {
-    double units = (double) ip->ksmps * STM_TIME_UNITS_PER_FRAME
-                   * (double) csound->GetEngineSr(csound) / (double) ip->esr;
+    cs_float64 units = (cs_float64) ip->ksmps * STM_TIME_UNITS_PER_FRAME
+                   * (cs_float64) csound->GetEngineSr(csound) / (cs_float64) ip->esr;
     return (uint64_t) (units + 0.5);
 }
 
 static cs_float stm_time_units_to_seconds(CSOUND *csound, uint64_t units) {
-    return (cs_float) ((double) units
-                       / ((double) csound->GetEngineSr(csound) * STM_TIME_UNITS_PER_FRAME));
+    return (cs_float) ((cs_float64) units
+                       / ((cs_float64) csound->GetEngineSr(csound) * STM_TIME_UNITS_PER_FRAME));
 }
 
 /* return the current node id (for orchestra-side dispatch) */

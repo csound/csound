@@ -441,7 +441,7 @@ public:
 };
 
 typedef Vector<cs_float> myfltvec;
-typedef std::complex<float> pvscmplx;
+typedef std::complex<cs_float32> pvscmplx;
 typedef std::complex<cs_float> sldcmplx;
 
 /** Pvbin holds one Phase Vocoder bin
@@ -510,7 +510,7 @@ public:
 };
 
 /** Phase Vocoder bin */
-typedef Pvbin<float> pv_bin;
+typedef Pvbin<cs_float32> pv_bin;
 
 /** Sliding Phase Vocoder bin */
 typedef Pvbin<cs_float> spv_bin;
@@ -540,10 +540,10 @@ public:
     NB = nb;
     sliding = sl;
     if (!sliding) {
-      size_t bytes = (n + 2) * sizeof(float);
+      size_t bytes = (n + 2) * sizeof(cs_float32);
       if (frame.auxp == nullptr || frame.size < bytes) {
         csound->AuxAlloc(csound, bytes, &frame);
-        std::fill((float *)frame.auxp, (float *)frame.auxp + n + 2, 0.f);
+        std::fill((cs_float32 *)frame.auxp, (cs_float32 *)frame.auxp + n + 2, 0.f);
       }
     } else {
       size_t bytes = (n + 2) * sizeof(cs_float) * nsmps;
@@ -595,7 +595,7 @@ public:
 
   /** get data frame as floats
    */
-  float *data() { return (float *) frame.auxp; }
+  cs_float32 *data() { return (cs_float32 *) frame.auxp; }
 
   /** convert to pv_frame ref
    */

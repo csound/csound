@@ -1235,7 +1235,7 @@ static int32_t i_infile_(CSOUND *csound, I_INFILE *p, int32_t istring)
      starting frame relative to the beginning of the file. */
   if (skip > 0.0) {
     if (format == 2) {
-      uint64_t bytes = (uint64_t)skip * (uint64_t)nargs * sizeof(float);
+      uint64_t bytes = (uint64_t)skip * (uint64_t)nargs * sizeof(cs_float32);
       if (bytes > LONG_MAX || fseek(fp, (long)bytes, SEEK_SET) != 0)
         return csound->InitError(csound, Str("fini: cannot seek to frame\n"));
     }
@@ -1256,7 +1256,7 @@ static int32_t i_infile_(CSOUND *csound, I_INFILE *p, int32_t istring)
 
   for (j = 0; j < nargs; j++) {
     if (format == 2) {
-      float value;
+      cs_float32 value;
       if (fread(&value, sizeof(value), 1, fp) != 1)
         break;
       *args[j] = (cs_float)value;

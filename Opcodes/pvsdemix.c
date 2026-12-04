@@ -34,7 +34,7 @@ static int32_t pvsdemix_init(CSOUND *csound, PVSDEMIX *p)
 
     if (UNLIKELY(p->finleft->sliding))
       return csound->InitError(csound, "%s\n", Str("SDFT case not implemented yet"));
-   M = (N+2)*sizeof(float);
+   M = (N+2)*sizeof(cs_float32);
     if (p->fout->frame.auxp==NULL || p->fout->frame.size<M)
       csound->AuxAlloc(csound, M,&p->fout->frame);
 
@@ -45,7 +45,7 @@ static int32_t pvsdemix_init(CSOUND *csound, PVSDEMIX *p)
     if (p->right.auxp==NULL || p->right.size<M)
       csound->AuxAlloc(csound, M, &p->right);
 
-    M = (N/2+1)*sizeof(float);
+    M = (N/2+1)*sizeof(cs_float32);
       if (p->maxl.auxp==NULL || p->maxl.size<M)
       csound->AuxAlloc(csound, M, &p->maxl);
 
@@ -78,17 +78,17 @@ static int32_t pvsdemix_process(CSOUND *csound, PVSDEMIX *p)
 {
     int32_t n, i, n2, N = p->fout->N, imax;
     int32_t framesize = N+2;
-    float sum = 0.0f,sig,g;
+    cs_float32 sum = 0.0f,sig,g;
     int32_t beta = (int32_t) p->beta, pos;
-    float *sigl = (float *) p->finleft->frame.auxp;
-    float *sigr = (float *) p->finright->frame.auxp;
-    float *out = (float *) p->fout->frame.auxp;
-    float *left = (float *) p->left.auxp;
-    float *right = (float *) p->right.auxp;
-    float *minl = (float *) p->minl.auxp;
-    float *maxr = (float *) p->maxr.auxp;
-    float *minr = (float *) p->minr.auxp;
-    float *maxl = (float *) p->maxl.auxp;
+    cs_float32 *sigl = (cs_float32 *) p->finleft->frame.auxp;
+    cs_float32 *sigr = (cs_float32 *) p->finright->frame.auxp;
+    cs_float32 *out = (cs_float32 *) p->fout->frame.auxp;
+    cs_float32 *left = (cs_float32 *) p->left.auxp;
+    cs_float32 *right = (cs_float32 *) p->right.auxp;
+    cs_float32 *minl = (cs_float32 *) p->minl.auxp;
+    cs_float32 *maxr = (cs_float32 *) p->maxr.auxp;
+    cs_float32 *minr = (cs_float32 *) p->minr.auxp;
+    cs_float32 *maxl = (cs_float32 *) p->maxl.auxp;
     cs_float azimuth = *p->pos;
     cs_float width = *p->width;
     cs_float range;
@@ -116,7 +116,7 @@ static int32_t pvsdemix_process(CSOUND *csound, PVSDEMIX *p)
         minl[n] = minr[n] = FLOATMAX_;
         n2 = n << 1;
         for (i=framesize; i<=imax; i+=framesize){
-          g = (float) i/imax;
+          g = (cs_float32) i/imax;
           sig = sigl[n2] -  g*sigr[n2];
           left[n+(imax - i)] = sig = sig < 0 ? -sig : sig;
           maxl[n] =  maxl[n] > sig ? maxl[n] : sig;

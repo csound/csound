@@ -151,7 +151,7 @@ typedef struct {
   cs_float *iN, *idecim, *ibeta, *kcoefs;
   int32_t cnt, hsize, curframe, N, decim, ringSize;
   uint64_t wp;
-  double rp;
+  cs_float64 rp;
   cs_float beta;
   AUXCH ring, outframe, win, bwin, fwin, prev, framecount, lockdata, map;
   FFT_CACHE_STORE fftcache;
@@ -647,7 +647,7 @@ static void pv_lock_ld(AUXCH *lockdat, int32_t N, int32_t mode,
 
 
 static cs_float pshifter_ring_read(const AUXCH *ring, int32_t size,
-                                   double pos)
+                                   cs_float64 pos)
 {
   const cs_float *buf = (const cs_float *)ring->auxp;
   int64_t base;
@@ -660,12 +660,12 @@ static cs_float pshifter_ring_read(const AUXCH *ring, int32_t size,
   if (i0 < 0) i0 += size;
   i1 = i0 + 1;
   if (i1 >= size) i1 = 0;
-  frac = (cs_float)(pos - (double)base);
+  frac = (cs_float)(pos - (cs_float64)base);
   return buf[i0] + frac*(buf[i1] - buf[i0]);
 }
 
 
-static int32_t pshifter_valid_i32(double value)
+static int32_t pshifter_valid_i32(cs_float64 value)
 {
   return value >= -2147483648.0 && value < 2147483648.0;
 }
@@ -1451,7 +1451,7 @@ static int32_t sprocess1m(CSOUND *csound, DATASPACEM_MIN *p)
 
 static int32_t pshifterset(CSOUND *csound, DATASPACE_PSHIFT *p)
 {
-    double rawN = (double)*p->iN, rawDecim = (double)*p->idecim;
+    cs_float64 rawN = (cs_float64)*p->iN, rawDecim = (cs_float64)*p->idecim;
     int32_t N, ui;
     uint32_t i;
     size_t size, ringSamples, frameSamples, ringBytes, frameBytes;
@@ -1495,7 +1495,7 @@ static int32_t pshifterset(CSOUND *csound, DATASPACE_PSHIFT *p)
     p->cnt = p->hsize;
     p->curframe = 0;
     p->wp = 0;
-    p->rp = -((double)N + (double)p->hsize*(double)pitch);
+    p->rp = -((cs_float64)N + (cs_float64)p->hsize*(cs_float64)pitch);
     p->beta = *p->ibeta;
     *p->del = (cs_float)N/CS_ESR;
 
@@ -1603,7 +1603,7 @@ static int32_t pshifterproc(CSOUND *csound, DATASPACE_PSHIFT *p)
     int32_t *framecnt = (int32_t *)p->framecount.auxp;
     cs_float *out = p->out, *in = p->in;
     cs_float ph_real, ph_im, tmp_real, tmp_im, div;
-    double front;
+    cs_float64 front;
 
     if (!isfinite(formant_pitch)) formant_pitch = FL(1.0);
     formant = pv_formant_active(&p->formant, N, p->kkeepform, p->kcoefs,
@@ -1621,13 +1621,13 @@ static int32_t pshifterproc(CSOUND *csound, DATASPACE_PSHIFT *p)
       ring[(int32_t)(p->wp % (uint64_t)p->ringSize)] = in[n];
       p->wp++;
       if (cnt == hsize) {
-        front = (double)p->wp - (double)N - 1.0;
-        p->rp = front - (double)hsize*(double)pitch;
+        front = (cs_float64)p->wp - (cs_float64)N - 1.0;
+        p->rp = front - (cs_float64)hsize*(cs_float64)pitch;
         for (i=0; i < N; i++) {
           fwin[i] = pshifter_ring_read(&p->ring, p->ringSize,
-                                       front + (double)i)*win[i];
+                                       front + (cs_float64)i)*win[i];
           bwin[i] = pshifter_ring_read(&p->ring, p->ringSize,
-                                       p->rp + (double)i)*win[i];
+                                       p->rp + (cs_float64)i)*win[i];
         }
         csound->RealFFT(csound, p->fwdsetup, bwin);
         bwin[N] = bwin[1];
@@ -1687,7 +1687,7 @@ static int32_t pshifterproc(CSOUND *csound, DATASPACE_PSHIFT *p)
         if (formant) pv_formant_restore(&p->formant, N, fwin, formant_pitch);
         if (pitch != FL(1.0)) {
           int32_t k, q, M = N/2, dest;
-          double pos;
+          cs_float64 pos;
           cs_float mag, ph;
           const cs_float *src;
           memset(bwin, 0, (size_t)(N + 2)*sizeof(cs_float));
@@ -1695,7 +1695,7 @@ static int32_t pshifterproc(CSOUND *csound, DATASPACE_PSHIFT *p)
           bwin[0] = fwin[0];
           for (k = 1; k <= M; k++) {
             src = k == M ? fwin + N : fwin + 2*k;
-            pos = (double)k*(double)pitch;
+            pos = (cs_float64)k*(cs_float64)pitch;
             dest = (int32_t)floor(pos + 0.5);
             if (dest >= 1 && dest < M)
               pshifter_map_add(bwin, dstpow, src, dest, FL(1.0));
@@ -2588,8 +2588,8 @@ static int32_t pvslockset(CSOUND *csound, PVSLOCK *p)
     p->fout->framecount = 1;
     p->lastframe = 0;
     if (p->fout->frame.auxp == NULL ||
-        p->fout->frame.size < sizeof(float) * (N + 2))
-      csound->AuxAlloc(csound, (N + 2) * sizeof(float), &p->fout->frame);
+        p->fout->frame.size < sizeof(cs_float32) * (N + 2))
+      csound->AuxAlloc(csound, (N + 2) * sizeof(cs_float32), &p->fout->frame);
     if (UNLIKELY(!(p->fout->format == PVS_AMP_FREQ) ))
       return csound->InitError(csound, "%s\n", Str("pvsfreeze: signal format "
                                            "must be amp-freq."));
@@ -2602,22 +2602,22 @@ static int32_t pvslockproc(CSOUND *csound, PVSLOCK *p)
 {
     IGN(csound);
     int32_t i;
-    float *fout = (float *) p->fout->frame.auxp,
-      *fin = (float *) p->fin->frame.auxp;
+    cs_float32 *fout = (cs_float32 *) p->fout->frame.auxp,
+      *fin = (cs_float32 *) p->fin->frame.auxp;
     int32_t N = p->fin->N;
 
     if (p->lastframe < p->fin->framecount) {
-      memcpy(fout,fin, sizeof(float)*(N+2));
+      memcpy(fout,fin, sizeof(cs_float32)*(N+2));
       //int32_t l=0;
       if (*p->klock) {
         for (i=2; i < N-4; i+=2) {
-          float p2 = fin[i];
-          float p3 = fin[i+2];
-          float p1 = fin[i-2];
-          float p4 = fin[i+4];
-          float p5 = fin[i+6];
+          cs_float32 p2 = fin[i];
+          cs_float32 p3 = fin[i+2];
+          cs_float32 p1 = fin[i-2];
+          cs_float32 p4 = fin[i+4];
+          cs_float32 p5 = fin[i+6];
           if (p3 > p1 && p3 > p2 && p3 > p4 && p3 > p5) {
-            float freq = fin[i+3], d;
+            cs_float32 freq = fin[i+3], d;
             d = 0.01*freq;
             if (FABS(fout[i-1] - freq) < d)fout[i-1]  = freq;
             if (FABS(fout[i+1] - freq) < d)fout[i+1]  = freq;

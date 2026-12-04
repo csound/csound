@@ -150,7 +150,7 @@ static DWORD WINAPI InputThread(LPVOID lpParam)
             if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
                 memset(inputBuffer, 0, numFramesAvailable * inchnls * sizeof(cs_float));
             } else {
-                float *pFloatData = (float *)pData;
+                cs_float32 *pFloatData = (cs_float32 *)pData;
                 for (i = 0; i < (int32_t)numFramesAvailable; i++) {
                     for (j = 0; j < inchnls; j++) {
                         inputBuffer[i * inchnls + j] = (cs_float)pFloatData[i * inchnls + j];
@@ -217,10 +217,10 @@ static DWORD WINAPI OutputThread(LPVOID lpParam)
                    ((numFramesAvailable * onchnls) - n) * sizeof(cs_float));
         }
 
-        float *pFloatData = (float *)pData;
+        cs_float32 *pFloatData = (cs_float32 *)pData;
         for (i = 0; i < (int32_t)numFramesAvailable; i++) {
             for (j = 0; j < onchnls; j++) {
-                pFloatData[i * onchnls + j] = (float)outputBuffer[i * onchnls + j];
+                pFloatData[i * onchnls + j] = (cs_float32)outputBuffer[i * onchnls + j];
             }
         }
 

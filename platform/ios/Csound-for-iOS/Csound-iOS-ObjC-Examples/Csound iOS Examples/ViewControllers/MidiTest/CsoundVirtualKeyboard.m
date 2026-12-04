@@ -23,6 +23,7 @@
  */
 
 #import "CsoundVirtualKeyboard.h"
+#import "csound_types.h"
 
 static const int kTotalNumKeys = 25;
 
@@ -223,7 +224,7 @@ static const int kTotalNumKeys = 25;
 	CGFloat blackKeyWidth = whiteKeyWidth * .8333333;
 	CGFloat blackKeyOffset = blackKeyWidth / 2;
 	
-	float runningX = 0;
+	cs_float32 runningX = 0;
 	int yval = 0;
 	
 	

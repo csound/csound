@@ -75,21 +75,21 @@ typedef enum {
 } INTERVAL_BOUNDS_MODE;
 
 typedef struct{
-   double x0;
-   double x1;
-   double y0;
-   double y1;
+   cs_float64 x0;
+   cs_float64 x1;
+   cs_float64 y0;
+   cs_float64 y1;
    int32_t index;
    INTERVAL_BOUNDS_MODE bmode;
 } LERP_INTERVAL;
 
 /* cubic Hermite coefficients of a single PCHIP segment, relative to x0 */
 typedef struct {
-    double x0;
-    double a;
-    double b;
-    double c;
-    double d;
+    cs_float64 x0;
+    cs_float64 a;
+    cs_float64 b;
+    cs_float64 c;
+    cs_float64 d;
 } PCHIP_SEGMENT;
 
 typedef struct {
@@ -104,7 +104,7 @@ typedef struct {
     cs_float *bounds;
     cs_float *fill;
     // private
-    double fill_value;
+    cs_float64 fill_value;
     int32_t imode;
     int32_t ibounds;
 } REMAP_VALUE;
@@ -121,7 +121,7 @@ typedef struct {
     cs_float *bounds;
     cs_float *fill;
     // private
-    double fill_value;
+    cs_float64 fill_value;
     int32_t imode;
     int32_t ibounds;
     /* set when the output is also xdata or ydata: results go to the scratch

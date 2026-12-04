@@ -243,12 +243,12 @@ static int32_t tablefilter (CSOUND *csound, TABFILT *p)
     if (UNLIKELY((*p->dft < 1) || (*p->sft < 1))) {
       return csound->PerfError(csound, &(p->h),
                                Str("Farey: Table no. < 1 dft=%.2f  sft=%.2f\n"),
-                               (float)*p->dft, (float)*p->sft);
+                               (cs_float32)*p->dft, (cs_float32)*p->sft);
     }
     if (UNLIKELY((*p->ftype < 1))) {
       return csound->PerfError(csound, &(p->h),
                                Str("Farey: Filter type < 1 ftype=%.2f\n"),
-                               (float)*p->ftype);
+                               (cs_float32)*p->ftype);
     }
 
 

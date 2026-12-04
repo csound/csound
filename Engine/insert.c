@@ -1380,7 +1380,7 @@ static int32_t realtime_reinit_pass(CSOUND *csound, INSDS *ip, OPDS *ids)
  */
 uintptr_t event_insert_thread(void *p) {
   CSOUND *csound = (CSOUND *) p;
-  float wakeup = (1000*csound->ksmps/csound->esr);
+  cs_float32 wakeup = (1000*csound->ksmps/csound->esr);
   unsigned long rp = 0, rpm = 0;
   message_string_queue_t *mess = csound->message_string_queue;
 

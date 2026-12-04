@@ -425,7 +425,7 @@ int32_t csoundPVOCEX_LoadFile(CSOUND *csound, const char *fname, PVOCEX_MEMFILE 
     int32          totalframes, framelen;
     size_t         fname_size, hdr_size, name_size;
     size_t         mem_wanted, header_bytes, alloc_size;
-    float         *pFrame;
+    cs_float32         *pFrame;
 
     if (UNLIKELY(fname == NULL || fname[0] == '\0')) {
       memset(p, 0, sizeof(PVOCEX_MEMFILE));
@@ -480,11 +480,11 @@ int32_t csoundPVOCEX_LoadFile(CSOUND *csound, const char *fname, PVOCEX_MEMFILE 
       return pvx_err_msg(csound, Str("pvoc-ex file %s is empty!\n"), fname);
     }
     if (UNLIKELY((size_t) totalframes >
-                 SIZE_MAX / (size_t) framelen / sizeof(float))) {
+                 SIZE_MAX / (size_t) framelen / sizeof(cs_float32))) {
       csound->PVOC_CloseFile(csound, pvx_id);
       return pvx_err_msg(csound, Str("pvoc-ex file %s is too large\n"), fname);
     }
-    mem_wanted = (size_t) totalframes * (size_t) framelen * sizeof(float);
+    mem_wanted = (size_t) totalframes * (size_t) framelen * sizeof(cs_float32);
     if (UNLIKELY(hdr_size > SIZE_MAX - name_size)) {
       csound->PVOC_CloseFile(csound, pvx_id);
       return pvx_err_msg(csound, Str("pvoc-ex file %s is too large\n"), fname);
@@ -500,7 +500,7 @@ int32_t csoundPVOCEX_LoadFile(CSOUND *csound, const char *fname, PVOCEX_MEMFILE 
     memset((void*) pp, 0, header_bytes);
     pp->filename = (char*) ((uintptr_t) pp + (uintptr_t) hdr_size);
     pp->nxt = csound->pvx_memfiles;
-    pp->data = (float*) ((uintptr_t) pp + (uintptr_t) header_bytes);
+    pp->data = (cs_float32*) ((uintptr_t) pp + (uintptr_t) header_bytes);
     strcpy(pp->filename, fname);
     /* despite using pvocex infile, and pvocex-style resynth, we ~still~
        have to rescale to Csound's internal range! This is because all pvocex
@@ -514,7 +514,7 @@ int32_t csoundPVOCEX_LoadFile(CSOUND *csound, const char *fname, PVOCEX_MEMFILE 
         break;          /* read error, but may still have something to use */
       /* scale amps to Csound range, to fit fsig */
       for (j = 0; j < framelen; j += 2) {
-        pFrame[j] *= (float) csound->e0dbfs;
+        pFrame[j] *= (cs_float32) csound->e0dbfs;
       }
       pFrame += framelen;
     }

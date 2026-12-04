@@ -845,7 +845,7 @@ static void *csoundFileOpenInternal(
             close(tmp_fd);
             p->fd = tmp_fd = -1;
             {
-              double quality = csound->oparms->quality; /* libsndfile requires double. */
+              cs_float64 quality = csound->oparms->quality; /* libsndfile requires double. */
               csound->SndfileCommand(csound,p->sf, SFC_SET_VBR_ENCODING_QUALITY,
                                     &quality, sizeof(quality));
             }
@@ -889,7 +889,7 @@ static void *csoundFileOpenInternal(
       }
       csound->SndfileCommand(csound,p->sf, SFC_SET_CLIPPING, NULL, SFLIB_TRUE);
       {
-        double quality = csound->oparms->quality; /* libsndfile requires double. */
+        cs_float64 quality = csound->oparms->quality; /* libsndfile requires double. */
         csound->SndfileCommand(csound,p->sf, SFC_SET_VBR_ENCODING_QUALITY,
                               &quality, sizeof(quality));
       }

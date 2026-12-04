@@ -532,7 +532,7 @@ void sf_open_in(CSOUND *csound)           /* init for continuous soundin */
         parm.bufSamp_HW   = O->oMaxLag;
         parm.nChannels    = csound->inchnls;
         parm.sampleFormat = O->informat;
-        parm.sampleRate   = (float) csound->esr;
+        parm.sampleRate   = (cs_float32) csound->esr;
         parm.ksmps = csound->ksmps;
         /* open devaudio for input */
         if (UNLIKELY(csound->recopen_callback == NULL ||
@@ -752,7 +752,7 @@ void sf_open_out(CSOUND *csound)                  /* init for sound out       */
         parm.bufSamp_HW   = O->oMaxLag;
         parm.nChannels    = csound->nchnls;
         parm.sampleFormat = O->outformat;
-        parm.sampleRate   = (float) csound->esr;
+        parm.sampleRate   = (cs_float32) csound->esr;
         parm.ksmps = csound->ksmps;
         csound->spoutran  = spoutsf;
         /* open devaudio for output */
@@ -826,7 +826,7 @@ void sf_open_out(CSOUND *csound)                  /* init for sound out       */
         csoundDie(csound, Str("sfinit: cannot open fd %d\n%s\n"), osfd,
                   Str(csound->SndfileStrError(csound,NULL)));
       {
-        double quality = O->quality; /* libsndfile requires double. */
+        cs_float64 quality = O->quality; /* libsndfile requires double. */
         csound->SndfileCommand(csound,STA(outfile), SFC_SET_VBR_ENCODING_QUALITY,
                               &quality, sizeof(quality));
       }
@@ -841,7 +841,7 @@ void sf_open_out(CSOUND *csound)                  /* init for sound out       */
         csoundDie(csound, Str("sfinit: cannot open %s\n%s\n"),
                   fullName, csoundSndfileStrError (csound, NULL));
       {
-        double quality = O->quality; /* libsndfile requires double. */
+        cs_float64 quality = O->quality; /* libsndfile requires double. */
         csound->SndfileCommand(csound,STA(outfile), SFC_SET_VBR_ENCODING_QUALITY,
                               &quality, sizeof(quality));
       }

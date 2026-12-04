@@ -56,9 +56,9 @@ static uint32_t instance_cnt = 0;    /* Is tis thread-safe? */
 
 #define F(cf,m,shift)   (0.0625f*cf*(2*((m)>>shift&1)-1))
 
-#define FA(n)   ((float)(F(1.190566,n,0)+F(0.162580,n,1)+F(0.002208,n,2)+ \
+#define FA(n)   ((cs_float32)(F(1.190566,n,0)+F(0.162580,n,1)+F(0.002208,n,2)+ \
                          F(0.025475,n,3)+F(-0.001522,n,4)+F(0.007322,n,5)-PINK_BIAS))
-#define FB_SUM(n) ((float)(F(0.001774,n,0)+F(0.004529,n,1)+F(-0.001561,n,2)+ \
+#define FB_SUM(n) ((cs_float32)(F(0.001774,n,0)+F(0.004529,n,1)+F(-0.001561,n,2)+ \
                          F(0.000776,n,3)+F(-0.000486,n,4)+F(0.002017,n,5)))
 
 /* Near the bias of 440, binary32 samples are spaced by 2^-15. Round the
@@ -66,7 +66,7 @@ static uint32_t instance_cnt = 0;    /* Is tis thread-safe? */
    table used to do at run time. No table entry lies halfway between points.
    Now both addition orders produce the same noise sequence. */
 #define PINK_GRID 0x1p-15f
-#define FB_GRID(value) ((float)(int32_t)((value) / PINK_GRID + \
+#define FB_GRID(value) ((cs_float32)(int32_t)((value) / PINK_GRID + \
                        ((value) < 0.0f ? -0.5f : 0.5f)) * PINK_GRID)
 #define FB(n) FB_GRID(FB_SUM(n))
 
@@ -74,10 +74,10 @@ static uint32_t instance_cnt = 0;    /* Is tis thread-safe? */
 #define FB8(n)  FB(n),FB(n+1),FB(n+2),FB(n+3),FB(n+4),FB(n+5),FB(n+6),FB(n+7)
 
  // 1st FIR lookup table
-static const float pfira[64] = {FA8(0) ,FA8(8), FA8(16),FA8(24),
+static const cs_float32 pfira[64] = {FA8(0) ,FA8(8), FA8(16),FA8(24),
                                 FA8(32),FA8(40),FA8(48),FA8(56)};
  // 2nd FIR lookup table
-static const float pfirb[64] = {FB8(0), FB8(8), FB8(16),FB8(24),
+static const cs_float32 pfirb[64] = {FB8(0), FB8(8), FB8(16),FB8(24),
                                 FB8(32),FB8(40),FB8(48),FB8(56)};
 // bitreversed lookup table
 #define PM16(n) n,0x80,0x40,0x80,0x20,0x80,0x40,0x80, \
@@ -109,7 +109,7 @@ static int32_t pink_perf(CSOUND* csound, PINKER *p)
     uint32_t offset = p->h.insdshead->ksmps_offset;
     uint32_t early  = p->h.insdshead->ksmps_no_end;
     uint32_t mask;
-    float yy;
+    cs_float32 yy;
     cs_float *out = p->ar;
     cs_float scale = csound->Get0dBFS(csound);
     int32_t loffset = p->offset;
@@ -162,7 +162,7 @@ static int32_t pink_perf(CSOUND* csound, PINKER *p)
 static int32_t pink_init(CSOUND *csound, PINKER *p)      // constructor
 {
     IGN(csound);
-    const float bias = PINK_BIAS;
+    const cs_float32 bias = PINK_BIAS;
     p->lfsr  = 0x5EED41F5u + instance_cnt++;   // seed for lfsr,
                                               // decorrelate multiple instances
     memcpy(&p->accu, &bias, sizeof(bias));
