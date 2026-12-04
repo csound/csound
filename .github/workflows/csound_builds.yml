@@ -1113,7 +1113,7 @@ jobs:
 
   macos_build_brew_recovered_tests:
     name: macOS ASan - recover unassigned groups
-    if: ${{ needs.macos_build_brew_recovery_check.outputs.recoverable == 'true' }}
+    if: ${{ !cancelled() && needs.macos_build_brew_recovery_check.outputs.recoverable == 'true' }}
     needs: [macos_build_brew_build, macos_build_brew_recovery_check]
     runs-on: macos-latest
     steps:
