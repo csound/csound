@@ -3693,7 +3693,6 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
                             (size_t) pextent + varPoolSize +
                             (varPoolCount *
                              CS_FLOAT_ALIGN(CS_VAR_TYPE_OFFSET)) +
-                            (varPoolCount * sizeof(CS_VARIABLE*)) +
                             tp->opdstot);
   if (UNLIKELY(ip == NULL))
     return NULL;
