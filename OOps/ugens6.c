@@ -182,7 +182,7 @@ int32_t integrate(CSOUND *csound, INTEGRATE *p)
     return OK;
 }
 
-int32_t diffset(CSOUND *csound, DIFFERENCE *p)
+int32_t diffset(CSOUND *csound, DIFF_STATE *p)
 {
     IGN(csound);
     if (*p->istor == FL(0.0))
@@ -190,7 +190,7 @@ int32_t diffset(CSOUND *csound, DIFFERENCE *p)
     return OK;
 }
 
-int32_t kdiff(CSOUND *csound, DIFFERENCE *p)
+int32_t kdiff(CSOUND *csound, DIFF_STATE *p)
 {
     IGN(csound);
     cs_float       tmp;
@@ -200,7 +200,7 @@ int32_t kdiff(CSOUND *csound, DIFFERENCE *p)
     return OK;
 }
 
-int32_t diff(CSOUND *csound, DIFFERENCE *p)
+int32_t diff(CSOUND *csound, DIFF_STATE *p)
 {
     IGN(csound);
     cs_float       *ar, *asig, prev, tmp;

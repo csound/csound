@@ -35,12 +35,12 @@ instr 1
     kModValue = 1e38
     kExpected = 16
   else
-    ; A small depth makes the correct gain finite even though the
-    ; unweighted quotient is 2^132 and overflows binary32.
-    kCarValue = 2 ^ (-6)
+    ; A normal binary32 depth gives a finite gain even on hosts that
+    ; flush subnormals to zero. The unweighted quotient still overflows.
+    kCarValue = 2 ^ (-2)
     kModValue = 2 ^ 126
-    kDepth = 2 ^ (-132)
-    kExpected = 2
+    kDepth = 2 ^ (-125)
+    kExpected = 9
   endif
   kIndex = 0
   while kIndex < 64 do

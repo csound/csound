@@ -46,7 +46,7 @@ typedef struct {
         OPDS    h;
         cs_float   *rslt, *xsig, *istor;
         cs_double prev;
-} DIFFERENCE;
+} DIFF_STATE;
 
 typedef struct {
   OPDS    h;                                             /* JPff Nov 2015 */
@@ -141,9 +141,9 @@ int32_t interp(CSOUND *, INTERP *p);
 int32_t integset(CSOUND *, INTEGRATE *p);
 int32_t kntegrate(CSOUND *, INTEGRATE *p);
 int32_t integrate(CSOUND *, INTEGRATE *p);
-int32_t diffset(CSOUND *, DIFFERENCE *p);
-int32_t kdiff(CSOUND *, DIFFERENCE *p);
-int32_t diff(CSOUND *, DIFFERENCE *p);
+int32_t diffset(CSOUND *, DIFF_STATE *p);
+int32_t kdiff(CSOUND *, DIFF_STATE *p);
+int32_t diff(CSOUND *, DIFF_STATE *p);
 int32_t samphset(CSOUND *, SAMPHOLD *p);
 int32_t ksmphold(CSOUND *, SAMPHOLD *p);
 int32_t samphold(CSOUND *, SAMPHOLD *p);
