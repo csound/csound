@@ -1,10 +1,10 @@
 <CsTest>
-description = "printks reads a format that changes during performance, and prints it on its own period"
+description = "printks reads string variables and score p-fields, and prints on its own period"
 
 [expect]
 exit = 0
-output = ["cycle 1: 1|", "cycle 2: 2|", "cycle 3: 3|", "slow 0: 1|", "period 1: 1|", "period 5: 5|"]
-output_excludes = ["slow 4:", "period 2:", "period 3:", "period 4:", "period 6:"]
+output = ["cycle 1: 1|", "cycle 2: 2|", "cycle 3: 3|", "slow 0: 1|", "period 1: 1|", "period 5: 5|", "score 1|", "score 5|"]
+output_excludes = ["slow 4:", "period 2:", "period 3:", "period 4:", "period 6:", "score 2|", "score 3|", "score 4|", "score 6|"]
 </CsTest>
 <CsoundSynthesizer>
 <CsOptions>
@@ -40,10 +40,16 @@ instr 2
   printks gSslow, 100, kCycle
 endin
 
+instr 3
+  kCycle timeinstk
+  printks p4, 4/kr, kCycle
+endin
+
 </CsInstruments>
 <CsScore>
 i 1 0 .2
 i 2 0 .2
+i 3 0 .2 "score %d|\n"
 e
 </CsScore>
 </CsoundSynthesizer>

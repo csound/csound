@@ -259,6 +259,7 @@ int32_t printk2(CSOUND*,PRINTK2 *p);
 int32_t printk4(CSOUND*,PRINTK2 *p);
 int32_t printk2set(CSOUND*,PRINTK2 *p);
 int32_t printks(CSOUND*,PRINTKS *p);
+int32_t printks_S(CSOUND*,PRINTKS *p);
 int32_t printkset(CSOUND*,PRINTK *p);
 int32_t printksset(CSOUND*,PRINTKS *p);
 int32_t printksset_S(CSOUND*,PRINTKS *p);

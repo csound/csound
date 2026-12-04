@@ -1566,7 +1566,7 @@ const OENTRY opcodlst_1[] = {
   { "printk", S(PRINTK),WR,  "",     "ikoooo",
     (SUBR)printkset, (SUBR)printk, NULL },
   { "printks",S(PRINTKS),WR,    "",   "SiN",
-    (SUBR)printksset_S,(SUBR)printks, NULL },
+    (SUBR)printksset_S,(SUBR)printks_S, NULL },
   { "printks2", sizeof(PRINTK3),0,  "", "Sk", (SUBR)printk3set, (SUBR)printk3 },
   { "printks.i",S(PRINTKS),WR,    "",   "iiN",
     (SUBR)printksset,(SUBR)printks, NULL },
