@@ -2369,12 +2369,13 @@ int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p) {
     swt_mix_restart_output(p->out, p->in1->revision, outputStart);
   }
 
-  if ((p->cursor1 <= p->in1->framecount &&
-       swt_history_overrun(p->in1, p->cursor1)) ||
-      (p->cursor2 <= p->in2->framecount &&
-       swt_history_overrun(p->in2, p->cursor2))) {
-    return csound->PerfError(csound, &p->h, Str("swtseamix: SWT history overrun\n"));
-  }
+  if (swt_mix_common_check(csound, &p->h, p->in1, p->in2, p->out,
+                           p->N, p->H, p->J, p->bands, p->capacity, p->historyCount,
+                           &p->lastFrame, &p->cursor1, &p->cursor2,
+                           &p->generation1, &p->generation2,
+                           &p->streamStart1, &p->streamStart2,
+                           "swtseamix") != OK)
+    return NOTOK;
   {
     MYFLT modeValue = *p->kmode;
     if (!(modeValue == modeValue)) modeValue = 0;
