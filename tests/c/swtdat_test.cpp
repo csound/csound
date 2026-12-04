@@ -899,6 +899,9 @@ TEST(SwtSeamixProcess, SelectsStrongerStreamWithoutRmsOverflow) {
   csound->Free(csound, mix.prevWin.auxp);
   csound->Free(csound, mix.prevG1.auxp);
   csound->Free(csound, mix.prevG2.auxp);
+  mix.prevWin.auxp = nullptr;
+  mix.prevG1.auxp = nullptr;
+  mix.prevG2.auxp = nullptr;
   CS_VAR_TYPE_SWT.freeVariableMemory(csound, &output);
   freeFrame(in1);
   freeFrame(in2);
@@ -987,6 +990,9 @@ TEST(SwtSeamixProcess, AlignsRestartedStreamsAndResetsOutputTiming) {
   csound->Free(csound, mix.prevWin.auxp);
   csound->Free(csound, mix.prevG1.auxp);
   csound->Free(csound, mix.prevG2.auxp);
+  mix.prevWin.auxp = nullptr;
+  mix.prevG1.auxp = nullptr;
+  mix.prevG2.auxp = nullptr;
   CS_VAR_TYPE_SWT.freeVariableMemory(csound, &output);
   freeFrame(in1);
   freeFrame(in2);
@@ -1060,6 +1066,9 @@ TEST(SwtSeamixProcess, DistinguishesRmsFromPeakMetric) {
   csound->Free(csound, mix.prevWin.auxp);
   csound->Free(csound, mix.prevG1.auxp);
   csound->Free(csound, mix.prevG2.auxp);
+  mix.prevWin.auxp = nullptr;
+  mix.prevG1.auxp = nullptr;
+  mix.prevG2.auxp = nullptr;
   CS_VAR_TYPE_SWT.freeVariableMemory(csound, &output);
   freeFrame(in1);
   freeFrame(in2);
@@ -1154,6 +1163,9 @@ TEST(SwtSeamixProcess, AppliesBiasAndHysteresis) {
   csound->Free(csound, mix.prevWin.auxp);
   csound->Free(csound, mix.prevG1.auxp);
   csound->Free(csound, mix.prevG2.auxp);
+  mix.prevWin.auxp = nullptr;
+  mix.prevG1.auxp = nullptr;
+  mix.prevG2.auxp = nullptr;
   CS_VAR_TYPE_SWT.freeVariableMemory(csound, &output);
   freeFrame(in1);
   freeFrame(in2);
