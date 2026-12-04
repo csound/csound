@@ -27,6 +27,7 @@
 #include <math.h>
 
 #include "csoundCore.h"
+#include "csound_data_structures_internal.h"
 #include "cfgvar.h"
 #include "namedins.h"
 
@@ -497,8 +498,8 @@ static int32_t remove_entry_from_db(CSOUND* csound, CS_HASH_TABLE *db, const cha
     if (UNLIKELY(pp == NULL))
         return CSOUNDCFG_INVALID_NAME;
 
+    cs_hash_table_remove_owned(csound, db, name);
     csound->Free(csound, pp);
-    cs_hash_table_remove(csound, db, (char*)name);
 
     return CSOUNDCFG_SUCCESS;
 }

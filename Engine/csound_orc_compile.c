@@ -23,6 +23,7 @@
 */
 
 #include "csoundCore.h"
+#include "csound_data_structures_internal.h"
 #include "csound_orc.h"
 #include "parse_param.h"
 #include <ctype.h>
@@ -1604,8 +1605,8 @@ static int32_t named_instr_alloc(CSOUND *csound, char *s, INSTRTXT *ip,
               cs_hash_table_put(csound, engineState->instrumentNames,
                                 (char *)INSTR_NAME_FIRST, cur->next);
             } else {
-              cs_hash_table_remove(csound, engineState->instrumentNames,
-                                   (char *)INSTR_NAME_FIRST);
+              cs_hash_table_remove_owned(csound, engineState->instrumentNames,
+                                         INSTR_NAME_FIRST);
             }
           } else {
             prev->next = cur->next;
@@ -1774,8 +1775,8 @@ void named_instr_assign_numbers(CSOUND *csound,
     csound->Free(csound, inm);
     inm = nxtinm;
   }
-  cs_hash_table_remove(csound, engineState->instrumentNames,
-                       (char *)INSTR_NAME_FIRST);
+  cs_hash_table_remove_owned(csound, engineState->instrumentNames,
+                             INSTR_NAME_FIRST);
 }
 
 /** unlink it from instrument chain and

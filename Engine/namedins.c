@@ -21,6 +21,7 @@
 */
 
 #include "csoundCore.h"
+#include "csound_data_structures_internal.h"
 #include "namedins.h"
 #include "csound_orc_semantics.h"
 #include <ctype.h>
@@ -422,8 +423,8 @@ int32_t csoundDestroyGlobalVariable(CSOUND *csound, const char *name)
     if (UNLIKELY(p == NULL))
       return CSOUND_ERROR;
 
+    cs_hash_table_remove_owned(csound, csound->namedGlobals, name);
     csound->Free(csound, p);
-    cs_hash_table_remove(csound, csound->namedGlobals, (char*) name);
 
     return CSOUND_SUCCESS;
 }

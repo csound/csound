@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <ctype.h>
 #include "csoundCore.h"
+#include "csound_data_structures_internal.h"
 #include "csound_orc.h"
 #include "interlocks.h"
 #include "namedins.h"
@@ -2639,13 +2640,13 @@ static CS_VAR_POOL *get_var_pool(CSOUND *csound, TYPE_TABLE* typeTable,
 
 static void remove_var_binding(CSOUND *csound, CS_VAR_POOL *pool, char *name) {
   if (pool != csound->engineState.varPool) {
-    cs_hash_table_remove(csound, pool->table, name);
+    cs_hash_table_remove_owned(csound, pool->table, name);
     return;
   }
   void *mutex = opcode_registry_mutex(csound);
   if (mutex != NULL)
     csoundLockMutex(mutex);
-  cs_hash_table_remove(csound, pool->table, name);
+  cs_hash_table_remove_owned(csound, pool->table, name);
   opcode_def_namespace_changed(csound, name);
   if (mutex != NULL)
     csoundUnlockMutex(mutex);

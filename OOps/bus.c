@@ -23,6 +23,7 @@
 
 /*                      BUS.C           */
 #include "csoundCore.h"
+#include "csound_data_structures_internal.h"
 #if defined(MSVC)
 #include <intrin.h> /* for ATOMIC_SET_SIZE */
 #endif
@@ -382,15 +383,6 @@ static inline CHNENTRY *find_channel(CSOUND *csound, const char *name){
   return channel;
 }
 
-static uint32_t channel_name_hash(const char *name, int32_t tableSize)
-{
-  /* Keep the bucket index compatible with cs_hash_table_get(). */
-  uint32_t hash = 0;
-  while (*name != '\0')
-    hash = (hash << 4) ^ *name++;
-  return hash % tableSize;
-}
-
 /* Constructors run before this call; no partially initialized entry is
    visible. A competing creator wins without replacing any cached pointers. */
 static int32_t publish_channel(CSOUND *csound, CHNENTRY *prepared,
@@ -455,7 +447,7 @@ static int32_t publish_channel(CSOUND *csound, CHNENTRY *prepared,
         CS_HASH_TABLE_ITEM *entry = oldBuckets[index];
         while (entry != NULL) {
           CS_HASH_TABLE_ITEM *next = entry->next;
-          uint32_t bucket = channel_name_hash(entry->key, capacity);
+          uint32_t bucket = cs_name_hash(entry->key) % capacity;
           entry->next = buckets[bucket];
           buckets[bucket] = entry;
           entry = next;
@@ -465,7 +457,7 @@ static int32_t publish_channel(CSOUND *csound, CHNENTRY *prepared,
       table->table_size = capacity;
       buckets = NULL;
     }
-    uint32_t bucket = channel_name_hash(item->key, table->table_size);
+    uint32_t bucket = cs_name_hash(item->key) % table->table_size;
     item->next = table->buckets[bucket];
     table->buckets[bucket] = item;
     table->count++;
