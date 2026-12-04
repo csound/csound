@@ -270,6 +270,14 @@ void fillSwtHistorySlot(SWTDAT &frame, int32_t slot, cs_float value) {
         value;
 }
 
+void fillSwtHistoryImpulse(SWTDAT &frame, int32_t slot, cs_float peak) {
+  cs_float *history = static_cast<cs_float *>(frame.history.auxp);
+  cs_float *dst = history +
+                  static_cast<size_t>(slot) * static_cast<size_t>(frame.capacity);
+  for (int32_t i = 0; i < frame.capacity; ++i) dst[i] = 0.0f;
+  dst[0] = peak;
+}
+
 void expectAllBands(const SWTDAT &output, cs_float expected) {
   for (int32_t band = 0; band <= output.levels; ++band) {
     int32_t offset = csoundSwtDataBandOffset(&output, band);
@@ -944,48 +952,205 @@ TEST(SwtSeamixProcess, AlignsRestartedStreamsAndResetsOutputTiming) {
   EXPECT_EQ(output.framecount, 0u);
   ASSERT_EQ(swtseamix(csound, &mix), OK);
   EXPECT_EQ(output.framecount, 5u);
-  expectAllBands(output, 0.6f);  // (0.9 + 0.3)/2 = 0.6
+  expectAllBands(output, 0.9f);  // in1 wins every band after the crossfade
 
-  // Restart in2 at sample 1280 (t=0.04s)
+  // Restart in2 at sample 1280 (t=0.04s) while in1 keeps running.
   in2.startSample = 1280;
   in2.framecount = 0;
   in2.generation++;
-  fillSwtHistorySlot(in2, 0, 0.1f);  // frame0
-  in2.framecount++;
-  fillSwtHistorySlot(in2, 1, 0.2f);  // frame1
-  in2.framecount++;
-  
-  // Continue in1: add frames to reach framecount=42
+  fillSwtHistorySlot(in2, 0, 0.1f);  // frame0 at sample 1280
+  fillSwtHistorySlot(in2, 1, 0.2f);  // frame1 at sample 1312
+  in2.framecount = 2;
+
+  // Continue in1 up to frame 41 (sample 1312).
   for (int32_t frame = 8; frame < 42; ++frame) {
-    fillSwtHistorySlot(in1, frame % in1.historyCount, 
+    fillSwtHistorySlot(in1, frame % in1.historyCount,
                       (frame % 2 == 0) ? 0.5f : 0.6f);
-    in1.framecount++;
   }
-  
-  // Reset state (simulate opcode reinit)
-  swt_seamix_reset_state(&mix);
+  in1.framecount = 42;
+  uint64_t generation = output.generation;
 
-  // Sync cursors and process
-  swt_mix_sync_cursors(mix.in1, mix.in2, &mix.cursor1, &mix.cursor2, &outputStart);
-  swt_mix_restart_output(mix.out, mix.out->revision + 1, outputStart);
-
-  // Process first frame after restart
-  ASSERT_EQ(swtseamix(csound, &mix), OK);
-  // Process second frame
-  fillSwtHistorySlot(in1, in1.framecount % in1.historyCount, 0.6f);  // new frame42
-  in1.framecount++;
-  fillSwtHistorySlot(in2, in2.framecount % in2.historyCount, 0.2f);  // new frame2
-  in2.framecount++;
+  // The opcode detects the restart itself and re-aligns the two streams by
+  // sample time, so in1 frame 40 (sample 1280) pairs with in2 frame 0.
   ASSERT_EQ(swtseamix(csound, &mix), OK);
 
-  // Verify output: after second frame, output should equal in1 frame42 (0.6)
+  // Verify output: after the two aligned frames, output equals in1 frame 41.
   EXPECT_EQ(mix.out->startSample, 1280);
   EXPECT_EQ(mix.out->framecount, 2u);
   EXPECT_EQ(mix.cursor1, 42u);
   EXPECT_EQ(mix.cursor2, 2u);
+  EXPECT_EQ(mix.lastFrame, 2u);
+  EXPECT_EQ(output.generation, generation + 1);
   expectAllBands(*mix.out, 0.6f);
 
   // Clean up
+  csound->Free(csound, mix.prevWin.auxp);
+  csound->Free(csound, mix.prevG1.auxp);
+  csound->Free(csound, mix.prevG2.auxp);
+  CS_VAR_TYPE_SWT.freeVariableMemory(csound, &output);
+  freeFrame(in1);
+  freeFrame(in2);
+  csoundDestroy(csound);
+}
+
+TEST(SwtSeamixProcess, DistinguishesRmsFromPeakMetric) {
+  CSOUND *csound = csoundCreate(nullptr, nullptr);
+  ASSERT_NE(csound, nullptr);
+  ASSERT_EQ(csoundSetOption(csound, "-n -d -m0"), CSOUND_SUCCESS);
+  ASSERT_EQ(csoundCompileOrc(csound,
+                             "sr = 44100\nksmps = 32\nnchnls = 1\n0dbfs = 1\n",
+                             0), CSOUND_SUCCESS);
+  ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+
+  SWTDAT in1 = makeFrame();
+  SWTDAT in2 = makeFrame();
+  SWTDAT output;
+  SWTSEAMIX mix;
+  INSDS insds;
+  std::memset(&output, 0, sizeof(output));
+  std::memset(&mix, 0, sizeof(mix));
+  std::memset(&insds, 0, sizeof(insds));
+  insds.ksmps = 32;
+  CS_VAR_MEM mode = makeKSlot(csound, 2.0);
+  CS_VAR_MEM metric = makeKSlot(csound, 0.0);
+  mix.in1 = &in1;
+  mix.in2 = &in2;
+  mix.out = &output;
+  mix.kmode = &mode.value;
+  mix.kparam = &metric.value;
+  mix.h.insdshead = &insds;
+
+  in1.startSample = 0;
+  in2.startSample = 0;
+  in1.generation = 11;
+  in2.generation = 11;
+
+  // in1 is a one-sample impulse (high peak, low RMS); in2 is a flat 0.5
+  // (lower peak, higher RMS). RMS selection must prefer in2 while peak
+  // selection must prefer in1.
+  for (int32_t f = 0; f < 8; ++f) {
+    int32_t slot = f % in1.historyCount;
+    fillSwtHistoryImpulse(in1, slot, 1.0f);
+    fillSwtHistorySlot(in2, slot, 0.5f);
+  }
+  in1.framecount = 8;
+  in2.framecount = 8;
+
+  ASSERT_EQ(swtseamixset(csound, &mix), OK);
+  ASSERT_EQ(swtseamix(csound, &mix), OK);
+
+  int32_t offset = csoundSwtDataBandOffset(&output, 0);
+  ASSERT_EQ(offset, 0);
+  cs_float *mixed = static_cast<cs_float *>(output.frame.auxp);
+  EXPECT_NEAR(mixed[offset], 0.5f, 1e-4f);
+
+  // Select by peak instead of RMS; after the crossfade settles the impulse
+  // stream wins again.
+  metric.value = 1.0f;
+  for (int32_t f = 8; f < 16; ++f) {
+    int32_t slot = f % in1.historyCount;
+    fillSwtHistoryImpulse(in1, slot, 1.0f);
+    fillSwtHistorySlot(in2, slot, 0.5f);
+    in1.framecount = (uint64_t) (f + 1);
+    in2.framecount = (uint64_t) (f + 1);
+    ASSERT_EQ(swtseamix(csound, &mix), OK);
+  }
+  EXPECT_NEAR(mixed[offset], 1.0f, 1e-4f);
+
+  csound->Free(csound, mix.prevWin.auxp);
+  csound->Free(csound, mix.prevG1.auxp);
+  csound->Free(csound, mix.prevG2.auxp);
+  CS_VAR_TYPE_SWT.freeVariableMemory(csound, &output);
+  freeFrame(in1);
+  freeFrame(in2);
+  csoundDestroy(csound);
+}
+
+TEST(SwtSeamixProcess, AppliesBiasAndHysteresis) {
+  CSOUND *csound = csoundCreate(nullptr, nullptr);
+  ASSERT_NE(csound, nullptr);
+  ASSERT_EQ(csoundSetOption(csound, "-n -d -m0"), CSOUND_SUCCESS);
+  ASSERT_EQ(csoundCompileOrc(csound,
+                             "sr = 44100\nksmps = 32\nnchnls = 1\n0dbfs = 1\n",
+                             0), CSOUND_SUCCESS);
+  ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+
+  SWTDAT in1 = makeFrame();
+  SWTDAT in2 = makeFrame();
+  SWTDAT output;
+  SWTSEAMIX mix;
+  INSDS insds;
+  std::memset(&output, 0, sizeof(output));
+  std::memset(&mix, 0, sizeof(mix));
+  std::memset(&insds, 0, sizeof(insds));
+  insds.ksmps = 32;
+  CS_VAR_MEM mode = makeKSlot(csound, 0.0);
+  CS_VAR_MEM param = makeKSlot(csound, 0.0);
+  mix.in1 = &in1;
+  mix.in2 = &in2;
+  mix.out = &output;
+  mix.kmode = &mode.value;
+  mix.kparam = &param.value;
+  mix.h.insdshead = &insds;
+
+  in1.startSample = 0;
+  in2.startSample = 0;
+  in1.generation = 11;
+  in2.generation = 11;
+
+  // Bias mode: with no bias the louder stream wins; a full positive bias
+  // must flip the winner to the quieter stream.
+  for (int32_t f = 0; f < 8; ++f) {
+    int32_t slot = f % in1.historyCount;
+    fillSwtHistorySlot(in1, slot, 0.6f);
+    fillSwtHistorySlot(in2, slot, 0.5f);
+  }
+  in1.framecount = 8;
+  in2.framecount = 8;
+
+  ASSERT_EQ(swtseamixset(csound, &mix), OK);
+  ASSERT_EQ(swtseamix(csound, &mix), OK);
+
+  int32_t offset = csoundSwtDataBandOffset(&output, 0);
+  ASSERT_EQ(offset, 0);
+  cs_float *mixed = static_cast<cs_float *>(output.frame.auxp);
+  EXPECT_NEAR(mixed[offset], 0.6f, 1e-4f);
+
+  param.value = 1.0f;
+  for (int32_t f = 8; f < 16; ++f) {
+    int32_t slot = f % in1.historyCount;
+    fillSwtHistorySlot(in1, slot, 0.6f);
+    fillSwtHistorySlot(in2, slot, 0.5f);
+    in1.framecount = (uint64_t) (f + 1);
+    in2.framecount = (uint64_t) (f + 1);
+    ASSERT_EQ(swtseamix(csound, &mix), OK);
+  }
+  EXPECT_NEAR(mixed[offset], 0.5f, 1e-4f);
+
+  // Hysteresis mode: establish in1 as the incumbent, then give in2 only a
+  // small advantage; the margin must keep the seam on in1.
+  mode.value = 1.0f;
+  param.value = 0.5f;
+  for (int32_t f = 16; f < 24; ++f) {
+    int32_t slot = f % in1.historyCount;
+    fillSwtHistorySlot(in1, slot, 1.0f);
+    fillSwtHistorySlot(in2, slot, 0.2f);
+    in1.framecount = (uint64_t) (f + 1);
+    in2.framecount = (uint64_t) (f + 1);
+    ASSERT_EQ(swtseamix(csound, &mix), OK);
+  }
+  EXPECT_NEAR(mixed[offset], 1.0f, 1e-4f);
+
+  for (int32_t f = 24; f < 32; ++f) {
+    int32_t slot = f % in1.historyCount;
+    fillSwtHistorySlot(in1, slot, 0.5f);
+    fillSwtHistorySlot(in2, slot, 0.6f);
+    in1.framecount = (uint64_t) (f + 1);
+    in2.framecount = (uint64_t) (f + 1);
+    ASSERT_EQ(swtseamix(csound, &mix), OK);
+  }
+  EXPECT_NEAR(mixed[offset], 0.5f, 1e-4f);
+
   csound->Free(csound, mix.prevWin.auxp);
   csound->Free(csound, mix.prevG1.auxp);
   csound->Free(csound, mix.prevG2.auxp);

@@ -2095,7 +2095,6 @@ static int32_t swt_mix_common_check(CSOUND *csound, OPDS *h,
                                     uint64_t *generation1, uint64_t *generation2,
                                     int64_t *streamStart1, int64_t *streamStart2,
                                     const char *name) {
-  uint64_t restart1, restart2;
   (void) N; (void) H; (void) J; (void) bands;
   if (!swt_layout_equal_core(in1, in2) ||
       !swt_layout_equal_core(in1, out) ||
@@ -2107,13 +2106,10 @@ static int32_t swt_mix_common_check(CSOUND *csound, OPDS *h,
       out->frame.auxp == NULL || out->history.auxp == NULL) {
     return csound->PerfError(csound, h, Str("%s: SWT frame layout changed\n"), name);
   }
-  restart1 = swt_restart_cursor(in1);
-  restart2 = swt_restart_cursor(in2);
   if (in1->generation != *generation1 ||
       in2->generation != *generation2 ||
       in1->startSample != *streamStart1 ||
-      in2->startSample != *streamStart2 ||
-      *cursor1 < restart1 || *cursor2 < restart2) {
+      in2->startSample != *streamStart2) {
     int64_t outputStart;
     swt_mix_sync_cursors(in1, in2, cursor1, cursor2, &outputStart);
     *lastFrame = 0;
@@ -2310,7 +2306,6 @@ int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p) {
   cs_double param;
   int32_t metric = 0; /* 0=rms, 1=peak */
   uint64_t firstFrame;
-  uint64_t restart1, restart2;
   int32_t b;
 
   if (p == NULL || p->in1 == NULL || p->in2 == NULL || p->out == NULL) return NOTOK;
@@ -2324,13 +2319,10 @@ int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p) {
       p->out->frame.auxp == NULL || p->out->history.auxp == NULL) {
     return csound->PerfError(csound, &p->h, Str("swtseamix: SWT frame layout changed\n"));
   }
-  restart1 = swt_restart_cursor(p->in1);
-  restart2 = swt_restart_cursor(p->in2);
   if (p->in1->generation != p->generation1 ||
       p->in2->generation != p->generation2 ||
       p->in1->startSample != p->streamStart1 ||
-      p->in2->startSample != p->streamStart2 ||
-      p->cursor1 < restart1 || p->cursor2 < restart2) {
+      p->in2->startSample != p->streamStart2) {
     int64_t outputStart;
     swt_mix_sync_cursors(p->in1, p->in2, &p->cursor1, &p->cursor2,
                          &outputStart);

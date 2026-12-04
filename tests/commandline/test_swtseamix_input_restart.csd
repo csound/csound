@@ -15,26 +15,32 @@ nchnls = 1
 gkBad init 0
 
 instr 1
-  a1 linseg 0.0, 0.04, 0.25, 0.06, 0.25
+  a1 = 0.3
   gw1@global:swt swtanal a1, 32, 32, 1, 2, 4, 0, 0, 1
-  a2 = 0.75
-  gw2@global:swt swtanal a2, 32, 32, 1, 2, 4, 0, 0, 1
 endin
 
 instr 2
+  a2 = 0.9
+  gw2@global:swt swtanal a2, 32, 32, 1, 2, 4, 0, 0, 1
+endin
+
+instr 3
   wMix:swt swtseamix gw1, gw2, 0, 0
   aOut swtsynth wMix
   kOut downsamp aOut
-  kTime timeinsts()
-  if kTime >= 0.0405 && kTime < 0.0415 then
-    if kOut != kOut || abs(kOut - 0.75) > 0.01 then
+  kTime = timeinsts()
+  ; gw2 restarts at 0.04 as the louder stream (0.6 vs gw1's 0.3), so the
+  ; seam must follow it immediately instead of holding the old 0.9 frame
+  ; or dropping out.
+  if kTime >= 0.043 && kTime < 0.100 then
+    if kOut != kOut || abs(kOut - 0.6) > 0.01 then
       gkBad = 1
     endif
   endif
 endin
 
-instr 3
-  a2 step 0.75
+instr 4
+  a2 = 0.6
   gw2@global:swt swtanal a2, 32, 32, 1, 2, 4, 0, 0, 1
 endin
 
@@ -47,8 +53,9 @@ endin
 </CsInstruments>
 <CsScore>
 i 1 0 0.1
-i 2 0 0.1
-i 3 0.04 0.06
+i 2 0 0.04
+i 3 0 0.1
+i 4 0.04 0.06
 i 9 0.11 0.01
 e
 </CsScore>
