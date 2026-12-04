@@ -10,7 +10,7 @@
 #error "USE_DOUBLE and USE_FLOAT cannot be enabled together"
 #endif
 
-/* Widths for fixed data formats and external interfaces. */
+/* Fixed-width floating point for layouts and interfaces that require it. */
 typedef float cs_float32;
 typedef double cs_float64;
 

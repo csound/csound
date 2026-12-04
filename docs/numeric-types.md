@@ -54,17 +54,22 @@ ABI, so `USE_FLOAT` engines reject it. Rebuild plugins with the new headers
 and matching options.
 Older native loaders also reject plugins that carry the new `USE_FLOAT` flag.
 
-The aliases control Csound storage and interfaces. They do not change C's
-promotion rules or floating-point literals. Use `cs_float32` and
-`cs_float64` when the width must stay the same in every build. For example,
-non-sliding PVS frames and PVOC files use `cs_float32`, and ATS files use
-`cs_float64`. Use the type required by an external library at its interface.
-On full-float targets such as ESP32, use `cs_float` and `cs_double` for
-DSP arithmetic. Use compensation to retain small updates, scale
-intermediate values to keep them in range, or use integer counters for
-phase and sample positions. Keep binary64 conversions at the boundary
-when a file format or external API requires them. Bundled libraries keep
-their own types.
+## Fixed-width floating-point types
+
+Reserve `cs_float32` (binary32) and `cs_float64` (binary64) for data whose
+layout or interface requires the same width in every build. Non-sliding PVS
+frames and PVOC files use `cs_float32`. ATS files use `cs_float64`.
+Use the type required by an external library at its interface and convert
+to Csound's build-selected types there. Bundled libraries keep their own
+types.
+
+Use `cs_float` and `cs_double` for DSP calculations and state. In full-float
+builds such as ESP32, both use binary32. Use compensation to retain small
+updates and scale intermediate values to keep them in range. For
+fixed-point arithmetic, use an integer type and an explicit scale, for
+example for phase or fractional sample positions.
+
+C's usual promotion and floating-point literal rules still apply.
 
 ## Precision lint
 
