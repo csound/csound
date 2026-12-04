@@ -2351,13 +2351,30 @@ int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p) {
     swt_mix_restart_output(p->out, p->in1->revision, outputStart);
   }
   firstFrame = p->lastFrame;
+
+  /* Handle generation or stream position changes */
+  if (p->in1->generation != p->generation1 ||
+      p->in2->generation != p->generation2 ||
+      p->in1->startSample != p->streamStart1 ||
+      p->in2->startSample != p->streamStart2) {
+    int64_t outputStart;
+    swt_mix_sync_cursors(p->in1, p->in2, &p->cursor1, &p->cursor2,
+                         &outputStart);
+    p->lastFrame = 0;
+    p->generation1 = p->in1->generation;
+    p->generation2 = p->in2->generation;
+    p->streamStart1 = p->in1->startSample;
+    p->streamStart2 = p->in2->startSample;
+    swt_seamix_reset_state(p);
+    swt_mix_restart_output(p->out, p->in1->revision, outputStart);
+  }
+
   if ((p->cursor1 <= p->in1->framecount &&
        swt_history_overrun(p->in1, p->cursor1)) ||
       (p->cursor2 <= p->in2->framecount &&
        swt_history_overrun(p->in2, p->cursor2))) {
     return csound->PerfError(csound, &p->h, Str("swtseamix: SWT history overrun\n"));
   }
-
   {
     MYFLT modeValue = *p->kmode;
     if (!(modeValue == modeValue)) modeValue = 0;
