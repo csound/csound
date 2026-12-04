@@ -198,7 +198,7 @@ static CS_NOINLINE int32_t StrOp_ErrMsg(void *p, const char *msg)
   CSOUND      *csound = ((OPDS*) p)->insdshead->csound;
   const char  *opname = GetOpcodeName(p);
 
-  if (UNLIKELY(csound->ids != NULL && csound->ids->insdshead == csound->curip))
+  if (UNLIKELY(opcode_execution_phase(csound) == OPCODE_INIT))
     return csound->InitError(csound, "%s: %s\n", opname, Str(msg));
   else if (UNLIKELY(((OPDS*) p)->insdshead->pds != NULL))
     return csound->PerfError(csound, (OPDS*)p,

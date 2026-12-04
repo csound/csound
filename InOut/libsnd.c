@@ -21,6 +21,7 @@
 */
 
 #include "csoundCore.h"                 /*             SNDLIB.C         */
+#include "engine_clock.h"
 #include "soundfile.h"
 #include "soundio.h"
 #include <stdlib.h>
@@ -209,7 +210,7 @@ static void writesf(CSOUND *csound, const cs_float *outbuf, int32_t nbytes)
         {
           char    s[512];
           CS_SPRINTF(s, "%ld(%.3f)%n", (long) csound->nrecs,
-                  csound->icurTimeSamples/csound->esr, &n);
+                  engine_time_samples(csound)/csound->esr, &n);
           if (n > 0) {
             memset(&(s[n]), '\b', n);
             s[n + n] = '\0';
@@ -263,7 +264,7 @@ static void writesf_dither_16(CSOUND *csound, const cs_float *outbuf, int32_t nb
         {
           char    s[512];
           CS_SPRINTF(s, "%ld(%.3f)%n", (long) csound->nrecs,
-                  csound->icurTimeSamples/csound->esr, &n);
+                  engine_time_samples(csound)/csound->esr, &n);
           if (n > 0) {
             memset(&(s[n]), '\b', n);
             s[n + n] = '\0';
@@ -317,7 +318,7 @@ static void writesf_dither_8(CSOUND *csound, const cs_float *outbuf, int32_t nby
         {
           char    s[512];
           CS_SPRINTF(s, "%ld(%.3f)%n", (long) csound->nrecs,
-                  csound->icurTimeSamples/csound->esr, &n);
+                  engine_time_samples(csound)/csound->esr, &n);
           if (n > 0) {
             memset(&(s[n]), '\b', n);
             s[n + n] = '\0';
@@ -369,7 +370,7 @@ static void writesf_dither_u16(CSOUND *csound, const cs_float *outbuf, int32_t n
         {
           char    s[512];
           CS_SPRINTF(s, "%ld(%.3f)%n", (long) csound->nrecs,
-                  csound->icurTimeSamples/csound->esr, &n);
+                  engine_time_samples(csound)/csound->esr, &n);
           if (n > 0) {
             memset(&(s[n]), '\b', n);
             s[n + n] = '\0';
@@ -422,7 +423,7 @@ static void writesf_dither_u8(CSOUND *csound, const cs_float *outbuf, int32_t nb
         {
           char    s[512];
           CS_SPRINTF(s, "%ld(%.3f)%n", (long) csound->nrecs,
-                  csound->icurTimeSamples/csound->esr, &n);
+                  engine_time_samples(csound)/csound->esr, &n);
           if (n > 0) {
             memset(&(s[n]), '\b', n);
             s[n + n] = '\0';

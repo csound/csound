@@ -29,6 +29,7 @@
 #endif
 
 #include "csoundCore.h"
+#include "engine_clock.h"
 #include "opcode.h"
 #include "csmodule.h"
 #include "csound_orc_optimize.h"
@@ -330,11 +331,17 @@ static int32_t csoundGetDitherMode(CSOUND *csound) {
 }
 
 static int32_t csoundGetReinitFlag(CSOUND *csound) {
-  return csound->reinitflag;
+  if (opcode_execution_phase(csound) != OPCODE_INIT)
+    return 0;
+  INSDS *ip = opcode_execution_instrument(csound);
+  return ip != NULL ? ip->reinitflag : 0;
 }
 
 static int32_t csoundGetTieFlag(CSOUND *csound) {
-  return csound->tieflag;
+  if (opcode_execution_phase(csound) != OPCODE_INIT)
+    return 0;
+  INSDS *ip = opcode_execution_instrument(csound);
+  return ip != NULL ? ip->tieflag : 0;
 }
 
 cs_float csoundSystemSr(CSOUND *csound, cs_float val) {
@@ -1128,8 +1135,10 @@ void csoundLongJmp(CSOUND *csound, int32_t retval) {
   score_read_unwind(csound);
 #ifdef CSOUND_WASI_REALTIME
   CSOUND_WASI_COMPILE_JUMP *compile = csoundWasiCompileJumpContext(csound);
-  if (compile != NULL && compile->enabled)
+  if (compile != NULL && compile->enabled) {
+    opcode_execution_restore(compile->execution);
     longjmp(compile->target, retval == 0 ? 1 : retval);
+  }
   /* A worker cannot unwind the control caller's stack or safely recover a
      partly initialized opcode. P1 proc_exit stops
      all threads; avoid callbacks and cleanup that could wait on held locks. */
@@ -1155,8 +1164,10 @@ static void jump_to_landing(CSOUND *csound, int32_t n) {
      that held exitjmp did then; outside one, it is reset below, as for
      exitjmp. */
   call = api_call_of(csound);
-  if (call != NULL && (!call->catching || api_call_takes_passes(csound)))
+  if (call != NULL && (!call->catching || api_call_takes_passes(csound))) {
+    api_call_unwind(call);
     longjmp(call->target, n);
+  }
 
   /* Realtime init owns these fields on the event thread. A performance-time
      exit may arrive while that thread is inside an opcode, so cleanup defers
@@ -1166,7 +1177,7 @@ static void jump_to_landing(CSOUND *csound, int32_t n) {
     csound->ids = NULL;
     csound->reinitflag = 0;
     csound->tieflag = 0;
-    csound->perferrcnt += csound->inerrcnt;
+    PERF_ATOMIC_ADD(csound->perferrcnt, csound->inerrcnt);
     csound->inerrcnt = 0;
   }
   else {
@@ -1175,11 +1186,19 @@ static void jump_to_landing(CSOUND *csound, int32_t n) {
   }
   // printf("**** longjmp with %d\n", n);
 
+  if (call != NULL)
+    api_call_unwind(call);
+  else
+    opcode_execution_unwind(csound);
   longjmp(call != NULL ? call->target : csound->exitjmp, n);
 }
 
 void jump_on(CSOUND *csound, int32_t n) {
   API_CALL *call = api_call_of(csound);
+  if (call != NULL)
+    api_call_unwind(call);
+  else
+    opcode_execution_unwind(csound);
   longjmp(call != NULL ? call->target : csound->exitjmp, n);
 }
 
@@ -1677,7 +1696,7 @@ cs_float csoundEvalCode(CSOUND *csound, const char *str)
 
  int64_t csoundGetCurrentTimeSamples(CSOUND *csound) {
   // icurTimeSamples is frames updated in ksmps-blocks
-  return csound->icurTimeSamples;
+  return engine_time_samples(csound);
 }
 
  cs_float csoundGetSr(CSOUND *csound) {
@@ -1697,7 +1716,7 @@ cs_float csoundEvalCode(CSOUND *csound, const char *str)
 }
 
 uint64_t csoundGetKcounter(CSOUND *csound) {
-  return csound->kcounter;
+  return engine_kcounter(csound);
 }
 
  cs_float csoundGetA4(CSOUND *csound) {
@@ -1705,7 +1724,7 @@ uint64_t csoundGetKcounter(CSOUND *csound) {
 }
 
  int32_t csoundErrCnt(CSOUND *csound) {
-  return csound->perferrcnt;
+  return PERF_ATOMIC_GET(csound->perferrcnt);
 }
 
  cs_float *csoundGetSpin(CSOUND *csound) {
@@ -2021,13 +2040,13 @@ static void reset(CSOUND *csound) {
   // stop multicore threads, join workers, and release barriers/DAG state
   if (csound->oparms->numThreads > 1 &&
       csound->multiThreadedThreadInfo != NULL) {
-    if (ATOMIC_GET(csound->multiThreadedComplete) == 0) {
-      ATOMIC_SET(csound->multiThreadedComplete, 1);
+    if (PERF_ATOMIC_GET(csound->multiThreadedComplete) == 0) {
+      PERF_ATOMIC_SET(csound->multiThreadedComplete, 1);
 #ifdef PARCS_USE_LOCK_BARRIER
       if (csound->barrier1 != NULL)
         csound->WaitBarrier(csound->barrier1);
 #else
-      ATOMIC_SET(csound->parflag, !ATOMIC_GET(csound->parflag));
+      PERF_ATOMIC_SET(csound->parflag, !PERF_ATOMIC_GET(csound->parflag));
 #endif
     }
     THREADINFO *t = csound->multiThreadedThreadInfo;

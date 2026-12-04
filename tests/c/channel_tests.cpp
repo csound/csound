@@ -421,6 +421,38 @@ TEST_F (ChannelTests, PVSOpcodes)
       EXPECT_EQ(frame[i], outputFrame[i]) << "frame index " << i;
 }
 
+TEST_F (ChannelTests, HostPvsAllocationSurvivesRecompileAndReset)
+{
+    constexpr int32_t fftSize = 64;
+    constexpr int32_t overlap = 16;
+    std::array<float, fftSize + 2> frame{};
+    frame[1] = 0.125f;
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "instr 1\nendin\n"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+
+    PVSDAT *initial = csoundInitPvsChannel(csound, "host-pvs", fftSize,
+                                          overlap, fftSize, PVS_WIN_HANN,
+                                          PVS_AMP_FREQ);
+    ASSERT_NE(nullptr, initial);
+    csoundSetPvsData(initial, frame.data());
+
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "instr 2\nendin\n"));
+    EXPECT_NE(nullptr, csoundInitPvsChannel(csound, "new-host-pvs", fftSize,
+                                           overlap, fftSize, PVS_WIN_HANN,
+                                           PVS_AMP_FREQ));
+    EXPECT_EQ(frame[1], csoundGetPvsData(initial)[1]);
+
+    csoundReset(csound);
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "instr 1\nendin\n"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    PVSDAT *afterReset = csoundInitPvsChannel(csound, "host-pvs", fftSize,
+                                             overlap, fftSize, PVS_WIN_HANN,
+                                             PVS_AMP_FREQ);
+    ASSERT_NE(nullptr, afterReset);
+    EXPECT_EQ(0.0f, csoundGetPvsData(afterReset)[1]);
+}
+
 TEST_F (ChannelTests, InvalidChannel)
 {
     csoundCompileOrc(csound, orc5);

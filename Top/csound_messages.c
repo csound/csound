@@ -141,7 +141,7 @@ void csoundDie(CSOUND *csound, const char *msg, ...) {
   csound->ErrMsgV(csound, (char *)0, msg, args);
   va_end(args);
   score_read_unwind(csound); /* a refused score is no performance error */
-  csound->perferrcnt++;
+  PERF_ATOMIC_ADD(csound->perferrcnt, 1);
   csound->LongJmp(csound, 1);
 }
 

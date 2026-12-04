@@ -1987,7 +1987,8 @@ static int32_t opcode_dataspace_process_retired(CSOUND *csound,
         if(opcode_dataspace_was_initialized(dataspace) &&
            OPCODE_ATOMIC_CAS_U32(header->deinit_done, 1, expected) &&
            dataspace->deinit != NULL)
-          dataspace->deinit(csound, dataspace);
+          opcode_execution_invoke(csound, dataspace, dataspace->deinit,
+                                  opcode_execution_phase(csound));
         opcode_native_deinit_current = NULL;
         opcode_dataspace_release_binding_owner(dataspace);
         ATOMIC_SET(header->native_deinit_complete, 2);
@@ -2057,7 +2058,8 @@ static int32_t opcode_dataspace_process_retired(CSOUND *csound,
             ATOMIC_SET(header->pending_deinit, 0);
             if(OPCODE_ATOMIC_CAS_U32(header->deinit_done, 1, expected) &&
                dataspace->deinit != NULL)
-              dataspace->deinit(csound, dataspace);
+              opcode_execution_invoke(csound, dataspace, dataspace->deinit,
+                                  opcode_execution_phase(csound));
             continue;
           }
           /* A free request added to a retirement already in flight needs
@@ -3648,6 +3650,17 @@ static cs_float **oprun_args(OPRUN *p) {
   return p->OUTOCOUNT == 0 ? p->args + 1 : p->args;
 }
 
+static int32_t opcode_object_invoke_init(CSOUND *csound, OPRUN *call,
+                                         OPDS *dataspace) {
+  OPCODE_EXECUTION execution;
+  /* Dataspace retains the creator's context. Init belongs to its caller. */
+  opcode_execution_enter(csound, &execution, OPCODE_INIT, call->h.insdshead,
+                         dataspace);
+  int32_t result = dataspace->init(csound, dataspace);
+  opcode_execution_leave(&execution);
+  return result;
+}
+
 /**
  * this opcode connects all args to opcode obj and
  * optionally runs init function
@@ -3687,7 +3700,7 @@ int32_t opcode_object_init(CSOUND *csound, OPRUN *p) {
       opcode_dataspace_hold_setp(csound, snap.dataspace);
     opcode_dataspace_restore_setp(snap.dataspace, snap.inargp);
     if(snap.dataspace->init != NULL) {
-      result = snap.dataspace->init(csound, snap.dataspace);
+      result = opcode_object_invoke_init(csound, p, snap.dataspace);
       stale = opcode_dataspace_take_stale_slots(snap.dataspace);
       opcode_dataspace_finish_rebind(csound, snap.dataspace, stale,
                                      rebindEpoch, 1, result == OK);
@@ -3789,7 +3802,8 @@ int32_t opcode_object_perf(CSOUND *csound, OPRUN *p) {
     rebound = 1;
   }
   result = snap.dataspace->perf != NULL
-    ? snap.dataspace->perf(csound, snap.dataspace) : OK;
+    ? opcode_execution_invoke(csound, snap.dataspace, snap.dataspace->perf,
+                              OPCODE_PERF) : OK;
 done:
   if(rebindStarted) {
     stale = opcode_dataspace_take_stale_slots(snap.dataspace);
@@ -3910,7 +3924,8 @@ int32_t opcode_run_perf(CSOUND *csound, OPRUN *p) {
     rebound = 1;
   }
   result = snap.dataspace->perf != NULL
-    ? snap.dataspace->perf(csound, snap.dataspace) : OK;
+    ? opcode_execution_invoke(csound, snap.dataspace, snap.dataspace->perf,
+                              OPCODE_PERF) : OK;
 done:
   if(rebindStarted) {
     stale = opcode_dataspace_take_stale_slots(snap.dataspace);
@@ -4195,7 +4210,7 @@ array_prepass_done:
       rebindEpoch = ATOMIC_GET(opcode_dataspace_header(snap.dataspace)->callback_epoch);
       opcode_dataspace_restore_setp(snap.dataspace, snap.inargp);
       if(snap.dataspace->init != NULL) {
-        int32_t initResult = snap.dataspace->init(csound, snap.dataspace);
+        int32_t initResult = opcode_object_invoke_init(csound, p, snap.dataspace);
         stale = opcode_dataspace_take_stale_slots(snap.dataspace);
         opcode_dataspace_finish_rebind(csound, snap.dataspace, stale,
                                        rebindEpoch, 1, initResult == OK);
@@ -4358,7 +4373,8 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
       rebound = 1;
     }
     result = snap.dataspace->perf != NULL
-      ? snap.dataspace->perf(csound, snap.dataspace) : OK;
+      ? opcode_execution_invoke(csound, snap.dataspace, snap.dataspace->perf,
+                              OPCODE_PERF) : OK;
 
 array_perf_done:
     if(rebindStarted) {
@@ -4393,14 +4409,14 @@ int32_t copy_opcode_obj(CSOUND *csound, ASSIGN *p) {
   if(dst == NULL || src == NULL) return OK;
   status = opcode_copy_value_checked(csound, dst, src, p->h.insdshead);
   if(status == OPCODE_COPY_ENDED) {
-    if(csound->mode == 1)
+    if(opcode_execution_phase(csound) == OPCODE_INIT)
       return csound->InitError(csound,
                                Str("opcode object UDO instance has ended\n"));
     return csound->PerfError(csound, &(p->h),
                              Str("opcode object UDO instance has ended\n"));
   }
   if(status == OPCODE_COPY_CONTEXT) {
-    if(csound->mode == 1)
+    if(opcode_execution_phase(csound) == OPCODE_INIT)
       return csound->InitError(csound, Str("could not copy opcode object: "
                                            "incompatible context\n"));
     return csound->PerfError(csound, &(p->h),
@@ -4408,7 +4424,7 @@ int32_t copy_opcode_obj(CSOUND *csound, ASSIGN *p) {
                                  "incompatible context\n"));
   }
   if(status == OPCODE_COPY_BUSY) {
-    if(csound->mode == 1)
+    if(opcode_execution_phase(csound) == OPCODE_INIT)
       return csound->InitError(csound,
                                Str("opcode object changed during copy\n"));
     return csound->PerfError(csound, &(p->h),

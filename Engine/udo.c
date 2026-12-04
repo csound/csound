@@ -251,12 +251,7 @@ static void udo_free_output_snapshots(CSOUND *csound, UOPCODE *opcode)
   while (snapshot != NULL) {
     UDO_OUTPUT_SNAPSHOT *next = snapshot->next;
     CS_VARIABLE *var = snapshot->variable;
-    while (snapshot->auxchp != NULL) {
-      AUXCH *aux = snapshot->auxchp;
-      snapshot->auxchp = aux->nxtchp;
-      csound->Free(csound, aux->auxp);
-      memset(aux, 0, sizeof(*aux));
-    }
+    auxchfree_chain(csound, &snapshot->auxchp);
     if (var->varType->freeVariableMemory != NULL)
       var->varType->freeVariableMemory(csound, &var->memBlock->value);
     csound->Free(csound, var->memBlock);
@@ -384,19 +379,13 @@ static int32_t udo_snapshot_outputs(CSOUND *csound, UOPCODE *p,
                              var->varType == &CS_VAR_TYPE_b ||
                              var->subType == &CS_VAR_TYPE_I))
       continue;
-    /* Type callbacks such as f-sig copying attach AUXCH nodes through curip.
-       Those nodes live inside this snapshot and must be freed with it. */
-    INSDS *saved_curip = csound->curip;
-    INSDS *owner = saved_curip != NULL ? saved_curip : p->ip;
-    AUXCH *saved_aux = owner->auxchp;
-    csound->curip = owner;
-    owner->auxchp = snapshot->auxchp;
+    /* AUXCH nodes embedded in the snapshot must be freed with it. */
+    OPCODE_EXECUTION execution;
+    opcode_execution_copy(csound, &execution, p->ip, &snapshot->auxchp);
     int32_t result = udo_copy_value(csound, var, &var->memBlock->value,
                                     snapshot->source, p->ip,
                                     1, allowAllocation);
-    snapshot->auxchp = owner->auxchp;
-    owner->auxchp = saved_aux;
-    csound->curip = saved_curip;
+    opcode_execution_leave(&execution);
     if (UNLIKELY(result != OK))
       return NOTOK;
   }
@@ -1925,6 +1914,11 @@ static int32_t handle_pass_by_ref(CSOUND* csound, UOPCODE* p,
   return pbr_seed_pass_through_outputs(csound, p, lcurip, 1);
 }
 
+enum {
+  UDO_IOBUF_INITIALIZED = 1,
+  UDO_IOBUF_PASS_BY_REF = 2
+};
+
 static int32_t udo_is_rate_setting(const char *name) {
   return strcmp(name, "setksmps") == 0 ||
     strcmp(name, "oversample") == 0 || strcmp(name, "undersample") == 0;
@@ -1953,8 +1947,7 @@ static int32_t udo_prepare_rate(CSOUND *csound, UOPCODE *p, OPDS **rate_op) {
   for (op = p->ip->nxti; op != NULL; op = op->nxti) {
     const char *name = op->optext->t.oentry->opname;
     if (udo_is_rate_setting(name)) {
-      csound->ids = op;
-      csound->op = op->optext->t.oentry->opname;
+      CSOUND_INIT_OP(csound) = op;
       if (*rate_op != NULL)
         return csound->InitError(csound,
                                   Str("UDO %s may have only one rate setting\n"),
@@ -1988,9 +1981,8 @@ static int32_t udo_prepare_rate(CSOUND *csound, UOPCODE *p, OPDS **rate_op) {
 
   for (op = p->ip->nxti; op != (*rate_op)->nxti; op = op->nxti) {
     int32_t err;
-    csound->ids = op;
-    csound->op = op->optext->t.oentry->opname;
-    if (strcmp(csound->op, "xin") == 0)
+    CSOUND_INIT_OP(csound) = op;
+    if (strcmp(op->optext->t.oentry->opname, "xin") == 0)
       continue;
     err = op->init(csound, op);
     if (err != OK)
@@ -2251,12 +2243,57 @@ void csound_publish_latest_udos(CSOUND *csound) {
   }
 }
 
+typedef struct {
+  cs_double offbet;
+  cs_double offtim;
+  char releasing;
+  int32_t scheduled;
+} NESTED_NOTE_TIMING;
+
+/* A queued reinit runs its callbacks outside the scheduler's allocation lock. */
+static NESTED_NOTE_TIMING inherit_note_timing(CSOUND *csound, INSDS *child,
+                                              const INSDS *parent)
+{
+  NESTED_NOTE_TIMING timing;
+  timing.scheduled = csound->realtime_locks_initialized &&
+                     parent->reinitflag && init_item_runs(csound);
+  if (timing.scheduled)
+    csoundSpinLock(&csound->alloc_spinlock);
+  timing.offbet = child->offbet = parent->offbet;
+  timing.offtim = child->offtim = parent->offtim;
+  timing.releasing = child->relesing = parent->relesing;
+  child->xtratim = parent->xtratim;
+  if (timing.scheduled)
+    csoundSpinUnLock(&csound->alloc_spinlock);
+  return timing;
+}
+
+static void publish_note_timing(CSOUND *csound, INSDS *parent,
+                                const INSDS *child,
+                                const NESTED_NOTE_TIMING *inherited,
+                                int32_t release, int32_t keep_longer)
+{
+  if (inherited->scheduled)
+    csoundSpinLock(&csound->alloc_spinlock);
+  /* A parent may have entered release since the child inherited its timing. */
+  if (!inherited->scheduled || child->offbet != inherited->offbet)
+    parent->offbet = child->offbet;
+  if (!inherited->scheduled || child->offtim != inherited->offtim)
+    parent->offtim = child->offtim;
+  if (!inherited->scheduled || child->relesing != inherited->releasing)
+    parent->relesing = child->relesing;
+  parent->p3 = child->p3;
+  if (!keep_longer || parent->xtratim < release)
+    parent->xtratim = release;
+  if (inherited->scheduled)
+    csoundSpinUnLock(&csound->alloc_spinlock);
+}
+
 int32_t useropcdset(CSOUND *csound, UOPCODE *p)
 {
-  OPDS         *saved_ids = csound->ids;
   OPDS         *rate_op = NULL;
-  INSDS        *parent_ip = csound->curip, *lcurip;
-  INSDS        *saved_curip = csound->curip;
+  INSDS        *parent_ip = opcode_execution_instrument(csound), *lcurip;
+  OPCODE_EXECUTION execution;
   INSTRTXT     *tp;
   uint32_t instno;
   uint32_t i;
@@ -2293,12 +2330,8 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
     return csoundInitError(csound, Str("inherited local sr not permitted with global audio vars\n"));
 
 
-  inm->recurse_depth++;
   if (csound->oparms->recursion_depth > 0 &&
-      inm->recurse_depth > csound->oparms->recursion_depth) {
-    /* Return through each recursive init frame so its lifecycle bookkeeping
-       and recursion depth are unwound normally. */
-    inm->recurse_depth--;
+      opcode_execution_init_depth(csound, tp) >= csound->oparms->recursion_depth) {
     return csound->InitError(csound,
                              Str("error: UDO %s max recursion depth %d reached\n"),
                              inm->name, csound->oparms->recursion_depth);
@@ -2309,26 +2342,23 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
     /* if none was found, allocate a new instance */
     tp = csound->engineState.instrtxtp[instno];
     if (tp == NULL) {
-      inm->recurse_depth--;
       return csound->InitError(csound, Str("Cannot find instr %d (UDO %s)\n"),
                                instno, inm->name);
     }
     lcurip = allocate_or_take_instance(csound, tp, instno);
     if (UNLIKELY(lcurip == NULL)) {
-      inm->recurse_depth--;
       return csound->InitError(csound,
                                Str("Could not allocate UDO %s instance\n"),
                                inm->name);
     }
     if (lcurip->opcod_iobufs==NULL) {
       recycle_inactive_instance(csound, lcurip);
-      inm->recurse_depth--;
       return csound->InitError(csound, Str("Broken redefinition of UDO %d (UDO %s)\n"),
                                instno, inm->name);
     }
     lcurip->actflg++;                     /*    and mark the instr active */
-    tp->active++;
-    tp->instcnt++;
+    PERF_ATOMIC_ADD(tp->active, 1);
+    PERF_ATOMIC_ADD(tp->instcnt, 1);
     /* link into deact chain */
 #if CSOUND_SPINLOCK_AVAILABLE
     if (csound->realtime_locks_initialized)
@@ -2341,7 +2371,7 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
     p->ip = lcurip;
     parent_ip->opcod_deact = (void*) p;
     if (csound->oparms->numThreads > 1) {
-      ATOMIC_INCR(csound->dag_changed);
+      PERF_ATOMIC_ADD(csound->dag_changed, 1);
     }
 #if CSOUND_SPINLOCK_AVAILABLE
     if (csound->realtime_locks_initialized)
@@ -2394,14 +2424,11 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
   lcurip->m_chnbp = parent_ip->m_chnbp;       /* MIDI parameters */
   lcurip->m_pitch = parent_ip->m_pitch;
   lcurip->m_veloc = parent_ip->m_veloc;
-  lcurip->xtratim = parent_ip->xtratim;
+  NESTED_NOTE_TIMING inherited = inherit_note_timing(csound, lcurip, parent_ip);
   lcurip->m_sust = 0;
-  lcurip->relesing = parent_ip->relesing;
-  lcurip->offbet = parent_ip->offbet;
-  lcurip->offtim = parent_ip->offtim;
   lcurip->nxtolap = NULL;
-  lcurip->ksmps_offset = parent_ip->ksmps_offset;
-  lcurip->ksmps_no_end = parent_ip->ksmps_no_end;
+  opcode_execution_sample_bounds(csound, parent_ip, &lcurip->ksmps_offset,
+                                 &lcurip->ksmps_no_end);
   lcurip->tieflag = parent_ip->tieflag;
   lcurip->reinitflag = parent_ip->reinitflag;
   /* copy all p-fields, including p1 (will this work ?) */
@@ -2428,18 +2455,13 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
 
   /* Set the local rate before choosing argument storage or initializing
      converters and body opcodes. */
-  csound->curip = lcurip;
-  csound->ids = (OPDS *) (lcurip->nxti);
   if (UNLIKELY(instance_init_begin(csound, lcurip) != CSOUND_SUCCESS)) {
-    inm->recurse_depth--;
-    csound->ids = saved_ids;
-    csound->curip = saved_curip;
     return csound->InitError(csound,
                              Str("UDO %s instance is being turned off\n"),
                              inm->name);
   }
   ATOMIC_SET(p->ip->init_done, 0);
-  csound->mode = 1;
+  opcode_execution_enter(csound, &execution, OPCODE_INIT, lcurip, lcurip->nxti);
   buf->iflag = 0;
   lcurip->init_pass++;
   int err = OK;
@@ -2457,18 +2479,17 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
   if (UNLIKELY(err != OK))
     goto finish_init;
 
-  /* Per-definition flag for perf-routine selection.  The debugger must not
-     read this back: the next init of the same UDO overwrites it. */
-  inm->passByRef = udo_call_is_pass_by_ref(p, inm);
+  if (udo_call_is_pass_by_ref(p, inm))
+    buf->iflag |= UDO_IOBUF_PASS_BY_REF;
 
   if (UNLIKELY(udo_prepare_output_buffers(csound, p) != OK)) {
     err = csound->InitError(csound, Str("could not prepare UDO output\n"));
     goto finish_init;
   }
-  p->isolate_outputs = inm->passByRef && pbr_needs_output_work(csound, p);
+  p->isolate_outputs = (buf->iflag & UDO_IOBUF_PASS_BY_REF) && pbr_needs_output_work(csound, p);
   if (p->isolate_outputs) pbr_use_local_output_storage(csound, p);
 
-  if(inm->passByRef) {
+  if (buf->iflag & UDO_IOBUF_PASS_BY_REF) {
     memset(buf->iobufp_ptrs, 0, inm->outchns * sizeof(cs_float *));
     if (UNLIKELY(handle_pass_by_ref(csound, p, lcurip) != OK)) {
       err = csound->InitError(
@@ -2479,46 +2500,40 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
 
   /* Initialize xin at the final rate, then the body. The rate expression
      has already run once and must not be evaluated again at the new rate. */
-  csound->curip = lcurip;
-  csound->ids = (OPDS *) (lcurip->nxti);
+  execution.initOpcode = lcurip->nxti;
   ATOMIC_SET(p->ip->init_done, 0);
-  csound->mode = 1;
-  buf->iflag = 0;
+  buf->iflag &= ~UDO_IOBUF_INITIALIZED;
   err = 0;
   int32_t rate_prepared = rate_op != NULL;
   /* Only the synchronous UDO body init can borrow from its caller. */
   buf->init_parent_ip = parent_ip;
-  while (csound->ids != NULL && err == 0) {
+  while (execution.initOpcode != NULL && err == 0) {
     if (init_jump_pending(csound)) {
       err = NOTOK;
       break;
     }
-    csound->op = csound->ids->optext->t.oentry->opname;
-    if (!rate_prepared || strcmp(csound->op, "xin") == 0)
-      err = (*csound->ids->init)(csound, csound->ids);
-    if (csound->ids == rate_op)
+    if (!rate_prepared || strcmp(execution.initOpcode->optext->t.oentry->opname, "xin") == 0)
+      err = (*execution.initOpcode->init)(csound, execution.initOpcode);
+    if (execution.initOpcode == rate_op)
       rate_prepared = 0;
-    csound->ids = csound->ids->nxti;
+    execution.initOpcode = execution.initOpcode->nxti;
   }
  finish_init:
   buf->init_parent_ip = NULL;
   if (landed)
     init_landing_pop(&landing);
-  // following init pass, decrement recursion depth count
-  inm->recurse_depth--;
 
-  csound->mode = 0;
+  execution.initOpcode = &p->h;
   initResult = instance_init_finish(csound, lcurip);
   ATOMIC_SET(p->ip->init_done, 0);
   if (initResult == INSTANCE_INIT_TURNOFF) {
-    csound->ids = saved_ids;
-    csound->curip = saved_curip;
+    opcode_execution_leave(&execution);
     return err != 0 ? err : NOTOK;
   }
   if (err) {
     goto restore_state;
   }
-  if(inm->passByRef) {
+  if (buf->iflag & UDO_IOBUF_PASS_BY_REF) {
     int32_t copyResult;
 
     if (UNLIKELY(pbr_sync_pass_through_outputs(
@@ -2542,7 +2557,7 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
   /* After init chain completes, materialise UDO outputs only for pass-by-copy.
      In pass-by-ref mode, internal outputs are already rewired to caller storage
      and direct pass-through outputs have already been written back. */
-  if (!inm->passByRef) {
+  if (!(buf->iflag & UDO_IOBUF_PASS_BY_REF)) {
     OPCOD_IOBUFS *buf_local = p->buf;
     OPCODINFO *inm_local = buf_local->opcode_info;
     CS_VARIABLE* cur = inm_local->out_arg_pool ? inm_local->out_arg_pool->head : NULL;
@@ -2618,13 +2633,12 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
     udo_refresh_init_rate_outputs(p, 0);
   }
 
-  csound->mode = 0;
   if (UNLIKELY(err != OK)) {
     ATOMIC_SET(p->ip->init_done, 0);
     goto restore_state;
   }
   if (initResult == INSTANCE_INIT_COMPLETE && csound->oparms->numThreads > 1) {
-    ATOMIC_INCR(csound->dag_changed);
+    PERF_ATOMIC_ADD(csound->dag_changed, 1);
   }
   ATOMIC_SET(p->ip->init_done,
              initResult == INSTANCE_INIT_COMPLETE);
@@ -2635,17 +2649,8 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
     recycle_init_only_udo_instances(csound, lcurip);
   }
 
-  /* copy length related parameters back to caller instr */
-  parent_ip->relesing = lcurip->relesing;
-  parent_ip->offbet = lcurip->offbet;
-  parent_ip->offtim = lcurip->offtim;
-  parent_ip->p3 = lcurip->p3;
-
  restore_state:
-  /* restore globals */
-  csound->mode = 0;
-  csound->ids = saved_ids;
-  csound->curip = saved_curip;
+  opcode_execution_leave(&execution);
   if (UNLIKELY(err != OK)) {
     return err;
   }
@@ -2659,29 +2664,25 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
      (3) local sr >= parent sr: select useropcd2
   */
 
-  if(inm->passByRef) {
-    parent_ip->xtratim = lcurip->xtratim;
-    p->h.perf = (SUBR) useropcd_pass_by_ref;
+  int32_t release = lcurip->xtratim;
+  int32_t keep_longer = 0;
+  if (buf->iflag & UDO_IOBUF_PASS_BY_REF) {
+    p->h.perf = (SUBR)useropcd_pass_by_ref;
   } else if (lcurip->ksmps != parent_ip->ksmps &&
-	     lcurip->esr == parent_ip->esr) {
-    cs_float ksmps_scale = (cs_float) lcurip->ksmps / parent_ip->ksmps;
-    parent_ip->xtratim = lcurip->xtratim * ksmps_scale;
-    // (1) local sr == parent sr
-    p->h.perf = (SUBR) useropcd_local_ksmps;
-  } else if (lcurip->esr < parent_ip->esr) {
-    // (2) local sr < parent sr
-      int32_t xtratim = lcurip->xtratim;
-      if(parent_ip->xtratim < xtratim)
-        parent_ip->xtratim = xtratim;
-      p->h.perf = (SUBR) useropcd_pass_by_copy;
+             lcurip->esr == parent_ip->esr) {
+    cs_float scale = (cs_float)lcurip->ksmps / parent_ip->ksmps;
+    release = lcurip->xtratim * scale;
+    p->h.perf = (SUBR)useropcd_local_ksmps;
   } else {
-    // (3) local sr >= parent sr
-    cs_float scal = (cs_float) parent_ip->esr / lcurip->esr;
-    int32_t xtratim = lcurip->xtratim*scal;
-    if(parent_ip->xtratim < xtratim)
-	parent_ip->xtratim = xtratim;
-    p->h.perf = (SUBR) useropcd_pass_by_copy;
+    if (lcurip->esr >= parent_ip->esr) {
+      cs_float scale = (cs_float)parent_ip->esr / lcurip->esr;
+      release = lcurip->xtratim * scale;
+    }
+    keep_longer = 1;
+    p->h.perf = (SUBR)useropcd_pass_by_copy;
   }
+  publish_note_timing(csound, parent_ip, lcurip, &inherited, release,
+                      keep_longer);
   // debug msg
    if (UNLIKELY(csound->oparms->odebug))
     csound->Message(csound, "EXTRATIM=> cur(%p): %d, parent(%p): %d\n",
@@ -2718,14 +2719,14 @@ static int32_t set_inbufs(CSOUND *csound,
   cs_float ratio = esr/parent_sr;
   cs_float **args = buf->inargs;
 
-  buf->iflag = 1;
+  buf->iflag |= UDO_IOBUF_INITIALIZED;
   inm = buf->opcode_info;
   udo = (UOPCODE*) buf->uopcode_struct;
   bufs = udo->ar + inm->outchns;
   tmp = buf->iobufp_ptrs;
   current = inm->in_arg_pool->head;
 
-  if(inm->passByRef) {
+  if (buf->iflag & UDO_IOBUF_PASS_BY_REF) {
     return OK;
   }
 
@@ -2795,10 +2796,10 @@ int32_t xoutset(CSOUND *csound, XOUT *p)
   tmp = buf->iobufp_ptrs;
   current = inm->out_arg_pool->head;
 
-  udo_bind_output_sources(udo, p, inm->passByRef);
+  udo_bind_output_sources(udo, p, buf->iflag & UDO_IOBUF_PASS_BY_REF);
   if (UNLIKELY(udo_snapshot_outputs(csound, udo, 1) != OK))
     return csound->InitError(csound, Str("could not prepare UDO output\n"));
-  if (inm->passByRef) return OK;
+  if (buf->iflag & UDO_IOBUF_PASS_BY_REF) return OK;
 
   for (i = 0; i < inm->outchns; i++) {
     void* in = (void*) tmp[i];
@@ -2951,15 +2952,20 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
       }
 
       /* run each opcode */
-      if ((opstart = (OPDS *) (this_instr->nxtp)) != NULL) {
-        int32_t error = 0;
+      if ((opstart = this_instr->nxtp) != NULL) {
+        OPCODE_EXECUTION execution;
+        int32_t error = OK;
+        opcode_execution_enter(csound, &execution, OPCODE_PERF, this_instr, NULL);
         do {
-          if(UNLIKELY(!ATOMIC_GET8(this_instr->actflg))) goto endop;
+          if (UNLIKELY(!ATOMIC_GET8(this_instr->actflg))) break;
           this_instr->pds = opstart;
           error = (*opstart->perf)(csound, opstart);
           opstart = this_instr->pds;
         } while (error == 0 && p->ip != NULL
                  && (opstart = opstart->nxtp));
+        opcode_execution_leave(&execution);
+        if (UNLIKELY(error > 0 && p->ip != NULL))
+          return error;
       }
 
       if (UNLIKELY(p->ip == NULL || !ATOMIC_GET8(this_instr->actflg)))
@@ -3137,10 +3143,11 @@ int32_t useropcd_pass_by_copy(CSOUND *csound, UOPCODE *p)
   cs_float** internal_ptrs = tmp;
   cs_float** external_ptrs = p->ar;
   int32_t ocnt = 0;
+  int32_t error = OK;
 
   /*  run each opcode, oversampling if necessary  */
   for(ocnt = 0; ocnt < os; ocnt++){
-    int error = 0;
+    error = OK;
     int cvt;
     OPDS *opstart;
     /* Each local cycle takes the part of the note that falls in it, and
@@ -3187,13 +3194,20 @@ int32_t useropcd_pass_by_copy(CSOUND *csound, UOPCODE *p)
          its body calls keeps time with it. */
       if (!active)
         udo_skip_calls(csound, p->ip, 1, NULL);
-      else do {
-        if(UNLIKELY(!ATOMIC_GET8(this_instr->actflg))) goto endop;
-        this_instr->pds = opstart;
-        error = (*opstart->perf)(csound, opstart);
-        opstart = this_instr->pds;
-      } while (error == 0 && p->ip != NULL
-               && (opstart = opstart->nxtp));
+      else {
+        OPCODE_EXECUTION execution;
+        opcode_execution_enter(csound, &execution, OPCODE_PERF, this_instr, NULL);
+        do {
+          if (UNLIKELY(!ATOMIC_GET8(this_instr->actflg))) break;
+          this_instr->pds = opstart;
+          error = (*opstart->perf)(csound, opstart);
+          opstart = this_instr->pds;
+        } while (error == 0 && p->ip != NULL
+                 && (opstart = opstart->nxtp));
+        opcode_execution_leave(&execution);
+        if (UNLIKELY(error > 0 && p->ip != NULL))
+          goto endop;
+      }
     }
 
     if (UNLIKELY(p->ip == NULL || !ATOMIC_GET8(this_instr->actflg)))
@@ -3276,7 +3290,7 @@ int32_t useropcd_pass_by_copy(CSOUND *csound, UOPCODE *p)
   p->ip->ksmps_offset = 0; /* reset sample-accuracy offset */
   p->ip->ksmps_no_end = 0;  /* reset end of loop samples */
   }
-  return OK;
+  return error > 0 ? error : OK;
 }
 
 /** Runs perf-time chain*/
@@ -3288,6 +3302,7 @@ int32_t useropcd_pass_by_ref(CSOUND *csound, UOPCODE *p)
   int32_t copyResult;
   int32_t seedResult;
   int32_t done;
+  int32_t error = OK;
   done = ATOMIC_GET(p->ip->init_done);
   if (UNLIKELY(!done)) /* init not done, exit */
     return OK;
@@ -3311,20 +3326,20 @@ int32_t useropcd_pass_by_ref(CSOUND *csound, UOPCODE *p)
   p->ip->relesing = p->parent_ip->relesing;
 
   /*  run each opcode  */
-  {
-  int error = 0;
+  OPCODE_EXECUTION execution;
+  opcode_execution_enter(csound, &execution, OPCODE_PERF, p->ip, NULL);
   caller_ip->pds->insdshead->pds = NULL;
   do {
     OPDS *opstart;
     OPDS *jump;
-    if(UNLIKELY(!ATOMIC_GET8(p->ip->actflg))) goto endop;
+    if (UNLIKELY(!ATOMIC_GET8(p->ip->actflg))) break;
     opstart = caller_ip->pds;
     opstart->insdshead->pds = opstart;
     if (opstart->perf) {
       error = (*opstart->perf)(csound, opstart);
     }
     if (UNLIKELY(p->ip == NULL || !ATOMIC_GET8(p->ip->actflg)))
-      goto endop;
+      break;
     /* A callback can change the caller slot as well as the child's jump slot. */
     jump = caller_ip->pds->insdshead->pds;
     if (jump != NULL && jump->insdshead) {
@@ -3333,7 +3348,9 @@ int32_t useropcd_pass_by_ref(CSOUND *csound, UOPCODE *p)
     }
   } while (error == 0 && p->ip != NULL
            && (caller_ip->pds = caller_ip->pds->nxtp));
-  }
+  opcode_execution_leave(&execution);
+  if (UNLIKELY(error > 0))
+    goto endop;
 
  writeback:
   if (UNLIKELY(p->ip == NULL || !ATOMIC_GET8(p->ip->actflg)))
@@ -3357,7 +3374,7 @@ int32_t useropcd_pass_by_ref(CSOUND *csound, UOPCODE *p)
       caller_ip->pds = caller_ip->pds->nxtp;
     }
   }
-  return OK;
+  return error > 0 ? error : OK;
 }
 
 
@@ -3486,7 +3503,7 @@ int32_t oversampleset(CSOUND *csound, OVSMPLE *p) {
   varmem = p->h.insdshead->lclbas + var->memBlockIndex;
   *varmem = CS_EKR;
 
-  if(udo->iflag) // if xin has already been called, reset bufs
+  if (udo->iflag & UDO_IOBUF_INITIALIZED) // if xin has already been called, reset bufs
     return set_inbufs(csound, &(p->h), udo);
   else return OK;
 }
@@ -3570,7 +3587,7 @@ int32_t undersampleset(CSOUND *csound, OVSMPLE *p) {
   varmem = p->h.insdshead->lclbas + var->memBlockIndex;
   *varmem = CS_KSMPS;
 
-  if(udo->iflag) // if xin has already been called, reset bufs
+  if (udo->iflag & UDO_IOBUF_INITIALIZED) // if xin has already been called, reset bufs
     return set_inbufs(csound, &(p->h), udo);
   else return OK;
 }
@@ -3581,8 +3598,8 @@ int32_t undersampleset(CSOUND *csound, OVSMPLE *p) {
  */
 static int32_t subinstrset_(CSOUND *csound, SUBINST *p, int32_t instno, int32_t initop)
 {
-  OPDS    *saved_ids = csound->ids;
-  INSDS   *saved_curip = csound->curip;
+  INSDS   *saved_curip = opcode_execution_instrument(csound);
+  OPCODE_EXECUTION execution;
   CS_VAR_MEM   *pfield;
   int32_t     n, init_op, inarg_ofs;
   INSTANCE_INIT_RESULT initResult;
@@ -3613,8 +3630,8 @@ static int32_t subinstrset_(CSOUND *csound, SUBINST *p, int32_t instno, int32_t 
                                instno);
     p->ip->insno = (int16) instno;
     p->ip->actflg++;                  /*    and mark the instr active */
-    csound->engineState.instrtxtp[instno]->active++;
-    csound->engineState.instrtxtp[instno]->instcnt++;
+    PERF_ATOMIC_ADD(csound->engineState.instrtxtp[instno]->active, 1);
+    PERF_ATOMIC_ADD(csound->engineState.instrtxtp[instno]->instcnt, 1);
     p->ip->p1.value = (cs_float) instno;
     /* VL 21-10-16: iobufs are not used here and
        are causing trouble elsewhere. Commenting
@@ -3648,11 +3665,8 @@ static int32_t subinstrset_(CSOUND *csound, SUBINST *p, int32_t instno, int32_t 
     return csoundInitError(csound, Str("inherited local sr not permitted with global audio vars\n"));
 
   /* copy parameters from this instrument into our subinstrument */
-  p->ip->xtratim  = saved_curip->xtratim;
+  NESTED_NOTE_TIMING inherited = inherit_note_timing(csound, p->ip, saved_curip);
   p->ip->m_sust   = 0;
-  p->ip->relesing = saved_curip->relesing;
-  p->ip->offbet   = saved_curip->offbet;
-  p->ip->offtim   = saved_curip->offtim;
   p->ip->nxtolap  = NULL;
   p->ip->p2       = saved_curip->p2;
   p->ip->p3       = saved_curip->p3;
@@ -3662,8 +3676,8 @@ static int32_t subinstrset_(CSOUND *csound, SUBINST *p, int32_t instno, int32_t 
   p->ip->m_pitch  = saved_curip->m_pitch;
   p->ip->m_veloc  = saved_curip->m_veloc;
 
-  p->ip->ksmps_offset =  saved_curip->ksmps_offset;
-  p->ip->ksmps_no_end =  saved_curip->ksmps_no_end;
+  opcode_execution_sample_bounds(csound, saved_curip, &p->ip->ksmps_offset,
+                                 &p->ip->ksmps_no_end);
   p->ip->tieflag = saved_curip->tieflag;
   p->ip->reinitflag = saved_curip->reinitflag;
 
@@ -3699,17 +3713,13 @@ static int32_t subinstrset_(CSOUND *csound, SUBINST *p, int32_t instno, int32_t 
     csound->AuxAlloc(csound, (int32) csound->nspout * sizeof(cs_float), &p->saved_spout);
 
   /* do init pass for this instr */
-  csound->curip = p->ip;        /* **** NEW *** */
   if (UNLIKELY(instance_init_begin(csound, p->ip) != CSOUND_SUCCESS)) {
-    csound->ids = saved_ids;
-    csound->curip = saved_curip;
     return csound->InitError(csound,
                              Str("subinstrument %d is being turned off\n"),
                              instno);
   }
   ATOMIC_SET(p->ip->init_done, 0);
-  csound->ids = (OPDS *)p->ip;
-  csound->mode = 1;
+  opcode_execution_enter(csound, &execution, OPCODE_INIT, p->ip, (OPDS *)p->ip);
   p->ip->init_pass++;
   /* A jump from its instrument's init, on a thread where an init pass would
      take it, lands here, and the subinstrument's init ends. */
@@ -3718,35 +3728,25 @@ static int32_t subinstrset_(CSOUND *csound, SUBINST *p, int32_t instno, int32_t 
     if (setjmp(landing.target))
       goto finish_init;
   }
-  while ((csound->ids = csound->ids->nxti) != NULL &&
+  while ((execution.initOpcode = execution.initOpcode->nxti) != NULL &&
          !init_jump_pending(csound)) {
-    csound->op = csound->ids->optext->t.oentry->opname;
-    (*csound->ids->init)(csound, csound->ids);
+    (*execution.initOpcode->init)(csound, execution.initOpcode);
   }
  finish_init:
   if (landed)
     init_landing_pop(&landing);
-  csound->mode = 0;
+  opcode_execution_leave(&execution);
   initResult = instance_init_finish(csound, p->ip);
   /* stopped by a jump, as after an init error: not ready */
   jumped = init_jump_pending(csound);
   ATOMIC_SET(p->ip->init_done,
              initResult == INSTANCE_INIT_COMPLETE && !jumped);
   if (initResult == INSTANCE_INIT_TURNOFF || jumped) {
-    csound->ids = saved_ids;
-    csound->curip = saved_curip;
     return NOTOK;
   }
-  /* copy length related parameters back to caller instr */
-  saved_curip->xtratim = csound->curip->xtratim;
-  saved_curip->relesing = csound->curip->relesing;
-  saved_curip->offbet = csound->curip->offbet;
-  saved_curip->offtim = csound->curip->offtim;
-  saved_curip->p3 = csound->curip->p3;
+  publish_note_timing(csound, saved_curip, p->ip, &inherited,
+                      p->ip->xtratim, 0);
 
-  /* restore globals */
-  csound->ids = saved_ids;
-  csound->curip = saved_curip;
   return OK;
 }
 
@@ -3777,6 +3777,8 @@ int32_t subinstr(CSOUND *csound, SUBINST *p)
   uint32_t frame, chan;
   uint32_t nsmps = CS_KSMPS;
   INSDS *ip = p->ip;
+  int32_t error = OK;
+  OPCODE_EXECUTION execution;
   if (UNLIKELY(ip == NULL)) {                /* IV - Oct 26 2002 */
     return csoundPerfError(csound, &(p->h), "%s\n",
                            Str("subinstr: not initialised"));
@@ -3785,6 +3787,7 @@ int32_t subinstr(CSOUND *csound, SUBINST *p)
   if (UNLIKELY(!ATOMIC_GET(ip->init_done) || !ATOMIC_GET8(ip->actflg)))
     goto clear_outputs;
 
+  opcode_execution_enter(csound, &execution, OPCODE_PERF, ip, NULL);
   /* Output channels retain the global stride used by out(). */
   ip->spin = p->parent_ip->spin;
   ip->spout = (cs_float*) p->saved_spout.auxp;
@@ -3797,13 +3800,12 @@ int32_t subinstr(CSOUND *csound, SUBINST *p)
   ip->relesing = p->parent_ip->relesing;   /* IV - Nov 16 2002 */
   /* Run one parent block, splitting it only for a smaller child block. */
   if (nsmps == ip->ksmps) {
-    int32_t error = 0;
     ip->kcounter++;
     if ((CS_PDS = (OPDS *) (ip->nxtp)) != NULL) {
       CS_PDS->insdshead->pds = NULL;
       do {
         if (UNLIKELY(p->ip == NULL || !ATOMIC_GET8(ip->actflg)))
-          goto clear_outputs;
+          goto leave_and_clear;
         error = (*CS_PDS->perf)(csound, CS_PDS);
         if (CS_PDS->insdshead->pds != NULL) {
           CS_PDS = CS_PDS->insdshead->pds;
@@ -3811,7 +3813,8 @@ int32_t subinstr(CSOUND *csound, SUBINST *p)
         }
       } while (error == 0 && (CS_PDS = CS_PDS->nxtp));
     }
-
+    if (UNLIKELY(error > 0))
+      goto leave_and_clear;
   }
   else {
     int32_t i, n = nsmps * csound->nchnls, start = 0;
@@ -3838,11 +3841,10 @@ int32_t subinstr(CSOUND *csound, SUBINST *p)
       ip->ksmps_no_end = i + incr >= n ? early % lksmps : 0;
       ip->kcounter++;
       if ((CS_PDS = (OPDS *) (ip->nxtp)) != NULL) {
-        int32_t error = 0;
         CS_PDS->insdshead->pds = NULL;
         do {
           if (UNLIKELY(p->ip == NULL || !ATOMIC_GET8(ip->actflg)))
-            goto clear_outputs;
+            goto leave_and_clear;
           error = (*CS_PDS->perf)(csound, CS_PDS);
           if (CS_PDS->insdshead->pds != NULL) {
             CS_PDS = CS_PDS->insdshead->pds;
@@ -3850,11 +3852,14 @@ int32_t subinstr(CSOUND *csound, SUBINST *p)
           }
         } while (error == 0 && (CS_PDS = CS_PDS->nxtp));
       }
+      if (UNLIKELY(error > 0))
+        goto leave_and_clear;
       ip->ksmps_offset = 0;
     }
   }
   if (UNLIKELY(p->ip == NULL || !ATOMIC_GET8(ip->actflg)))
-    goto clear_outputs;
+    goto leave_and_clear;
+  opcode_execution_leave(&execution);
   ip->spout = (cs_float*) p->saved_spout.auxp;
   /* copy outputs */
   for (chan = 0; chan < p->OUTOCOUNT; chan++) {
@@ -3864,6 +3869,8 @@ int32_t subinstr(CSOUND *csound, SUBINST *p)
     }
   }
   goto endin;
+ leave_and_clear:
+  opcode_execution_leave(&execution);
  clear_outputs:
   for (chan = 0; chan < p->OUTOCOUNT; chan++)
     memset(p->ar[chan], 0, nsmps * sizeof(cs_float));

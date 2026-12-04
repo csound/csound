@@ -23,6 +23,7 @@
 
 #include <math.h>
 #include "csoundCore.h"
+#include "engine_clock.h"
 #include "namedins.h"
 #include "inst_ops.h"
 /* Keep Microsoft's schedule.h from being used instead of our schedule.h. */
@@ -135,11 +136,11 @@ int32_t event_opcode_perf(CSOUND *csound, LINEVENT *p, int32_t pcnt,
       cs_float pfields[2] = {*args[0], *args[0]};
       evt.pcnt = 2;
       return insert_event_at_sample(csound, &evt, pfields,
-                                          csound->icurTimeSamples);
+                                          engine_time_samples(csound));
     }
 
     if (UNLIKELY(insert_score_args_at_sample(csound, &evt, args,
-                                              csound->icurTimeSamples) != 0))
+                                              engine_time_samples(csound)) != 0))
       res = csound->PerfError(csound, &(p->h),
                                Str("event: error creating '%c' event\n"),
                                opcod);
@@ -236,11 +237,11 @@ int32_t event_opcode_init(CSOUND *csound, LINEVENT *p, int32_t pcnt,
       cs_float pfields[2] = {*args[0], *args[0]};
       evt.pcnt = 2;
       err = insert_event_at_sample(csound, &evt, pfields,
-                                         csound->icurTimeSamples);
+                                         engine_time_samples(csound));
     }
     else
       err = insert_score_args_at_sample(csound, &evt, args,
-                                         csound->icurTimeSamples);
+                                         engine_time_samples(csound));
     if (UNLIKELY(err))
       csound->InitError(csound, Str("event_i: error creating '%c' event\n"),
                                 opcod);
@@ -310,7 +311,7 @@ static int32_t instance_opcode(CSOUND *csound, LINEVENT2 *p,
       }
     }
     if (insert_score_args_at_sample(csound, &evt, args,
-                                     csound->icurTimeSamples) != 0) {
+                                     engine_time_samples(csound)) != 0) {
         csound->Message(csound, Str("instance: error creating event\n"));
         res = NOTOK;
       }
@@ -341,7 +342,7 @@ int32_t schedule_array(CSOUND *csound, SCHED *p)
     cs_float *args = pfields->data;
     pp.opcod = 'i';
     pp.pcnt = pfields->sizes[0];
-    insert_event_at_sample(csound, &pp, args, csound->icurTimeSamples);
+    insert_event_at_sample(csound, &pp, args, engine_time_samples(csound));
     return OK;
 }
 
@@ -361,7 +362,7 @@ int32_t schedule(CSOUND *csound, SCHEDO *p)
     insno = instr_num(csound, ref);
     p->argums[0] = &insno;
     res = insert_score_args_at_sample(csound, &evt, p->argums,
-                                      csound->icurTimeSamples);
+                                      engine_time_samples(csound));
     p->argums[0] = (cs_float *) ref;
     return res;
   } else if (argType == &CS_VAR_TYPE_S) {
@@ -372,7 +373,7 @@ int32_t schedule(CSOUND *csound, SCHEDO *p)
     if (UNLIKELY(insno == FL(0.0))) return NOTOK;
     p->argums[0] = &insno;
     res = insert_score_args_at_sample(csound, &evt, p->argums,
-                                      csound->icurTimeSamples);
+                                      engine_time_samples(csound));
     p->argums[0] = ref;
     return res;
   }
@@ -381,7 +382,7 @@ int32_t schedule(CSOUND *csound, SCHEDO *p)
            argType == &CS_VAR_TYPE_P ||
            argType == &CS_VAR_TYPE_K)
     return insert_score_args_at_sample(csound, &evt, p->argums,
-                                      csound->icurTimeSamples);
+                                      engine_time_samples(csound));
 
   else
     return schedule_type_error(csound, (OPDS *) p,
@@ -442,7 +443,7 @@ static int32_t schedule_string_event(CSOUND *csound, SCHED *p, cs_float insno)
     }
     *next = '\0';
     result = insert_event_at_sample(csound, &evt, pfields,
-                                    csound->icurTimeSamples);
+                                    engine_time_samples(csound));
     csound->Free(csound, evt.strarg);
     return result;
 }
@@ -689,14 +690,14 @@ int32_t triginset(CSOUND *csound, TRIGINSTR *p)
        performance, we must thus do it now, lest it be one k-cycle late.
        But in ktriginstr() we'll need to use kcounter-1 to set the start time
        of new events. So add a separate variable for the kcounter offset (-1) */
-    if (csound->global_kcounter == 0 &&
+    if (engine_global_kcounter(csound) == 0 &&
         *p->trigger != FL(0.0) /*&& *p->args[1] <= FL(0.0)*/) {
       p->kadjust = 0;   /* No kcounter offset at this time */
       ktriginstr_(csound, p, 0);
     }
     p->kadjust = -1;      /* Set kcounter offset for perf-time */
     /* Catch p3==0 (i-time only) event triggerings. */
-    if (csound->global_kcounter > 0 &&
+    if (engine_global_kcounter(csound) > 0 &&
         *p->trigger != FL(0.0) && p->h.insdshead->p3.value == 0)
       ktriginstr_(csound, p,0);
     return OK;
@@ -712,14 +713,14 @@ int32_t triginset_S(CSOUND *csound, TRIGINSTR *p)
        performance, we must thus do it now, lest it be one k-cycle late.
        But in ktriginstr() we'll need to use kcounter-1 to set the start time
        of new events. So add a separate variable for the kcounter offset (-1) */
-    if (csound->global_kcounter == 0 &&
+    if (engine_global_kcounter(csound) == 0 &&
         *p->trigger != FL(0.0) /*&& *p->args[1] <= FL(0.0)*/) {
       p->kadjust = 0;   /* No kcounter offset at this time */
       ktriginstr_(csound, p, 1);
     }
     p->kadjust = -1;      /* Set kcounter offset for perf-time */
     /* Catch p3==0 (i-time only) event triggerings. */
-    if (csound->global_kcounter > 0 &&
+    if (engine_global_kcounter(csound) > 0 &&
         *p->trigger != FL(0.0) && p->h.insdshead->p3.value == 0)
       ktriginstr_(csound, p, 1);
     return OK;
@@ -750,7 +751,7 @@ static int32_t get_absinsno(CSOUND *csound, TRIGINSTR *p, int32_t stringname)
                   csound->engineState.instrtxtp[insno] == NULL)))) {
       csound->Warning(csound, Str("schedkwhen ignored. "
                                   "Instrument %d undefined\n"), insno);
-      csound->perferrcnt++;
+      PERF_ATOMIC_ADD(csound->perferrcnt, 1);
       return -1;
     }
     return insno;
@@ -832,7 +833,7 @@ static int32_t ktriginstr_(CSOUND *csound, TRIGINSTR *p, int32_t stringname)
     evt.opcod = 'i';
     evt.pcnt = argnum = p->INOCOUNT - 3;
     /* Add current time (see note about kadjust in triginset() above) */
-    starttime = CS_KSMPS*(csound->global_kcounter + p->kadjust);
+    starttime = CS_KSMPS*(engine_global_kcounter(csound) + p->kadjust);
     /* Copy all arguments to the new event */
     for (i = 1; i < argnum; i++)
       evt.p[i + 1] = *p->args[i];

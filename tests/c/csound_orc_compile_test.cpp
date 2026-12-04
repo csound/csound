@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -4884,6 +4885,306 @@ endin
     EXPECT_EQ(1, csoundGetControlChannel(csound, "reuseRecreateOk", &err));
 }
 
+namespace {
+struct ExecutionProbeState {
+    explicit ExecutionProbeState(bool parallel) : parallel(parallel) {}
+    bool parallel;
+    std::atomic<bool> reinitEntered{false};
+    std::atomic<bool> nestedFinished{false};
+    std::atomic<bool> synchronizationFailed{false};
+    std::atomic<bool> wrongOwner{false};
+    std::mutex messagesMutex;
+    std::string messages;
+};
+
+struct ExecutionProbe {
+    OPDS h;
+    AUXCH auxiliary;
+};
+
+void waitForExecutionProbe(ExecutionProbeState &state,
+                           const std::atomic<bool> &ready)
+{
+    if (!state.parallel)
+        return;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!ready.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    if (!ready.load())
+        state.synchronizationFailed = true;
+}
+
+int32_t executionProbeReinit(CSOUND *csound, void *)
+{
+    auto &state = *static_cast<ExecutionProbeState *>(csoundGetHostData(csound));
+    state.reinitEntered = true;
+    waitForExecutionProbe(state, state.nestedFinished);
+    if (csound->GetReinitFlag(csound) != 1)
+        state.wrongOwner = true;
+    return OK;
+}
+
+int32_t executionProbeNested(CSOUND *csound, void *data)
+{
+    auto &probe = *static_cast<ExecutionProbe *>(data);
+    auto &state = *static_cast<ExecutionProbeState *>(csoundGetHostData(csound));
+    waitForExecutionProbe(state, state.reinitEntered);
+    csound->AuxAlloc(csound, 64, &probe.auxiliary);
+    if (probe.h.insdshead->auxchp != &probe.auxiliary ||
+        csound->GetReinitFlag(csound) != 0)
+        state.wrongOwner = true;
+    int32_t result = csound->PerfError(csound, &probe.h, "nested failure\n");
+    state.nestedFinished = true;
+    return result;
+}
+
+int32_t executionProbeReportedInitError(CSOUND *csound, void *)
+{
+    auto &state = *static_cast<ExecutionProbeState *>(csoundGetHostData(csound));
+    csound->InitError(csound, "error reported from reinit\n");
+    state.reinitEntered = true;
+    return OK;
+}
+
+int32_t executionProbeAfterReinit(CSOUND *csound, void *)
+{
+    auto &state = *static_cast<ExecutionProbeState *>(csoundGetHostData(csound));
+    state.nestedFinished = true;
+    return OK;
+}
+
+int32_t executionProbeOuter(CSOUND *csound, void *data)
+{
+    return csound->PerfError(csound, static_cast<OPDS *>(data), "outer failure\n");
+}
+
+void executionProbeMessage(CSOUND *csound, int32_t, const char *message)
+{
+    auto &state = *static_cast<ExecutionProbeState *>(csoundGetHostData(csound));
+    const std::lock_guard<std::mutex> lock(state.messagesMutex);
+    state.messages += message;
+}
+}
+
+TEST(ParcsTests, NestedReinitAndPerfErrorsUseTheirOwnExecutionContexts)
+{
+#ifdef PARCS
+    const int threadCounts[] = {1, 2, 4};
+#else
+    const int threadCounts[] = {1};
+#endif
+    for (const int threads : threadCounts) {
+        SCOPED_TRACE(threads);
+        ExecutionProbeState state(threads > 1);
+        auto engine = std::unique_ptr<CSOUND, decltype(&csoundDestroy)>(
+            csoundCreate(&state, nullptr), csoundDestroy);
+        CSOUND *csound = engine.get();
+        ASSERT_NE(nullptr, csound);
+        csoundSetMessageStringCallback(csound, executionProbeMessage);
+        const std::string options = threads == 1 ? "-n -d -m0"
+            : "-n -d -m0 -j " + std::to_string(threads);
+        ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, options.c_str()));
+        ASSERT_EQ(OK, csoundAppendOpcode(csound, "scoped_reinit_probe", sizeof(OPDS),
+                                        0, "", "", executionProbeReinit, nullptr, nullptr));
+        ASSERT_EQ(OK, csoundAppendOpcode(csound, "scoped_nested_error", sizeof(ExecutionProbe),
+                                        0, "", "", nullptr, executionProbeNested, nullptr));
+        ASSERT_EQ(OK, csoundAppendOpcode(csound, "scoped_outer_error", sizeof(OPDS),
+                                        0, "", "", nullptr, executionProbeOuter, nullptr));
+        ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
+sr = 48000
+ksmps = 32
+nchnls = 1
+0dbfs = 1
+
+opcode NestedFailure():void
+  setksmps 8
+  scoped_nested_error
+  printks "continued inside failed UDO\n", 0
+endop
+instr 1
+  igoto done
+  reinit again
+  scoped_outer_error
+  kgoto done
+again:
+  scoped_reinit_probe
+  rireturn
+done:
+endin
+instr 2
+  NestedFailure
+  printks "continued after failed UDO\n", 0
+endin
+instr 3
+  aSignal init 0.25
+  out aSignal
+endin
+)")) << state.messages;
+        csoundReadScore(csound, "i 1 0 0.01\ni 2 0 0.01\ni 3 0 0.01\ne\n");
+        ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+        ASSERT_EQ(0, csoundPerformKsmps(csound));
+        EXPECT_EQ(FL(0.25), csoundGetSpout(csound)[0]);
+        EXPECT_EQ(2, csoundErrCnt(csound));
+        EXPECT_TRUE(state.reinitEntered);
+        EXPECT_TRUE(state.nestedFinished);
+        EXPECT_FALSE(state.synchronizationFailed);
+        EXPECT_FALSE(state.wrongOwner);
+        const std::lock_guard<std::mutex> lock(state.messagesMutex);
+        size_t outer = state.messages.find(
+            "PERF ERROR in instr 1 (opcode scoped_outer_error)");
+        size_t nested = state.messages.find(
+            "PERF ERROR in instr 2 (opcode NestedFailure)");
+        ASSERT_NE(std::string::npos, outer);
+        ASSERT_NE(std::string::npos, nested);
+        EXPECT_LT(state.messages.find("outer failure", outer),
+                  state.messages.find('\n', outer));
+        EXPECT_LT(state.messages.find("nested failure", nested),
+                  state.messages.find('\n', nested));
+        EXPECT_NE(std::string::npos, state.messages.find("scoped_nested_error"));
+        EXPECT_EQ(std::string::npos, state.messages.find("wrong mode"));
+        EXPECT_EQ(std::string::npos, state.messages.find("continued"));
+    }
+}
+
+TEST(ParcsTests, ReinitReportsAnErrorEvenWhenTheOpcodeReturnsSuccess)
+{
+    for (const bool realtime : {false, true}) {
+        SCOPED_TRACE(realtime);
+        ExecutionProbeState state(false);
+        auto engine = std::unique_ptr<CSOUND, decltype(&csoundDestroy)>(
+            csoundCreate(&state, nullptr), csoundDestroy);
+        CSOUND *csound = engine.get();
+        ASSERT_NE(nullptr, csound);
+        csoundSetMessageStringCallback(csound, executionProbeMessage);
+        ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -d -m7"));
+        if (realtime) {
+#if !CSOUND_SPINLOCK_AVAILABLE || (!defined(HAVE_ATOMIC_BUILTIN) && !defined(MSVC))
+            continue;
+#else
+            ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "--realtime"));
+#ifdef PARCS
+            ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-j2"));
+#endif
+#endif
+        }
+        ASSERT_EQ(OK, csoundAppendOpcode(csound, "scoped_reinit_error", sizeof(OPDS),
+                                        0, "", "", executionProbeReportedInitError,
+                                        nullptr, nullptr));
+        ASSERT_EQ(OK, csoundAppendOpcode(csound, "scoped_after_reinit", sizeof(OPDS),
+                                        0, "", "", nullptr, executionProbeAfterReinit, nullptr));
+        ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
+sr = 48000
+ksmps = 32
+nchnls = 1
+
+opcode NestedInit():void
+  prints "nested reinit ran\n"
+endop
+instr 1
+  kDid init 0
+  igoto done
+  if kDid == 0 then
+    kDid = 1
+    reinit again
+  endif
+  scoped_after_reinit
+  kgoto done
+again:
+  NestedInit
+  scoped_reinit_error
+  rireturn
+done:
+endin
+)")) << state.messages;
+        // Keep rendering after a deferred failure turns off the only note.
+        csoundReadScore(csound, "i 1 0 0.2\nf 0 1\ne\n");
+        ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+        for (int blocks = 0; blocks < 60 && !state.reinitEntered; ++blocks) {
+            ASSERT_EQ(0, csoundPerformKsmps(csound));
+            if (realtime)
+                csoundSleep(1);
+        }
+        ASSERT_TRUE(state.reinitEntered);
+        if (realtime) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (alloc_queue_has_pending(csound) &&
+                   std::chrono::steady_clock::now() < deadline)
+                csoundSleep(1);
+            ASSERT_FALSE(alloc_queue_has_pending(csound));
+        }
+        for (int blocks = 0; blocks < 5; ++blocks)
+            ASSERT_EQ(0, csoundPerformKsmps(csound));
+        EXPECT_EQ(!realtime, state.nestedFinished);
+        EXPECT_EQ(0, csoundErrCnt(csound));
+        engine.reset();
+        EXPECT_NE(std::string::npos, state.messages.find("nested reinit ran"));
+        EXPECT_NE(std::string::npos, state.messages.find(
+            "INIT ERROR in instr 1 (opcode scoped_reinit_error)"));
+        EXPECT_EQ(std::string::npos, state.messages.find("wrong mode"));
+    }
+}
+
+TEST(ParcsTests, SingleVertexContinuesAcrossWorkerDispatchAndHandlesErrors)
+{
+#ifndef PARCS
+    GTEST_SKIP() << "Requires PARCS";
+#else
+    for (const int threads : {2, 4}) {
+        SCOPED_TRACE(threads);
+        auto engine = std::unique_ptr<CSOUND, decltype(&csoundDestroy)>(
+            csoundCreate(nullptr, nullptr), csoundDestroy);
+        CSOUND *csound = engine.get();
+        ASSERT_NE(nullptr, csound);
+        const std::string options = "-n -d -m0 -j " + std::to_string(threads);
+        ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, options.c_str()));
+        csoundSetHostAudioIO(csound);
+        ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
+sr = 8192
+ksmps = 32
+nchnls = 1
+0dbfs = 1
+
+instr 1
+  setksmps 8
+  kCycles init 0
+  kValues[] init 1
+  kBadIndex init 2
+  kCycles += 1
+  if kCycles == 49 then
+    kValue = kValues[kBadIndex]
+  endif
+  aSignal init 0.25
+  out aSignal
+endin
+
+instr 2
+  aSignal init 0.125
+  out aSignal
+endin
+
+instr 3
+  exitnowk -1
+endin
+)"));
+        csoundReadScore(csound,
+            "i 1 0 0.0625\ni 2 0.015625 0.015625\ni 3 0.0625 0.015625\ne\n");
+        ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+
+        for (int block = 0; block < 16; ++block) {
+            SCOPED_TRACE(block);
+            ASSERT_EQ(0, csoundPerformKsmps(csound));
+            const cs_float expected = block >= 12 ? FL(0.0) :
+                block >= 4 && block < 8 ? FL(0.375) : FL(0.25);
+            EXPECT_EQ(block >= 12 ? 1 : 0, csoundErrCnt(csound));
+            const cs_float *spout = csoundGetSpout(csound);
+            for (int sample = 0; sample < 32; ++sample)
+                EXPECT_EQ(expected, spout[sample]) << "sample " << sample;
+        }
+        EXPECT_LT(csoundPerformKsmps(csound), 0);
+    }
+#endif
+}
+
 TEST(ParcsTests, MultiInstrumentListAndNamedInstruments)
 {
     for (int threads : {2, 4}) {
@@ -5945,6 +6246,115 @@ endin
 
         csoundDestroy(csound);
     }
+#endif
+}
+
+TEST(ParcsTests, DeferredUdoInitPreservesConcurrentRelease)
+{
+#if !defined(PARCS) || !CSOUND_SPINLOCK_AVAILABLE || \
+    (!defined(HAVE_ATOMIC_BUILTIN) && !defined(MSVC))
+    GTEST_SKIP() << "Requires realtime PARCS";
+#else
+    ParcsHoldInitState state;
+    auto engine = std::unique_ptr<CSOUND, decltype(&csoundDestroy)>(
+        csoundCreate(&state, nullptr), csoundDestroy);
+    CSOUND *csound = engine.get();
+    ASSERT_NE(nullptr, csound);
+
+    struct ReleaseInit {
+        ParcsHoldInitState &state;
+        void resume() {
+            {
+                std::lock_guard<std::mutex> lock(state.mutex);
+                state.released = true;
+            }
+            state.cv.notify_all();
+        }
+        ~ReleaseInit() { resume(); }
+    } releaseInit{state};
+
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -d -m0 --realtime -j2"));
+    ASSERT_EQ(OK, csoundAppendOpcode(csound, "test_nested_release_gate", sizeof(OPDS),
+                                     0, "", "", parcsHoldInitOpcode, nullptr, nullptr));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
+sr = 8192
+ksmps = 32
+nchnls = 1
+
+opcode NestedTiming():void
+  test_nested_release_gate
+  xtratim 2
+endop
+
+instr 1
+  xtratim 1
+  kDid init 0
+  igoto done
+  if kDid == 0 then
+    kDid = 1
+    reinit again
+  endif
+  kgoto done
+again:
+  NestedTiming
+  rireturn
+done:
+endin
+)"));
+    csoundReadScore(csound, "i 1 0 0.25\nf 0 3\ne\n");
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+
+    auto entered = [&] {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        return state.entered;
+    };
+    for (int block = 0; block < 16 && !entered(); ++block) {
+        ASSERT_EQ(0, csoundPerformKsmps(csound));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!entered() && alloc_queue_has_pending(csound) &&
+               std::chrono::steady_clock::now() < deadline)
+            csoundSleep(1);
+    }
+    ASSERT_TRUE(entered());
+
+    auto readTiming = [&] {
+        csoundSpinLock(&csound->alloc_spinlock);
+        INSDS *note = csound->frstoff;
+        auto timing = note != nullptr
+            ? std::make_tuple(note, note->relesing != 0, note->offtim, note->offbet, note->xtratim)
+            : std::make_tuple(note, false, cs_double{}, cs_double{}, int32_t{});
+        csoundSpinUnLock(&csound->alloc_spinlock);
+        return timing;
+    };
+    const auto [note, releasing, nominalEnd, nominalBeatEnd, nominalExtra] = readTiming();
+    ASSERT_NE(nullptr, note);
+    ASSERT_FALSE(releasing);
+    ASSERT_EQ(256, nominalExtra);
+
+    for (int block = 0; block < 128 && !std::get<1>(readTiming()); ++block)
+        ASSERT_EQ(0, csoundPerformKsmps(csound));
+    const auto [releasingNote, inRelease, releaseEnd, releaseBeatEnd, oldExtra] = readTiming();
+    ASSERT_EQ(note, releasingNote);
+    ASSERT_TRUE(inRelease);
+    ASSERT_GT(releaseEnd, nominalEnd);
+    ASSERT_GT(releaseBeatEnd, nominalBeatEnd);
+    ASSERT_EQ(256, oldExtra);
+
+    releaseInit.resume();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (alloc_queue_has_pending(csound) &&
+           std::chrono::steady_clock::now() < deadline)
+        csoundSleep(1);
+    ASSERT_FALSE(alloc_queue_has_pending(csound));
+
+    ASSERT_EQ(0, csoundPerformKsmps(csound));
+    const auto [finished, stillReleasing, finalEnd, finalBeatEnd, extra] = readTiming();
+    EXPECT_EQ(note, finished);
+    EXPECT_TRUE(stillReleasing);
+    EXPECT_EQ(releaseEnd, finalEnd);
+    EXPECT_EQ(releaseBeatEnd, finalBeatEnd);
+    EXPECT_EQ(512, extra);
+    EXPECT_EQ(0, csoundErrCnt(csound));
 #endif
 }
 

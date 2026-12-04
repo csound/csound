@@ -23,6 +23,7 @@
 */
 
 #include "csoundCore.h"
+#include "engine_clock.h"
 #include "csound_data_structures_internal.h"
 #include "csound_orc.h"
 #include "parse_param.h"
@@ -1233,7 +1234,7 @@ static INSTRTXT *create_instrument0(CSOUND *csound, TREE *root,
   csound->kicvt = FMAXLEN / csound->ekr;
   csound->onedsr = FL(1.0) / csound->esr;
   csound->onedkr = FL(1.0) / csound->ekr;
-  csound->global_kcounter = csound->kcounter;
+  ENGINE_CLOCK_SET(csound, global_kcounter, engine_kcounter(csound));
 
   if (csound->ksmps != DFLT_KSMPS) {
     csoundReallocateVarPoolMemory(csound, engineState->varPool);
@@ -1863,7 +1864,7 @@ static void insert_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,
         csoundMessage(csound, Str("instr %" PRIi32 " redefined, "
                                   "replacing previous definition\n"), instrNum);
       /* inherit active & maxalloc flags */
-      instrtxt->active = engineState->instrtxtp[instrNum]->active;
+      instrtxt->active = PERF_ATOMIC_GET(engineState->instrtxtp[instrNum]->active);
       instrtxt->maxalloc = engineState->instrtxtp[instrNum]->maxalloc;
 
       /* here we should move the old instrument definition into a deadpool
@@ -2222,7 +2223,7 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   named_instr_publish_numbers(csound);
   csound_publish_latest_udos(csound);
   if (csound->oparms->numThreads > 1) {
-    ATOMIC_INCR(csound->dag_changed);
+    PERF_ATOMIC_ADD(csound->dag_changed, 1);
   }
 
   // VL 23-09-2022
@@ -3138,6 +3139,7 @@ int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async) {
     }
     context.csound = csound;
     context.enabled = 1;
+    context.execution = opcode_execution_current();
     previous = csoundWasiSwapCompileJumpContext(&context);
     /* Never borrow the render caller's jump buffer. Only parser failures
        recover here; compilation disables the target before publishing state. */

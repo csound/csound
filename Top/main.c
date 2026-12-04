@@ -798,13 +798,13 @@ static int32_t start_csound(CSOUND *csound)
 #ifdef PARCS_USE_LOCK_BARRIER
     csp_barrier_alloc(csound, &(csound->barrier1), O->numThreads);
 #else
-    ATOMIC_SET(csound->parflag, 0);
+    PERF_ATOMIC_SET(csound->parflag, 0);
     csound->taskflag = (int32_t *) csound->Calloc(csound,
                                                  sizeof(int32_t)
                                                   *O->numThreads);
 #endif
     csp_barrier_alloc(csound, &(csound->barrier2), O->numThreads);
-    csound->multiThreadedComplete = 0;
+    PERF_ATOMIC_SET(csound->multiThreadedComplete, 0);
 
     for (i = 1; i < O->numThreads; i++) {
       THREADINFO *t = csound->Malloc(csound, sizeof(THREADINFO));

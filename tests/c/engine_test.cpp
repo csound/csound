@@ -648,11 +648,19 @@ TEST_F (EngineTests, testScoreRewind)
       endin
     )", 0);
                       
-    csoundStart(csound);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    EXPECT_EQ(csoundGetKcounter(csound), 0);
+    EXPECT_EQ(csoundGetCurrentTimeSamples(csound), 0);
     while(csoundPerformKsmps(csound) == 0)
       ;
+    EXPECT_GT(csoundGetKcounter(csound), 0);
+    EXPECT_GT(csoundGetCurrentTimeSamples(csound), 0);
     csoundRewindScore(csound);
-    ASSERT_TRUE(csoundPerformKsmps(csound) == 0); 
+    EXPECT_EQ(csoundGetKcounter(csound), 0);
+    EXPECT_EQ(csoundGetCurrentTimeSamples(csound), 0);
+    ASSERT_EQ(csoundPerformKsmps(csound), CSOUND_SUCCESS);
+    EXPECT_EQ(csoundGetKcounter(csound), 1);
+    EXPECT_EQ(csoundGetCurrentTimeSamples(csound), csoundGetKsmps(csound));
 }
 
 TEST_F (EngineTests, testInvalidTrimDoesNotStopFollowingInstrument)

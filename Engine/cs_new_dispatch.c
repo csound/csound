@@ -718,7 +718,7 @@ int32_t dag_build(CSOUND *csound, INSDS *chain)
       }
 
       if (!count_overflow && !pools.read_overflow && !pools.write_overflow) {
-        ATOMIC_SET(csound->dag_changed, 0);
+        PERF_ATOMIC_SET(csound->dag_changed, 0);
         dag_publish_active_snapshot_from_array_locked(
             csound, csound->dag_task_map, count);
 #if CSOUND_SPINLOCK_AVAILABLE

@@ -195,6 +195,7 @@ static int32_t preprocess_orc_scoped(CSOUND *csound, const char *str)
       int32_t result;
       context.csound = csound;
       context.enabled = 1;
+      context.execution = opcode_execution_current();
       csoundWasiSwapCompileJumpContext(&context);
       if (setjmp(context.target)) {
         result = CSOUND_ERROR;
@@ -448,6 +449,7 @@ TREE *csoundParseOrc(CSOUND *csound, const char *str)
       previous = csoundWasiSwapAllocScope(&state->allocations);
       context.csound = csound;
       context.enabled = 1;
+      context.execution = opcode_execution_current();
       csoundWasiSwapCompileJumpContext(&context);
       if (setjmp(context.target)) {
         result = NULL;
