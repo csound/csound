@@ -1078,10 +1078,78 @@ jobs:
           name: macos-brew
           shard: ${{ matrix.shard }}
 
+  # A workflow_run retry cannot start until its file lands on the default branch.
+  # Recover unassigned test groups here so this PR can pass its own CI.
+  macos_build_brew_recovery_check:
+    name: macOS ASan - check unassigned groups
+    if: ${{ !cancelled() && needs.macos_build_brew_build.result == 'success' && needs.macos_build_brew_tests.result != 'success' }}
+    needs: [macos_build_brew_build, macos_build_brew_tests]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+    outputs:
+      shards: ${{ steps.select.outputs.shards }}
+      recoverable: ${{ steps.select.outputs.recoverable }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Find groups GitHub could not schedule
+        id: select
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shards=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+            --jq '.jobs[] | @json' | python3 .github/scripts/recover-macos-shards.py)
+          echo "shards=$shards" >> "$GITHUB_OUTPUT"
+          if [[ "$shards" != '[]' ]]; then
+            echo 'recoverable=true' >> "$GITHUB_OUTPUT"
+            echo "Recovering test groups $shards on one macOS runner."
+          fi
+
+  macos_build_brew_recovered_tests:
+    name: macOS ASan - recover unassigned groups
+    if: ${{ needs.macos_build_brew_recovery_check.outputs.recoverable == 'true' }}
+    needs: [macos_build_brew_build, macos_build_brew_recovery_check]
+    runs-on: macos-latest
+    steps:
+      - id: source
+        uses: actions/checkout@v7.0.1
+      - id: deps
+        uses: ./.github/actions/native-test-deps
+      - uses: ./.github/actions/run-test-shard
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.deps.outcome == 'success' && contains(fromJSON(needs.macos_build_brew_recovery_check.outputs.shards), 0) }}
+        with:
+          build: build
+          name: macos-brew
+          shard: 0
+      - uses: ./.github/actions/run-test-shard
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.deps.outcome == 'success' && contains(fromJSON(needs.macos_build_brew_recovery_check.outputs.shards), 1) }}
+        with:
+          build: build
+          name: macos-brew
+          shard: 1
+      - uses: ./.github/actions/run-test-shard
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.deps.outcome == 'success' && contains(fromJSON(needs.macos_build_brew_recovery_check.outputs.shards), 2) }}
+        with:
+          build: build
+          name: macos-brew
+          shard: 2
+      - uses: ./.github/actions/run-test-shard
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.deps.outcome == 'success' && contains(fromJSON(needs.macos_build_brew_recovery_check.outputs.shards), 3) }}
+        with:
+          build: build
+          name: macos-brew
+          shard: 3
+
   macos_build_brew:
     name: MacOS build (brew)
     if: always()
-    needs: [macos_build_brew_build, macos_build_brew_tests]
+    needs: [macos_build_brew_build, macos_build_brew_tests, macos_build_brew_recovery_check, macos_build_brew_recovered_tests]
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -1095,8 +1163,8 @@ jobs:
           name: macos-brew
           build-job: macOS ASan - build
           build-result: ${{ needs.macos_build_brew_build.result }}
-          test-job-prefix: 'macOS ASan - test shard '
-          test-result: ${{ needs.macos_build_brew_tests.result }}
+          test-job-prefix: 'macOS ASan - '
+          test-result: ${{ (needs.macos_build_brew_tests.result == 'success' || (needs.macos_build_brew_recovery_check.outputs.recoverable == 'true' && needs.macos_build_brew_recovered_tests.result == 'success')) && 'success' || needs.macos_build_brew_tests.result }}
 
   bare_arm_brew:
     name: ARM baremetal build (brew)
