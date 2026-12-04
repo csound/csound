@@ -31,14 +31,24 @@ Its cache key includes the SDK, compiler, build tools, both target architectures
 and dependency build scripts. Save these libraries before packaging changes
 their install names. Update a revision or build script to refresh that cache.
 
-The macOS Homebrew and Linux sanitizer jobs each build once and publish a tar
-archive, which keeps executable permissions and framework symlinks. Four test
-jobs restore that build at the same path and use the same source commit.
+The Ubuntu apt-get, Linux sanitizer and macOS Homebrew jobs each build once
+and publish a tar archive, which keeps executable permissions and framework
+symlinks. Four test jobs restore that build at the same path and use the same
+source commit. The Ubuntu build and test jobs install the pinned Wasmtime C API
+at the same path. The Ubuntu build and the test group that compiles the Wasmtime
+fixture also install the pinned WASI SDK.
 `ci-test-shards.py` discovers both full suites, keeps CTest fixtures together,
 and divides each suite between the runners. It checks each runner's actual
 JUnit and CSD results against its assigned tests. The final jobs keep the
 original check names and require every group to pass, with no missing or
 repeated test results. Existing native skip rules still apply.
+
+Ubuntu assigns longer tests first using historical timings. The final check
+saves each test's cost relative to the median for its suite and runner, so a
+slow runner does not inflate the cost of every test. New tests use the default
+cost. Until a timing cache is available, Ubuntu uses a baseline from the
+[first sharded run](https://github.com/csound/csound/actions/runs/46192033763)
+and the [rebased run](https://github.com/csound/csound/actions/runs/46232501168).
 
 The matrix and the planner both use four groups. Change both together if the
 runner capacity changes. Run `python3 tests/test_ci_test_shards.py` when editing

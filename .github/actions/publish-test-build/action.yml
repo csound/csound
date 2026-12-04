@@ -7,6 +7,9 @@ inputs:
   name:
     description: Artifact name suffix.
     required: true
+  timings:
+    description: Optional path to historical test costs.
+    default: ''
 runs:
   using: composite
   steps:
@@ -15,11 +18,13 @@ runs:
       env:
         BUILD_DIR: ${{ inputs.build }}
         ARTIFACT_NAME: ${{ inputs.name }}
+        TIMINGS: ${{ inputs.timings }}
       run: |
         python3 tests/test_ci_test_shards.py
         cmake --build "$BUILD_DIR" --target csdtest-harness-tests
         python3 .github/scripts/ci-test-shards.py plan \
-          --build "$BUILD_DIR" --plan ".ci-test-plans/$ARTIFACT_NAME.json"
+          --build "$BUILD_DIR" --plan ".ci-test-plans/$ARTIFACT_NAME.json" \
+          --timings "$TIMINGS"
         tar -czf "$RUNNER_TEMP/$ARTIFACT_NAME.tar.gz" "$BUILD_DIR"
 
     - uses: actions/upload-artifact@v7.0.1
