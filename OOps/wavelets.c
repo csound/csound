@@ -2064,13 +2064,12 @@ static int32_t swt_mix_common_init(CSOUND *csound, SWTDAT *out, SWTDAT *in1, SWT
                                     uint64_t *generation1, uint64_t *generation2,
                                     int64_t *streamStart1, int64_t *streamStart2,
                                     const char *name) {
-  int64_t outputStart;
+  int64_t outputStart = 0;
   if (swt_mix_validate_streams(csound, NULL, in1, in2, out, name) != OK)
     return NOTOK;
-  swt_mix_sync_cursors(in1, in2, cursor1, cursor2, &outputStart);
   *lastFrame = 0;
-  *generation1 = in1->generation;
-  *generation2 = in2->generation;
+  *generation1 = UINT64_MAX;
+  *generation2 = UINT64_MAX;
   *streamStart1 = in1->startSample;
   *streamStart2 = in2->startSample;
   swt_copy_frame(csound, out, in1);
@@ -2131,10 +2130,13 @@ static int32_t swt_mix_common_check(CSOUND *csound, OPDS *h,
 int32_t swtmixset(CSOUND *csound, SWTMIX *p) {
   p->N = p->in1->framesize; p->H = p->in1->hopsize; p->J = p->in1->levels;
   p->bands = p->J + 1; p->capacity = p->in1->capacity; p->historyCount = p->in1->historyCount;
-  return swt_mix_common_init(csound, p->out, p->in1, p->in2, &p->lastFrame,
-                             &p->cursor1, &p->cursor2,
-                             &p->generation1, &p->generation2,
-                             &p->streamStart1, &p->streamStart2, "swtmix");
+  /* Cursor sync deferred to first performance call */
+  p->lastFrame = 0;
+  p->generation1 = UINT64_MAX;
+  p->generation2 = UINT64_MAX;
+  p->streamStart1 = p->in1->startSample;
+  p->streamStart2 = p->in2->startSample;
+  return OK;
 }
 
 int32_t swtmix(CSOUND *csound, SWTMIX *p) {
@@ -2150,21 +2152,7 @@ int32_t swtmix(CSOUND *csound, SWTMIX *p) {
     return NOTOK;
   firstFrame = p->lastFrame;
 
-  /* Handle generation or stream position changes */
-  if (p->in1->generation != p->generation1 ||
-      p->in2->generation != p->generation2 ||
-      p->in1->startSample != p->streamStart1 ||
-      p->in2->startSample != p->streamStart2) {
-    int64_t outputStart;
-    swt_mix_sync_cursors(p->in1, p->in2, &p->cursor1, &p->cursor2,
-                         &outputStart);
-    p->lastFrame = 0;
-    p->generation1 = p->in1->generation;
-    p->generation2 = p->in2->generation;
-    p->streamStart1 = p->in1->startSample;
-    p->streamStart2 = p->in2->startSample;
-    swt_mix_restart_output(p->out, p->in1->revision, outputStart);
-  }
+  /* Cursor sync and state reset deferred to first performance call */
 
   bal = (cs_double) *p->kbal;
   if (!(bal == bal)) bal = 0.5;
@@ -2352,22 +2340,7 @@ int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p) {
   }
   firstFrame = p->lastFrame;
 
-  /* Handle generation or stream position changes */
-  if (p->in1->generation != p->generation1 ||
-      p->in2->generation != p->generation2 ||
-      p->in1->startSample != p->streamStart1 ||
-      p->in2->startSample != p->streamStart2) {
-    int64_t outputStart;
-    swt_mix_sync_cursors(p->in1, p->in2, &p->cursor1, &p->cursor2,
-                         &outputStart);
-    p->lastFrame = 0;
-    p->generation1 = p->in1->generation;
-    p->generation2 = p->in2->generation;
-    p->streamStart1 = p->in1->startSample;
-    p->streamStart2 = p->in2->startSample;
-    swt_seamix_reset_state(p);
-    swt_mix_restart_output(p->out, p->in1->revision, outputStart);
-  }
+
 
   if (swt_mix_common_check(csound, &p->h, p->in1, p->in2, p->out,
                            p->N, p->H, p->J, p->bands, p->capacity, p->historyCount,
