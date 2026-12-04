@@ -33,7 +33,11 @@ typedef struct {
 typedef struct {
   OPDS    h;
   cs_float   *xr, *ia, *idur, *ib;
-  cs_float64   val, mlt, kmlt;
+  cs_double val, mlt, kmlt;
+#ifdef USE_FLOAT
+  cs_double delta, kdelta, correction;
+  int exponent, step_exponent, kstep_exponent;
+#endif
 } EXPON;
 
 typedef struct {
@@ -85,8 +89,11 @@ typedef struct {
   cs_float   *rslt, *argums[VARGMAX];
   SEG     *cursegp;
   int32   segsrem, curcnt;
-  /* Keep slow exponential updates even in a full-float build. */
-  cs_float64  curval, curmlt, curamlt;
+  cs_double curval, curmlt, curamlt;
+#ifdef USE_FLOAT
+  cs_double correction, delta;
+  int exponent, step_exponent;
+#endif
   int32   nsegs;
   AUXCH   auxch;
   int32   xtra;

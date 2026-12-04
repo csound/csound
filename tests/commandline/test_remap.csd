@@ -122,6 +122,12 @@ instr 1
   fails += assert_k(remap(k(0.6), xd, yd, $MODE_NEAREST, $BOUNDS_EXTRAPOLATE), 2, 211)
   fails += assert_k(remap(k(3.5), xd, yd, $MODE_NEAREST, $BOUNDS_EXTRAPOLATE), 2, 212)
   fails += assert_k(remap(k(3.6), xd, yd, $MODE_NEAREST, $BOUNDS_EXTRAPOLATE), 6, 213)
+  wide_x:i[] = fillarray(-2e38, 2e38)
+  wide_y:i[] = fillarray(-1, 1)
+  ; Both binary32 distances round to 2e38. The residual decides the side.
+  fails += assert_k(remap(k(1e24), wide_x, wide_y, $MODE_NEAREST, $BOUNDS_CLAMP), 1, 214)
+  fails += assert_k(remap(k(-1e24), wide_x, wide_y, $MODE_NEAREST, $BOUNDS_CLAMP), -1, 215)
+  fails += assert_k(remap(k(0), wide_x, wide_y, $MODE_NEAREST, $BOUNDS_CLAMP), -1, 216)
 
   ; previous / next inside a segment
   fails += assert_k(remap(k(0.5), xd, yd, $MODE_PREVIOUS, $BOUNDS_EXTRAPOLATE), 0, 220)

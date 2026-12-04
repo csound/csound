@@ -1282,14 +1282,34 @@ int32_t graph_current(CSOUND *csound, GRAPH_CURRENT *p) {
    ksmps frames at sr * factor, undersampled ones scale ksmps and sr together;
    rounding only matters for factors that do not divide the unit. */
 static uint64_t stm_period_time_units(CSOUND *csound, const INSDS *ip) {
+    cs_double engine_sr = csound->GetEngineSr(csound);
+    uint64_t frames = (uint64_t) ip->ksmps * STM_TIME_UNITS_PER_FRAME;
+    if (engine_sr == ip->esr)
+        return frames;
+#ifdef USE_FLOAT
+    /* Integer sample rates cover the ordinary resampled-clock case.
+       Round the rational period in ticks without losing fractional ticks
+       to float rounding or promoting the samples to binary64. */
+    if (engine_sr >= FL(1.0) && engine_sr < FL(4294967296.0) &&
+        ip->esr >= FL(1.0) && ip->esr < FL(4294967296.0)) {
+        uint32_t engine_rate = (uint32_t) engine_sr;
+        uint32_t local_rate = (uint32_t) ip->esr;
+        uint32_t half = local_rate / 2U;
+        if (engine_sr == (cs_double) engine_rate &&
+            ip->esr == (cs_double) local_rate &&
+            frames <= (UINT64_MAX - half) / engine_rate)
+            return (frames * engine_rate + half) / local_rate;
+    }
+#endif
     cs_float64 units = (cs_float64) ip->ksmps * STM_TIME_UNITS_PER_FRAME
-                   * (cs_float64) csound->GetEngineSr(csound) / (cs_float64) ip->esr;
+                   * (cs_float64) engine_sr / (cs_float64) ip->esr;
     return (uint64_t) (units + 0.5);
 }
 
 static cs_float stm_time_units_to_seconds(CSOUND *csound, uint64_t units) {
-    return (cs_float) ((cs_float64) units
-                       / ((cs_float64) csound->GetEngineSr(csound) * STM_TIME_UNITS_PER_FRAME));
+    return (cs_float) ((cs_double) units
+                       / ((cs_double) csound->GetEngineSr(csound) *
+                          (cs_double) STM_TIME_UNITS_PER_FRAME));
 }
 
 /* return the current node id (for orchestra-side dispatch) */

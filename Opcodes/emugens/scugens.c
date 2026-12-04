@@ -23,10 +23,19 @@
 
 #include <math.h>
 #include "emugens_common.h"
+#include "csound_smoothing.h"
 #include "interlocks.h"
 
-#define LOG001 (-6.907755278982137)
-#define CALCSLOPE(next,prev,nsmps) (((next) - (prev))/(nsmps))
+#define LOG001 ((cs_double)-6.907755278982137)
+#define LAG_COEFFICIENT(coeff, time, rate) do { \
+    if ((time) == FL(0.0)) \
+      CS_SMOOTH_INIT(coeff, FL(0.0)); \
+    else { \
+      cs_double exponent; \
+      CS_SMOOTH_EXPONENT(exponent, LOG001, time, rate); \
+      CS_SMOOTH_COEFFICIENT(coeff, exponent); \
+    } \
+  } while (0)
 
 #define SAMPLE_ACCURATE \
     uint32_t n, nsmps = CS_KSMPS;                                    \
@@ -43,17 +52,6 @@
 
 #define register_deinit(csound, p, func) \
     csound->RegisterDeinitCallback(csound, p, (int32_t(*)(CSOUND*, void*))(func))
-
-static inline cs_float64
-zapgremlins(cs_float64 x) {
-    cs_float64 absx = fabs(x);
-    // very small numbers fail the first test, eliminating denormalized numbers
-    //    (zero also fails the first test, but that is OK since it returns
-    // zero.)
-    // very large numbers fail the second test, eliminating infinities
-    // Not-a-Numbers fail both tests and are eliminated.
-    return (absx > (cs_float)1e-15 && absx < (cs_float)1e15) ? x : 0.0;
-}
 
 static inline cs_float sc_wrap(cs_float in, cs_float lo, cs_float hi) {
     cs_float range;
@@ -109,15 +107,17 @@ typedef struct {
     cs_float *out, *in, *lagtime, *initial_value;
     int32_t started;
     cs_float lag;
-    /* Keep slow updates in the state even when output samples are floats. */
-    cs_float64 b1, y1, sr;
+    cs_double y1, sr;
+    CS_SMOOTH_COEFF coeff;
+    CS_SMOOTH_CORRECTION_FIELD
 } LAG0;
 
 static int32_t lag0_init_no_initial_value(CSOUND *csound, LAG0 *p) {
     IGN(csound);
     p->lag = -1;
     p->started = 0;
-    p->b1 = FL(0.0);
+    CS_SMOOTH_INIT(p->coeff, FL(0.0));
+    CS_SMOOTH_RESET(p);
     p->sr = CS_EKR;
     p->y1 = 0;
     return OK;
@@ -128,7 +128,8 @@ static int32_t lag0_init_initial_value(CSOUND *csound, LAG0 *p) {
     p->lag = -1;
     p->started = 1;
     p->y1 = *(p->initial_value);
-    p->b1 = FL(0.0);
+    CS_SMOOTH_INIT(p->coeff, FL(0.0));
+    CS_SMOOTH_RESET(p);
     p->sr = CS_EKR;
     return OK;
 }
@@ -136,7 +137,7 @@ static int32_t lag0_init_initial_value(CSOUND *csound, LAG0 *p) {
 
 static int32_t lag0k_next(CSOUND *csound, LAG0 *p) {
     IGN(csound);
-    cs_float64 y1, b1;
+    cs_double y1;
     cs_float y0 = *p->in;
 
     if(UNLIKELY(em_isinfornan(y0))) {
@@ -152,19 +153,13 @@ static int32_t lag0k_next(CSOUND *csound, LAG0 *p) {
         y1 = y0;
     }
 
-    if (lag == p->lag) {
-        b1 = p->b1;
-        p->y1   = y1 = y0 + b1 * (y1 - y0);
-        *p->out = (cs_float)y1;
-    } else {
-        // faust uses tau2pole = exp(-1 / (lag*sr))
-        b1 = lag == FL(0.0) ? FL(0.0) : exp(LOG001 / (lag * p->sr));
-        y1 = y0 + b1 * (y1 - y0);
-        *p->out = (cs_float)y1;
+    if (lag != p->lag) {
+        LAG_COEFFICIENT(p->coeff, lag, p->sr);
         p->lag = lag;
-        p->y1 = y1;
-        p->b1 = b1;
     }
+    CS_SMOOTH_ADVANCE(y1, p->correction, y0, p->coeff);
+    p->y1 = y1;
+    *p->out = (cs_float)y1;
     cs_float out = *(p->out);
     if (UNLIKELY(em_isnan(out))) {
         return PERFERR("Output should not be nan!\n");
@@ -175,7 +170,8 @@ static int32_t lag0k_next(CSOUND *csound, LAG0 *p) {
 static int32_t laga_init_no_initial_value(CSOUND *csound, LAG0 *p) {
     IGN(csound);
     p->lag = -1;
-    p->b1 = FL(0.0);
+    CS_SMOOTH_INIT(p->coeff, FL(0.0));
+    CS_SMOOTH_RESET(p);
     p->sr = CS_ESR;
     p->started = 0;
     p->y1 = FL(-INF);
@@ -185,7 +181,8 @@ static int32_t laga_init_no_initial_value(CSOUND *csound, LAG0 *p) {
 static int32_t laga_init_initial_value(CSOUND *csound, LAG0 *p) {
     IGN(csound);
     p->lag = -1;
-    p->b1 = FL(1.0);
+    CS_SMOOTH_INIT(p->coeff, FL(1.0));
+    CS_SMOOTH_RESET(p);
     p->sr = CS_ESR;
     p->started = 1;
     p->y1 = *p->initial_value;
@@ -202,8 +199,9 @@ static int32_t laga_next(CSOUND *csound, LAG0 *p) {
 
     const cs_float* restrict in = p->in;
     cs_float lag = *p->lagtime;
-    cs_float64 y0, y1;
-    cs_float64 b1 = p->b1;
+    cs_double y1;
+    CS_SMOOTH_COEFF coeff = p->coeff;
+    CS_SMOOTH_LOAD(p)
 
     if(LIKELY(p->started))
         y1 = p->y1;
@@ -213,24 +211,23 @@ static int32_t laga_next(CSOUND *csound, LAG0 *p) {
     }
 
     if (lag == p->lag) {
-        cs_float64 c = 1.0 - b1;
         for (n=offset; n<nsmps; n++) {
-            y1 = b1 * y1 + c * in[n];
+            CS_SMOOTH_ADVANCE_STEADY(y1, correction, in[n], coeff);
             out[n] = (cs_float)y1;
         }
     } else {
-        // faust uses tau2pole = exp(-1 / (lag*sr))
-        p->b1 = lag == FL(0.0) ? FL(0.0) : exp(LOG001 / (lag * p->sr));
-        cs_float64 b1_slope = CALCSLOPE(p->b1, b1, nsmps - offset);
+        CS_SMOOTH_COEFF slope;
+        LAG_COEFFICIENT(p->coeff, lag, p->sr);
+        CS_SMOOTH_SLOPE(slope, coeff, p->coeff, nsmps - offset);
         p->lag = lag;
         for (n=offset; n<nsmps; n++) {
-            b1 += b1_slope;
-            y0  = in[n];
-            y1  = y0 + b1 * (y1 - y0);
+            CS_SMOOTH_RAMP(coeff, slope);
+            CS_SMOOTH_ADVANCE(y1, correction, in[n], coeff);
             out[n] = (cs_float)y1;
         }
     }
     p->y1 = y1;
+    CS_SMOOTH_STORE(p);
     return OK;
 }
 
@@ -251,7 +248,9 @@ typedef struct {
     OPDS h;
     cs_float *out, *in, *lagtimeU, *lagtimeD, *first;
     cs_float lagu, lagd;
-    cs_float64 b1u, b1d, y1, sr;
+    cs_double y1, sr;
+    CS_SMOOTH_COEFF up, down;
+    CS_SMOOTH_CORRECTION_FIELD
     int32_t started;
 } LagUD;
 
@@ -261,8 +260,9 @@ static int32_t _lagud_init(CSOUND *csound, LagUD *p, int32_t started) {
     p->lagu = -1;
     p->lagd = -1;
     p->y1 = started ? *p->first : FL(0.0);
-    p->b1u = started ? FL(1.0) : FL(0.0);
-    p->b1d = p->b1u;
+    CS_SMOOTH_INIT(p->up, started ? FL(1.0) : FL(0.0));
+    p->down = p->up;
+    CS_SMOOTH_RESET(p);
     p->started = started;
     p->sr = CS_EKR;
     return OK;
@@ -284,7 +284,7 @@ lagud_k(CSOUND *csound, LagUD *p) {
     cs_float y0  = *p->in;
     cs_float lagu = *p->lagtimeU;
     cs_float lagd = *p->lagtimeD;
-    cs_float64 y1;
+    cs_double y1;
 
     if(UNLIKELY(em_isinfornan(y0))) {
         return PERFERRF("Non-finite value detected: %f\n", y0);
@@ -297,26 +297,16 @@ lagud_k(CSOUND *csound, LagUD *p) {
         y1 = y0;
     }
 
-    if ((lagu == p->lagu) && (lagd == p->lagd)) {
-        if (y0 > y1)
-            p->y1 = y1 = y0 + p->b1u * (y1 - y0);
-        else
-            p->y1 = y1 = y0 + p->b1d * (y1 - y0);
-        *(p->out) = (cs_float)y1;
-    } else {
-        cs_float64 sr = p->sr;
-        // faust uses tau2pole = exp(-1 / (lag*sr)), sc uses log(0.01)
-        p->b1u  = lagu == FL(0.0) ? FL(0.0) : exp(LOG001 / (lagu * sr));
+    if (lagu != p->lagu || lagd != p->lagd) {
+        LAG_COEFFICIENT(p->up, lagu, p->sr);
         p->lagu = lagu;
-        p->b1d  = lagd == FL(0.0) ? FL(0.0) : exp(LOG001 / (lagd * sr));
+        LAG_COEFFICIENT(p->down, lagd, p->sr);
         p->lagd = lagd;
-        if (y0 > y1)
-            y1 = y0 + p->b1u * (y1 - y0);
-        else
-            y1 = y0 + p->b1d * (y1 - y0);
-        *(p->out) = (cs_float)y1;
     }
+    const CS_SMOOTH_COEFF coeff = y0 > y1 ? p->up : p->down;
+    CS_SMOOTH_ADVANCE(y1, p->correction, y0, coeff);
     p->y1 = y1;
+    *p->out = (cs_float)y1;
     return OK;
 }
 
@@ -333,9 +323,9 @@ lagud_a(CSOUND *csound, LagUD *p) {
     const cs_float* restrict in = p->in;
     cs_float lagu = *p->lagtimeU;
     cs_float lagd = *p->lagtimeD;
-    cs_float64 y1;
-    cs_float64 b1u = p->b1u;
-    cs_float64 b1d = p->b1d;
+    cs_double y1;
+    CS_SMOOTH_COEFF up = p->up, down = p->down;
+    CS_SMOOTH_LOAD(p)
 
     if(LIKELY(p->started))
         y1 = p->y1;
@@ -345,39 +335,39 @@ lagud_a(CSOUND *csound, LagUD *p) {
     }
 
     if ((lagu == p->lagu) && (lagd == p->lagd)) {
-        cs_float64 cu = 1.0 - b1u;
-        cs_float64 cd = 1.0 - b1d;
         for (n=offset; n<nsmps; n++) {
             cs_float y0 = in[n];
-            if (y0 > y1)
-                y1 = b1u * y1 + cu * in[n];
-                // y1 = y0 + b1u * (y1 - y0);
-            else
-                y1 = b1d * y1 + cd * in[n];
-                // y1 = y0 + b1d * (y1 - y0);
+            const CS_SMOOTH_COEFF coeff = y0 > y1 ? up : down;
+            CS_SMOOTH_ADVANCE_STEADY(y1, correction, y0, coeff);
             out[n] = (cs_float)y1;
         }
     } else {
-        cs_float64 sr = CS_ESR;
-        // faust uses tau2pole = exp(-1 / (lag*sr))
-        p->b1u = lagu == FL(0.0) ? FL(0.0) : exp(LOG001 / (lagu * sr));
-        cs_float64 b1u_slope = CALCSLOPE(p->b1u, b1u, nsmps - offset);
+        CS_SMOOTH_COEFF up_slope, down_slope;
+        LAG_COEFFICIENT(p->up, lagu, (cs_double)CS_ESR);
+        CS_SMOOTH_SLOPE(up_slope, up, p->up, nsmps - offset);
         p->lagu = lagu;
-        p->b1d  = lagd == FL(0.0) ? FL(0.0) : exp(LOG001 / (lagd * sr));
-        cs_float64 b1d_slope = CALCSLOPE(p->b1d, b1d, nsmps - offset);
+        LAG_COEFFICIENT(p->down, lagd, (cs_double)CS_ESR);
+        CS_SMOOTH_SLOPE(down_slope, down, p->down, nsmps - offset);
         p->lagd = lagd;
         for (n=offset; n<nsmps; n++) {
             cs_float y0 = in[n];
-            b1u += b1u_slope;
-            b1d += b1d_slope;
-            if (y0 > y1)
-                y1 = y0 + b1u * (y1-y0);
-            else
-                y1 = y0 + b1d * (y1-y0);
+            CS_SMOOTH_RAMP(up, up_slope);
+            CS_SMOOTH_RAMP(down, down_slope);
+            const CS_SMOOTH_COEFF coeff = y0 > y1 ? up : down;
+            CS_SMOOTH_ADVANCE(y1, correction, y0, coeff);
             out[n] = (cs_float)y1;
         }
     }
-    p->y1 = zapgremlins(y1);
+    /* Clear denormals, non-finite values and excessively large states. */
+    const cs_double abs_y1 = y1 < FL(0.0) ? -y1 : y1;
+    if (abs_y1 > FL(1e-15) && abs_y1 < FL(1e15)) {
+      p->y1 = y1;
+      CS_SMOOTH_STORE(p);
+    }
+    else {
+      p->y1 = FL(0.0);
+      CS_SMOOTH_RESET(p);
+    }
     return OK;
 }
 
