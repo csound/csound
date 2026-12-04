@@ -19,7 +19,7 @@ TEST(SrcLinearProcess, OneSampleBlockKeepsHistoryInsideInput) {
   cs_float history = 0.f;
 
   CVTDAT dat{};
-  dat.bufferin = reinterpret_cast<float *>(staged.data());
+  dat.bufferin = reinterpret_cast<cs_float32 *>(staged.data());
   dat.data = &history;
 
   CS_VARIABLE var{};

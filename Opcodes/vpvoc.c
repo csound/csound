@@ -233,7 +233,7 @@ static int32_t vpvset_(CSOUND *csound, VPVOC *p, int32_t stringname)
                              (int32_t) chans, pvfilnam);
   }
   /* Check that pv->frSiz is a power of two too ? */
-  p->frPtr = (float*) pp.data;
+  p->frPtr = (cs_float32*) pp.data;
   p->baseFr = 0;  /* point to first data frame */
   p->maxFr = pp.nframes - 1;
   /* highest possible frame index */

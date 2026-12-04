@@ -54,16 +54,16 @@ typedef struct _atsnzaux {
 
 /* The mapped ATS header and datastart buffers always contain 64-bit doubles. */
 typedef struct atsstruct {
-  double  magic;      /* ats magic number */
-  double  sampr;      /* sampling rate */
-  double  frmsz;      /* frame size in samples */
-  double  winsz;      /* window size in samples */
-  double  npartials;  /* number of partials */
-  double  nfrms;      /* number of frames */
-  double  ampmax;     /* max amplitude */
-  double  freqmax;    /* max frequency */
-  double  dur;        /* duration seconds */
-  double  type;       /* Ats Frame type 1-4 */
+  cs_float64  magic;      /* ats magic number */
+  cs_float64  sampr;      /* sampling rate */
+  cs_float64  frmsz;      /* frame size in samples */
+  cs_float64  winsz;      /* window size in samples */
+  cs_float64  npartials;  /* number of partials */
+  cs_float64  nfrms;      /* number of frames */
+  cs_float64  ampmax;     /* max amplitude */
+  cs_float64  freqmax;    /* max frequency */
+  cs_float64  dur;        /* duration seconds */
+  cs_float64  type;       /* Ats Frame type 1-4 */
 } ATSSTRUCT;
 
 typedef struct _atsinfo {
@@ -84,7 +84,7 @@ typedef struct _atsread {
   /* of the data, so we do not print too many warnings */
   int32_t     prFlg;
   /* points to the start of the data */
-  double  *datastart;
+  cs_float64  *datastart;
   /* tells the location of the partal to output */
   /* and the number of doubles to increment to get to the next frame */
   int32_t     partialloc, frmInc;
@@ -101,7 +101,7 @@ typedef struct _atsreadnz {
   /* a flag used to indicate if we've steped out of the time range */
   /* of the data, so we do not print too many warnings */
   int32_t     prFlg;
-  double  *datastart; /* points to the start of the data */
+  cs_float64  *datastart; /* points to the start of the data */
   int32_t     nzbandloc, frmInc;
   MEMFIL  *atsmemfile;
   cs_double  timefrmInc;
@@ -126,7 +126,7 @@ typedef struct _atsadd {
   cs_double  timefrmInc;
   cs_double  MaxAmp;     /* maximum amplitude in anaylsis file */
   int32_t     firstpartial, partialinc, frmInc;
-  double  *datastart;
+  cs_float64  *datastart;
   cs_double  *oscphase;  /* oscillator phase */
   ATS_DATA_LOC *buf;
   int32_t     swapped;    /* indicates if the data file is byte swapped or not */
@@ -149,7 +149,7 @@ typedef struct _atsaddnz {
   cs_double  timefrmInc;
   cs_double  winsize;    /* size of windows in analysis file, used to */
   /*   compute RMS amplitude from energy in noise band */
-  double  *datastart;
+  cs_float64  *datastart;
 
   cs_double  buf[25];      /* stores band information for passing data */
   cs_double  phaseinc[25]; /* to create an array of noise */
@@ -180,7 +180,7 @@ struct _atsbufread {
   /*   to get at the next partial in a frame */
   cs_double  timefrmInc;
   cs_float   MaxAmp;     /* maximum amplitude in anaylsis file */
-  double  *datastart; /* pointer to the data (past the header) */
+  cs_float64  *datastart; /* pointer to the data (past the header) */
   ATSBUFREAD **source;
   ATSSTRUCT atshead;
   int32_t     swapped;    /* indicates if the data file is byte swapped or not */
@@ -206,7 +206,7 @@ typedef struct _atscross {
   cs_double  timefrmInc;
   cs_double  MaxAmp;     /* maximum amplitude in anaylsis file */
   int32_t     firstpartial, partialinc, frmInc;
-  double  *datastart;
+  cs_float64  *datastart;
   cs_double  *oscphase;  /* oscillator phase */
   ATS_DATA_LOC *buf;
   int32_t     swapped;    /* indicates if the data file is byte swapped or not */
@@ -228,7 +228,7 @@ typedef struct _atssinnoi {
   cs_double  maxFr;
   int32_t prFlg;
   cs_double  winsize; /* analysis window size for noise energy to amplitude */
-  double  *datastart;
+  cs_float64  *datastart;
 
   int32_t firstpartial;
   int32_t partialinc;

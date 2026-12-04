@@ -39,7 +39,7 @@ typedef struct {
 typedef struct {
         OPDS    h;
         cs_float   *rslt, *xsig, *istor;
-        double  prev;
+        cs_float64  prev;
 } INDIFF;
 
 typedef struct {

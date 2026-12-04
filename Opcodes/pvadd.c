@@ -34,11 +34,11 @@
 static int32_t pvx_loadfile(CSOUND *csound, const char *fname, PVADD *p);
 
 /* This is used in pvadd instead of the Fetch() from dsputil.c */
-static void FetchInForAdd(float *inp, cs_float *buf, int32 fsize,
+static void FetchInForAdd(cs_float32 *inp, cs_float *buf, int32 fsize,
                    cs_float pos, int32_t binoffset, int32_t maxbin, int32_t binincr)
 {
     int32    j;
-    float   *frame0, *frame1;
+    cs_float32   *frame0, *frame1;
     int32    base;
     cs_float   frac;
 
@@ -95,7 +95,7 @@ static int32_t pvaddset_(CSOUND *csound, PVADD *p, int32_t stringname)
     if (*p->imode == 1 || *p->imode == 2) {
       int32  n= (int32) ((p->frSiz + 2L) * (p->maxFr + 2L));
 #ifdef USE_DOUBLE
-      n = (n + 1L) * (int32) sizeof(float) / (int32) sizeof(cs_double);
+      n = (n + 1L) * (int32) sizeof(cs_float32) / (int32) sizeof(cs_double);
 #endif
       memsize += n;
     }
@@ -109,7 +109,7 @@ static int32_t pvaddset_(CSOUND *csound, PVADD *p, int32_t stringname)
       p->buf = fltp;
       if (*p->imode == 1 || *p->imode == 2) {
         fltp += PVFFTSIZE * 2;
-        p->pvcopy = (float*) ((void*) fltp);
+        p->pvcopy = (cs_float32*) ((void*) fltp);
       }
     }
     p->mems = memsize;
@@ -123,7 +123,7 @@ static int32_t pvaddset_(CSOUND *csound, PVADD *p, int32_t stringname)
    if (*p->imode == 1 || *p->imode == 2) {
      SpectralExtract(p->frPtr, p->pvcopy, size, p->maxFr,
                      (int32_t) *p->imode, *p->ifreqlim);
-     p->frPtr = (float*) p->pvcopy;
+     p->frPtr = (cs_float32*) p->pvcopy;
    }
 
     memset(p->oscphase, 0, MAXBINS*sizeof(cs_float));
@@ -246,7 +246,7 @@ static int32_t pvx_loadfile(CSOUND *csound, const char *fname, PVADD *p)
     }
     /* ignore the window spec until we can use it! */
     p->frSiz    = pp.fftsize;
-    p->frPtr    = (float*) pp.data;
+    p->frPtr    = (cs_float32*) pp.data;
     p->maxFr    = pp.nframes - 1;
     p->asr      = pp.srate;
     /* factor by which to mult expand phase diffs (ratio of samp spacings) */

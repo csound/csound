@@ -86,20 +86,20 @@ int32_t aline(CSOUND *csound, LINE *p)
 
 int32_t expset(CSOUND *csound, EXPON *p)
 {
-  double       dur, a, b;
+  cs_float64       dur, a, b;
   //printf("kr = %f , 1/kr = %f \n",CS_EKR, CS_ONEDKR);
   if (LIKELY((dur = *p->idur) > FL(0.0) )) {
     a = *p->ia;
     b = *p->ib;
     if (LIKELY((a > 0.0 && b > 0.0) || (a < 0.0 && b < 0.0))) {
-      double ratio = b/a;
+      cs_float64 ratio = b/a;
       if (LIKELY(ratio >= DBL_MIN && ratio <= DBL_MAX)) {
         p->mlt = pow(ratio, CS_ONEDSR/dur);
         p->kmlt = pow(ratio, CS_ONEDKR/dur);
       }
       else {
         /* Avoid overflow and underflow in the endpoint ratio. */
-        double logratio = log(fabs(b)) - log(fabs(a));
+        cs_float64 logratio = log(fabs(b)) - log(fabs(a));
         p->mlt = exp(logratio * CS_ONEDSR/dur);
         p->kmlt = exp(logratio * CS_ONEDKR/dur);
       }
@@ -125,7 +125,7 @@ int32_t kexpon(CSOUND *csound, EXPON *p)
 int32_t expon(CSOUND *csound, EXPON *p)
 {
   IGN(csound);
-  double val, mlt;//, inc;//, nxtval;
+  cs_float64 val, mlt;//, inc;//, nxtval;
   cs_float *ar;
   uint32_t offset = p->h.insdshead->ksmps_offset;
   uint32_t early  = p->h.insdshead->ksmps_no_end;
@@ -1007,7 +1007,7 @@ int32_t kxpsegr(CSOUND *csound, EXPSEG *p)
 int32_t expsegr(CSOUND *csound, EXPSEG *p)
 {
   IGN(csound);
-  double val, amlt;
+  cs_float64 val, amlt;
   cs_float *rs = p->rslt;
   uint32_t offset = p->h.insdshead->ksmps_offset;
   uint32_t early  = p->h.insdshead->ksmps_no_end;

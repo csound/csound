@@ -109,7 +109,7 @@ static const uint32_t PHMASK = (1 << 24) - 1;
 #define SSTRCOD    (cs_double) NAN
 #else
   extern int32 MYNAN;
-#define SSTRCOD    (float) NAN
+#define SSTRCOD    (cs_float) NAN
 #endif
 #define SSTRSIZ    1024
 #define ALLCHNLS   0x7fff

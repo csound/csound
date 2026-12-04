@@ -2522,7 +2522,7 @@ static int32_t opcode_setp_fsig_frame_valid(const PVSDAT *src,
   if(src->sliding && (frameKsmps == 0 || src->NB != src->N / 2 + 1))
     return 0;
   samples = src->sliding ? (size_t) frameKsmps : 1;
-  sampleSize = src->sliding ? sizeof(cs_float) : sizeof(float);
+  sampleSize = src->sliding ? sizeof(cs_float) : sizeof(cs_float32);
   bins = (size_t) src->N + 2;
   if(bins > SIZE_MAX / sampleSize / samples) return 0;
   return src->frame.auxp != NULL &&

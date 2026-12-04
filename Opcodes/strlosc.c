@@ -202,13 +202,13 @@
 #include <stdint.h>
 #include <string.h>
 
-static int32_t strlosc_init_helper(CSOUND *csound, double *re, double *im, const cs_float *amp_init, const cs_float *phase_init, double *start_amp, double *start_phase, bool *prev_reset) {
+static int32_t strlosc_init_helper(CSOUND *csound, cs_float64 *re, cs_float64 *im, const cs_float *amp_init, const cs_float *phase_init, cs_float64 *start_amp, cs_float64 *start_phase, bool *prev_reset) {
     if (*amp_init < FL(0.0)) {
         return csound->InitError(csound, "[strlosc] initial amplitude must be >= 0\n");
     }
 
-    double amp = (double) *amp_init;
-    double phase = (fmod((double) *phase_init, TWOPI));
+    cs_float64 amp = (cs_float64) *amp_init;
+    cs_float64 phase = (fmod((cs_float64) *phase_init, TWOPI));
     if (phase < 0.0) { phase += TWOPI; }
     *re = amp * cos(phase);
     *im = amp * sin(phase);
@@ -218,7 +218,7 @@ static int32_t strlosc_init_helper(CSOUND *csound, double *re, double *im, const
     return OK;
 }
 
-static int32_t strlosc_perf_helper(OPDS *h, cs_float *real, cs_float *imag, const cs_float *a, const cs_float *f, const cs_float *l, const cs_float *b,  double *state_re, double *state_im, const double *start_amp, const double *start_phase, const cs_float *enable, const cs_float *reset, bool *prev_reset, const cs_float *force, const cs_float *gain) {
+static int32_t strlosc_perf_helper(OPDS *h, cs_float *real, cs_float *imag, const cs_float *a, const cs_float *f, const cs_float *l, const cs_float *b,  cs_float64 *state_re, cs_float64 *state_im, const cs_float64 *start_amp, const cs_float64 *start_phase, const cs_float *enable, const cs_float *reset, bool *prev_reset, const cs_float *force, const cs_float *gain) {
     bool advance = *enable != FL(0.0);
     bool curr_reset = *reset != FL(0.0);
     bool trig = curr_reset && !*prev_reset;
@@ -234,7 +234,7 @@ static int32_t strlosc_perf_helper(OPDS *h, cs_float *real, cs_float *imag, cons
     uint32_t early = h->insdshead->ksmps_no_end;
     cs_float *re = real;
     cs_float *im = imag;
-    double dt = 1.0 / (double) h->insdshead->esr;
+    cs_float64 dt = 1.0 / (cs_float64) h->insdshead->esr;
 
     size_t n_samples = (size_t) ksmps;
     if (offset > 0) {
@@ -248,8 +248,8 @@ static int32_t strlosc_perf_helper(OPDS *h, cs_float *real, cs_float *imag, cons
         memset(im + n_samples, 0, sizeof(cs_float) * early);
     }
 
-    double amp = (double) *a;
-    double a_square = amp * amp;
+    cs_float64 amp = (cs_float64) *a;
+    cs_float64 a_square = amp * amp;
     if (a_square == 0.0) {
         if (n_samples > offset) {
             memset(re + offset, 0, sizeof(cs_float) * (n_samples - offset));
@@ -257,46 +257,46 @@ static int32_t strlosc_perf_helper(OPDS *h, cs_float *real, cs_float *imag, cons
         }
         return OK;
     }
-    double freq = (double) *f;
-    double lam = (double) *l;
-    double beta = (double) *b;
-    double x = *state_re;
-    double y = *state_im;
+    cs_float64 freq = (cs_float64) *f;
+    cs_float64 lam = (cs_float64) *l;
+    cs_float64 beta = (cs_float64) *b;
+    cs_float64 x = *state_re;
+    cs_float64 y = *state_im;
 
     /* base rotation by omega * dt, exact and constant over the block */
-    double rot_c = cos(TWOPI * freq * dt);
-    double rot_s = sin(TWOPI * freq * dt);
+    cs_float64 rot_c = cos(TWOPI * freq * dt);
+    cs_float64 rot_s = sin(TWOPI * freq * dt);
 
     bool forced = gain != NULL && force != NULL;
-    double fdt = 0.0;
+    cs_float64 fdt = 0.0;
     if (forced) {
-        fdt = (double) *gain * dt;
+        fdt = (cs_float64) *gain * dt;
         forced = fdt != 0.0;
     }
 
     /* exact radial step: |z|^2 follows a logistic equation, solved in
        closed form; e is constant over the block */
-    double e = exp(-2.0 * lam * dt);
+    cs_float64 e = exp(-2.0 * lam * dt);
 
     for (size_t i = offset; i < n_samples; i++) {
         re[i] = (cs_float) x;
         im[i] = (cs_float) y;
         if (advance) {
             if (forced) {
-                x += fdt * (double) force[i];
+                x += fdt * (cs_float64) force[i];
             }
 
-            double r_square = x * x + y * y;
-            double g = sqrt(a_square / (r_square * (1.0 - e) + a_square * e));
+            cs_float64 r_square = x * x + y * y;
+            cs_float64 g = sqrt(a_square / (r_square * (1.0 - e) + a_square * e));
             x *= g;
             y *= g;
             /* (Cayley form, no trig per sample) */
-            double t = 0.5 * beta * (a_square - r_square) * dt;
-            double inv = 1.0 / (1.0 + t * t);
-            double sh_c = (1.0 - t * t) * inv;
-            double sh_s = 2.0 * t * inv;
-            double xs = sh_c * x - sh_s * y;
-            double ys = sh_s * x + sh_c * y;
+            cs_float64 t = 0.5 * beta * (a_square - r_square) * dt;
+            cs_float64 inv = 1.0 / (1.0 + t * t);
+            cs_float64 sh_c = (1.0 - t * t) * inv;
+            cs_float64 sh_s = 2.0 * t * inv;
+            cs_float64 xs = sh_c * x - sh_s * y;
+            cs_float64 ys = sh_s * x + sh_c * y;
 
             x = rot_c * xs - rot_s * ys;
             y = rot_s * xs + rot_c * ys;
@@ -309,7 +309,7 @@ static int32_t strlosc_perf_helper(OPDS *h, cs_float *real, cs_float *imag, cons
     return OK;
 }
 
-static int32_t strlosc_arr_deinit_helper(CSOUND *csound, double **buffer) {
+static int32_t strlosc_arr_deinit_helper(CSOUND *csound, cs_float64 **buffer) {
     if (*buffer != NULL) {
         csound->Free(csound, *buffer);
         *buffer = NULL;
@@ -328,7 +328,7 @@ static bool strlosc_params_ok(size_t n, const ARRAYDAT *amp, const ARRAYDAT *fre
     return strlosc_vector_ok(amp, n) && strlosc_vector_ok(freq, n) && strlosc_vector_ok(lambda, n) && strlosc_vector_ok(beta, n);
 }
 
-static int32_t strlosc_arr_init_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, ARRAYDAT *imag, double **buffer_in, const ARRAYDAT *amp, const ARRAYDAT *freq, const ARRAYDAT *beta, const ARRAYDAT *lambda, const ARRAYDAT *forces, const ARRAYDAT *gains, const ARRAYDAT *weights, const ARRAYDAT *amp_init, const ARRAYDAT *phase_init, bool *prev_reset, size_t *n_osc, size_t *n_forces) {
+static int32_t strlosc_arr_init_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, ARRAYDAT *imag, cs_float64 **buffer_in, const ARRAYDAT *amp, const ARRAYDAT *freq, const ARRAYDAT *beta, const ARRAYDAT *lambda, const ARRAYDAT *forces, const ARRAYDAT *gains, const ARRAYDAT *weights, const ARRAYDAT *amp_init, const ARRAYDAT *phase_init, bool *prev_reset, size_t *n_osc, size_t *n_forces) {
     if (*buffer_in != NULL) {
         csound->Free(csound, *buffer_in);
         *buffer_in = NULL;
@@ -376,7 +376,7 @@ static int32_t strlosc_arr_init_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
         }
     }
 
-    double *buffer = csound->Calloc(csound, sizeof(double) * (n * 9));
+    cs_float64 *buffer = csound->Calloc(csound, sizeof(cs_float64) * (n * 9));
     if (buffer == NULL) {
         return csound->InitError(csound, "[strlosc] internal error: memory allocation failed\n");
     }
@@ -397,8 +397,8 @@ static int32_t strlosc_arr_init_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
     }
 
     for (size_t i = 0; i < n; i++) {
-        double amp = (double) amp_init->data[i];
-        double phs = (double) phase_init->data[i];
+        cs_float64 amp = (cs_float64) amp_init->data[i];
+        cs_float64 phs = (cs_float64) phase_init->data[i];
         phs = fmod(phs, TWOPI);
         if (phs < 0.0) { phs += TWOPI; }
         buffer[i * 2] = amp * cos(phs);
@@ -417,7 +417,7 @@ static int32_t strlosc_arr_init_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
     return OK;
 }
 
-static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, ARRAYDAT *imag, double *buffer_in, const ARRAYDAT *amp, const ARRAYDAT *freq, const ARRAYDAT *beta, const ARRAYDAT *lambda, const ARRAYDAT *forces, const ARRAYDAT *gains, const ARRAYDAT *weights, const cs_float k, bool *prev_reset, size_t n_osc, const cs_float *enable, const cs_float *reset, size_t n_forces) {
+static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, ARRAYDAT *imag, cs_float64 *buffer_in, const ARRAYDAT *amp, const ARRAYDAT *freq, const ARRAYDAT *beta, const ARRAYDAT *lambda, const ARRAYDAT *forces, const ARRAYDAT *gains, const ARRAYDAT *weights, const cs_float k, bool *prev_reset, size_t n_osc, const cs_float *enable, const cs_float *reset, size_t n_forces) {
     if (UNLIKELY(!strlosc_params_ok(n_osc, amp, freq, beta, lambda))) {
         return csound->PerfError(csound, h, "[strlosc] amp, freq, lambda and beta must keep length N\n");
     }
@@ -427,7 +427,7 @@ static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
     bool trig = curr_reset && !*prev_reset;
     *prev_reset = curr_reset;
 
-    double *buffer = buffer_in;
+    cs_float64 *buffer = buffer_in;
 
     for (size_t i = 0; i < n_osc; i++) {
         if (trig || !isfinite(buffer[i * 2]) || !isfinite(buffer[i * 2 + 1])) {
@@ -441,7 +441,7 @@ static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
     uint32_t early = h->insdshead->ksmps_no_end;
     cs_float *re = real->data;
     cs_float *im = imag->data;
-    double dt = 1.0 / (double) h->insdshead->esr;
+    cs_float64 dt = 1.0 / (cs_float64) h->insdshead->esr;
 
     size_t stride = real->arrayMemberSize / sizeof(cs_float);
 
@@ -470,14 +470,14 @@ static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
     /* per-oscillator factor of the exact radial step, see the scalar variant */
     size_t e_offset = n_osc * 8;
     for (size_t n = 0; n < n_osc; n++) {
-        buffer[r_offset + n * 2] = cos(TWOPI * (double) freqs[n] * dt);
-        buffer[r_offset + n * 2 + 1] = sin(TWOPI * (double) freqs[n] * dt);
-        buffer[e_offset + n] = exp(-2.0 * (double) lam[n] * dt);
+        buffer[r_offset + n * 2] = cos(TWOPI * (cs_float64) freqs[n] * dt);
+        buffer[r_offset + n * 2 + 1] = sin(TWOPI * (cs_float64) freqs[n] * dt);
+        buffer[e_offset + n] = exp(-2.0 * (cs_float64) lam[n] * dt);
     }
 
     bool coupled = advance && k != 0.0;
 
-    double *cpl = buffer + n_osc * 6;
+    cs_float64 *cpl = buffer + n_osc * 6;
 
     bool forced = gains != NULL && forces != NULL;
     size_t force_stride = 0;
@@ -488,13 +488,13 @@ static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
     for (size_t i = offset; i < n_samples; i++) {
         if (coupled) {
             for (size_t n = 0; n < n_osc; n++) {
-                double cx = 0.0;
-                double cy = 0.0;
+                cs_float64 cx = 0.0;
+                cs_float64 cy = 0.0;
                 if (amps[n] != FL(0.0)) {
-                    double xcpl = buffer[n * 2];
-                    double ycpl = buffer[n * 2 + 1];
+                    cs_float64 xcpl = buffer[n * 2];
+                    cs_float64 ycpl = buffer[n * 2 + 1];
                     for (size_t j = 0; j < n_osc; j++) {
-                        double w = (double) weights->data[n * n_osc + j];
+                        cs_float64 w = (cs_float64) weights->data[n * n_osc + j];
                         if (w == 0.0 || j == n || amps[j] == 0.0) { continue; }
                         cx += w * (buffer[j * 2] - xcpl);
                         cy += w * (buffer[j * 2 + 1] - ycpl);
@@ -506,13 +506,13 @@ static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
             }
         }
         for (size_t n = 0; n < n_osc; n++) {
-            double rot_c = buffer[r_offset + n * 2];
-            double rot_s = buffer[r_offset + n * 2 + 1];
-            double e = buffer[e_offset + n];
-            double x = buffer[n * 2];
-            double y = buffer[n * 2 + 1];
+            cs_float64 rot_c = buffer[r_offset + n * 2];
+            cs_float64 rot_s = buffer[r_offset + n * 2 + 1];
+            cs_float64 e = buffer[e_offset + n];
+            cs_float64 x = buffer[n * 2];
+            cs_float64 y = buffer[n * 2 + 1];
 
-            double a_square = (double) (amps[n] * amps[n]);
+            cs_float64 a_square = (cs_float64) (amps[n] * amps[n]);
             if (a_square == 0.0) {
                 re[n * stride + i] = FL(0.0);
                 im[n * stride + i] = FL(0.0);
@@ -529,26 +529,26 @@ static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
 
                 if (forced) {
                     const cs_float *g_row = gains->data + n * n_forces;
-                    double fx = 0.0;
+                    cs_float64 fx = 0.0;
                     for (size_t m = 0; m < n_forces; m++) {
-                        double gm = (double) g_row[m];
+                        cs_float64 gm = (cs_float64) g_row[m];
                         if (gm == 0.0) { continue; }
-                        fx += gm * (double) forces->data[m * force_stride + i];
+                        fx += gm * (cs_float64) forces->data[m * force_stride + i];
                     }
                     x += fx * dt;
                 }
 
-                double r_square = x * x + y * y;
-                double g = sqrt(a_square / (r_square * (1.0 - e) + a_square * e));
+                cs_float64 r_square = x * x + y * y;
+                cs_float64 g = sqrt(a_square / (r_square * (1.0 - e) + a_square * e));
                 x *= g;
                 y *= g;
                 /* (Cayley form, no trig per sample) */
-                double t = 0.5 * (double) betas[n] * (a_square - r_square) * dt;
-                double inv = 1.0 / (1.0 + t * t);
-                double sh_c = (1.0 - t * t) * inv;
-                double sh_s = 2.0 * t * inv;
-                double xs = sh_c * x - sh_s * y;
-                double ys = sh_s * x + sh_c * y;
+                cs_float64 t = 0.5 * (cs_float64) betas[n] * (a_square - r_square) * dt;
+                cs_float64 inv = 1.0 / (1.0 + t * t);
+                cs_float64 sh_c = (1.0 - t * t) * inv;
+                cs_float64 sh_s = 2.0 * t * inv;
+                cs_float64 xs = sh_c * x - sh_s * y;
+                cs_float64 ys = sh_s * x + sh_c * y;
 
                 x = rot_c * xs - rot_s * ys;
                 y = rot_s * xs + rot_c * ys;

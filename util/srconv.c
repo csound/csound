@@ -154,7 +154,7 @@ static int32_t srconv(CSOUND *csound, int32_t argc, char **argv)
       *i0,        /* pointer */
       *i1;        /* pointer */
 
-    float
+    cs_float32
       *window,    /* pointer to center of analysis window */
       *wj,        /* pointer to window */
       *wj1;       /* pointer to window */
@@ -537,7 +537,7 @@ static int32_t srconv(CSOUND *csound, int32_t argc, char **argv)
     invRin  =  FL(1.0) / Rin;
 
     /* make window: the window is the product of a kaiser and a sin(x)/x */
-    window = (float*) csound->Calloc(csound, (size_t) (M + 2) * sizeof(float));
+    window = (cs_float32*) csound->Calloc(csound, (size_t) (M + 2) * sizeof(cs_float32));
     WinLen = (M-1)/2;
     window += WinLen;
     wLen = (M/2 - L) / L;
@@ -547,7 +547,7 @@ static int32_t srconv(CSOUND *csound, int32_t argc, char **argv)
     for (i = 1; i <= WinLen; i++) {
       cs_double  tmp = (cs_double) N;
       tmp = tmp * sin(PI * (cs_double) i / tmp) / (PI * (cs_double) i);
-      window[i] = (float) ((cs_double) window[i] * tmp);
+      window[i] = (cs_float32) ((cs_double) window[i] * tmp);
     }
 
     if (Rout < Rin) {
@@ -563,9 +563,9 @@ static int32_t srconv(CSOUND *csound, int32_t argc, char **argv)
     else
       sum = FL(1.0) / (cs_float) window[0];
 
-    window[0] = (float) ((cs_double) window[0] * (cs_double) sum);
+    window[0] = (cs_float32) ((cs_double) window[0] * (cs_double) sum);
     for (i = 1; i <= WinLen; i++) {
-      window[i] = (float) ((cs_double) window[i] * (cs_double) sum);
+      window[i] = (cs_float32) ((cs_double) window[i] * (cs_double) sum);
       *(window - i) = window[i];
     }
 
@@ -827,7 +827,7 @@ static cs_double ino(cs_double x)
     return e;
 }
 
-static void kaiser(int32_t nf, float *w, int32_t n, int32_t ieo, cs_double beta)
+static void kaiser(int32_t nf, cs_float32 *w, int32_t n, int32_t ieo, cs_double beta)
 {
 
 /*
@@ -850,7 +850,7 @@ static void kaiser(int32_t nf, float *w, int32_t n, int32_t ieo, cs_double beta)
         xi += 0.5;
       xi = 4.0 * xi * xi;
       xi = sqrt(1.0 - (cs_double) (xi / xind));
-      w[i] = (float) (ino(beta * xi) / bes);
+      w[i] = (cs_float32) (ino(beta * xi) / bes);
     }
 }
 #endif

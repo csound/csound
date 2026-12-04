@@ -50,9 +50,9 @@ static int32_t daminit(CSOUND *csound, DAM *p)
    /* the computed values are stored in the opcode data structure p */
    /* for later use in the main processing                          */
 
-    p->rspeed = *p->rtime > FL(0.0) ? 1.0 / ((double)CS_ESR * *p->rtime)
+    p->rspeed = *p->rtime > FL(0.0) ? 1.0 / ((cs_float64)CS_ESR * *p->rtime)
                                   : INFINITY;
-    p->fspeed = *p->ftime > FL(0.0) ? 1.0 / ((double)CS_ESR * *p->ftime)
+    p->fspeed = *p->ftime > FL(0.0) ? 1.0 / ((cs_float64)CS_ESR * *p->ftime)
                                   : INFINITY;
     p->kthr = -FL(1.0);
     return OK;
@@ -66,11 +66,11 @@ static int32_t dam(CSOUND *csound, DAM *p)
 {
      IGN(csound);
     cs_float *ain,*aout;
-    double threshold, gain, comp1, comp2, exponent;
+    cs_float64 threshold, gain, comp1, comp2, exponent;
     cs_float *powerPos;
     cs_float *powerBuffer;
-    double power;
-    double tg;
+    cs_float64 power;
+    cs_float64 tg;
     uint32_t offset = p->h.insdshead->ksmps_offset;
     uint32_t early  = p->h.insdshead->ksmps_no_end;
     uint32_t i, nsmps = CS_KSMPS;

@@ -161,7 +161,7 @@ int32_t integrate(CSOUND *csound, INDIFF *p)
 {
     IGN(csound);
     cs_float       *rslt, *asig;
-    double      sum;
+    cs_float64      sum;
     uint32_t offset = p->h.insdshead->ksmps_offset;
     uint32_t early  = p->h.insdshead->ksmps_no_end;
     uint32_t n, nsmps = CS_KSMPS;

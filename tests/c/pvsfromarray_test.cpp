@@ -68,9 +68,9 @@ protected:
         EXPECT_EQ(frame->winsize, size);
         EXPECT_EQ(frame->wintype, 1);
         EXPECT_EQ(frame->framecount, 1u);
-        ASSERT_GE(frame->frame.size, (size + 2) * sizeof(float));
+        ASSERT_GE(frame->frame.size, (size + 2) * sizeof(cs_float32));
         for (int i = 0; i < size + 2; ++i)
-            EXPECT_EQ(static_cast<float *>(frame->frame.auxp)[i], 0.0f) << i;
+            EXPECT_EQ(static_cast<cs_float32 *>(frame->frame.auxp)[i], 0.0f) << i;
     }
 };
 

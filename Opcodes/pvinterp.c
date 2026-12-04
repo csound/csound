@@ -107,7 +107,7 @@ static int32_t pvbufreadset_(CSOUND *csound, PVBUFREAD *p, int32_t stringname)
     return csound->InitError(csound, Str("%d chans (not 1) in PVOC file %s\n"),
                              (int32_t) chans, pvfilnam);
   }
-  p->frPtr = (float*) pp.data;
+  p->frPtr = (cs_float32*) pp.data;
   p->maxFr = pp.nframes - 1;
   p->frPktim = (cs_float) CS_KSMPS / (cs_float) frInc;
   p->frPrtim = (*p->ifiletime != FL(0.0) ? p->asr : CS_ESR) / (cs_float) frInc;
@@ -231,7 +231,7 @@ static int32_t pvinterpset_(CSOUND *csound, PVINTERP *p, int32_t stringname)
                              (int32_t) chans, pvfilnam);
   }
   /* Check that pv->frSiz is a power of two too ? */
-  p->frPtr = (float*) pp.data;
+  p->frPtr = (cs_float32*) pp.data;
   p->baseFr = 0;  /* point to first data frame */
   p->maxFr = pp.nframes - 1;
   /* highest possible frame index */
@@ -424,7 +424,7 @@ static int32_t pvcrossset_(CSOUND *csound, PVCROSS *p, int32_t stringname)
                              (int32_t) chans, pvfilnam);
   }
   /* Check that pv->frSiz is a power of two too ? */
-  p->frPtr = (float*) pp.data;
+  p->frPtr = (cs_float32*) pp.data;
   p->baseFr = 0;  /* point to first data frame */
   p->maxFr = pp.nframes - 1;
   /* highest possible frame index */

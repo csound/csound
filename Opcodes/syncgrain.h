@@ -121,7 +121,7 @@ typedef struct _syncgrain {
     AUXCH index;
     AUXCH envindex;
     AUXCH envincr;
-    float start,frac;
+    cs_float32 start,frac;
 } syncgrain;
 
 typedef struct _syncgrainl {
@@ -146,7 +146,7 @@ typedef struct _syncgrainl {
     AUXCH streamon;
     AUXCH index;
     AUXCH envindex;
-    float start,frac;
+    cs_float32 start,frac;
     int32_t firsttime;
 } syncgrainloop;
 

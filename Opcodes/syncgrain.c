@@ -80,7 +80,7 @@ static int32_t syncgrain_process(CSOUND *csound, syncgrain *p)
     cs_float   *datap = p->sfunc->ftable;
     cs_float   *ftable = p->efunc->ftable;
 
-    float   start = p->start, frac = p->frac;
+    cs_float32   start = p->start, frac = p->frac;
     cs_double  *index = (cs_double *) p->index.auxp;
     cs_double  *envindex = (cs_double *) p->envindex.auxp;
     cs_double  *envincrn = (cs_double *) p->envincr.auxp;
@@ -232,7 +232,7 @@ static int32_t syncgrainloop_process(CSOUND *csound, syncgrainloop *p)
     cs_float   *datap = p->sfunc->ftable;
     cs_float   *ftable = p->efunc->ftable;
     int32_t     *streamon = (int32_t *) p->streamon.auxp;
-    float   start = p->start, frac = p->frac;
+    cs_float32   start = p->start, frac = p->frac;
     cs_double  *index = (cs_double *) p->index.auxp;
     cs_double  *envindex = (cs_double *) p->envindex.auxp;
     uint32_t offset = p->h.insdshead->ksmps_offset;
@@ -389,10 +389,10 @@ typedef struct _filegrain {
     AUXCH   streamon;
     AUXCH   index;
     AUXCH   envindex;
-    float   start,frac;
+    cs_float32   start,frac;
     int32_t     read1,read2;
     uint32  pos;
-    float   trigger;
+    cs_float32   trigger;
     int32_t     nChannels;
     int64_t  flen;
     cs_float pscale;
@@ -491,7 +491,7 @@ static int32_t filegrain_process(CSOUND *csound, filegrain *p)
     cs_float   *datap = (cs_float *) p->buffer.auxp;
     cs_float   *ftable = p->efunc->ftable;
     int32_t     *streamon = (int32_t *) p->streamon.auxp;
-    float   start = p->start, frac = p->frac, jump;
+    cs_float32   start = p->start, frac = p->frac, jump;
     cs_double  *index = (cs_double *) p->index.auxp;
     cs_double  *envindex = (cs_double *) p->envindex.auxp;
     uint32_t offset = p->h.insdshead->ksmps_offset;
@@ -506,7 +506,7 @@ static int32_t filegrain_process(CSOUND *csound, filegrain *p)
     int32_t     items, chans = p->nChannels, tndx,endx,n, negpos;
     uint32  pos = p->pos;
     int64_t    flen = p->flen;
-    float   trigger = p->trigger, incr;
+    cs_float32   trigger = p->trigger, incr;
 
     memset(sig, 0, DGRAIN_MAXCHAN*sizeof(cs_float));
 

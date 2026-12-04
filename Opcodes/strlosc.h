@@ -214,10 +214,10 @@ typedef struct {
     cs_float *enable;
     cs_float *reset;
     // private
-    double state_re;
-    double state_im;
-    double start_amp;
-    double start_phase;
+    cs_float64 state_re;
+    cs_float64 state_im;
+    cs_float64 start_amp;
+    cs_float64 start_phase;
     bool prev_reset;
 } STRLOSC;
 
@@ -238,10 +238,10 @@ typedef struct {
     cs_float *enable;
     cs_float *reset;
     // private
-    double state_re;
-    double state_im;
-    double start_amp;
-    double start_phase;
+    cs_float64 state_re;
+    cs_float64 state_im;
+    cs_float64 start_amp;
+    cs_float64 start_phase;
     bool prev_reset;
 } STRLOSC_FORCE;
 
@@ -262,7 +262,7 @@ typedef struct {
     cs_float *enable;
     cs_float *reset;
     // private
-    double *buffer; // state re/im | initial amp | initial phase | rotation | cx/cy
+    cs_float64 *buffer; // state re/im | initial amp | initial phase | rotation | cx/cy
     bool prev_reset;
     size_t n_osc;
 } STRLOSC_ARR;
@@ -286,7 +286,7 @@ typedef struct {
     cs_float *enable;
     cs_float *reset;
     // private
-    double *buffer; // state re/im | initial amp | initial phase | rotation | cx/cy
+    cs_float64 *buffer; // state re/im | initial amp | initial phase | rotation | cx/cy
     bool prev_reset;
     size_t n_osc;
     size_t n_forces;

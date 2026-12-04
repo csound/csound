@@ -363,9 +363,9 @@ TEST_F (ChannelTests, PVSOpcodes)
     constexpr int32_t overlap = 256;
     constexpr int32_t windowSize = 1024;
     constexpr size_t frameLength = fftSize + 2;
-    float frame[frameLength];
+    cs_float32 frame[frameLength];
     for (size_t i = 0; i < frameLength; ++i)
-      frame[i] = static_cast<float>(i) + 0.25f;
+      frame[i] = static_cast<cs_float32>(i) + 0.25f;
 
     int32_t err = csoundCompileOrc(csound, orc5);
     ASSERT_EQ(CSOUND_SUCCESS, err);
@@ -384,7 +384,7 @@ TEST_F (ChannelTests, PVSOpcodes)
     ASSERT_NE(nullptr, invalidDestination);
 
     PVSDAT invalidInput = *input;
-    invalidInput.frame.size -= sizeof(float);
+    invalidInput.frame.size -= sizeof(cs_float32);
     EXPECT_EQ(CSOUND_ERROR,
               csoundSetPvsChannel(csound, "invalid-input", &invalidInput));
     ASSERT_EQ(CSOUND_SUCCESS,
@@ -415,7 +415,7 @@ TEST_F (ChannelTests, PVSOpcodes)
     EXPECT_EQ(windowSize, csoundPvsDataWindowSize(output));
     EXPECT_EQ(PVS_AMP_FREQ, csoundPvsDataFormat(output));
 
-    const float *outputFrame = csoundGetPvsData(output);
+    const cs_float32 *outputFrame = csoundGetPvsData(output);
     ASSERT_NE(nullptr, outputFrame);
     for (size_t i = 0; i < frameLength; ++i)
       EXPECT_EQ(frame[i], outputFrame[i]) << "frame index " << i;

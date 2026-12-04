@@ -78,7 +78,7 @@ static void fsig_copy_value(CSOUND* csound, const CS_TYPE* cstype, void* dest,
     }
     return;
   }
-  size_t bytes = (size_t)(N + 2) * sizeof(float);
+  size_t bytes = (size_t)(N + 2) * sizeof(cs_float32);
   if(fsigout->frame.auxp == NULL ||
      fsigout->frame.size < bytes)
     ((CSOUND *)csound)->AuxAlloc(csound, bytes, &fsigout->frame);

@@ -89,7 +89,7 @@ static int playopen_(CSOUND *csound, const csRtAudioParams *parm)
         // Note that buffer sample size is float, source is cs_float (double!)
         Generator *gen =
            new Generator(parm->sampleRate, parm->nChannels,
-                         parm->bufSamp_SW*sizeof(float)*parm->nChannels,
+                         parm->bufSamp_SW*sizeof(cs_float32)*parm->nChannels,
                          sizeof(cs_float));
         *playdata = gen;
         setSigAudio(csound);
@@ -111,7 +111,7 @@ static void rtplay_(CSOUND *csound, const cs_float *outbuf, int nbytes)
 {
         Generator * gen = (Generator *)*csound->GetRtPlayUserData(csound);
         if (!gen) return;
-        if (gen->mBufSize*(sizeof(cs_float)/sizeof(float)) < (size_t)nbytes) {
+        if (gen->mBufSize*(sizeof(cs_float)/sizeof(cs_float32)) < (size_t)nbytes) {
           // we assume cs_float === double for now...
           csound->ErrorMsg(csound,
                            Str("buffer mismatch! source %d <>  dest %ld\n"),
@@ -134,7 +134,7 @@ static void rtclose_(CSOUND *csound)
 //      Generator * gen = (Generator *)*csound->GetRtPlayUserData(csound);
         Generator * gen = (Generator *)*playdata;
         if (gen != NULL && gen->mFrameRate > 0 && gen->mChans > 0) {
-          size_t frames = gen->mBufSize / (sizeof(float) * gen->mChans);
+          size_t frames = gen->mBufSize / (sizeof(cs_float32) * gen->mChans);
           snooze((bigtime_t) (1000000.0 * frames / gen->mFrameRate));
         }
         delete gen;

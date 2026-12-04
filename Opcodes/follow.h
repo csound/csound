@@ -39,5 +39,5 @@ typedef struct {
         OPDS    h;
         cs_float   *out, *in, *attack, *release;
         cs_float   lastatt, lastrel;
-        double  envelope, ga, gr;
+        cs_float64  envelope, ga, gr;
 } ENV;

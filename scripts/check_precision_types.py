@@ -21,7 +21,8 @@ VENDOR_PREFIXES = ("InOut/libmpadec/", "util/SDIF/")
 VENDOR_FILES = {"InOut/alphanumcmp.c", "OOps/pffft.c", "Opcodes/tl/fractalnoise.cpp"}
 TYPEDEF_HEADER = Path("include/csound_types.h")
 TYPEDEF = re.compile(
-    rb"^[ \t]*typedef[ \t]+(float|double)[ \t]+cs_(?:float|double)[ \t]*;",
+    rb"^[ \t]*typedef[ \t]+(float(?=[ \t]+cs_float32[ \t]*;)"
+    rb"|double(?=[ \t]+cs_float64[ \t]*;))",
     re.MULTILINE,
 )
 

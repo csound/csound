@@ -29,7 +29,7 @@ public:
 
     virtual void SetUp ()
     {
-        rb = csoundCreateCircularBuffer (csound, 512, sizeof (float));
+        rb = csoundCreateCircularBuffer (csound, 512, sizeof (cs_float32));
         ASSERT_TRUE (rb != 0);
     }
 
@@ -49,7 +49,7 @@ TEST_F (CircularBufferTests, testReadWrite)
 
     // Write test
     for (i = 0 ; i <256; i++) {
-        float val = i;
+        cs_float32 val = i;
         written = csoundWriteCircularBuffer(csound, rb, &val, 1);
         if (written != 1) {
             break;
@@ -59,7 +59,7 @@ TEST_F (CircularBufferTests, testReadWrite)
     ASSERT_TRUE (written == 1);
 
     // Read test
-    float invals[256];
+    cs_float32 invals[256];
     int32_t read = csoundReadCircularBuffer(csound, rb, invals, 256);
     ASSERT_EQ (read, 256);
 
@@ -70,12 +70,12 @@ TEST_F (CircularBufferTests, testReadWrite)
 
 TEST_F (CircularBufferTests, testRequestedCapacity)
 {
-    float outvals[512];
-    float invals[512];
-    float val = 512.0f;
+    cs_float32 outvals[512];
+    cs_float32 invals[512];
+    cs_float32 val = 512.0f;
 
     for (int32_t i = 0; i < 512; i++) {
-        outvals[i] = (float) i;
+        outvals[i] = (cs_float32) i;
     }
 
     int32_t written = csoundWriteCircularBuffer(csound, rb, outvals, 512);
@@ -97,18 +97,18 @@ TEST_F (CircularBufferTests, testRequestedCapacity)
 
 TEST_F (CircularBufferTests, RejectsInvalidDimensions)
 {
-    EXPECT_EQ(csoundCreateCircularBuffer(csound, 0, sizeof(float)), nullptr);
-    EXPECT_EQ(csoundCreateCircularBuffer(csound, -1, sizeof(float)), nullptr);
+    EXPECT_EQ(csoundCreateCircularBuffer(csound, 0, sizeof(cs_float32)), nullptr);
+    EXPECT_EQ(csoundCreateCircularBuffer(csound, -1, sizeof(cs_float32)), nullptr);
     EXPECT_EQ(csoundCreateCircularBuffer(csound, 1, 0), nullptr);
     EXPECT_EQ(csoundCreateCircularBuffer(csound, 1, -1), nullptr);
     EXPECT_EQ(csoundCreateCircularBuffer(
-                  csound, std::numeric_limits<int32_t>::max(), sizeof(float)),
+                  csound, std::numeric_limits<int32_t>::max(), sizeof(cs_float32)),
               nullptr);
 }
 
 TEST_F (CircularBufferTests, RejectsNonPositiveTransferCounts)
 {
-    float value = 1.0f;
+    cs_float32 value = 1.0f;
     EXPECT_EQ(csoundWriteCircularBuffer(csound, rb, &value, -1), 0);
     EXPECT_EQ(csoundReadCircularBuffer(csound, rb, &value, -1), 0);
     EXPECT_EQ(csoundPeekCircularBuffer(csound, rb, &value, -1), 0);
@@ -121,12 +121,12 @@ TEST_F (CircularBufferTests, testReadWriteDiffSizes)
     int32_t i, j;
 
     for (i = 0 ; i <256; i++) {
-        float val = i;
+        cs_float32 val = i;
         csoundWriteCircularBuffer(csound, rb, &val, 1);
     }
 
-    float invals[512];
-    float outvals[512];
+    cs_float32 invals[512];
+    cs_float32 outvals[512];
 
     for (i = 256 ; i <512; i++) {
         invals[i] = i;
@@ -152,12 +152,12 @@ TEST_F (CircularBufferTests, testPeeking)
     int32_t i, j;
 
     for (i = 0 ; i <256; i++) {
-        float val = i;
+        cs_float32 val = i;
         csoundWriteCircularBuffer(csound, rb, &val, 1);
     }
 
-    float invals[512];
-    float outvals[512];
+    cs_float32 invals[512];
+    cs_float32 outvals[512];
 
     for (i = 256 ; i <512; i++) {
         invals[i] = i;
@@ -192,7 +192,7 @@ TEST_F (CircularBufferTests, testPeeking)
 TEST_F (CircularBufferTests, testCheckSpace)
 {
     int32_t i;
-    float buf[SIZ] = {};
+    cs_float32 buf[SIZ] = {};
     i = csoundWriteCircularBuffer(csound, rb, buf, SIZ);
     ASSERT_EQ(i, SIZ);
     i = csoundCheckCircularBuffer(csound, rb, 1);
@@ -207,12 +207,12 @@ TEST_F (CircularBufferTests, testWraping)
     int32_t i;
 
     for (i = 0 ; i <16; i++) {
-        float val = i;
+        cs_float32 val = i;
         csoundWriteCircularBuffer(csound, rb, &val, 1);
     }
 
     for (i = 0 ; i < 65; i++) {
-        float val;
+        cs_float32 val;
         int32_t read = csoundReadCircularBuffer(csound, rb, &val, 1);
         ASSERT_EQ (read, 1);
         ASSERT_EQ (val, i);

@@ -149,7 +149,7 @@ static int32_t psynth_process(CSOUND *csound, _PSYN *p)
     int32_t     contin = 0;
     int32_t     tracks = p->tracks, maxtracks = (int32_t) *p->maxtracks;
     cs_float   *tab = p->func->ftable, *out = p->out;
-    float   *fin = (float *) p->fin->frame.auxp;
+    cs_float32   *fin = (cs_float32 *) p->fin->frame.auxp;
     uint32_t offset = p->h.insdshead->ksmps_offset;
     uint32_t early  = p->h.insdshead->ksmps_no_end;
     uint32_t n, nsmps = CS_KSMPS;
@@ -318,7 +318,7 @@ static int32_t psynth2_process(CSOUND *csound, _PSYN2 *p)
     int32_t     contin = 0;
     int32_t     tracks = p->tracks, maxtracks = (int32_t) *p->maxtracks;
     cs_float   *tab = p->func->ftable, *out = p->out;
-    float   *fin = (float *) p->fin->frame.auxp;
+    cs_float32   *fin = (cs_float32 *) p->fin->frame.auxp;
     uint32_t offset = p->h.insdshead->ksmps_offset;
     uint32_t early  = p->h.insdshead->ksmps_no_end;
     uint32_t n, nsmps = CS_KSMPS;
@@ -462,7 +462,7 @@ static int32_t psynth3_process(CSOUND *csound, _PSYN *p)
     int32_t     contin = 0;
     int32_t     tracks = p->tracks, maxtracks = (int32_t) *p->maxtracks;
     cs_float   *tab = p->func->ftable, *out = p->out;
-    float   *fin = (float *) p->fin->frame.auxp;
+    cs_float32   *fin = (cs_float32 *) p->fin->frame.auxp;
     uint32_t offset = p->h.insdshead->ksmps_offset;
     uint32_t early  = p->h.insdshead->ksmps_no_end;
     uint32_t n, nsmps = CS_KSMPS;
@@ -610,9 +610,9 @@ static int32_t trans_init(CSOUND *csound, _PTRANS *p)
 
     p->numbins = numbins = (p->fout->N = p->fin->N) / 2 + 1;
     if (p->fout->frame.auxp == NULL ||
-        p->fout->frame.size < sizeof(float) * numbins * 4)
-      csound->AuxAlloc(csound, sizeof(float) * numbins * 4, &p->fout->frame);
-    ((float *) p->fout->frame.auxp)[3] = -1.0f;
+        p->fout->frame.size < sizeof(cs_float32) * numbins * 4)
+      csound->AuxAlloc(csound, sizeof(cs_float32) * numbins * 4, &p->fout->frame);
+    ((cs_float32 *) p->fout->frame.auxp)[3] = -1.0f;
 
     p->fout->overlap = p->fin->overlap;
     p->fout->winsize = p->fin->winsize;
@@ -629,8 +629,8 @@ static int32_t trscale_process(CSOUND *csound, _PTRANS *p)
     cs_float   scale = *p->kpar;
     cs_float   gain = (p->kgain != NULL ? *p->kgain : FL(1.0));
     cs_float   nyq = CS_ESR * FL(0.5);
-    float   *framein = (float *) p->fin->frame.auxp;
-    float   *frameout = (float *) p->fout->frame.auxp;
+    cs_float32   *framein = (cs_float32 *) p->fin->frame.auxp;
+    cs_float32   *frameout = (cs_float32 *) p->fout->frame.auxp;
     int32_t i = 0, id /* = (int32_t) framein[3]*/, end = p->numbins * 4;
     cs_float   outfr;
 
@@ -643,10 +643,10 @@ static int32_t trscale_process(CSOUND *csound, _PTRANS *p)
         outfr = framein[i + 1] * scale;
         if (UNLIKELY(!(outfr >= FL(0.0))))
           outfr = FL(0.0);
-        frameout[i + 1] = (float) (outfr < nyq ? outfr : nyq);
+        frameout[i + 1] = (cs_float32) (outfr < nyq ? outfr : nyq);
         frameout[i + 2] = framein[i + 2];
         id = (int32_t) framein[i + 3];
-        frameout[i + 3] = (float) id;
+        frameout[i + 3] = (cs_float32) id;
         i += 4;
       } while (id != -1 && i < end);
       p->fout->framecount = p->lastframe = p->fin->framecount;
@@ -660,8 +660,8 @@ static int32_t trshift_process(CSOUND *csound, _PTRANS *p)
     cs_float   shift = *p->kpar;
     cs_float   gain = (p->kgain != NULL ? *p->kgain : FL(1.0));
     cs_float   nyq = CS_ESR * FL(0.5);
-    float   *framein = (float *) p->fin->frame.auxp;
-    float   *frameout = (float *) p->fout->frame.auxp;
+    cs_float32   *framein = (cs_float32 *) p->fin->frame.auxp;
+    cs_float32   *frameout = (cs_float32 *) p->fout->frame.auxp;
     int32_t     i = 0, id /* = (int32_t) framein[3]*/, end = p->numbins * 4;
     cs_float   outfr;
 
@@ -674,10 +674,10 @@ static int32_t trshift_process(CSOUND *csound, _PTRANS *p)
         outfr = framein[i + 1] + shift;
         if (UNLIKELY(!(outfr >= FL(0.0))))
           outfr = FL(0.0);
-        frameout[i + 1] = (float) (outfr < nyq ? outfr : nyq);
+        frameout[i + 1] = (cs_float32) (outfr < nyq ? outfr : nyq);
         frameout[i + 2] = framein[i + 2];
         id = (int32_t) framein[i + 3];
-        frameout[i + 3] = (float) id;
+        frameout[i + 3] = (cs_float32) id;
         i += 4;
       } while (id != -1 && i < end);
       p->fout->framecount = p->lastframe = p->fin->framecount;
@@ -707,9 +707,9 @@ static int32_t trlowest_init(CSOUND *csound, _PLOW *p)
 
     p->numbins = numbins = (p->fout->N = p->fin->N) / 2 + 1;
     if (p->fout->frame.auxp == NULL ||
-        p->fout->frame.size < sizeof(float) * numbins * 4)
-      csound->AuxAlloc(csound, sizeof(float) * numbins * 4, &p->fout->frame);
-    ((float *) p->fout->frame.auxp)[3] = -1.0f;
+        p->fout->frame.size < sizeof(cs_float32) * numbins * 4)
+      csound->AuxAlloc(csound, sizeof(cs_float32) * numbins * 4, &p->fout->frame);
+    ((cs_float32 *) p->fout->frame.auxp)[3] = -1.0f;
 
     p->fout->overlap = p->fin->overlap;
     p->fout->winsize = p->fin->winsize;
@@ -725,9 +725,9 @@ static int32_t trlowest_process(CSOUND *csound, _PLOW *p)
 {
     cs_float   scale = *p->kpar;
     cs_float   nyq = CS_ESR * FL(0.5);
-    float   lowest = (float) nyq, outamp = 0.0f, outph = 0.0f, outid = -1.0f;
-    float   *framein = (float *) p->fin->frame.auxp;
-    float   *frameout = (float *) p->fout->frame.auxp;
+    cs_float32   lowest = (cs_float32) nyq, outamp = 0.0f, outph = 0.0f, outid = -1.0f;
+    cs_float32   *framein = (cs_float32 *) p->fin->frame.auxp;
+    cs_float32   *frameout = (cs_float32 *) p->fout->frame.auxp;
     int32_t i = 0, id /* = (int32_t) framein[3]*/, end = p->numbins * 4;
 
     if (p->lastframe < p->fin->framecount) {
@@ -759,9 +759,9 @@ static int32_t trhighest_process(CSOUND *csound, _PLOW *p)
 {
     IGN(csound);
     cs_float   scale = *p->kpar;
-    float   highest = 0.0f, outamp = 0.0f, outph = 0.0f, outid = -1.0f;
-    float   *framein = (float *) p->fin->frame.auxp;
-    float   *frameout = (float *) p->fout->frame.auxp;
+    cs_float32   highest = 0.0f, outamp = 0.0f, outph = 0.0f, outid = -1.0f;
+    cs_float32   *framein = (cs_float32 *) p->fin->frame.auxp;
+    cs_float32   *frameout = (cs_float32 *) p->fout->frame.auxp;
     int32_t i = 0, id /* = (int32_t) framein[3]*/, end = p->numbins * 4;
 
     if (p->lastframe < p->fin->framecount) {
@@ -814,9 +814,9 @@ static int32_t trsplit_init(CSOUND *csound, _PSPLIT *p)
 
     p->numbins = numbins = (p->fsig2->N = p->fsig1->N = p->fsig3->N) / 2 + 1;
     if (p->fsig1->frame.auxp == NULL ||
-        p->fsig1->frame.size < sizeof(float) * numbins * 4)
-      csound->AuxAlloc(csound, sizeof(float) * numbins * 4, &p->fsig1->frame);
-    ((float *) p->fsig1->frame.auxp)[3] = -1.0f;
+        p->fsig1->frame.size < sizeof(cs_float32) * numbins * 4)
+      csound->AuxAlloc(csound, sizeof(cs_float32) * numbins * 4, &p->fsig1->frame);
+    ((cs_float32 *) p->fsig1->frame.auxp)[3] = -1.0f;
 
     p->fsig1->overlap = p->fsig3->overlap;
     p->fsig1->winsize = p->fsig3->winsize;
@@ -824,10 +824,10 @@ static int32_t trsplit_init(CSOUND *csound, _PSPLIT *p)
     p->fsig1->framecount = 1;
     p->fsig1->format = PVS_TRACKS;
     if (p->fsig2->frame.auxp == NULL ||
-        p->fsig2->frame.size < sizeof(float) * numbins * 4)
-      csound->AuxAlloc(csound, sizeof(float) * numbins * 4, &p->fsig2->frame);
+        p->fsig2->frame.size < sizeof(cs_float32) * numbins * 4)
+      csound->AuxAlloc(csound, sizeof(cs_float32) * numbins * 4, &p->fsig2->frame);
 
-    ((float *) p->fsig2->frame.auxp)[3] = -1.0f;
+    ((cs_float32 *) p->fsig2->frame.auxp)[3] = -1.0f;
     p->fsig2->overlap = p->fsig3->overlap;
     p->fsig2->winsize = p->fsig3->winsize;
     p->fsig2->wintype = p->fsig3->wintype;
@@ -845,9 +845,9 @@ static int32_t trsplit_process(CSOUND *csound, _PSPLIT *p)
     cs_float   split = *p->kpar;
     cs_float   gain1 = (p->kgain1 != NULL ? *p->kgain1 : FL(1.0));
     cs_float   gain2 = (p->kgain2 != NULL ? *p->kgain2 : FL(1.0));
-    float   *framein = (float *) p->fsig3->frame.auxp;
-    float   *frameout1 = (float *) p->fsig1->frame.auxp;
-    float   *frameout2 = (float *) p->fsig2->frame.auxp;
+    cs_float32   *framein = (cs_float32 *) p->fsig3->frame.auxp;
+    cs_float32   *frameout1 = (cs_float32 *) p->fsig1->frame.auxp;
+    cs_float32   *frameout2 = (cs_float32 *) p->fsig2->frame.auxp;
     int32_t i = 0, id /* = (int32_t) framein[3]*/, end = p->numbins * 4;
     int32_t     trkcnt1 = 0, trkcnt2 = 0;
 
@@ -862,7 +862,7 @@ static int32_t trsplit_process(CSOUND *csound, _PSPLIT *p)
           frameout1[trkcnt1 + 1] = framein[i + 1];
           frameout1[trkcnt1 + 2] = framein[i + 2];
           id = (int32_t) framein[i + 3];
-          frameout1[trkcnt1 + 3] = (float) id;
+          frameout1[trkcnt1 + 3] = (cs_float32) id;
           trkcnt1 += 4;
         }
         else {
@@ -873,7 +873,7 @@ static int32_t trsplit_process(CSOUND *csound, _PSPLIT *p)
           frameout2[trkcnt2 + 1] = framein[i + 1];
           frameout2[trkcnt2 + 2] = framein[i + 2];
           id = (int32_t) framein[i + 3];
-          frameout2[trkcnt2 + 3] = (float) id;
+          frameout2[trkcnt2 + 3] = (cs_float32) id;
           trkcnt2 += 4;
         }
         i += 4;
@@ -915,9 +915,9 @@ static int32_t trmix_init(CSOUND *csound, _PSMIX *p)
 
     p->numbins = numbins = (p->fsig1->N = p->fsig2->N) / 2 + 1;
     if (p->fsig1->frame.auxp == NULL ||
-        p->fsig1->frame.size < sizeof(float) * numbins * 4)
-      csound->AuxAlloc(csound, sizeof(float) * numbins * 4, &p->fsig1->frame);
-    ((float *) p->fsig1->frame.auxp)[3] = -1.0f;
+        p->fsig1->frame.size < sizeof(cs_float32) * numbins * 4)
+      csound->AuxAlloc(csound, sizeof(cs_float32) * numbins * 4, &p->fsig1->frame);
+    ((cs_float32 *) p->fsig1->frame.auxp)[3] = -1.0f;
 
     p->fsig1->overlap = p->fsig2->overlap;
     p->fsig1->winsize = p->fsig2->winsize;
@@ -932,9 +932,9 @@ static int32_t trmix_init(CSOUND *csound, _PSMIX *p)
 static int32_t trmix_process(CSOUND *csound, _PSMIX *p)
 {
      IGN(csound);
-    float   *framein2 = (float *) p->fsig3->frame.auxp;
-    float   *frameout = (float *) p->fsig1->frame.auxp;
-    float   *framein1 = (float *) p->fsig2->frame.auxp;
+    cs_float32   *framein2 = (cs_float32 *) p->fsig3->frame.auxp;
+    cs_float32   *frameout = (cs_float32 *) p->fsig1->frame.auxp;
+    cs_float32   *framein1 = (cs_float32 *) p->fsig2->frame.auxp;
     int32_t   i = 0, j = 0, id = (int32_t) framein1[3], end = p->numbins * 4;
 
     if (p->lastframe < p->fsig2->framecount) {
@@ -943,7 +943,7 @@ static int32_t trmix_process(CSOUND *csound, _PSMIX *p)
         frameout[i] = framein1[i];
         frameout[i + 1] = framein1[i + 1];
         frameout[i + 2] = framein1[i + 2];
-        frameout[i + 3] = (float) id;
+        frameout[i + 3] = (cs_float32) id;
         i += 4;
         id = (int32_t) framein1[i + 3];
       }
@@ -952,7 +952,7 @@ static int32_t trmix_process(CSOUND *csound, _PSMIX *p)
         frameout[i] = framein2[j];
         frameout[i + 1] = framein2[j + 1];
         frameout[i + 2] = framein2[j + 2];
-        frameout[i + 3] = (float) id;
+        frameout[i + 3] = (cs_float32) id;
         i += 4;
         j += 4;
         id = (int32_t) framein2[j + 3];
@@ -994,9 +994,9 @@ static int32_t trfil_init(CSOUND *csound, _PSFIL *p)
     p->len = p->tab->flen;
     p->numbins = numbins = (p->fout->N = p->fin->N) / 2 + 1;
     if (p->fout->frame.auxp == NULL ||
-        p->fout->frame.size < sizeof(float) * numbins * 4)
-      csound->AuxAlloc(csound, sizeof(float) * numbins * 4, &p->fout->frame);
-    ((float *) p->fout->frame.auxp)[3] = -1.0f;
+        p->fout->frame.size < sizeof(cs_float32) * numbins * 4)
+      csound->AuxAlloc(csound, sizeof(cs_float32) * numbins * 4, &p->fout->frame);
+    ((cs_float32 *) p->fout->frame.auxp)[3] = -1.0f;
 
     p->fout->overlap = p->fin->overlap;
     p->fout->winsize = p->fin->winsize;
@@ -1013,8 +1013,8 @@ static int32_t trfil_process(CSOUND *csound, _PSFIL *p)
     cs_float   amnt = *p->kpar, gain = FL(1.0);
     cs_float   nyq = CS_ESR * FL(0.5);
     cs_float   *fil = p->tab->ftable;
-    float   *framein = (float *) p->fin->frame.auxp;
-    float   *frameout = (float *) p->fout->frame.auxp;
+    cs_float32   *framein = (cs_float32 *) p->fin->frame.auxp;
+    cs_float32   *frameout = (cs_float32 *) p->fout->frame.auxp;
     int32_t i = 0, id /* = (int32_t) framein[3]*/, len = p->len,
             end = p->numbins * 4;
 
@@ -1041,11 +1041,11 @@ static int32_t trfil_process(CSOUND *csound, _PSFIL *p)
           frac = pos - posi;
           gain = fil[posi] + frac * (fil[posi + 1] - fil[posi]);
         }
-        frameout[i] = (float) (framein[i] * (FL(1.0) - amnt + gain * amnt));
+        frameout[i] = (cs_float32) (framein[i] * (FL(1.0) - amnt + gain * amnt));
         frameout[i + 1] = fr;
         frameout[i + 2] = framein[i + 2];
         id = (int32_t) framein[i + 3];
-        frameout[i + 3] = (float) id;
+        frameout[i + 3] = (cs_float32) id;
         i += 4;
       } while (id != -1 && i < end);
       if (i - 1 < p->numbins * 4)
@@ -1084,9 +1084,9 @@ static int32_t trcross_init(CSOUND *csound, _PSCROSS *p)
 
     p->numbins = numbins = (p->fsig1->N = p->fsig2->N) / 2 + 1;
     if (p->fsig1->frame.auxp == NULL ||
-        p->fsig1->frame.size < sizeof(float) * numbins * 4)
-      csound->AuxAlloc(csound, sizeof(float) * numbins * 4, &p->fsig1->frame);
-    ((float *) p->fsig1->frame.auxp)[3] = -1.0f;
+        p->fsig1->frame.size < sizeof(cs_float32) * numbins * 4)
+      csound->AuxAlloc(csound, sizeof(cs_float32) * numbins * 4, &p->fsig1->frame);
+    ((cs_float32 *) p->fsig1->frame.auxp)[3] = -1.0f;
 
     p->fsig1->overlap = p->fsig2->overlap;
     p->fsig1->winsize = p->fsig2->winsize;
@@ -1103,11 +1103,11 @@ static int32_t trcross_process(CSOUND *csound, _PSCROSS *p)
      IGN(csound);
     cs_float   interval = *p->kpar1, bal = *p->kpar2;
     int32_t mode = p->kpar3 != NULL ? (int32_t) *p->kpar3 : 0;
-    float   *framein2 = (float *) p->fsig3->frame.auxp;
-    float   *frameout = (float *) p->fsig1->frame.auxp;
-    float   *framein1 = (float *) p->fsig2->frame.auxp;
+    cs_float32   *framein2 = (cs_float32 *) p->fsig3->frame.auxp;
+    cs_float32   *frameout = (cs_float32 *) p->fsig1->frame.auxp;
+    cs_float32   *framein1 = (cs_float32 *) p->fsig2->frame.auxp;
     int32_t     i = 0, j = 0, nomatch = 1, id, end = p->numbins * 4;
-    float   max = 0;
+    cs_float32   max = 0;
     cs_float   boundup, boundown;
     int32_t     maxj = -1;
 
@@ -1138,20 +1138,20 @@ static int32_t trcross_process(CSOUND *csound, _PSCROSS *p)
         if (!nomatch) {
           if (mode < 1)
             frameout[i] =
-                (float) ((framein1[i] * (max ? framein2[maxj] / max : 1.0f)) *
+                (cs_float32) ((framein1[i] * (max ? framein2[maxj] / max : 1.0f)) *
                          bal + framein1[i] * (FL(1.0) - bal));
           else
             frameout[i] =
-                (float) (framein2[maxj] * bal + framein1[i] * (FL(1.0) - bal));
+                (cs_float32) (framein2[maxj] * bal + framein1[i] * (FL(1.0) - bal));
           frameout[i + 1] = framein1[i + 1];
           frameout[i + 2] = framein1[i + 2];
-          frameout[i + 3] = (float) id;
+          frameout[i + 3] = (cs_float32) id;
         }
         else {
-          frameout[i] = (float) (framein1[i] * (FL(1.0) - bal));
+          frameout[i] = (cs_float32) (framein1[i] * (FL(1.0) - bal));
           frameout[i + 1] = framein1[i + 1];
           frameout[i + 2] = framein1[i + 2];
-          frameout[i + 3] = (float) id;
+          frameout[i + 3] = (cs_float32) id;
         }
         nomatch = 1;
         maxj = -1;
@@ -1189,8 +1189,8 @@ static int32_t binit_init(CSOUND *csound, _PSBIN *p)
     N = p->N = (int32_t) *p->ipar;
     p->numbins = numbins = p->fsig2->N / 2 + 1;
     if (p->fsig1->frame.auxp == NULL ||
-        p->fsig1->frame.size < sizeof(float) * (N + 2))
-      csound->AuxAlloc(csound, sizeof(float) * (N + 2), &p->fsig1->frame);
+        p->fsig1->frame.size < sizeof(cs_float32) * (N + 2))
+      csound->AuxAlloc(csound, sizeof(cs_float32) * (N + 2), &p->fsig1->frame);
 
     p->fsig1->overlap = p->fsig2->overlap;
     p->fsig1->winsize = p->fsig2->winsize;
@@ -1206,8 +1206,8 @@ static int32_t binit_init(CSOUND *csound, _PSBIN *p)
 static int32_t binit_process(CSOUND *csound, _PSBIN *p)
 {
     int32_t N = (int32_t) p->N;
-    float   *frameout = (float *) p->fsig1->frame.auxp;
-    float   *framein = (float *) p->fsig2->frame.auxp;
+    cs_float32   *frameout = (cs_float32 *) p->fsig1->frame.auxp;
+    cs_float32   *framein = (cs_float32 *) p->fsig2->frame.auxp;
     int32_t i = 0, n = 0, id = (int32_t) framein[3], end = p->numbins * 4;
     int32_t     maxi = -1;
     cs_float   bw = CS_ESR / (cs_float)N, boundup, boundown;

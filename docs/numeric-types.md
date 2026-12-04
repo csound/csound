@@ -55,12 +55,12 @@ and matching options.
 Older native loaders also reject plugins that carry the new `USE_FLOAT` flag.
 
 The aliases control Csound storage and interfaces. They do not change C's
-promotion rules, floating-point literals, or external library interfaces.
-Fixed-width formats such as ATS, SDIF, and OSC still use 64-bit `double`
-where their formats require it. External libraries such as yyjson also keep
-their required types. A few envelopes and accumulators keep `double` where
-single precision loses small updates. Bundled third-party code keeps its own
-types.
+promotion rules or floating-point literals. Use `cs_float32` and
+`cs_float64` when the width must stay the same in every build. For example,
+non-sliding PVS frames and PVOC files use `cs_float32`, and ATS files use
+`cs_float64`. Use the type required by an external library at its interface.
+Use `cs_float64` for state that needs to retain small updates in a
+single-precision build. Bundled libraries keep their own types.
 
 ## Precision lint
 
@@ -68,7 +68,8 @@ The `Precision types` job in the `Lint` workflow reports explicit `float`
 and `double` keywords in tracked C-family sources and headers, including
 macros and inactive platform branches. It runs without a Csound build.
 Each finding gives the file, line, and column. The scan omits bundled
-third-party code and the declarations that define `cs_float` and `cs_double`.
+third-party code and the declarations that define `cs_float32` and
+`cs_float64`.
 Review findings at fixed-width interfaces before changing their types.
 
 With `python3-clang-19` installed on Ubuntu 24.04, run the same check locally.

@@ -211,7 +211,7 @@ static CS_NOINLINE void print_module_error(CSOUND *csound,
 static int32_t check_plugin_compatibility(CSOUND *csound, const char *fname, int32_t n)
 {
   int32_t     sampleSize, minorVersion, majorVersion;
-  int32_t floatABI = sizeof(cs_double) == sizeof(float) ? CSOUND_MODULE_USE_FLOAT : 0;
+  int32_t floatABI = sizeof(cs_double) == sizeof(cs_float32) ? CSOUND_MODULE_USE_FLOAT : 0;
 
   /* Plugins that report no ABI metadata cannot be validated. */
   if (UNLIKELY(n == 0)) {
@@ -789,7 +789,7 @@ int32_t csoundLoadModules(CSOUND *csound)
     return CSOUND_ERROR;
 
   /* open plugin directory */
-  dname = csoundGetEnv(csound, (sizeof(cs_float) == sizeof(float) ?
+  dname = csoundGetEnv(csound, (sizeof(cs_float) == sizeof(cs_float32) ?
                                 plugindir_envvar : plugindir64_envvar));
   warn_bad_directory = (dname != NULL);
   if (dname == NULL) {
@@ -1186,7 +1186,7 @@ int32_t csoundLoadAndInitModules(CSOUND *csound, const char *opdir){
   /* open plugin directory */
   // EM'2021: This seems to be dead code since opdir will never be NULL and
   // the value of dname will be discarded, see "dname = opdir" later
-  dname = csoundGetEnv(csound, (sizeof(cs_float) == sizeof(float) ?
+  dname = csoundGetEnv(csound, (sizeof(cs_float) == sizeof(cs_float32) ?
                                 plugindir_envvar : plugindir64_envvar));
   if (dname == NULL) {
 #if ENABLE_OPCODEDIR_WARNINGS

@@ -25,7 +25,7 @@ protected:
     int32_t M = N/2;
     frame.assign((size_t) N + 2, FL(0.0));
     for (int32_t k = 0; k < M; k++) {
-      frame[2*k] = (cs_float) std::exp((double) logs[k]);
+      frame[2*k] = (cs_float) std::exp((cs_float64) logs[k]);
       frame[2*k + 1] = FL(0.0);
     }
     frame[N] = frame[1];
@@ -41,7 +41,7 @@ protected:
 
   cs_float magnitude(const std::vector<cs_float> &frame, int32_t k)
   {
-    return (cs_float) std::sqrt((double) (frame[2*k]*frame[2*k] +
+    return (cs_float) std::sqrt((cs_float64) (frame[2*k]*frame[2*k] +
                                           frame[2*k + 1]*frame[2*k + 1]));
   }
 };

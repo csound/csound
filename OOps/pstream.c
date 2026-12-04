@@ -39,7 +39,7 @@
     ((p)->fsrc->format == PVS_TRACKS || (p)->fsrc->format < 0 ? \
      (p)->fsrc->frame.size : \
      ((size_t)(p)->fsrc->N + 2) * \
-     ((p)->fsrc->sliding ? sizeof(cs_float) * CS_KSMPS : sizeof(float)))
+     ((p)->fsrc->sliding ? sizeof(cs_float) * CS_KSMPS : sizeof(cs_float32)))
 
 int32_t fassign_set(CSOUND *csound, FASSIGN *p)
 {
@@ -163,7 +163,7 @@ int32_t pvadsynset(CSOUND *csound, PVADS *p)
     p->lastframe = 0;
 /*  p->one_over_sr = (float) CS_ONEDSR; */
 /*  p->pi_over_sr = (float) CS_PIDSR; */
-    p->one_over_overlap = (float)(FL(1.0) / p->overlap);
+    p->one_over_overlap = (cs_float32)(FL(1.0) / p->overlap);
     /* alloc for all oscs;
        in case we can do something with them dynamically, one day */
     csound->AuxAlloc(csound, numbins * sizeof(cs_float),&p->a);
@@ -197,7 +197,7 @@ static void adsyn_frame(CSOUND *csound, PVADS *p)
     int32_t startbin,lastbin,binincr;
     cs_float *outbuf = (cs_float *) (p->outbuf.auxp);
 
-    float *frame;        /* RWD MUST be 32bit */
+    cs_float32 *frame;        /* RWD MUST be 32bit */
     cs_float *a,*x,*y;
     cs_float *amps,*freqs,*lastamps;
     cs_float ffac    = *p->kfmod;
@@ -205,7 +205,7 @@ static void adsyn_frame(CSOUND *csound, PVADS *p)
     /* we add to outbuf, so clear it first*/
     memset(p->outbuf.auxp,0,p->overlap * sizeof(cs_float));
 
-    frame     = (float *) p->fsig->frame.auxp;
+    frame     = (cs_float32 *) p->fsig->frame.auxp;
     a         = (cs_float *) p->a.auxp;
     x         = (cs_float *) p->x.auxp;
     y         = (cs_float *) p->y.auxp;
@@ -317,7 +317,7 @@ int32_t pvscrosset(CSOUND *csound, PVSCROSS *p)
     }
     /* setup output signal */
     /* RWD MUST be 32bit */
-    csound->AuxAlloc(csound, (N + 2) * sizeof(float), &fout->frame);
+    csound->AuxAlloc(csound, (N + 2) * sizeof(cs_float32), &fout->frame);
     return OK;
 }
 
@@ -326,9 +326,9 @@ int32_t pvscross(CSOUND *csound, PVSCROSS *p)
     int32_t i,N = p->fftsize;
     cs_float amp1 = FABS(*p->kamp1);
     cs_float amp2 = FABS(*p->kamp2);
-    float *fsrc = (float *) p->fsrc->frame.auxp;    /* RWD all must be 32bit */
-    float *fdest = (float *) p->fdest->frame.auxp;
-    float *fout = (float *) p->fout->frame.auxp;
+    cs_float32 *fsrc = (cs_float32 *) p->fsrc->frame.auxp;    /* RWD all must be 32bit */
+    cs_float32 *fdest = (cs_float32 *) p->fdest->frame.auxp;
+    cs_float32 *fout = (cs_float32 *) p->fout->frame.auxp;
 
     if (UNLIKELY(fout==NULL))
       return csound->PerfError(csound,&(p->h),
@@ -370,9 +370,9 @@ int32_t pvscross(CSOUND *csound, PVSCROSS *p)
     if (p->lastframe < p->fsrc->framecount) {
       /* Matching analysis properties do not require matching frame counters. */
       for (i=0;i < N+2;i+=2) {
-        fout[i] = (float) ((fsrc[i] * amp1) + (fdest[i] * amp2));
+        fout[i] = (cs_float32) ((fsrc[i] * amp1) + (fdest[i] * amp2));
         /* copy src freqs to output, unmodified */
-        fout[i+1] = (float) fsrc[i+1];
+        fout[i+1] = (cs_float32) fsrc[i+1];
       }
       p->fout->framecount = p->lastframe = p->fsrc->framecount;
     }
@@ -404,7 +404,7 @@ static int32_t pvsfreadset_(CSOUND *csound, PVSFREAD *p, int32_t stringname)
     p->chans   = pp.chans;
     p->nframes = pp.nframes;
     p->arate   = CS_ESR / (cs_float) pp.overlap;
-    p->membase = (float*) pp.data;
+    p->membase = (cs_float32*) pp.data;
 
     if (UNLIKELY(p->overlap < (int32_t)CS_KSMPS || p->overlap < 10))
       return csound->InitError(csound, Str("Sliding version not yet available\n"));
@@ -427,13 +427,13 @@ static int32_t pvsfreadset_(CSOUND *csound, PVSFREAD *p, int32_t stringname)
 
     N = p->fftsize;
     /* setup output signal */
-    csound->AuxAlloc(csound, (N + 2) * sizeof(float), &p->fout->frame);
+    csound->AuxAlloc(csound, (N + 2) * sizeof(cs_float32), &p->fout->frame);
     /* init sig with first frame from file,
        regardless (always zero amps, but with bin freqs) */
     p->chanoffset = (int32_t) CS_FLOAT2LRND(*p->ichan) * (N + 2);
-    memcpy((float *) p->fout->frame.auxp,               /* RWD MUST be 32bit */
-           (float *) pp.data + (int32_t) p->chanoffset,    /* RWD MUST be 32bit */
-           (size_t) ((int32_t) (N + 2) * (int32_t) sizeof(float)));
+    memcpy((cs_float32 *) p->fout->frame.auxp,               /* RWD MUST be 32bit */
+           (cs_float32 *) pp.data + (int32_t) p->chanoffset,    /* RWD MUST be 32bit */
+           (size_t) ((int32_t) (N + 2) * (int32_t) sizeof(cs_float32)));
     p->membase += p->blockalign;  /* move to 2nd frame in file, as startpoint */
     p->nframes--;
     p->fout->N           =  N;
@@ -463,14 +463,14 @@ int32_t pvsfread(CSOUND *csound, PVSFREAD *p)
     cs_float framepos,frac;
     int32_t frame1pos,/*frame2pos,*/framesize,n_mcframes;
 
-    float *pmem,*pframe1,*pframe2;               /* RWD all MUST be 32bit */
-    float *fout = (float *) p->fout->frame.auxp;
+    cs_float32 *pmem,*pframe1,*pframe2;               /* RWD all MUST be 32bit */
+    cs_float32 *fout = (cs_float32 *) p->fout->frame.auxp;
 
     if (UNLIKELY(fout==NULL))
       return csound->PerfError(csound,&(p->h),
                                Str("pvsfread: not initialised.\n"));
 
-    pmem = (float *) p->membase;
+    pmem = (cs_float32 *) p->membase;
     framesize = p->fftsize+2;
     n_mcframes = p->nframes / p->chans;
 
@@ -485,7 +485,7 @@ int32_t pvsfread(CSOUND *csound, PVSFREAD *p)
         pframe1 = pmem + (p->blockalign * (n_mcframes -1)) + p->chanoffset;
         /* for (i=0;i < framesize;i++) */
         /*   *fout++ = *pframe1++; */
-        memcpy(fout, pframe1, sizeof(float)*framesize);
+        memcpy(fout, pframe1, sizeof(cs_float32)*framesize);
       }
       else {
         /* gotta interpolate */
@@ -500,8 +500,8 @@ int32_t pvsfread(CSOUND *csound, PVSFREAD *p)
           j       = i+1;
           amp     = pframe1[i] + frac * (pframe2[i] - pframe1[i]);
           freq    = pframe1[j] + frac * (pframe2[j] - pframe1[j]);
-          fout[i] = (float) amp;
-          fout[j] = (float) freq;
+          fout[i] = (cs_float32) amp;
+          fout[j] = (cs_float32) freq;
         }
       }
       p->ptr -= p->overlap;
@@ -546,7 +546,7 @@ int32_t pvsmaskaset(CSOUND *csound, PVSMASKA *p)
     else
       {
         /* RWD MUST be 32bit */
-        csound->AuxAlloc(csound, (N + 2) * sizeof(float), &p->fout->frame);
+        csound->AuxAlloc(csound, (N + 2) * sizeof(cs_float32), &p->fout->frame);
       }
     p->maskfunc = csound->FTFind(csound, p->ifn);
     if (UNLIKELY(p->maskfunc==NULL))
@@ -570,13 +570,13 @@ int32_t pvsmaska(CSOUND *csound, PVSMASKA *p)
     int32_t i;
     int32_t /*flen, */nbins;
     cs_float *ftable;
-    float *fout,*fsrc;                      /* RWD MUST be 32bit */
-    float margin, depth = (float)*p->kdepth;
+    cs_float32 *fout,*fsrc;                      /* RWD MUST be 32bit */
+    cs_float32 margin, depth = (cs_float32)*p->kdepth;
 
     //flen = p->maskfunc->flen + 1;
     ftable = p->maskfunc->ftable;
-    fout = (float *) p->fout->frame.auxp;   /* RWD both MUST be 32bit */
-    fsrc = (float *) p->fsrc->frame.auxp;
+    fout = (cs_float32 *) p->fout->frame.auxp;   /* RWD both MUST be 32bit */
+    fsrc = (cs_float32 *) p->fsrc->frame.auxp;
 
     if (UNLIKELY(fout==NULL || fsrc==NULL))
       return csound->PerfError(csound,&(p->h),
@@ -645,9 +645,9 @@ int32_t pvsmaska(CSOUND *csound, PVSMASKA *p)
         amp = depth + margin * ftable[i];
         aindex = i*2;
         findex = aindex +1;
-        fout[aindex] = (float)(fsrc[aindex] * amp);
+        fout[aindex] = (cs_float32)(fsrc[aindex] * amp);
         /* freqs are unmodified */
-        fout[findex] = (float) fsrc[findex];
+        fout[findex] = (cs_float32) fsrc[findex];
       }
 
       p->fout->framecount = p->lastframe = p->fsrc->framecount;
@@ -661,7 +661,7 @@ int32_t pvsftwset(CSOUND *csound, PVSFTW *p)
 {
     int32_t i;
     cs_float *ftablea,*ftablef;
-    float *fsrc;                                        /* RWD MUST be 32bit */
+    cs_float32 *fsrc;                                        /* RWD MUST be 32bit */
     int32_t flena,flenf,nbins, N = p->fsrc->N;
     /* source fsig */
     p->overlap = p->fsrc->overlap;
@@ -681,7 +681,7 @@ int32_t pvsftwset(CSOUND *csound, PVSFTW *p)
       return csound->InitError(csound, Str("pvsftw: bad value for ifnf.\n"));
     if (UNLIKELY(p->fsrc->sliding))
       return csound->InitError(csound, Str("Sliding version not yet available\n"));
-    fsrc = (float *) p->fsrc->frame.auxp;               /* RWD MUST be 32bit */
+    fsrc = (cs_float32 *) p->fsrc->frame.auxp;               /* RWD MUST be 32bit */
     if (UNLIKELY(fsrc==NULL))
       return csound->InitError(csound, Str("pvsftw: not initialised\n"));
     /* init table, one presumes with zero amps */
@@ -723,9 +723,9 @@ int32_t pvsftw(CSOUND *csound, PVSFTW *p)
     int32_t i;
     int32_t nbins;
     cs_float *ftablea = NULL, *ftablef = NULL;
-    float *fsrc;                /* RWD MUST be 32bit */
+    cs_float32 *fsrc;                /* RWD MUST be 32bit */
 
-    fsrc = (float *) p->fsrc->frame.auxp;
+    fsrc = (cs_float32 *) p->fsrc->frame.auxp;
 
     if (UNLIKELY(fsrc==NULL))
       return csound->PerfError(csound,&(p->h),
@@ -773,7 +773,7 @@ int32_t pvsftw(CSOUND *csound, PVSFTW *p)
 int32_t pvsftrset(CSOUND *csound, PVSFTR *p)
 {
     int32_t i;
-    float *fdest;                         /* RWD MUST be 32bit */
+    cs_float32 *fdest;                         /* RWD MUST be 32bit */
     int32_t flena,flenf,nbins, N = p->fdest->N;
     /* source fsig */
     p->overlap   = p->fdest->overlap;
@@ -796,7 +796,7 @@ int32_t pvsftrset(CSOUND *csound, PVSFTR *p)
       return csound->InitError(csound, Str("pvsftr: bad value for ifnf.\n"));
     if (UNLIKELY(p->fdest->sliding))
       return csound->InitError(csound, Str("Sliding version not yet available\n"));
-    fdest = (float *) p->fdest->frame.auxp;             /* RWD MUST be 32bit */
+    fdest = (cs_float32 *) p->fdest->frame.auxp;             /* RWD MUST be 32bit */
     if (UNLIKELY(fdest==NULL))
       return csound->InitError(csound, Str("pvsftr: not initialised\n"));
 
@@ -823,10 +823,10 @@ int32_t pvsftrset(CSOUND *csound, PVSFTR *p)
 
     if (p->ftablea)
       for (i=0;i < nbins;i++)
-        fdest[i*2] = (float) p->ftablea[i];
+        fdest[i*2] = (cs_float32) p->ftablea[i];
     if (p->ftablef)
       for (i=0;i < nbins;i++)
-        fdest[i*2 + 1] = (float) p->ftablef[i];
+        fdest[i*2 + 1] = (cs_float32) p->ftablef[i];
 
     return OK;
 }
@@ -835,9 +835,9 @@ int32_t pvsftr(CSOUND *csound, PVSFTR *p)
 {
     int32_t   i;
     int32_t nbins;
-    float *fdest;                       /*RWD MUST be 32bit */
+    cs_float32 *fdest;                       /*RWD MUST be 32bit */
 
-    fdest = (float *) p->fdest->frame.auxp;
+    fdest = (cs_float32 *) p->fdest->frame.auxp;
     if (UNLIKELY(fdest==NULL))
       return csound->PerfError(csound,&(p->h),
                                Str("pvsftr: not initialised\n"));
@@ -851,11 +851,11 @@ int32_t pvsftr(CSOUND *csound, PVSFTR *p)
     if (p->lastframe != p->fdest->framecount) {
       if (p->ftablea) {
         for (i=0;i < nbins;i++)
-          fdest[i*2] = (float) p->ftablea[i];
+          fdest[i*2] = (cs_float32) p->ftablea[i];
       }
       if (p->ftablef) {
         for (i=0;i < nbins;i++)
-          fdest[(i*2) + 1] = (float) p->ftablef[i];
+          fdest[(i*2) + 1] = (cs_float32) p->ftablef[i];
       }
       p->lastframe = p->fdest->framecount;
     }

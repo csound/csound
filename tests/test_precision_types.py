@@ -40,7 +40,7 @@ floa\
 t spliced;
 ''')
         self.write("include/example.hpp", "using Slot = Container<double>;\n")
-        self.write("include/csound_types.h", "typedef double cs_float;\ndouble value;\n")
+        self.write("include/csound_types.h", "typedef double cs_float64;\ndouble value;\n")
 
         result = self.check_types()
         self.assertEqual(result.returncode, 1, result.stderr)
@@ -69,10 +69,10 @@ double)tag";
 char letter = 'f';
 cs_float floaty = 1.0f;
 ''')
-        self.write("include/csound_types.h", """typedef double cs_float;
-typedef float cs_float;
-typedef double cs_double;
-typedef float cs_double;
+        self.write("include/csound_types.h", """typedef float cs_float32;
+typedef double cs_float64;
+typedef cs_float64 cs_float;
+typedef cs_float32 cs_double;
 """)
         self.write("third_party/foreign.c", "float input;\n")
         self.write("InOut/libmpadec/foreign.h", "double output;\n")
