@@ -1315,26 +1315,6 @@ static int32_t check_array_arg_in(const char* found, const char* required) {
 
 
 
-/* Zero-allocation comparison that ignores an internal ':...;' wrapper */
-static size_t strip_type_wrapper(const char *typeName, const char **core) {
-  size_t len = strlen(typeName);
-  if (len >= 2 && typeName[0] == ':' && typeName[len - 1] == ';') {
-    *core = typeName + 1;
-    return len - 2;
-  }
-  *core = typeName;
-  return len;
-}
-
-static int32_t type_names_equal(const char *a, const char *b) {
-  const char *ca, *cb;
-  size_t la, lb;
-  if (!a || !b) return 0;
-  la = strip_type_wrapper(a, &ca);
-  lb = strip_type_wrapper(b, &cb);
-  return la == lb && memcmp(ca, cb, la) == 0;
-}
-
 int32_t check_in_arg(const char* found, const char* required) {
   char* t;
   int32_t i;
