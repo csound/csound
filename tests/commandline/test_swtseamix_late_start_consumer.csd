@@ -27,7 +27,9 @@ instr 2
   kOut downsamp aOut
   if timeinsts() >= 0.02 then
     if timeinsts() < 0.03 then
-      if abs(kOut - 0.75) > 0.001 then
+      if kOut != kOut then
+        gkBad = 1
+      elseif abs(kOut - 0.75) > 0.001 then
         gkBad = 1
       endif
     endif

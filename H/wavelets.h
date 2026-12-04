@@ -226,6 +226,8 @@ typedef struct {
   int32_t capacity;
   int32_t historyCount;
   uint64_t lastFrame;
+  uint64_t cursor1;
+  uint64_t cursor2;
   uint64_t generation1;
   uint64_t generation2;
   int64_t streamStart1;
@@ -244,6 +246,8 @@ typedef struct {
   int32_t capacity;
   int32_t historyCount;
   uint64_t lastFrame;
+  uint64_t cursor1;
+  uint64_t cursor2;
   uint64_t generation1;
   uint64_t generation2;
   int64_t streamStart1;
@@ -264,6 +268,8 @@ typedef struct {
   int32_t capacity;
   int32_t historyCount;
   uint64_t lastFrame;
+  uint64_t cursor1;
+  uint64_t cursor2;
   uint64_t generation1;
   uint64_t generation2;
   int64_t streamStart1;
