@@ -153,7 +153,7 @@ message(STATUS "Csound directory: ${CMAKE_HOME_DIRECTORY}")
 
 # Project definitions
 set(CS_VERSION "7")
-set(CS_SUBVER "0")
+set(CS_SUBVER "1")
 set(CS_PATCHLEVEL "0")
 set(APIVERSION "${CS_VERSION}.${CS_SUBVER}")
 
@@ -734,7 +734,10 @@ else()
     endif()
 endif()
 
-# set default user plugin directory (independent of CS_OPCODE_DIR)
+# Keep user plugins in an API-versioned directory so separate Csound versions
+# do not load two installed copies of the same plugin. See the 7.01 release
+# notes for the upgrade path from 7.0.
+# This directory is independent of CS_OPCODE_DIR.
 if(APPLE)
     # dir relative to $HOME
     if(USE_DOUBLE)
