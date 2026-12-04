@@ -10,7 +10,7 @@
 #define SWT_SQRT2 1.41421356237309504880
 
 static int32_t swt_int_arg(cs_float value) {
-  cs_double v = (cs_double) value;
+  cs_float64 v = (cs_float64) value;
   if (v != v || v < -2147483647.0 || v > 2147483647.0) return 0;
   return (int32_t) v;
 }
