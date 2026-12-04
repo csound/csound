@@ -291,6 +291,9 @@ static void create_opcode_table(CSOUND *csound) {
 
   if (UNLIKELY(err))
     csoundDie(csound, Str("Error allocating opcode list\n"));
+
+  /* Record the built-in before external modules can override out. */
+  csound->builtin_variadic_out = find_opcode_exact(csound, "out", "", "y");
 }
 
 #define MAX_MODULES 64

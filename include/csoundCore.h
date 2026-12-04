@@ -2222,6 +2222,7 @@ struct CSOUND_ {
   volatile long opcode_def_generation;                       /* registry and shadowing changes */
   volatile long opcode_def_scanned_generation;               /* completed OpcodeDef scan */
   OENTRIES *published_init_entries;                          /* latest exposed constructor snapshot */
+  const OENTRY *builtin_variadic_out;                        /* original out.a registration */
   /*struct CSOUND_ **self;*/
   /**@}*/
 #endif /* __BUILDING_LIBCSOUND */

@@ -39,6 +39,8 @@
 #include "namedins.h"
 #include "udo.h"
 #include "aops.h"
+#include "entry.h"
+#include "interlocks.h"
 #include "opcode.h"
 
 #include "csound_orc_expressions.h"
@@ -682,6 +684,12 @@ char* get_struct_expr_string(CSOUND* csound, TREE* structTree) {
 
 static char *strip_global_annotation(CSOUND *csound, const char *varName);
 
+/* Private to compiled call sites. Keep the resolved name and flags for
+   diagnostics and dependencies, with one argument slot after OPDS. */
+static OENTRY out_single_entry = {
+    "out.a", sizeof(OUTM), IR, "", "a", ochn, out_single
+};
+
 /**
  * Create an Opcode (OPTXT) from the AST node given for a given engineState
  */
@@ -743,13 +751,15 @@ static OPTXT *create_opcode(CSOUND *csound, TREE *root, INSTRTXT *ip,
       return NULL;
     }
     tp->opcod = strsav_string(csound, engineState, tp->oentry->opname);
-    ip->opdstot += tp->oentry->dsblksiz;
-
     /* BUILD ARG LISTS */
     {
       int32_t incount = tree_arg_list_count(root->right);
       int32_t outcount = tree_arg_list_count(root->left);
       int32_t argcount = 0;
+      if (tp->oentry == csound->builtin_variadic_out &&
+          incount == 1 && outcount == 0)
+        tp->oentry = &out_single_entry;
+      ip->opdstot += tp->oentry->dsblksiz;
       size_t m = sizeof(ARGLST) + (incount - 1) * sizeof(char *);
       tp->inlist = (ARGLST *)csound->ReAlloc(csound, tp->inlist, m);
       tp->inlist->count = incount;

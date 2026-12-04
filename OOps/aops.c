@@ -2040,10 +2040,11 @@ int32_t outch(CSOUND *csound, OUTCH *p)
 }
 
 
-int32_t ochn(CSOUND *csound, OUTX *p)
+int32_t ochn(CSOUND *csound, void *data)
 {
-  uint32_t nch = p->INOCOUNT;
-  if(CS_ESR != csound->esr)
+  OPDS *p = data;
+  uint32_t nch = p->optext->t.inArgCount;
+  if(p->insdshead->esr != csound->esr)
     return csound->InitError(csound,
                              Str("local sampling rate not supported\n"));
   if (nch>csound->nchnls)
@@ -2058,6 +2059,12 @@ int32_t outall(CSOUND *csound, OUTX *p) /* Output a list of channels */
                      (nch <= csound->nchnls ? nch : csound->nchnls),
                      p->asig, p->h.insdshead, NULL);
   return ret;
+}
+
+int32_t out_single(CSOUND *csound, void *data)
+{
+  OUTM *p = data;
+  return outn(csound, 0, csound->nchnls != 0, &p->asig, p->h.insdshead, NULL);
 }
 
 int32_t outarr_init(CSOUND *csound, OUTARRAY *p)

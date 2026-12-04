@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include "csoundCore.h"
 #include "csound_type_system.h"
+#include "ugen.h"
 #include "gtest/gtest.h"
 #include <cstring>
 #include <atomic>
@@ -38,6 +39,7 @@ extern "C" {
 #include "csound_standard_types.h"
 #include "inst_ops.h"
 #include "opcode.h"
+#include "aops.h"
 }
 
 #define csoundCompileOrc(a,b) csoundCompileOrc(a,b,0)
@@ -3105,6 +3107,178 @@ schedule(1, 0, 40 / sr, 2)
         << "sample " << sample << ", channel " << channel + 1;
     }
   }
+}
+
+static const OENTRY *first_compiled_output(const INSTRTXT *instrument)
+{
+  for (const OPTXT *opcode = instrument->nxtop; opcode; opcode = opcode->nxtop) {
+    const OENTRY *entry = opcode->t.oentry;
+    if (entry != nullptr && std::strcmp(entry->opname, "out.a") == 0)
+      return entry;
+  }
+  return nullptr;
+}
+
+TEST_F(OrcCompileTests, CompactOutputUsesOnlyOneVariadicInput)
+{
+  ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -d -m0"));
+  const int arities[] = {1, 2, 8, VARGMAX - 1};
+  std::string orchestra = "sr=48000\nksmps=32\nnchnls=2\n0dbfs=1\n";
+  for (unsigned int i = 0; i < sizeof(arities) / sizeof(arities[0]); ++i) {
+    orchestra += "instr " + std::to_string(i + 1) +
+                 "\n aLeft init 0.125\n aRight init 0.25\n out aLeft";
+    for (int j = 1; j < arities[i]; ++j)
+      orchestra += ", aRight";
+    orchestra += "\nendin\n";
+  }
+  orchestra += R"(
+instr 5
+  aLeft init 0.125
+  aRight init 0.25
+  writer:Opcode = create(opcoderef("out"))
+  run writer, aLeft, aRight
+endin
+)";
+  ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, orchestra.c_str()));
+  const OENTRY *builtin = csound->builtin_variadic_out;
+  ASSERT_NE(nullptr, builtin);
+  ASSERT_EQ(sizeof(OUTX), builtin->dsblksiz);
+  const OENTRY *compact = first_compiled_output(csound->engineState.instrtxtp[1]);
+  ASSERT_NE(nullptr, compact);
+  EXPECT_NE(builtin, compact);
+  EXPECT_EQ(sizeof(OUTM), compact->dsblksiz);
+  for (int i = 2; i <= 4; ++i)
+    EXPECT_EQ(builtin, first_compiled_output(csound->engineState.instrtxtp[i]));
+
+  UGEN_FACTORY *factory = csoundUgenFactoryNew(csound);
+  ASSERT_NE(nullptr, factory);
+  UGEN_OPCODE_INFO *list = nullptr;
+  int32_t count = 0;
+  int outEntries = 0;
+  EXPECT_EQ(CSOUND_SUCCESS, csoundUgenListOpcodes(factory, &list, &count));
+  for (int32_t i = 0; i < count; ++i) {
+    if (std::strcmp(list[i].opname, "out.a") == 0) {
+      ++outEntries;
+      EXPECT_EQ(sizeof(OUTX), list[i].dsblksiz);
+    }
+  }
+  EXPECT_EQ(1, outEntries);
+  csoundUgenFreeOpcodeList(factory, list);
+  csoundUgenFactoryDelete(factory);
+
+  ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+  for (int i = 1; i <= 5; ++i) {
+    SCOPED_TRACE(i);
+    const cs_float params[] = {static_cast<cs_float>(i), FL(0.0),
+                               FL(32.0 / 48000.0)};
+    csoundEvent(csound, CS_INSTR_EVENT, params, 3, 0);
+    ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+    for (int sample = 0; sample < 32; ++sample) {
+      EXPECT_EQ(FL(0.125), csoundGetSpout(csound)[sample * 2]);
+      EXPECT_EQ(i == 1 ? FL(0.0) : FL(0.25),
+                csoundGetSpout(csound)[sample * 2 + 1]);
+    }
+  }
+}
+
+TEST_F(OrcCompileTests, CompactOutputDoesNotReplaceHostOverride)
+{
+  ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -d -m0"));
+  ASSERT_NE(nullptr, csound->builtin_variadic_out);
+  OENTRY override = *csound->builtin_variadic_out;
+  override.dsblksiz += sizeof(void *);
+  override.perf = [](CSOUND *, void *data) -> int32_t {
+    auto *output = static_cast<OUTX *>(data);
+    output->h.insdshead->spout[0] += FL(0.75);
+    return OK;
+  };
+  ASSERT_EQ(CSOUND_SUCCESS, csoundPrependOpcodes(csound, &override, 1));
+  ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
+nchnls = 1
+0dbfs = 1
+instr 1
+  aIn init 0.125
+  out aIn
+endin
+)"));
+  const auto *compiled = first_compiled_output(csound->engineState.instrtxtp[1]);
+  ASSERT_NE(nullptr, compiled);
+  EXPECT_EQ(override.dsblksiz, compiled->dsblksiz);
+  EXPECT_EQ(override.perf, compiled->perf);
+  ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+  csoundReadScore(csound, "i 1 0 1\n");
+  ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+  EXPECT_EQ(FL(0.75), csoundGetSpout(csound)[0]);
+}
+
+TEST_F(OrcCompileTests, CompactOutputPreservesLabelsAndUdoRecycledFrames)
+{
+  ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -d -m0 --sample-accurate"));
+  ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
+sr = 64
+ksmps = 64
+nchnls = 1
+0dbfs = 1
+
+opcode WriteLocal(aIn:a):a
+  setksmps 16
+  out aIn
+  aResult = aIn * 2
+  xout aResult
+endop
+
+opcode WriteRef(aIn:a):a
+  out aIn
+  kgoto Done
+  out aIn
+Done:
+  aLocal WriteLocal aIn
+  aResult = aLocal * 2
+  xout aResult
+endop
+
+instr 1
+  aIn = p4
+  aRef WriteRef aIn
+  out aRef
+endin
+
+instr 2
+  aIn init 0.125
+  out aIn
+  kPass timeinstk
+  if kPass == 2 then
+    reinit Update
+  endif
+Update:
+  chnset i(kPass), "outReinitPass"
+  rireturn
+endin
+
+schedule(1, 3 / sr, 41 / sr, 0.125)
+schedule(1, 1 + 3 / sr, 41 / sr, 0.0625)
+schedule(2, 2, 3)
+)"));
+  ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+  INSDS *first = nullptr;
+  for (int block = 0; block < 2; ++block) {
+    ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+    INSDS *instance = csound->engineState.instrtxtp[1]->instance;
+    ASSERT_NE(nullptr, instance);
+    if (block == 0)
+      first = instance;
+    else
+      EXPECT_EQ(first, instance);
+
+    for (int sample = 0; sample < 64; ++sample) {
+      const cs_float expected = sample >= 3 && sample < 44
+        ? (block == 0 ? FL(0.75) : FL(0.375)) : FL(0.0);
+      EXPECT_EQ(expected, csoundGetSpout(csound)[sample]) << sample;
+    }
+  }
+  ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+  ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+  EXPECT_EQ(FL(2.0), csoundGetControlChannel(csound, "outReinitPass", nullptr));
 }
 
 TEST_F (OrcCompileTests, testCompileCSD)
