@@ -141,7 +141,7 @@ int32_t interp(CSOUND *csound, INTERP *p)
     return OK;
 }
 
-int32_t indfset(CSOUND *csound, INDIFF *p)
+int32_t integset(CSOUND *csound, INTEGRATE *p)
 {
     IGN(csound);
     if (*p->istor == FL(0.0))   /* IV - Sep 5 2002 */
@@ -149,7 +149,7 @@ int32_t indfset(CSOUND *csound, INDIFF *p)
     return OK;
 }
 
-int32_t kntegrate(CSOUND *csound, INDIFF *p)
+int32_t kntegrate(CSOUND *csound, INTEGRATE *p)
 {
     IGN(csound);
     p->prev += *p->xsig;
@@ -157,7 +157,7 @@ int32_t kntegrate(CSOUND *csound, INDIFF *p)
     return OK;
 }
 
-int32_t integrate(CSOUND *csound, INDIFF *p)
+int32_t integrate(CSOUND *csound, INTEGRATE *p)
 {
     IGN(csound);
     cs_float       *rslt, *asig;
@@ -182,7 +182,15 @@ int32_t integrate(CSOUND *csound, INDIFF *p)
     return OK;
 }
 
-int32_t kdiff(CSOUND *csound, INDIFF *p)
+int32_t diffset(CSOUND *csound, DIFFERENCE *p)
+{
+    IGN(csound);
+    if (*p->istor == FL(0.0))
+      p->prev = FL(0.0);
+    return OK;
+}
+
+int32_t kdiff(CSOUND *csound, DIFFERENCE *p)
 {
     IGN(csound);
     cs_float       tmp;
@@ -192,7 +200,7 @@ int32_t kdiff(CSOUND *csound, INDIFF *p)
     return OK;
 }
 
-int32_t diff(CSOUND *csound, INDIFF *p)
+int32_t diff(CSOUND *csound, DIFFERENCE *p)
 {
     IGN(csound);
     cs_float       *ar, *asig, prev, tmp;

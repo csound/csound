@@ -75,10 +75,10 @@ typedef enum {
 } INTERVAL_BOUNDS_MODE;
 
 typedef struct{
-   cs_float64 x0;
-   cs_float64 x1;
-   cs_float64 y0;
-   cs_float64 y1;
+   cs_float x0;
+   cs_float x1;
+   cs_float y0;
+   cs_float y1;
    int32_t index;
    INTERVAL_BOUNDS_MODE bmode;
 } LERP_INTERVAL;
@@ -104,7 +104,7 @@ typedef struct {
     cs_float *bounds;
     cs_float *fill;
     // private
-    cs_float64 fill_value;
+    cs_float fill_value;
     int32_t imode;
     int32_t ibounds;
 } REMAP_VALUE;
@@ -121,7 +121,7 @@ typedef struct {
     cs_float *bounds;
     cs_float *fill;
     // private
-    cs_float64 fill_value;
+    cs_float fill_value;
     int32_t imode;
     int32_t ibounds;
     /* set when the output is also xdata or ydata: results go to the scratch

@@ -121,7 +121,7 @@ static int32_t check_bounds(int32_t bounds) {
  * on unsorted input.
  * Requires xdata[0] <= x <= xdata[data_size - 1].
  */
-static int32_t find_interval(cs_float64 x, const cs_float *xdata, int32_t data_size) {
+static int32_t find_interval(cs_float x, const cs_float *xdata, int32_t data_size) {
     int32_t base = 0;
     int32_t len = data_size - 1;
 
@@ -134,7 +134,7 @@ static int32_t find_interval(cs_float64 x, const cs_float *xdata, int32_t data_s
     return base;
 }
 
-static void find_lerp_interval(LERP_INTERVAL *interval, cs_float64 x, const cs_float *xdata, const cs_float *ydata, int32_t data_size, INTERP_BOUNDS bounds) {
+static void find_lerp_interval(LERP_INTERVAL *interval, cs_float x, const cs_float *xdata, const cs_float *ydata, int32_t data_size, INTERP_BOUNDS bounds) {
 
     if (x < xdata[0] || x > xdata[data_size - 1]) {
         switch (bounds) {
@@ -197,8 +197,33 @@ static cs_float64 lerp(cs_float64 x, cs_float64 x0, cs_float64 x1, cs_float64 y0
  * y = |
  *     | y1 if (x - x0) > (x1 - x)
  */
-static cs_float64 nearest(cs_float64 x, cs_float64 x0, cs_float64 x1, cs_float64 y0, cs_float64 y1) {
-    return ((x - x0) <= (x1 - x)) ? y0 : y1;
+#ifdef USE_FLOAT
+/* Recover the residual of a rounded difference. Subtract the larger term
+   first so the recovery subtraction is exact, even near a breakpoint. */
+static cs_float remap_diff_tail(cs_float a, cs_float b, cs_float difference) {
+    if (FABS(a) < FABS(b)) {
+        volatile cs_float applied = difference + b;
+        return a - applied;
+    }
+    volatile cs_float applied = a - difference;
+    return applied - b;
+}
+#endif
+
+static cs_float nearest(cs_float x, cs_float x0, cs_float x1, cs_float y0, cs_float y1) {
+#ifdef USE_FLOAT
+    cs_float left = x - x0;
+    cs_float right = x1 - x;
+    if (left == right && isfinite(left)) {
+        volatile cs_float rounded_left = left, rounded_right = right;
+        return remap_diff_tail(x, x0, rounded_left) <=
+               remap_diff_tail(x1, x, rounded_right)
+            ? y0 : y1;
+    }
+    return left <= right ? y0 : y1;
+#else
+    return ((cs_double)x - x0) <= ((cs_double)x1 - x) ? y0 : y1;
+#endif
 }
 
 /*
@@ -350,7 +375,7 @@ static int32_t check_increasing(const ARRAYDAT *vec) {
 int32_t remap_value_init(CSOUND *csound, REMAP_VALUE *p) {
     p->imode = (int32_t) *p->mode;
     p->ibounds = (int32_t) *p->bounds;
-    p->fill_value = (cs_float64) *p->fill;
+    p->fill_value = *p->fill;
 
     if (check_mode(p->imode) == NOTOK) {
         return csound->InitError(csound, "[remap] Invalid interpolation mode\n");
@@ -385,7 +410,7 @@ int32_t remap_value_perf(CSOUND *csound, REMAP_VALUE *p) {
 
     const cs_float *xdata = p->xdata->data;
     const cs_float *ydata = p->ydata->data;
-    const cs_float64 x = (cs_float64) *p->x;
+    const cs_float x = *p->x;
     int32_t size = p->ydata->sizes[0];
 
     LERP_INTERVAL l_interval = {0};
@@ -432,7 +457,7 @@ int32_t remap_value_perf(CSOUND *csound, REMAP_VALUE *p) {
 int32_t remap_vec_init(CSOUND *csound, REMAP_VEC *p) {
     p->imode = (int32_t) *p->mode;
     p->ibounds = (int32_t) *p->bounds;
-    p->fill_value = (cs_float64) *p->fill;
+    p->fill_value = *p->fill;
 
     if (check_mode(p->imode) == NOTOK) {
         return csound->InitError(csound, "[remap] Invalid interpolation mode\n");
@@ -508,7 +533,7 @@ int32_t remap_vec_perf(CSOUND *csound, REMAP_VEC *p) {
     int32_t cached = -1;
 
     for (int32_t k = 0; k < out_size; ++k) {
-        const cs_float64 xv = (cs_float64) x[k];
+        const cs_float xv = x[k];
         LERP_INTERVAL l_interval = {0};
 
         find_lerp_interval(&l_interval, xv, xdata, ydata, size, (INTERP_BOUNDS) p->ibounds);
@@ -592,7 +617,7 @@ int32_t remap_audio_perf(CSOUND *csound, REMAP_VALUE *p) {
     }
 
     for (uint32_t k = offset; k < nsamples; ++k) {
-        const cs_float64 xv = (cs_float64) p->x[k];
+        const cs_float xv = p->x[k];
         LERP_INTERVAL l_interval = {0};
 
         find_lerp_interval(&l_interval, xv, xdata, ydata, size, (INTERP_BOUNDS) p->ibounds);

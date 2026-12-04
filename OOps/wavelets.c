@@ -1,3 +1,4 @@
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <stddef.h>
@@ -8,11 +9,18 @@
 
 #define SWT_PI 3.14159265358979323846
 #define SWT_SQRT2 1.41421356237309504880
+#define SWT_REAL(x) ((cs_double) (x))
 
 static int32_t swt_int_arg(cs_float value) {
-  cs_float64 v = (cs_float64) value;
+#ifdef USE_FLOAT
+  /* The first out-of-range binary32 values are exactly +/- 2^31. */
+  if (!(value > -0x1p31f && value < 0x1p31f)) return 0;
+  return (int32_t) value;
+#else
+  cs_double v = (cs_double) value;
   if (v != v || v < -2147483647.0 || v > 2147483647.0) return 0;
   return (int32_t) v;
+#endif
 }
 
 static int32_t swt_mod(int32_t n, int32_t N) {
@@ -121,18 +129,28 @@ static int32_t swt_max_levels(int32_t N, int32_t L) {
 static void swt_make_high(const cs_float *low, int32_t length, cs_float *high) {
   int32_t k;
   for (k = 0; k < length; k++) {
-    high[k] = ((k & 1) ? -1.0 : 1.0) * low[length - 1 - k];
+    high[k] = (k & 1) ? -low[length - 1 - k] : low[length - 1 - k];
   }
 }
 
 static void swt_make_windows(cs_float *windows, int32_t N, int32_t mode) {
   int32_t n;
   if (mode == SWT_WINDOW_SQRT_HANN) {
+#ifdef USE_FLOAT
+    /* sqrt(0.5 - 0.5*cos(2*x)) = sin(x) on this interval. Evaluating
+       the sine directly retains both small window endpoints. */
+    cs_float step = FL(SWT_PI) / (cs_float) N;
+    for (n = 0; n <= (N - 1) / 2; n++) {
+      windows[n] = windows[N - 1 - n] =
+        SIN(step * ((cs_float) n + FL(0.5)));
+    }
+#else
     for (n = 0; n < N; n++) {
-      cs_float64 w = 0.5 - 0.5 * cos(2.0 * SWT_PI * ((cs_float64) n + 0.5) /
-                                 (cs_float64) N);
+      cs_double w = 0.5 - 0.5 * cos(2.0 * SWT_PI * ((cs_double) n + 0.5) /
+                                 (cs_double) N);
       windows[n] = (cs_float) sqrt(w);
     }
+#endif
   } else {
     for (n = 0; n < N; n++) windows[n] = 1.0;
   }
@@ -307,7 +325,7 @@ static int32_t swt_set_metadata(CSOUND *csound, SWTDAT *frame, int32_t N,
   frame->revision = 0;
   frame->generation = (uint64_t) ATOMIC_INCR(swtRunCounter);
   frame->startSample = startSample;
-  frame->sampleRate = (cs_double) csound->esr;
+  frame->sampleRate = (cs_float64) csound->esr;
   return OK;
 }
 
@@ -661,19 +679,19 @@ int32_t swtset(CSOUND *csound, SWTSET *p) {
   return OK;
 }
 
-static cs_float64 swt_ola_denominator(const cs_float *windows, int32_t N, int32_t H,
+static cs_double swt_ola_denominator(const cs_float *windows, int32_t N, int32_t H,
                                   int64_t q, const cs_float *denom) {
   int64_t k;
-  cs_float64 sum = 0.0;
+  cs_double sum = 0;
   if (q >= (int64_t) N - 1) {
     return denom[(int32_t) (q % (int64_t) H)];
   }
   for (k = q / (int64_t) H; k >= 0 && q - k * (int64_t) H < (int64_t) N;
        k--) {
     int32_t n = (int32_t) (q - k * (int64_t) H);
-    sum += (cs_float64) windows[n] * windows[n];
+    sum += (cs_double) windows[n] * windows[n];
   }
-  return sum > 1e-12 ? sum : 1.0;
+  return sum > SWT_REAL(1e-12) ? sum : 1;
 }
 
 static int32_t swt_synth_add_frame(CSOUND *csound, SWTSYNTH *p,
@@ -711,7 +729,7 @@ static int32_t swt_synth_add_frame(CSOUND *csound, SWTSYNTH *p,
     if (p->olaMode == SWT_OLA_OVERLAP_ADD) {
       int64_t q = (int64_t) (p->nextFrame - p->firstFrame) * (int64_t) p->H +
                   (int64_t) n;
-      cs_float64 weightSum = swt_ola_denominator(windows, p->N, p->H, q, denom);
+      cs_double weightSum = swt_ola_denominator(windows, p->N, p->H, q, denom);
       value *= windows[n] / (cs_float) weightSum;
     }
     outbuf[idx] += value;
@@ -797,14 +815,14 @@ int32_t swtsynthset(CSOUND *csound, SWTSYNTH *p) {
   swt_make_high(p->low, L, (cs_float *) p->highBuf.auxp);
   p->high = (const cs_float *) p->highBuf.auxp;
   for (i = 0; i < H; i++) {
-    cs_float64 sum = 0.0;
+    cs_double sum = 0;
     int32_t n;
     if (p->olaMode == SWT_OLA_DIRECT) {
       denom[i] = 1.0;
       continue;
     }
-    for (n = i; n < N; n += H) sum += (cs_float64) windows[n] * windows[n];
-    denom[i] = (cs_float) (sum > 1e-12 ? sum : 1.0);
+    for (n = i; n < N; n += H) sum += (cs_double) windows[n] * windows[n];
+    denom[i] = (cs_float) (sum > SWT_REAL(1e-12) ? sum : 1);
   }
   memset(p->outbuf.auxp, 0, (size_t) p->buflen * sizeof(cs_float));
   return OK;
@@ -965,10 +983,10 @@ int32_t swtaddsynset(CSOUND *csound, SWT_ADDSYN *p) {
   memset(p->freqReady.auxp, 0, bandBytes);
   coef = (cs_float *) p->coef.auxp;
   for (i = 0; i < 12; i++) {
-    cs_double polefreq = swtaddsyn_poles[i] * 15.0;
-    cs_double alpha = TWOPI * polefreq * 0.5 *
+    cs_double polefreq = swtaddsyn_poles[i] * 15;
+    cs_double alpha = SWT_REAL(TWOPI) * polefreq * SWT_REAL(0.5) *
                       (cs_double) p->h.insdshead->onedsr;
-    cs_double beta = (1.0 - alpha) / (1.0 + alpha);
+    cs_double beta = (1 - alpha) / (1 + alpha);
     coef[i] = (cs_float) -beta;
   }
   return OK;
@@ -992,7 +1010,8 @@ int32_t swtaddsyn(CSOUND *csound, SWT_ADDSYN *p) {
   const cs_float *frame;
   const cs_float *history;
   cs_double sr = (cs_double) CS_ESR;
-  cs_double phaseStep = TWOPI / sr;
+  cs_double phaseStep = SWT_REAL(TWOPI) / sr;
+  cs_double freqMax = sr * SWT_REAL(0.49);
   cs_double ratio = (cs_double) *p->kratio;
   cs_double stretch = (cs_double) *p->kstretch;
   cs_double shift = (cs_double) *p->kshift;
@@ -1017,13 +1036,20 @@ int32_t swtaddsyn(CSOUND *csound, SWT_ADDSYN *p) {
   }
   if (UNLIKELY(offset)) memset(aout, 0, offset * sizeof(cs_float));
   if (UNLIKELY(early)) memset(aout + nsmps, 0, early * sizeof(cs_float));
-  if (slew < 0.0) slew = 0.0;
-  else if (slew > 1.0) slew = 1.0;
-  if (thresh < 0.0) thresh = -thresh;
-  if (stretch < 0.0) stretch = -stretch;
+  if (slew < 0) slew = 0;
+  else if (slew > 1) slew = 1;
+  if (thresh < 0) thresh = -thresh;
+  if (stretch < 0) stretch = -stretch;
+#ifdef USE_FLOAT
+  /* Apply the ratio before growing the power so a large stretch does
+     not overflow an intermediate whose weighted value is finite. */
+  bandScale[0] = ratio;
+  for (b = 1; b < p->bands; b++) bandScale[b] = bandScale[b - 1] * stretch;
+#else
   for (b = 0; b < p->bands; b++) {
     bandScale[b] = (cs_float) (ratio * pow(stretch, (cs_double) b));
   }
+#endif
   if (p->in->generation != p->generation ||
       p->in->framecount < p->nextFrame) {
     memset(xnm1, 0, stateBytes);
@@ -1081,18 +1107,18 @@ int32_t swtaddsyn(CSOUND *csound, SWT_ADDSYN *p) {
                                         (cs_double) realPart);
       cs_double delta = (cs_double) phase - (cs_double) prevPhase[b];
       cs_double freq;
-      if (delta > PI) delta -= TWOPI;
-      else if (delta <= -PI) delta += TWOPI;
+      if (delta > SWT_REAL(PI)) delta -= SWT_REAL(TWOPI);
+      else if (delta <= -SWT_REAL(PI)) delta += SWT_REAL(TWOPI);
       prevPhase[b] = phase;
       if (amp >= (cs_float) thresh) {
         freqReady[b] = 1;
-        filtFreq[b] += (cs_float) (slew * (delta * sr / TWOPI -
+        filtFreq[b] += (cs_float) (slew * (delta * sr / SWT_REAL(TWOPI) -
                                            (cs_double) filtFreq[b]));
       }
       if (freqReady[b] == 0) continue;
       freq = (cs_double) filtFreq[b] * (cs_double) bandScale[b] + shift;
-      if (freq > sr * 0.49) freq = sr * 0.49;
-      else if (freq < -sr * 0.49) freq = -sr * 0.49;
+      if (freq > freqMax) freq = freqMax;
+      else if (freq < -freqMax) freq = -freqMax;
       oscPhase[b] += (cs_float) (phaseStep * freq);
       if (oscPhase[b] > (cs_float) TWOPI) oscPhase[b] -= (cs_float) TWOPI;
       else if (oscPhase[b] < -(cs_float) TWOPI) oscPhase[b] += (cs_float) TWOPI;
@@ -1111,8 +1137,8 @@ int32_t swtaddsyn(CSOUND *csound, SWT_ADDSYN *p) {
 
 typedef struct {
   int32_t mode;
-  cs_float64 centre;
-  cs_float64 slope;
+  cs_double centre;
+  cs_double slope;
 } SWTFILTERPARAMS;
 
 typedef struct {
@@ -1121,13 +1147,13 @@ typedef struct {
   cs_float slope;
 } SWTFILTERRAW;
 
-static cs_float64 swt_filter_finite(cs_float64 value, cs_float64 fallback) {
+static cs_double swt_filter_finite(cs_double value, cs_double fallback) {
   if (value != value || isinf(value)) return fallback;
   return value;
 }
 
 static cs_float swt_filter_safe(cs_float value, cs_float fallback) {
-  return (cs_float) swt_filter_finite((cs_float64) value, (cs_float64) fallback);
+  return (cs_float) swt_filter_finite(value, fallback);
 }
 
 static cs_float swt_filter_snap_value(cs_float value, cs_float fallback) {
@@ -1143,37 +1169,46 @@ static int64_t swt_filter_floor_div64(int64_t n, int64_t d) {
 
 static void swt_filter_params(const SWTFILTER *p, const SWTFILTERRAW *raw,
                               SWTFILTERPARAMS *out) {
-  cs_float64 mode = swt_filter_finite((cs_float64) raw->mode, 0.0);
-  cs_float64 centre = swt_filter_finite((cs_float64) raw->band, 0.0);
-  cs_float64 slope = swt_filter_finite((cs_float64) raw->slope, 1.0);
+  cs_double mode = swt_filter_finite(raw->mode, 0);
+  cs_double centre = swt_filter_finite(raw->band, 0);
+  cs_double slope = swt_filter_finite(raw->slope, 1);
   int32_t modeInt = 0;
-  if (mode >= 0.0 && mode <= 3.0 && mode == floor(mode)) {
+  if (mode >= 0 && mode <= 3 && mode == (int32_t) mode) {
     modeInt = (int32_t) mode;
   }
-  if (centre < 0.0) centre = 0.0;
-  else if (centre > (cs_float64) p->J) centre = (cs_float64) p->J;
-  if (slope < 0.01) slope = 0.01;
-  else if (slope > 64.0) slope = 64.0;
+  if (centre < 0) centre = 0;
+  else if (centre > (cs_double) p->J) centre = (cs_double) p->J;
+  if (slope < SWT_REAL(0.01)) slope = SWT_REAL(0.01);
+  else if (slope > 64) slope = 64;
   out->mode = modeInt;
   out->centre = centre;
   out->slope = slope;
 }
 
-static cs_float64 swt_filter_gain(const SWTFILTERPARAMS *params, int32_t band) {
-  cs_float64 d = (cs_float64) band - params->centre;
-  cs_float64 g;
+static cs_double swt_filter_gain(const SWTFILTERPARAMS *params, int32_t band) {
+  cs_double d = (cs_double) band - params->centre;
+  cs_double g;
   if (params->mode == 0 || params->mode == 1) {
-    cs_float64 x = params->slope * d;
-    if (x > 60.0) x = 60.0;
-    else if (x < -60.0) x = -60.0;
+    cs_double x = params->slope * d;
+    if (x > 60) x = 60;
+    else if (x < -60) x = -60;
+#ifdef USE_FLOAT
+    g = 1 / (1 + EXP(params->mode == 0 ? x : -x));
+#else
     g = 1.0 / (1.0 + exp(-x));
     if (params->mode == 0) g = 1.0 - g;
+#endif
   } else {
+#ifdef USE_FLOAT
+    cs_double x = -params->slope * d * d;
+    g = params->mode == 3 ? -expm1f(x) : EXP(x);
+#else
     g = exp(-params->slope * d * d);
     if (params->mode == 3) g = 1.0 - g;
+#endif
   }
-  if (g < 0.0) g = 0.0;
-  else if (g > 1.0) g = 1.0;
+  if (g < 0) g = 0;
+  else if (g > 1) g = 1;
   return g;
 }
 
@@ -1291,7 +1326,7 @@ static void swt_filter_apply_frame(const SWTFILTER *p, cs_float *frame,
     for (i = 0; i < p->N; i++) {
       SWTFILTERRAW raw = *current;
       SWTFILTERPARAMS params;
-      cs_float64 gain;
+      cs_double gain;
       if (p->modeAudio) {
         raw.mode = valid && mode != NULL
                      ? swt_filter_snap_value(mode[base + (size_t) i],
@@ -1312,7 +1347,7 @@ static void swt_filter_apply_frame(const SWTFILTER *p, cs_float *frame,
       }
       swt_filter_params(p, &raw, &params);
       gain = swt_filter_gain(&params, b);
-      frame[off + i] = (cs_float) (gain * (cs_float64) frame[off + i]);
+      frame[off + i] = (cs_float) (gain * frame[off + i]);
     }
   }
 }
@@ -1563,52 +1598,85 @@ int32_t swtfilter(CSOUND *csound, SWTFILTER *p) {
 
 typedef struct {
   int32_t mode;
-  cs_float64 depth;
+  cs_double depth;
   int32_t window;
   int32_t winSize;
-  cs_float64 smooth;
+  cs_double smooth;
 } SWTVOC_PARAMS;
 
-static cs_float64 swt_voc_finite(cs_float64 value, cs_float64 fallback) {
+#ifdef USE_FLOAT
+typedef struct {
+  cs_double value;
+  cs_double correction;
+  int32_t scaled;
+} SWTVOC_POWER;
+
+typedef struct {
+  cs_double value;
+  cs_double correction;
+} SWTVOC_GAIN;
+
+/* Preserve updates below a binary32 ULP over successive frames. */
+static cs_double swt_voc_compensated_update(cs_double previous,
+                                            cs_double target,
+                                            cs_double weight,
+                                            cs_double *correction) {
+  volatile cs_double increment =
+    weight * (target - previous + *correction) - *correction;
+  volatile cs_double value = previous + increment;
+  volatile cs_double applied = value - previous;
+  *correction = applied - increment;
+  return value;
+}
+#else
+typedef cs_double SWTVOC_POWER;
+typedef cs_double SWTVOC_GAIN;
+#endif
+
+static cs_double swt_voc_finite(cs_double value, cs_double fallback) {
+#ifdef USE_FLOAT
+  if (!isfinite(value)) return fallback;
+#else
   if (value != value || value < -1e300 || value > 1e300) return fallback;
+#endif
   return value;
 }
 
-static cs_float64 swt_voc_clamp_gain(cs_float64 gain) {
-  gain = swt_voc_finite(gain, 0.0);
-  if (gain < 0.0) return 0.0;
-  if (gain > 16.0) return 16.0;
+static cs_double swt_voc_clamp_gain(cs_double gain) {
+  gain = swt_voc_finite(gain, 0);
+  if (gain < 0) return 0;
+  if (gain > 16) return 16;
   return gain;
 }
 
 static void swt_voc_params(const SWTVOC *p, SWTVOC_PARAMS *out) {
-  cs_float64 mode = swt_voc_finite((cs_float64) *p->kmode, 0.0);
-  cs_float64 depth = swt_voc_finite((cs_float64) *p->kdepth, 0.0);
-  cs_float64 window = swt_voc_finite((cs_float64) *p->kwinmode, 0.0);
-  cs_float64 winSize = swt_voc_finite((cs_float64) *p->kwinsize, 1.0);
-  cs_float64 smooth = swt_voc_finite((cs_float64) *p->ksmooth, 0.0);
+  cs_double mode = swt_voc_finite(*p->kmode, 0);
+  cs_double depth = swt_voc_finite(*p->kdepth, 0);
+  cs_double window = swt_voc_finite(*p->kwinmode, 0);
+  cs_double winSize = swt_voc_finite(*p->kwinsize, 1);
+  cs_double smooth = swt_voc_finite(*p->ksmooth, 0);
   int32_t modeInt = 0;
   int32_t windowInt = 0;
   int32_t sizeInt = 1;
 
-  if (mode >= 0.0 && mode <= 1.0 && mode == floor(mode)) {
+  if (mode >= 0 && mode <= 1 && mode == (int32_t) mode) {
     modeInt = (int32_t) mode;
   }
-  if (window >= 0.0 && window <= 2.0 && window == floor(window)) {
+  if (window >= 0 && window <= 2 && window == (int32_t) window) {
     windowInt = (int32_t) window;
   }
-  if (winSize >= 1.0 && winSize <= (cs_float64) INT32_MAX &&
-      winSize == floor(winSize)) {
+  if (winSize >= 1 && winSize < SWT_REAL(0x1p31) &&
+      winSize == (int32_t) winSize) {
     sizeInt = (int32_t) winSize;
   }
   if (sizeInt < 1) sizeInt = 1;
   if (p->historyCount > 0 && sizeInt > p->historyCount) {
     sizeInt = p->historyCount;
   }
-  if (depth < 0.0) depth = 0.0;
-  else if (depth > 1.0) depth = 1.0;
-  if (smooth < 0.0) smooth = 0.0;
-  else if (smooth > 0.99) smooth = 0.99;
+  if (depth < 0) depth = 0;
+  else if (depth > 1) depth = 1;
+  if (smooth < 0) smooth = 0;
+  else if (smooth > SWT_REAL(0.99)) smooth = SWT_REAL(0.99);
   out->mode = modeInt;
   out->depth = depth;
   out->window = windowInt;
@@ -1676,13 +1744,105 @@ static const cs_float *swt_voc_frame_at(const SWTDAT *src, uint64_t index) {
          slot * (size_t) src->capacity;
 }
 
-static cs_float64 swt_voc_square_sum(const cs_float *frame, int32_t offset,
+#ifdef USE_FLOAT
+/* The usual square sum stays at its natural scale. Above 2^48, scale the
+   samples by 2^-80 so even INT32_MAX squares of FLT_MAX fit in binary32. */
+static void swt_voc_scale_power(SWTVOC_POWER *power) {
+  if (!power->scaled) {
+    power->value = scalbnf(power->value, -160);
+    power->correction = scalbnf(power->correction, -160);
+    power->scaled = 1;
+  }
+}
+
+static SWTVOC_POWER swt_voc_frame_power(const cs_float *frame, int32_t offset,
+                                        int32_t count) {
+  SWTVOC_POWER power = {0};
+  int32_t i;
+  if (frame == NULL) return power;
+  for (i = 0; i < count; i++) {
+    cs_float x = swt_voc_finite(frame[offset + i], 0);
+    if (UNLIKELY(x > 0x1p48f || x < -0x1p48f)) break;
+    power.value += x * x;
+  }
+  if (UNLIKELY(i < count)) {
+    swt_voc_scale_power(&power);
+    for (; i < count; i++) {
+      cs_float x = swt_voc_finite(frame[offset + i], 0) * 0x1p-80f;
+      power.value += x * x;
+    }
+  }
+  power.value /= (cs_double) count;
+  return power;
+}
+
+static cs_double swt_voc_rms(const SWTDAT *src, int32_t band,
+                             uint64_t frameIndex, const SWTVOC_PARAMS *params,
+                             SWTVOC_POWER *emaState, int32_t *emaValid) {
+  int32_t offset = swt_band_offset(src, band);
+  int32_t count = swt_band_size(src, band);
+  SWTVOC_POWER power = {0};
+  cs_double rms;
+  if (offset < 0 || count <= 0) return 1e-6f;
+
+  if (params->window == 1) {
+    uint64_t first = frameIndex >= (uint64_t) params->winSize - 1
+                     ? frameIndex - ((uint64_t) params->winSize - 1) : 0;
+    uint64_t oldest = swt_restart_cursor(src);
+    uint64_t f;
+    if (first < oldest) first = oldest;
+    if (first <= frameIndex) {
+      for (f = first; ; f++) {
+        SWTVOC_POWER next = swt_voc_frame_power(swt_voc_frame_at(src, f),
+                                               offset, count);
+        if (power.scaled || next.scaled) {
+          swt_voc_scale_power(&power);
+          swt_voc_scale_power(&next);
+        }
+        power.value += next.value;
+        if (f == frameIndex) break;
+      }
+      power.value /= (cs_double) (frameIndex - first + 1);
+    }
+  } else {
+    power = swt_voc_frame_power(swt_voc_frame_at(src, frameIndex), offset,
+                               count);
+    if (params->window == 2 && emaState != NULL) {
+      if (params->winSize > 1 && emaValid != NULL && emaValid[band]) {
+        SWTVOC_POWER prior = *emaState;
+        cs_double alpha = 2 / ((cs_double) params->winSize + 1);
+        if (prior.scaled || power.scaled) {
+          swt_voc_scale_power(&prior);
+          swt_voc_scale_power(&power);
+        }
+        power.correction = prior.correction;
+        power.value = swt_voc_compensated_update(prior.value, power.value,
+                                                 alpha, &power.correction);
+        if (power.scaled && power.value < 0x1p-96f) {
+          power.value = scalbnf(power.value, 160);
+          power.correction = scalbnf(power.correction, 160);
+          power.scaled = 0;
+        }
+      }
+      *emaState = power;
+      if (emaValid != NULL) emaValid[band] = 1;
+    }
+  }
+  rms = power.value > 0 ? SQRT(power.value) : 0;
+  if (power.scaled) {
+    const cs_double maxRms = FLT_MAX * 0x1p-80f;
+    rms = rms < maxRms ? rms * 0x1p80f : FLT_MAX;
+  }
+  return rms < 1e-6f ? 1e-6f : rms;
+}
+#else
+static cs_double swt_voc_square_sum(const cs_float *frame, int32_t offset,
                                  int32_t count) {
-  cs_float64 sum = 0.0;
+  cs_double sum = 0.0;
   int32_t i;
   if (frame == NULL || offset < 0 || count <= 0) return 0.0;
   for (i = 0; i < count; i++) {
-    cs_float64 x = swt_voc_finite((cs_float64) frame[offset + i], 0.0);
+    cs_double x = swt_voc_finite((cs_double) frame[offset + i], 0.0);
     if (x > 1e150) x = 1e150;
     else if (x < -1e150) x = -1e150;
     sum += x * x;
@@ -1690,13 +1850,13 @@ static cs_float64 swt_voc_square_sum(const cs_float *frame, int32_t offset,
   return sum;
 }
 
-static cs_float64 swt_voc_rms(const SWTDAT *src, int32_t band,
+static cs_double swt_voc_rms(const SWTDAT *src, int32_t band,
                           uint64_t frameIndex, const SWTVOC_PARAMS *params,
-                          cs_float64 *emaState, int32_t *emaValid) {
+                          SWTVOC_POWER *emaState, int32_t *emaValid) {
   const cs_float *frame;
   int32_t offset = swt_band_offset(src, band);
   int32_t count = swt_band_size(src, band);
-  cs_float64 meanSq = 0.0;
+  cs_double meanSq = 0.0;
 
   if (offset < 0 || count <= 0) return sqrt(1e-12);
   if (params->window == 1) {
@@ -1710,17 +1870,17 @@ static cs_float64 swt_voc_rms(const SWTDAT *src, int32_t band,
     if (first < 0) first = 0;
     for (f = first; f <= (int64_t) frameIndex; f++) {
       frame = swt_voc_frame_at(src, (uint64_t) f);
-      meanSq += swt_voc_square_sum(frame, offset, count) / (cs_float64) count;
+      meanSq += swt_voc_square_sum(frame, offset, count) / (cs_double) count;
       used++;
     }
-    if (used > 0) meanSq /= (cs_float64) used;
+    if (used > 0) meanSq /= (cs_double) used;
   } else {
     frame = swt_voc_frame_at(src, frameIndex);
-    meanSq = swt_voc_square_sum(frame, offset, count) / (cs_float64) count;
+    meanSq = swt_voc_square_sum(frame, offset, count) / (cs_double) count;
     if (params->window == 2) {
-      cs_float64 alpha = params->winSize <= 1
+      cs_double alpha = params->winSize <= 1
                        ? 1.0
-                       : 2.0 / ((cs_float64) params->winSize + 1.0);
+                       : 2.0 / ((cs_double) params->winSize + 1.0);
       if (emaState == NULL || emaValid == NULL || !emaValid[band]) {
         meanSq = swt_voc_finite(meanSq, 1e-12);
         if (emaValid != NULL) emaValid[band] = 1;
@@ -1737,15 +1897,24 @@ static cs_float64 swt_voc_rms(const SWTDAT *src, int32_t band,
   if (meanSq < 1e-12) meanSq = 1e-12;
   return sqrt(meanSq);
 }
+#endif
 
-static cs_float64 swt_voc_gain(const SWTVOC_PARAMS *params, cs_float64 modRms,
-                           cs_float64 carRms) {
-  cs_float64 raw;
+static cs_double swt_voc_gain(const SWTVOC_PARAMS *params, cs_double modRms,
+                           cs_double carRms) {
+  cs_double raw;
   if (params->mode == 0) {
     raw = modRms;
   } else {
-    cs_float64 ratio = modRms / (carRms + 1e-12);
+#ifdef USE_FLOAT
+    /* Apply depth before division. The unweighted ratio can overflow
+       even when its contribution at this depth fits. */
+    volatile cs_double weighted = params->depth * modRms;
+    raw = 1 - params->depth + weighted / (carRms + 1e-12f);
+    if (raw > 16) return 16;
+#else
+    cs_double ratio = modRms / (carRms + 1e-12);
     raw = 1.0 + params->depth * (ratio - 1.0);
+#endif
   }
   return swt_voc_clamp_gain(raw);
 }
@@ -1754,20 +1923,20 @@ static void swt_voc_apply_frame(SWTVOC *p, cs_float *frame,
                                 uint64_t carFrameIndex,
                                 uint64_t modFrameIndex,
                                 const SWTVOC_PARAMS *params) {
-  cs_float64 *emaMod = (cs_float64 *) p->emaMod.auxp;
-  cs_float64 *emaCar = (cs_float64 *) p->emaCar.auxp;
+  SWTVOC_POWER *emaMod = (SWTVOC_POWER *) p->emaMod.auxp;
+  SWTVOC_POWER *emaCar = (SWTVOC_POWER *) p->emaCar.auxp;
   int32_t *emaModValid = (int32_t *) p->emaModValid.auxp;
   int32_t *emaCarValid = (int32_t *) p->emaCarValid.auxp;
-  cs_float64 *gains = (cs_float64 *) p->gains.auxp;
+  SWTVOC_GAIN *gains = (SWTVOC_GAIN *) p->gains.auxp;
   int32_t b;
 
   if (frame == NULL) return;
   for (b = 0; b < p->bands; b++) {
     int32_t offset = swt_band_offset(p->out, b);
     int32_t count = swt_band_size(p->out, b);
-    cs_float64 modRms;
-    cs_float64 raw;
-    cs_float64 gain;
+    cs_double modRms;
+    cs_double raw;
+    cs_double gain;
     int32_t i;
 
     if (offset < 0 || count <= 0) continue;
@@ -1778,15 +1947,31 @@ static void swt_voc_apply_frame(SWTVOC *p, cs_float *frame,
                           ? swt_voc_rms(p->car, b, carFrameIndex, params,
                                         emaCar != NULL ? &emaCar[b] : NULL,
                                         emaCarValid)
-                         : 0.0);
+                         : 0);
     gain = raw;
-    if (params->smooth > 0.0 && p->haveGains && gains != NULL) {
-      gain = params->smooth * gains[b] + (1.0 - params->smooth) * raw;
+#ifdef USE_FLOAT
+    if (gains != NULL) {
+      SWTVOC_GAIN *state = &gains[b];
+      if (params->smooth > 0 && p->haveGains) {
+        gain = swt_voc_compensated_update(state->value, raw,
+                                          1 - params->smooth,
+                                          &state->correction);
+      } else {
+        state->correction = 0;
+      }
+      state->value = swt_voc_clamp_gain(gain);
+      if (state->value != gain) state->correction = 0;
+      gain = state->value;
+    }
+#else
+    if (params->smooth > 0 && p->haveGains && gains != NULL) {
+      gain = params->smooth * gains[b] + (1 - params->smooth) * raw;
     }
     gain = swt_voc_clamp_gain(gain);
     if (gains != NULL) gains[b] = gain;
+#endif
     for (i = 0; i < count; i++) {
-      frame[offset + i] = (cs_float) (gain * (cs_float64) frame[offset + i]);
+      frame[offset + i] = (cs_float) (gain * frame[offset + i]);
     }
   }
 }
@@ -1916,15 +2101,15 @@ int32_t swtvocset(CSOUND *csound, SWTVOC *p) {
   p->modStart = p->mod->startSample;
 
   stateCount = (size_t) p->bands;
-  if (stateCount > SIZE_MAX / sizeof(cs_float64)) {
+  if (stateCount > SIZE_MAX / sizeof(SWTVOC_POWER)) {
     csound->InitError(csound, Str("swtvoc: state storage is too large\n"));
     return NOTOK;
   }
-  csound->AuxAlloc(csound, stateCount * sizeof(cs_float64), &p->emaMod);
-  csound->AuxAlloc(csound, stateCount * sizeof(cs_float64), &p->emaCar);
+  csound->AuxAlloc(csound, stateCount * sizeof(SWTVOC_POWER), &p->emaMod);
+  csound->AuxAlloc(csound, stateCount * sizeof(SWTVOC_POWER), &p->emaCar);
   csound->AuxAlloc(csound, stateCount * sizeof(int32_t), &p->emaModValid);
   csound->AuxAlloc(csound, stateCount * sizeof(int32_t), &p->emaCarValid);
-  csound->AuxAlloc(csound, stateCount * sizeof(cs_float64), &p->gains);
+  csound->AuxAlloc(csound, stateCount * sizeof(SWTVOC_GAIN), &p->gains);
   if (p->emaMod.auxp == NULL || p->emaCar.auxp == NULL ||
       p->emaModValid.auxp == NULL || p->emaCarValid.auxp == NULL ||
       p->gains.auxp == NULL) {

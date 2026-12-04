@@ -59,8 +59,12 @@ promotion rules or floating-point literals. Use `cs_float32` and
 `cs_float64` when the width must stay the same in every build. For example,
 non-sliding PVS frames and PVOC files use `cs_float32`, and ATS files use
 `cs_float64`. Use the type required by an external library at its interface.
-Use `cs_float64` for state that needs to retain small updates in a
-single-precision build. Bundled libraries keep their own types.
+On full-float targets such as ESP32, use `cs_float` and `cs_double` for
+DSP arithmetic. Use compensation to retain small updates, scale
+intermediate values to keep them in range, or use integer counters for
+phase and sample positions. Keep binary64 conversions at the boundary
+when a file format or external API requires them. Bundled libraries keep
+their own types.
 
 ## Precision lint
 
