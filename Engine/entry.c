@@ -1751,6 +1751,8 @@ const OENTRY opcodlst_1[] = {
     (SUBR)swtfilterset, (SUBR)swtfilter },
   { "swtfilter.aaa", S(SWTFILTER), 0, ":swt;", ":swt;aaa",
     (SUBR)swtfilterset, (SUBR)swtfilter },
+  { "swtvoc", S(SWTVOC), 0, ":swt;", ":swt;:swt;kkkkk",
+    (SUBR)swtvocset, (SUBR)swtvoc },
   { "pvsanal",  S(PVSANAL), 0,    "f",   "aiiiioo", pvsanalset, pvsanal   },
   { "pvsynth",  S(PVSYNTH),0,     "a",   "fo",     pvsynthset, pvsynth },
   { "pvsadsyn", S(PVADS),0,       "a",   "fikopo", pvadsynset, pvadsyn, NULL },
