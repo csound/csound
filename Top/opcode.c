@@ -534,51 +534,109 @@ CS_VARIABLE *add_global_variable(CSOUND *csound, ENGINE_STATE *engineState,
                                  const CS_TYPE *type, char *name,
                                  const void *typeArg);
 
+int32_t with_opcode_registry_lock(CSOUND *csound,
+                                  int32_t (*work)(CSOUND *, void *), void *data) {
+  void *mutex = opcode_registry_mutex(csound);
+  if (mutex == NULL)
+    return work(csound, data);
+  int32_t result;
+#ifdef CSOUND_WASI_REALTIME
+  if (csoundWasiIsWorkerThread()) {
+    CSOUND_WASI_COMPILE_JUMP *compile = csoundWasiCompileJumpContext(csound);
+    int32_t canRecover = compile != NULL ? compile->enabled : 0;
+    /* Never unwind past the recursive init mutex on a WASI worker. */
+    if (compile != NULL)
+      compile->enabled = 0;
+    csoundLockMutex(mutex);
+    result = work(csound, data);
+    csoundUnlockMutex(mutex);
+    if (compile != NULL)
+      compile->enabled = canRecover;
+    return result;
+  }
+#endif
+  API_CALL call;
+  csoundLockMutex(mutex);
+  if (note_init_runs(csound))
+    api_call_begin(csound, &call);
+  else
+    api_call_catch(csound, &call);
+  if (setjmp(call.target) == 0)
+    result = work(csound, data);
+  else
+    result = CSOUND_ERROR;
+  api_call_end(&call);
+  csoundUnlockMutex(mutex);
+  return result;
+}
+
+void opcode_def_namespace_changed(CSOUND *csound, char *name) {
+  if (*name == '_')
+    name++;
+  if (isalpha((unsigned char)*name) && name[1] != '\0' &&
+      check_name(name) == OK &&
+      cs_hash_table_get(csound, csound->opcodes, name) != NULL)
+    ATOMIC_INCR(csound->opcode_def_generation);
+}
+
+static void publish_opcode_entries(CSOUND *csound, const char *name,
+                                   OPCODEREF *dest, OENTRIES *entries) {
+#ifdef CSOUND_WASI_REALTIME
+  /* Copies in orchestra variables share this array even after parse failure. */
+  csoundWasiReleaseAllocation(csound, entries);
+#endif
+  dest->entries = entries;
+  if (strcmp(name, "init") == 0)
+    csound->published_init_entries = entries;
+}
+
 /** This function takes an OENTRY and adds a corresponding
  *   OpcodeDef global var, if the variable does not exist.
  *   skipping the ones with non-alphabetic names
  */
-void add_opcode_def(CSOUND *csound, OENTRY *ep) {
-  char *name, *varName;
-  OPCODEREF ref = {NULL, 0}, *dest;
+int32_t add_opcode_def(CSOUND *csound, OENTRY *ep) {
+  char *name = get_opcode_short_name(csound, ep->opname);
   const CS_TYPE *type = &CS_VAR_TYPE_OPCODEREF;
-  CS_VARIABLE *var;
-  name = get_opcode_short_name(csound, ep->opname);
-  if(isalpha(*name) != 0 && strlen(name) > 1
-     && check_name(name) == OK) { //
-    varName = csound->Calloc(csound, strlen(name) + 2);
+  int32_t result = OK;
+  if (isalpha((unsigned char)*name) && name[1] != '\0' &&
+      check_name(name) == OK) {
+    size_t size = strlen(name) + 2;
+    char *varName = csound->Calloc(csound, size);
     // add underscore to opcodes with no inputs
-    snprintf(varName, strlen(name) + 2, check_oentry(ep) ? "%s" : "_%s", name);
+    CS_VARIABLE *var;
+    snprintf(varName, size, check_oentry(ep) ? "%s" : "_%s", name);
     if ((var = csoundFindVariableWithName(csound, csound->engineState.varPool,
                                           varName)) == NULL) {
       // printf("var: %s \n", varName);
       // create new variable
       var = add_global_variable(csound, &csound->engineState, type, varName,
                               NULL);
+      if (var != NULL)
+        ((OPCODEREF *)&var->memBlock->value)->readonly = 1;
     }
     csound->Free(csound, varName);
     /* A global of the orchestra's own with this name shadows the opcode: it
        is not an opcode reference, and is not to be written as one. */
-    if(var != NULL && var->varType == type) {
-      dest = (OPCODEREF *) &(var->memBlock->value);
-      ref.entries = find_opcode2(csound, name);
-      if(dest->entries == NULL ||
-         dest->entries->count < ref.entries->count) {
-#ifdef CSOUND_WASI_REALTIME
-        /* The shallow copy outlives this parse, even if a later statement
-           fails verification. Keep temporary lookups scoped, but transfer
-           this published array to the engine's reset-time allocation list. */
-        csoundWasiReleaseAllocation(csound, ref.entries);
-#endif
-        dest->readonly = 0;
-        type->copyValue(csound, type, dest, &ref, NULL);
-        dest->readonly = 1;  // mark it as readonly
-      } else csound->Free(csound, ref.entries);
-    } else if (var == NULL)
+    if (var != NULL && var->varType == type) {
+      OPCODEREF *dest = (OPCODEREF *) &var->memBlock->value;
+      if (dest->readonly) {
+        OENTRIES *entries = find_opcode_entries_locked(csound, name);
+        if (dest->entries == NULL || dest->entries->count != entries->count ||
+            memcmp(dest->entries->entries, entries->entries,
+                   entries->count * sizeof(OENTRY *)) != 0) {
+          publish_opcode_entries(csound, name, dest, entries);
+        } else {
+          csound->Free(csound, entries);
+        }
+      }
+    } else if (var == NULL) {
       csound->Warning(csound, Str("could not create opcode ref for %s\n"), name);
+      result = NOTOK;
+    }
   }
   if (name != ep->opname)
     csound->Free(csound, name);
+  return result;
 }
 
 /**
@@ -587,17 +645,35 @@ void add_opcode_def(CSOUND *csound, OENTRY *ep) {
  * skipping the ones with non-alphabetic names
  * Variables are initialised to the OENTRIES found.
  */
-void add_opcode_defs(CSOUND *csound) {
-  CONS_CELL *head, *item, *current;
-  OENTRY *ep;
-  head = current = cs_hash_table_values(csound, csound->opcodes);
-  while (current != NULL) {
-     item = current->value;
-     ep = item->value;
-     add_opcode_def(csound, ep);
-     current = current->next;
+static int32_t scan_opcode_defs(CSOUND *csound, void *data) {
+  CONS_CELL **values = data;
+  long generation = ATOMIC_GET(csound->opcode_def_generation);
+  if (generation == ATOMIC_GET(csound->opcode_def_scanned_generation))
+    return OK;
+  *values = cs_hash_table_values(csound, csound->opcodes);
+  int32_t result = OK;
+  for (CONS_CELL *cell = *values; cell != NULL; cell = cell->next) {
+    CONS_CELL *entries = cell->value;
+    if (add_opcode_def(csound, entries->value) != OK) {
+      result = NOTOK;
+      break;
+    }
   }
-  cs_cons_free(csound, head);
+  if (result == OK && generation == ATOMIC_GET(csound->opcode_def_generation))
+    ATOMIC_SET(csound->opcode_def_scanned_generation, generation);
+  return result;
+}
+
+int32_t add_opcode_defs(CSOUND *csound) {
+#if defined(MSVC) || defined(HAVE_ATOMIC_BUILTIN)
+  if (ATOMIC_GET(csound->opcode_def_generation) ==
+      ATOMIC_GET(csound->opcode_def_scanned_generation))
+    return OK;
+#endif
+  CONS_CELL *values = NULL;
+  int32_t result = with_opcode_registry_lock(csound, scan_opcode_defs, &values);
+  cs_cons_free(csound, values);
+  return result;
 }
 
 /**
@@ -605,12 +681,26 @@ void add_opcode_defs(CSOUND *csound) {
  *
  * opcoderef opname:s
  */
-int32_t opcode_ref(CSOUND *csound, ASSIGN *p) {
-  OPCODEREF *pp = (OPCODEREF *) p->r;
+static int32_t lookup_opcode_ref(CSOUND *csound, void *data) {
+  ASSIGN *p = data;
   STRINGDAT *str = (STRINGDAT *) p->a;
-  if(find_opcode(csound, str->data))
-    pp->entries = find_opcode2(csound, str->data);
-  else return csound->InitError(csound, Str("could not find opcode %s\n"), str->data);
+  char *name = get_opcode_short_name(csound, str->data);
+  OENTRIES *entries = find_opcode_entries_locked(csound, name);
+  int32_t found = entries->count != 0;
+  if (found)
+    publish_opcode_entries(csound, name, (OPCODEREF *)p->r, entries);
+  else
+    csound->Free(csound, entries);
+  if (name != str->data)
+    csound->Free(csound, name);
+  return found ? OK : NOTOK;
+}
+
+int32_t opcode_ref(CSOUND *csound, ASSIGN *p) {
+  STRINGDAT *str = (STRINGDAT *) p->a;
+  if ((str->data[0] == '\0' || isdigit((unsigned char)str->data[0])) ||
+      with_opcode_registry_lock(csound, lookup_opcode_ref, p) != OK)
+    return csound->InitError(csound, Str("could not find opcode %s\n"), str->data);
   return OK;
 }
 

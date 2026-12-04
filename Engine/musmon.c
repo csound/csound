@@ -565,6 +565,11 @@ int32_t start_engine(CSOUND *csound)
     if (csound->csoundScoreOffsetSeconds_ > FL(0.0))
       csoundSetScoreOffsetSeconds(csound, csound->csoundScoreOffsetSeconds_);
 
+    /* Startup modules and global init code can register opcodes after the
+       first parse. Publish their definitions before realtime notes start. */
+    if (UNLIKELY(add_opcode_defs(csound) != CSOUND_SUCCESS))
+      return CSOUND_ERROR;
+
 #ifndef __EMSCRIPTEN__
     if (csound->oparms->realtime && ATOMIC_GET(csound->event_insert_loop) == 0){
       /* Init-time compile opcodes re-enter this lock while merging state. */

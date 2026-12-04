@@ -38,6 +38,7 @@
 #include "namedins.h"
 #include "udo.h"
 #include "aops.h"
+#include "opcode.h"
 
 #include "csound_orc_expressions.h"
 
@@ -1985,6 +1986,7 @@ static void varpool_merge(CSOUND *csound, ENGINE_STATE *current_state,
                                  gVar->varName, &varInit);
       csoundAddVariable(csound, current_state->varPool, var);
       var->memBlock = gVar->memBlock;
+      opcode_def_namespace_changed(csound, gVar->varName);
       if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
         csound->Message(csound, Str(" shadowing %p %d) %s:%s\n"), var, count,
                         gVar->varName, gVar->varType->varTypeName);
@@ -1994,6 +1996,7 @@ static void varpool_merge(CSOUND *csound, ENGINE_STATE *current_state,
       /* The parser's OpcodeDef is still in the linked list, but the hash now
          holds the InstrDef created for an instrument with the same name.
          Publish the current definition instead of the stale OpcodeDef. */
+      opcode_def_namespace_changed(csound, gVar->varName);
       if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
         csound->Message(csound, Str(" skipping stale %p %d) %s:%s\n"), gVar,
                         count, gVar->varName, gVar->varType->varTypeName);

@@ -1770,22 +1770,45 @@ csoundSetOutputChannelCallback(CSOUND *csound,
 /*
  * OPCODES
  */
+static OENTRY *find_shared_udo_entry(CONS_CELL *head, const OENTRY *prototype,
+                                     const char *name) {
+  for (CONS_CELL *cell = head; cell != NULL; cell = cell->next) {
+    OENTRY *entry = cell->value;
+    if (entry->init == prototype->init && entry->perf == prototype->perf &&
+        entry->deinit == prototype->deinit &&
+        strcmp(entry->opname, name) == 0 && entry->outypes != NULL &&
+        entry->intypes != NULL &&
+        strcmp(entry->outypes, prototype->outypes) == 0 &&
+        strcmp(entry->intypes, prototype->intypes) == 0)
+      return entry;
+  }
+  return NULL;
+}
+
 static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
                                                   const OENTRY *ep,
-                                                  int32_t prepend) {
+                                                  int32_t prepend,
+                                                  OPCODINFO *udo) {
   CONS_CELL *head;
   OENTRY *entryCopy;
   char *shortName;
-  int32_t ret = 0;
-
   if (UNLIKELY(ep->opname == NULL || csound->opcodes == NULL))
     return CSOUND_ERROR;
 
   shortName = get_opcode_short_name(csound, ep->opname);
   head = cs_hash_table_get(csound, csound->opcodes, shortName);
+  const OENTRY *prototype = NULL;
+  OENTRY *shared = NULL;
+  if (udo != NULL && !prepend && head != NULL) {
+    prototype = find_opcode(csound, "##userOpcode");
+    /* Ordinary overloads can bind first to an earlier void entry. Keep the
+       appended placeholder and the shared callback used by both bodies. */
+    shared = find_shared_udo_entry(head, prototype, ep->opname);
+  }
   entryCopy = csound->Malloc(csound, sizeof(OENTRY));
-  memcpy(entryCopy, ep, sizeof(OENTRY));
-  entryCopy->useropinfo = NULL;
+  memcpy(entryCopy, shared == NULL ? ep : prototype, sizeof(OENTRY));
+  entryCopy->opname = ep->opname;
+  entryCopy->useropinfo = shared == NULL ? udo : NULL;
 
   if (head != NULL) {
     if (prepend) {
@@ -1801,11 +1824,60 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
     cs_hash_table_put(csound, csound->opcodes, shortName, head);
   }
 
+  ATOMIC_INCR(csound->opcode_def_generation);
   if (shortName != ep->opname) {
     csound->Free(csound, shortName);
   }
 
-  return ret;
+  if (udo != NULL) {
+    if (shared != NULL) {
+      shared->useropinfo = udo;
+      shared->dsblksiz = ep->dsblksiz;
+      shared->outypes = ep->outypes;
+      shared->intypes = ep->intypes;
+      shared->flags |= ep->flags;
+    }
+    OENTRY *entry = shared != NULL ? shared : entryCopy;
+    udo->oentry = entry;
+    udo->prv = csound->opcodeInfo;
+    csound->opcodeInfo = udo;
+    /* UDO definitions are already visible while this parse is verified. */
+    return add_opcode_def(csound, entry);
+  }
+  return CSOUND_SUCCESS;
+}
+
+typedef struct {
+  const OENTRY *entries;
+  int32_t count;
+  int32_t prepend;
+  OPCODINFO *udo;
+} OPCODE_REGISTRATION;
+
+static int32_t register_opcode_entries(CSOUND *csound, void *data) {
+  const OPCODE_REGISTRATION *registration = data;
+  const OENTRY *entry = registration->entries;
+  int32_t result = CSOUND_SUCCESS;
+  for (int32_t i = 0; i < registration->count && entry->opname != NULL;
+       i++, entry++) {
+    int32_t error = opcode_list_new_oentry(csound, entry, registration->prepend,
+                                           registration->udo);
+    if (UNLIKELY(error != CSOUND_SUCCESS)) {
+      csoundErrorMsg(csound, registration->prepend
+                    ? Str("Failed to prepend opcode entry for %s.\n")
+                    : Str("Failed to allocate opcode entry for %s.\n"),
+                     entry->opname);
+      result = error;
+    }
+  }
+  return result;
+}
+
+int32_t register_udo_entry(CSOUND *csound, const OENTRY *entry, int32_t prepend,
+                           OPCODINFO *info) {
+  OPCODE_REGISTRATION registration = {entry, 1, prepend, info};
+  return with_opcode_registry_lock(csound, register_opcode_entries,
+                                   &registration);
 }
 
  int32_t csoundAppendOpcode(CSOUND *csound,
@@ -1816,7 +1888,8 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
                               int32_t (*deinit)(CSOUND *, void *))
 {
   OENTRY  tmpEntry = {0};
-  int32_t     err;
+  if (UNLIKELY(opname == NULL))
+    return CSOUND_ERROR;
   tmpEntry.opname     = (char*) opname;
   tmpEntry.dsblksiz   =  dsblksiz;
   tmpEntry.flags      =  flags;
@@ -1825,11 +1898,7 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
   tmpEntry.init     = init;
   tmpEntry.perf     = perf;
   tmpEntry.deinit     = deinit;
-  err = opcode_list_new_oentry(csound, &tmpEntry, 0);
-  // add_to_symbtab(csound, &tmpEntry);
-  if (UNLIKELY(err))
-    csoundErrorMsg(csound, Str("Failed to allocate new opcode entry for %s\n"), opname);
-  return err;
+  return csoundAppendOpcodes(csound, &tmpEntry, 1);
 }
 
 /**
@@ -1841,24 +1910,11 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
 
 int32_t csoundAppendOpcodes(CSOUND *csound, const OENTRY *opcodeList,
                             int32_t n) {
-  OENTRY *ep = (OENTRY *)opcodeList;
-  int32_t err, retval = 0;
-
   if (UNLIKELY(opcodeList == NULL))
     return -1;
-  if (UNLIKELY(n <= 0))
-    n = 0x7FFFFFFF;
-  while (n && ep->opname != NULL) {
-    if (UNLIKELY((err = opcode_list_new_oentry(csound, ep, 0)) != 0)) {
-      csoundErrorMsg(csound,
-                        Str("Failed to allocate opcode entry for %s.\n"),
-                     ep->opname);
-      retval = err;
-    }
-
-    n--, ep++;
-  }
-  return retval;
+  OPCODE_REGISTRATION registration = {opcodeList, n > 0 ? n : INT32_MAX, 0, NULL};
+  return with_opcode_registry_lock(csound, register_opcode_entries,
+                                   &registration);
 }
 
 /**
@@ -1868,24 +1924,11 @@ int32_t csoundAppendOpcodes(CSOUND *csound, const OENTRY *opcodeList,
  */
 int32_t csoundPrependOpcodes(CSOUND *csound, const OENTRY *opcodeList,
                              int32_t n) {
-  OENTRY *ep = (OENTRY *)opcodeList;
-  int32_t err, retval = 0;
-
   if (UNLIKELY(opcodeList == NULL))
     return -1;
-  if (UNLIKELY(n <= 0))
-    n = 0x7FFFFFFF;
-  while (n && ep->opname != NULL) {
-    if (UNLIKELY((err = opcode_list_new_oentry(csound, ep, 1)) != 0)) {
-      csoundErrorMsg(csound,
-                        Str("Failed to prepend opcode entry for %s.\n"),
-                     ep->opname);
-      retval = err;
-    }
-
-    n--, ep++;
-  }
-  return retval;
+  OPCODE_REGISTRATION registration = {opcodeList, n > 0 ? n : INT32_MAX, 1, NULL};
+  return with_opcode_registry_lock(csound, register_opcode_entries,
+                                   &registration);
 }
 
 static int32_t csoundDeprecate(CSOUND *csound, char *name,

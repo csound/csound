@@ -662,6 +662,8 @@ static void prune_varpool_by_type(CSOUND *csound, CS_VAR_POOL *pool,
           cs_hash_table_get(csound, pool->table, v->varName) == v) {
         char *key = cs_hash_table_get_key(csound, pool->table, v->varName);
         cs_hash_table_remove(csound, pool->table, v->varName);
+        if (pool == csound->engineState.varPool)
+          opcode_def_namespace_changed(csound, v->varName);
         csound->Free(csound, key);
       }
       if (v->memBlock != NULL) {
@@ -686,14 +688,26 @@ static void prune_varpool_by_type(CSOUND *csound, CS_VAR_POOL *pool,
   }
 }
 
+static int32_t constructor_was_published(CSOUND *csound, OENTRY *entry) {
+  /* A constructor still in the registry also appears in the newest complete
+     init snapshot if any older snapshot exposed it. Copies keep these entries
+     and their signature strings alive until reset. */
+  OENTRIES *entries = csound->published_init_entries;
+  if (entries != NULL) {
+    for (int32_t i = 0; i < entries->count; i++) {
+      if (entries->entries[i] == entry)
+        return 1;
+    }
+  }
+  return 0;
+}
+
 static void unregister_struct_opcodes(CSOUND *csound, const CS_TYPE *type) {
-  size_t nameLen;
-  char *opName;
   CONS_CELL *origHead, *head, *prev, *cell;
   if (csound->opcodes == NULL || type == NULL || type->varTypeName == NULL) {
     return;
   }
-  nameLen = strlen(type->varTypeName);
+  size_t nameLen = strlen(type->varTypeName);
   if (nameLen < 3) {
     return;
   }
@@ -701,29 +715,30 @@ static void unregister_struct_opcodes(CSOUND *csound, const CS_TYPE *type) {
   if (origHead == NULL) {
     return;
   }
-  opName = csound->Calloc(csound, nameLen + 5);
-  strcpy(opName, "init.");
-  memcpy(opName + 5, type->varTypeName + 1, nameLen - 2);
-  opName[5 + nameLen - 2] = '\0';
-
   head = origHead;
   prev = NULL;
   cell = head;
   while (cell != NULL) {
     CONS_CELL *next = cell->next;
     OENTRY *ep = (OENTRY *)cell->value;
-    if (ep != NULL && ep->opname != NULL && strcmp(ep->opname, opName) == 0 &&
-        (ep->init == initStructVar || ep->init == copy_var_generic_init)) {
+    if (ep != NULL && ep->opname != NULL &&
+        (ep->init == initStructVar || ep->init == copy_var_generic_init) &&
+        strncmp(ep->opname, "init.", 5) == 0 &&
+        strlen(ep->opname + 5) == nameLen - 2 &&
+        memcmp(ep->opname + 5, type->varTypeName + 1, nameLen - 2) == 0) {
       if (prev == NULL) {
         head = next;
       } else {
         prev->next = next;
       }
-      csound->Free(csound, ep->opname);
-      csound->Free(csound, ep->outypes);
-      csound->Free(csound, ep->intypes);
-      csound->Free(csound, ep);
+      if (!constructor_was_published(csound, ep)) {
+        csound->Free(csound, ep->opname);
+        csound->Free(csound, ep->outypes);
+        csound->Free(csound, ep->intypes);
+        csound->Free(csound, ep);
+      }
       csound->Free(csound, cell);
+      ATOMIC_INCR(csound->opcode_def_generation);
     } else {
       prev = cell;
     }
@@ -738,7 +753,6 @@ static void unregister_struct_opcodes(CSOUND *csound, const CS_TYPE *type) {
       cs_hash_table_put(csound, csound->opcodes, (char *)"init", head);
     }
   }
-  csound->Free(csound, opName);
 }
 
 typedef struct provisional_struct_entry {
@@ -973,11 +987,9 @@ static void mark_ast_provisional_structs(CSOUND *csound, const TREE *node,
   }
 }
 
-void rollback_struct_definitions(CSOUND *csound, CONS_CELL **newTypes) {
+static int32_t rollback_struct_definitions_locked(CSOUND *csound, void *data) {
+  CONS_CELL **newTypes = data;
   CONS_CELL *cell;
-  if (csound == NULL || newTypes == NULL || *newTypes == NULL) {
-    return;
-  }
   /* Prune variables referencing these struct types before freeing type->members. */
   for (cell = *newTypes; cell != NULL; cell = cell->next) {
     const CS_TYPE *target = (const CS_TYPE *)cell->value;
@@ -1007,6 +1019,14 @@ void rollback_struct_definitions(CSOUND *csound, CONS_CELL **newTypes) {
     cell = next;
   }
   *newTypes = NULL;
+  return OK;
+}
+
+void rollback_struct_definitions(CSOUND *csound, CONS_CELL **newTypes) {
+  if (csound == NULL || newTypes == NULL || *newTypes == NULL)
+    return;
+  with_opcode_registry_lock(csound, rollback_struct_definitions_locked,
+                            newTypes);
 }
 
 void retain_parsed_provisional_structs(CSOUND *csound, TREE *astTree,

@@ -2219,6 +2219,9 @@ struct CSOUND_ {
   struct dag_active_snapshot *dag_active_snapshot;           /* published active-chain snapshot for busy-lock PARCS fallback */
   struct dag_active_snapshot *dag_active_retired;            /* retired active-chain snapshots awaiting epoch reclamation */
   struct provisional_instr_entry *provisionalInstrs;         /* uncommitted parsed named instruments */
+  volatile long opcode_def_generation;                       /* registry and shadowing changes */
+  volatile long opcode_def_scanned_generation;               /* completed OpcodeDef scan */
+  OENTRIES *published_init_entries;                          /* latest exposed constructor snapshot */
   /*struct CSOUND_ **self;*/
   /**@}*/
 #endif /* __BUILDING_LIBCSOUND */

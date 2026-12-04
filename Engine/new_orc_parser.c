@@ -30,7 +30,7 @@
 #include "csound_orc_structs.h"
 #include "new_orc_parser.h"
 #include "csmodule.h"
-void add_opcode_defs(CSOUND *csound);
+#include "opcode.h"
 
 #if defined(HAVE_DIRENT_H)
 #  include <dirent.h>
@@ -429,7 +429,8 @@ TREE *csoundParseOrc(CSOUND *csound, const char *str)
                    != CSOUND_SUCCESS))
         return NULL;
     }
-    add_opcode_defs(csound);
+    if (UNLIKELY(add_opcode_defs(csound) != OK))
+      return NULL;
     if (preprocess_orc_scoped(csound, str) != CSOUND_SUCCESS)
       return NULL;
 #ifdef CSOUND_WASI_REALTIME

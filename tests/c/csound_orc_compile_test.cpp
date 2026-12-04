@@ -37,6 +37,7 @@ extern "C" {
 #include "pstream.h"
 #include "csound_standard_types.h"
 #include "inst_ops.h"
+#include "opcode.h"
 }
 
 #define csoundCompileOrc(a,b) csoundCompileOrc(a,b,0)
@@ -75,6 +76,239 @@ extern "C" {
     extern OENTRY* find_opcode_new (CSOUND* csound, const char* opname,
                                     const char* outArgsFound,
                                     const char* inArgsFound);
+}
+
+static OPCODEREF *opcode_definition(CSOUND *csound, const char *name)
+{
+    CS_VARIABLE *var = csoundFindVariableWithName(
+        csound, csound->engineState.varPool, name);
+    if (var == nullptr || var->varType != &CS_VAR_TYPE_OPCODEREF ||
+        var->memBlock == nullptr)
+        return nullptr;
+    return reinterpret_cast<OPCODEREF *>(&var->memBlock->value);
+}
+
+TEST_F(OrcCompileTests, OpcodeDefinitionsRefreshOnlyAfterRegistryChanges)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -d -m0"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundAppendOpcode(
+        csound, "RegistryProbe.first", sizeof(OPDS), 0, "", "",
+        nullptr, nullptr, nullptr));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "instr 1\nendin\n"));
+    OPCODEREF *ref = opcode_definition(csound, "_RegistryProbe");
+    ASSERT_NE(nullptr, ref);
+    ASSERT_NE(nullptr, ref->entries);
+    ASSERT_EQ(1, ref->entries->count);
+    EXPECT_TRUE(ref->readonly);
+    OPCODEREF copy{};
+    CS_VAR_TYPE_OPCODEREF.copyValue(csound, &CS_VAR_TYPE_OPCODEREF, &copy, ref,
+                                    nullptr);
+    EXPECT_EQ(nullptr, opcode_definition(csound, "RegistryProbe"));
+
+    struct Allocations {
+        void *(*allocate)(CSOUND *, size_t);
+        int count;
+        bool fail;
+    } allocations{csound->Calloc, 0, false};
+    csoundSetHostData(csound, &allocations);
+    csound->Calloc = [](CSOUND *cs, size_t size) -> void * {
+        auto &probe = *static_cast<Allocations *>(csoundGetHostData(cs));
+        ++probe.count;
+        if (probe.fail && size == sizeof(OENTRIES) + sizeof(OENTRY *)) {
+            probe.fail = false;
+            return probe.allocate(cs, SIZE_MAX);
+        }
+        return probe.allocate(cs, size);
+    };
+    EXPECT_EQ(CSOUND_SUCCESS, add_opcode_defs(csound));
+    EXPECT_EQ(0, allocations.count);
+
+    const int keyCount = csound->opcodes->count;
+    EXPECT_EQ(CSOUND_SUCCESS, csoundAppendOpcode(
+        csound, "RegistryProbe.second", sizeof(OPDS), 0, "", "",
+        nullptr, nullptr, nullptr));
+    EXPECT_EQ(keyCount, csound->opcodes->count);
+    const long scanned = csound->opcode_def_scanned_generation;
+    allocations.fail = true;
+    EXPECT_NE(CSOUND_SUCCESS, add_opcode_defs(csound));
+    EXPECT_FALSE(allocations.fail);
+    EXPECT_EQ(scanned, csound->opcode_def_scanned_generation);
+    csound->Calloc = allocations.allocate;
+    csoundSetHostData(csound, nullptr);
+
+    TREE *tree = csoundParseOrc(csound, "");
+    ASSERT_NE(nullptr, tree);
+    csoundDeleteTree(csound, tree);
+    ASSERT_EQ(2, ref->entries->count);
+    EXPECT_EQ(copy.entries->entries[0], ref->entries->entries[0]);
+    EXPECT_STREQ("RegistryProbe.second", ref->entries->entries[1]->opname);
+
+    OENTRY prepended = *ref->entries->entries[1];
+    prepended.opname = const_cast<char *>("RegistryProbe.prepended");
+    ASSERT_EQ(CSOUND_SUCCESS, csoundPrependOpcodes(csound, &prepended, 1));
+    tree = csoundParseOrc(csound, "");
+    ASSERT_NE(nullptr, tree);
+    csoundDeleteTree(csound, tree);
+    ASSERT_EQ(3, ref->entries->count);
+    EXPECT_STREQ("RegistryProbe.prepended", ref->entries->entries[0]->opname);
+    EXPECT_EQ(copy.entries->entries[0], ref->entries->entries[1]);
+    EXPECT_EQ(1, copy.entries->count);
+    EXPECT_STREQ("RegistryProbe.first", copy.entries->entries[0]->opname);
+
+    csoundReset(csound);
+    tree = csoundParseOrc(csound, "");
+    ASSERT_NE(nullptr, tree);
+    csoundDeleteTree(csound, tree);
+    EXPECT_EQ(nullptr, opcode_definition(csound, "_RegistryProbe"));
+    EXPECT_NE(nullptr, opcode_definition(csound, "init"));
+}
+
+TEST_F(OrcCompileTests, OpcodeDefinitionSnapshotsSurviveStructRollback)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -d -m0"));
+    TREE *draft = csoundParseOrc(csound, "struct RegistryDraft x:i\n");
+    ASSERT_NE(nullptr, draft);
+    OPCODEREF *current = opcode_definition(csound, "init");
+    ASSERT_NE(nullptr, current);
+    ASSERT_NE(nullptr, current->entries);
+    const int original = current->entries->count;
+
+    STRINGDAT name{};
+    name.data = const_cast<char *>("init.RegistryDraft");
+    OPCODEREF dynamic{};
+    ASSIGN lookup{};
+    lookup.a = reinterpret_cast<cs_float *>(&name);
+    lookup.r = reinterpret_cast<cs_float *>(&dynamic);
+    ASSERT_EQ(CSOUND_SUCCESS, opcode_ref(csound, &lookup));
+    ASSERT_NE(nullptr, dynamic.entries);
+    ASSERT_EQ(original + 3, dynamic.entries->count);
+    csoundDeleteTree(csound, draft);
+    EXPECT_STREQ("init.RegistryDraft", dynamic.entries->entries[original]->opname);
+
+    draft = csoundParseOrc(csound, "struct RegistryNext x:i\n");
+    ASSERT_NE(nullptr, draft);
+    EXPECT_EQ(original, current->entries->count);
+    EXPECT_EQ(nullptr, csoundParseOrc(
+        csound, "instr 7\n no_such_opcode 1\nendin\n"));
+    ASSERT_EQ(original + 3, current->entries->count);
+    OPCODEREF copy{};
+    CS_VAR_TYPE_OPCODEREF.copyValue(csound, &CS_VAR_TYPE_OPCODEREF, &copy,
+                                    current, nullptr);
+    csoundDeleteTree(csound, draft);
+    TREE *next = csoundParseOrc(csound, "");
+    ASSERT_NE(nullptr, next);
+    csoundDeleteTree(csound, next);
+    EXPECT_EQ(original, current->entries->count);
+    EXPECT_EQ(original + 3, copy.entries->count);
+    EXPECT_STREQ("init.RegistryNext", copy.entries->entries[original]->opname);
+    EXPECT_STREQ(":RegistryNext;", copy.entries->entries[original]->outypes);
+}
+
+TEST_F(OrcCompileTests, StartupPublishesOpcodeDefinitionsAddedAfterFirstCompile)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -d -m0"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "instr 1\nendin\n"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundAppendOpcode(
+        csound, "StartupRegistryProbe", sizeof(OPDS), 0, "", "i",
+        nullptr, nullptr, nullptr));
+    EXPECT_EQ(nullptr, opcode_definition(csound, "StartupRegistryProbe"));
+
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    OPCODEREF *definition = opcode_definition(csound, "StartupRegistryProbe");
+    ASSERT_NE(nullptr, definition);
+    ASSERT_NE(nullptr, definition->entries);
+    ASSERT_EQ(1, definition->entries->count);
+    EXPECT_STREQ("StartupRegistryProbe", definition->entries->entries[0]->opname);
+    EXPECT_EQ(csound->opcode_def_generation, csound->opcode_def_scanned_generation);
+}
+
+TEST_F(OrcCompileTests, RejectedGlobalShadowRestoresOpcodeDefinitionOnNextParse)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -d -m0"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundAppendOpcode(
+        csound, "RegistryShadow", sizeof(OPDS), 0, "", "i",
+        nullptr, nullptr, nullptr));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "instr 1\nendin\n"));
+    ASSERT_NE(nullptr, opcode_definition(csound, "RegistryShadow"));
+    EXPECT_NE(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
+RegistryShadow@global:i = 42
+instr 2
+  no_such_opcode 1
+endin
+)"));
+    EXPECT_EQ(nullptr, opcode_definition(csound, "RegistryShadow"));
+
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
+instr 2
+  saved:OpcodeDef = RegistryShadow
+endin
+)"));
+    ASSERT_NE(nullptr, opcode_definition(csound, "RegistryShadow"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound,
+        "RegistryShadow@global:OpcodeDef = opcoderef(\"abs\")\n"));
+    OPCODEREF *shadow = opcode_definition(csound, "RegistryShadow");
+    ASSERT_NE(nullptr, shadow);
+    ASSERT_NE(nullptr, shadow->entries);
+    EXPECT_FALSE(shadow->readonly);
+    OENTRIES *assigned = shadow->entries;
+    ASSERT_EQ(CSOUND_SUCCESS, add_opcode_defs(csound));
+    EXPECT_EQ(assigned, shadow->entries);
+    EXPECT_FALSE(shadow->readonly);
+}
+
+TEST_F(OrcCompileTests, OpcodeDefinitionReplacementPreservesRunningUdo)
+{
+    for (int async : {0, 1}) {
+        SCOPED_TRACE(async);
+        ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -d -m0"));
+        ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
+sr = 48000
+ksmps = 32
+nchnls = 1
+0dbfs = 1
+opcode RegistryTone, a, a
+  aIn xin
+  xout aIn * 0.25
+endop
+instr 1
+  aIn init 1
+  aOut RegistryTone aIn
+  out aOut
+endin
+)"));
+        OPCODEREF *definition = opcode_definition(csound, "RegistryTone");
+        ASSERT_NE(nullptr, definition);
+        OENTRIES *original = definition->entries;
+        ASSERT_NE(nullptr, original);
+        ASSERT_EQ(1, original->count);
+        ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+        csoundReadScore(csound, "i 1 0 10\n");
+        ASSERT_EQ(0, csoundPerformKsmps(csound));
+        EXPECT_EQ(FL(0.25), csoundGetSpout(csound)[0]);
+
+        // Avoid the test file's two-argument convenience macro.
+        ASSERT_EQ(CSOUND_SUCCESS, (csoundCompileOrc)(csound, R"(
+opcode RegistryTone, a, a
+  aIn xin
+  xout aIn * 0.5
+endop
+instr 2
+  aIn init 1
+  aOut RegistryTone aIn
+  out aOut
+endin
+)", async));
+        ASSERT_EQ(2, definition->entries->count);
+        EXPECT_EQ(original->entries[0], definition->entries->entries[1]);
+        EXPECT_NE(original->entries[0], definition->entries->entries[0]);
+        ASSERT_EQ(0, csoundPerformKsmps(csound));
+        EXPECT_EQ(FL(0.25), csoundGetSpout(csound)[0]);
+        csoundReadScore(csound, "i 2 0 10\n");
+        ASSERT_EQ(0, csoundPerformKsmps(csound));
+        EXPECT_EQ(FL(0.75), csoundGetSpout(csound)[0]);
+        csoundReset(csound);
+    }
 }
 
 class UdoLiveCompileTests : public OrcCompileTests,
