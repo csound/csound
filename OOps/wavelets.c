@@ -2150,6 +2150,22 @@ int32_t swtmix(CSOUND *csound, SWTMIX *p) {
     return NOTOK;
   firstFrame = p->lastFrame;
 
+  /* Handle generation or stream position changes */
+  if (p->in1->generation != p->generation1 ||
+      p->in2->generation != p->generation2 ||
+      p->in1->startSample != p->streamStart1 ||
+      p->in2->startSample != p->streamStart2) {
+    int64_t outputStart;
+    swt_mix_sync_cursors(p->in1, p->in2, &p->cursor1, &p->cursor2,
+                         &outputStart);
+    p->lastFrame = 0;
+    p->generation1 = p->in1->generation;
+    p->generation2 = p->in2->generation;
+    p->streamStart1 = p->in1->startSample;
+    p->streamStart2 = p->in2->startSample;
+    swt_mix_restart_output(p->out, p->in1->revision, outputStart);
+  }
+
   bal = (cs_double) *p->kbal;
   if (!(bal == bal)) bal = 0.5;
   if (bal < 0.0) bal = 0.0;
