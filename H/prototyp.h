@@ -316,7 +316,9 @@ extern "C" {
      jump and the call gives it (jumped), and the init thread's landings
      stand aside while it runs. A call that reads jumped after a jump makes
      its setjmp in a frame of its own, under the record's. linevent.c's
-     input_message takes its jumps on an init landing inside its call. */
+     input_message takes its jumps on an init landing inside its call.
+     A forwarding call owns pass landings and restores its context before
+     passing other jumps to its enclosing performance call. */
   typedef struct api_call_s {
     CSOUND *csound;
     struct api_call_s *outer;
@@ -327,6 +329,7 @@ extern "C" {
     int32_t initJumped;
     int32_t jumped;             /* the jump a pass inside the call took */
     int32_t catching;           /* api_call_catch's */
+    int32_t forwardJumpDepth;   /* callback depth for a forwarded jump, or -1 */
     const CSOUND *ownerBefore;  /* api_call_nested's, when it gave exitjmp */
     jmp_buf target;             /* where a jump inside the call lands */
   } API_CALL;

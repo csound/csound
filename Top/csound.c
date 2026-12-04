@@ -1131,6 +1131,18 @@ static const CSOUND cenviron_ = {
 
 static CS_NORETURN void jump_to_landing(CSOUND *csound, int32_t n);
 
+static CS_NORETURN void api_call_jump(API_CALL *call, int32_t n)
+{
+  api_call_unwind(call);
+  if (call->forwardJumpDepth >= 0) {
+    CSOUND *csound = call->csound;
+    opcode_dataspace_unwind_to(call->forwardJumpDepth);
+    api_call_end(call);
+    csoundLongJmp(csound, CSOUND_EXITJMP_SUCCESS - (n != 0 ? n : 1));
+  }
+  longjmp(call->target, n);
+}
+
 void csoundLongJmp(CSOUND *csound, int32_t retval) {
   score_read_unwind(csound);
 #ifdef CSOUND_WASI_REALTIME
@@ -1164,10 +1176,8 @@ static void jump_to_landing(CSOUND *csound, int32_t n) {
      that held exitjmp did then; outside one, it is reset below, as for
      exitjmp. */
   call = api_call_of(csound);
-  if (call != NULL && (!call->catching || api_call_takes_passes(csound))) {
-    api_call_unwind(call);
-    longjmp(call->target, n);
-  }
+  if (call != NULL && (!call->catching || api_call_takes_passes(csound)))
+    api_call_jump(call, n);
 
   /* Realtime init owns these fields on the event thread. A performance-time
      exit may arrive while that thread is inside an opcode, so cleanup defers
@@ -1187,19 +1197,17 @@ static void jump_to_landing(CSOUND *csound, int32_t n) {
   // printf("**** longjmp with %d\n", n);
 
   if (call != NULL)
-    api_call_unwind(call);
-  else
-    opcode_execution_unwind(csound);
-  longjmp(call != NULL ? call->target : csound->exitjmp, n);
+    api_call_jump(call, n);
+  opcode_execution_unwind(csound);
+  longjmp(csound->exitjmp, n);
 }
 
 void jump_on(CSOUND *csound, int32_t n) {
   API_CALL *call = api_call_of(csound);
   if (call != NULL)
-    api_call_unwind(call);
-  else
-    opcode_execution_unwind(csound);
-  longjmp(call != NULL ? call->target : csound->exitjmp, n);
+    api_call_jump(call, n);
+  opcode_execution_unwind(csound);
+  longjmp(csound->exitjmp, n);
 }
 
 

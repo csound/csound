@@ -160,31 +160,47 @@ inline static int32_t node_perf(CSOUND *csound, int32_t index,
   return errorcnt;
 }
 
+/* A dispatched partition must report its exit and finish the barrier. */
+static CS_NOINLINE int32_t parcs_run_dag(CSOUND *csound, int32_t index,
+                                        int32_t numThreads, API_CALL *call)
+{
+  int32_t jump;
+  if ((jump = setjmp(call->target)) == 0) {
+    OPCODE_EXECUTION execution;
+    opcode_execution_enter(csound, &execution, OPCODE_PERF, NULL, NULL);
+    int32_t errors = node_perf(csound, index, numThreads, &execution);
+    opcode_execution_leave(&execution);
+    return errors;
+  }
+  call->jumped = jump;
+  return 0;
+}
+
 static int32_t parcs_partition(CSOUND *csound, int32_t index,
                                int32_t numThreads, INSDS *sole)
 {
   API_CALL call;
   int32_t callbackDepth = opcode_dataspace_callback_depth();
-  long jump;
-  int32_t errors = 0;
+  int32_t errors;
   api_call_begin(csound, &call);
-  if ((jump = setjmp(call.target)) == 0) {
+  if (sole != NULL) {
+    /* Init passes still need a local owner. With workers waiting for the next
+       dispatch, a fatal exit can unwind to the host's performance landing. */
+    call.forwardJumpDepth = callbackDepth;
     OPCODE_EXECUTION execution;
     opcode_execution_enter(csound, &execution, OPCODE_PERF, NULL, NULL);
-    if (sole == NULL) {
-      errors = node_perf(csound, index, numThreads, &execution);
-    } else {
-      cs_double time_end =
-        (csound->ksmps + csound->icurTimeSamples) / csound->esr;
-      if (UNLIKELY(csoundGetDebug(csound) & DEBUG_PARCS))
-        csound->Message(csound, "Select task 0 0\n");
-      errors = node_perf_instance(csound, sole, 0, time_end, &execution);
-      if (UNLIKELY(csoundGetDebug(csound) & DEBUG_PARCS))
-        csound->Message(csound, "Finished task 0 0\n");
-    }
+    cs_double time_end =
+      (csound->ksmps + csound->icurTimeSamples) / csound->esr;
+    if (UNLIKELY(csoundGetDebug(csound) & DEBUG_PARCS))
+      csound->Message(csound, "Select task 0 0\n");
+    errors = node_perf_instance(csound, sole, 0, time_end, &execution);
+    if (UNLIKELY(csoundGetDebug(csound) & DEBUG_PARCS))
+      csound->Message(csound, "Finished task 0 0\n");
     opcode_execution_leave(&execution);
-    jump = call.jumped;
+  } else {
+    errors = parcs_run_dag(csound, index, numThreads, &call);
   }
+  long jump = call.jumped;
   if (UNLIKELY(jump != 0)) {
     long expected = 0;
     (void)PERF_ATOMIC_CMP_XCH(&csound->parcs_jump, jump, expected);
