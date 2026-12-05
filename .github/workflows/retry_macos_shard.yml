@@ -1,0 +1,60 @@
+name: Retry unassigned macOS test shard
+
+on:
+  workflow_run:
+    workflows: [csound_builds]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.path == '.github/workflows/csound_builds.yml' &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt > 0 &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency: retry-macos-shard-${{ github.event.workflow_run.id }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Retry a shard GitHub could not schedule
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          # Use trusted default-branch code and GitHub metadata only.
+          run_api="repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          jobs=$(gh api --paginate "$run_api/jobs?filter=latest&per_page=100" --jq '.jobs[] | @json')
+          candidates=$(printf '%s\n' "$jobs" | python3 .github/scripts/recover-macos-shards.py --job-ids)
+          job_id=$(jq -r '.[0] // empty' <<< "$candidates")
+          if [[ -z "$job_id" ]]; then
+            echo "No eligible macOS test group needs a runner retry."
+            exit 0
+          fi
+
+          expected_state="$RUN_ATTEMPT completed"
+          state=$(gh api "$run_api" --jq '"\(.run_attempt) \(.status)"')
+          if [[ "$state" != "$expected_state" ]]; then
+            echo "The workflow attempt has already changed."
+            exit 0
+          fi
+          if gh api --method POST "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/rerun"; then
+            echo "Queued a retry for macOS test job $job_id."
+            exit 0
+          fi
+          # A manual retry may have started while this job was checking the run.
+          state=$(gh api "$run_api" --jq '"\(.run_attempt) \(.status)"')
+          if [[ "$state" == "$expected_state" ]]; then
+            echo "::error::GitHub did not accept the retry for macOS test job $job_id."
+            exit 1
+          fi
+          echo "The workflow attempt has already changed."
