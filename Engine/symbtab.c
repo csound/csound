@@ -34,6 +34,7 @@
 #include "csound_orc_semantics.h"
 #include "csound_standard_types.h"
 #include "csound_orc_compile.h"
+#include "opcode.h"
 
 #ifndef PARSER_DEBUG
 #define PARSER_DEBUG (0)
@@ -253,43 +254,6 @@ early_exit:
 }
 
 
-static OENTRY* csound_find_internal_oentry(CSOUND* csound, OENTRY* oentry) {
-    CONS_CELL *items;
-    char *shortName;
-    OENTRY *ep, *retVal = NULL;
-
-    if (oentry == NULL) {
-        return NULL;
-    }
-    shortName = get_opcode_short_name(csound, oentry->opname);
-
-    items = cs_hash_table_get(csound, csound->opcodes, shortName);
-
-    while (items != NULL) {
-        ep = items->value;
-        if (oentry->init == ep->init &&
-            oentry->perf == ep->perf &&
-            oentry->deinit == ep->deinit &&
-            strcmp(oentry->opname, ep->opname) == 0 &&
-            strcmp(oentry->outypes, ep->outypes) == 0 &&
-            strcmp(oentry->intypes, ep->intypes) == 0) {
-            retVal = ep;
-            break;
-        }
-        items = items->next;
-    }
-
-    if (shortName != oentry->opname) {
-        csound->Free(csound, shortName);
-    }
-
-    return retVal;
-}
-
-
-
-void add_opcode_def(CSOUND *csound, OENTRY *ep);
-
 static void free_udo_arg_pool(CSOUND *csound, CS_VAR_POOL *pool)
 {
     CS_VARIABLE *var;
@@ -310,7 +274,7 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
                        char *outtypes, char *intypes,
                        int32_t flags) {
 
-    OENTRY    tmpEntry, *opc, *newopc;
+    OENTRY    tmpEntry, *opc;
     OPCODINFO *inm;
     int32_t len;
     int32_t isRedefinition = 0;
@@ -334,10 +298,11 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
       // check if the opcode is already declared
       if (opc->flags & UNDEFINED) {
         OPCODINFO *declInfo = (OPCODINFO *)opc->useropinfo;
+        int32_t defined = !(flags & UNDEFINED);
+        OENTRY parsedEntry = {0};
         if (declInfo != NULL) {
           CS_VAR_POOL *oldIn = declInfo->in_arg_pool;
           CS_VAR_POOL *oldOut = declInfo->out_arg_pool;
-          OENTRY parsedEntry = {0};
           parsedEntry.opname = (char *)opname;
           declInfo->in_arg_pool = csoundCreateVarPool(csound);
           declInfo->out_arg_pool = csoundCreateVarPool(csound);
@@ -352,6 +317,11 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
           }
           free_udo_arg_pool(csound, oldIn);
           free_udo_arg_pool(csound, oldOut);
+        }
+        void *mutex = opcode_registry_mutex(csound);
+        if (mutex != NULL)
+          csoundLockMutex(mutex);
+        if (declInfo != NULL) {
           csound->Free(csound, opc->intypes);
           csound->Free(csound, opc->outypes);
           opc->intypes = parsedEntry.intypes;
@@ -359,9 +329,13 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
           opc->dsblksiz = parsedEntry.dsblksiz;
           declInfo->newStyle = newStyle;
         }
-        if (!(flags & UNDEFINED)) {
+        if (defined) {
           opc->flags &= ~UNDEFINED;
         }
+        if (declInfo != NULL || defined)
+          ATOMIC_INCR(csound->opcode_def_generation);
+        if (mutex != NULL)
+          csoundUnlockMutex(mutex);
         return 0;
       }
 
@@ -411,37 +385,31 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
       return -3;
     }
 
-    inm->prv = csound->opcodeInfo;
-    csound->opcodeInfo = inm;
-
-    /* Always create a fresh OENTRY for this UDO definition.
-       For redefinitions, we don't reuse the old OENTRY because running
-       instances may still reference it. Instead, we create a new one
-       and prepend it so lookups find the new definition first. */
+    /* Prepend a fresh entry for redefinitions so existing instances can
+       continue to use the entry they were compiled against. */
     opc = find_opcode(csound, "##userOpcode");
     memcpy(&tmpEntry, opc, sizeof(OENTRY));
     tmpEntry.opname = csoundStrdup(csound, opname);
+    tmpEntry.dsblksiz = parsedEntry.dsblksiz;
+    tmpEntry.intypes = parsedEntry.intypes;
+    tmpEntry.outypes = parsedEntry.outypes;
+    tmpEntry.flags |= flags;
 
-    if (isRedefinition) {
-      /* Use prepend so redefined UDOs are found first in opcode lookup */
-      csoundPrependOpcodes(csound, &tmpEntry, 1);
-    } else {
-      /* Use append to preserve polymorphic ordering for new definitions */
-      csoundAppendOpcodes(csound, &tmpEntry, 1);
-    }
-    newopc = csound_find_internal_oentry(csound, &tmpEntry);
-    inm->oentry = newopc;
-    if (LIKELY(newopc != NULL)) {
-      newopc->useropinfo = (void*) inm; /* ptr to opcode parameters */
-      newopc->dsblksiz = parsedEntry.dsblksiz;
-      newopc->intypes = parsedEntry.intypes;
-      newopc->outypes = parsedEntry.outypes;
-      newopc->flags = flags | newopc->flags;
-      // add opcodeDef for this UDO
-      add_opcode_def(csound, newopc);
-    } else {
+    if (UNLIKELY(register_udo_entry(csound, &tmpEntry, isRedefinition, inm)
+                 != CSOUND_SUCCESS)) {
+      /* The entry may already be linked if publishing its OpcodeDef failed. */
+      if (inm->oentry != NULL)
+        return -3;
+      csound->Free(csound, tmpEntry.opname);
       csound->Free(csound, parsedEntry.intypes);
       csound->Free(csound, parsedEntry.outypes);
+      csound->Free(csound, inm->name);
+      csound->Free(csound, inm->intypes);
+      csound->Free(csound, inm->outtypes);
+      free_udo_arg_pool(csound, inm->in_arg_pool);
+      free_udo_arg_pool(csound, inm->out_arg_pool);
+      csound->Free(csound, inm);
+      return -3;
     }
     return 0;
 }

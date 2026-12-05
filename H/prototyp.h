@@ -44,11 +44,13 @@ extern "C" {
   void csoundAuxAlloc(CSOUND *, size_t, AUXCH *);
   void csoundAuxAllocAligned(CSOUND *, size_t, size_t, AUXCH *);
   void auxchfree(CSOUND *, INSDS *);
+  void auxchfree_chain(CSOUND *, AUXCH **);
   int32_t csoundAuxAllocAsync(CSOUND *, size_t , AUXCH *,
                          AUXASYNC *, aux_cb , void *);
   void csoundFDRecord(CSOUND *, FDCH *);
   void csoundFDClose(CSOUND *, FDCH *);
   void fdchclose(CSOUND *, INSDS *);
+  void fdchclose_chain(CSOUND *, FDCH **);
   char *csoundStrdup(CSOUND*, const char*);
   char *cs_strndup(CSOUND*, const char*, size_t);
   /* Messaging functions never append a newline. Complete diagnostics must
@@ -95,6 +97,7 @@ extern "C" {
   void  xturnoff(CSOUND *, INSDS *);
   void  xturnoff_now(CSOUND *, INSDS *);
   void  deinit_pass(CSOUND *, INSDS *);
+  int32_t reinit_pass(CSOUND *, INSDS *, OPDS *);
   INSDS *instance(CSOUND *, int32_t);
   INSDS *allocate_or_take_instance(CSOUND *, INSTRTXT *, int32_t);
   void recycle_inactive_instance(CSOUND *, INSDS *);
@@ -202,6 +205,59 @@ extern "C" {
   int32_t realtset(CSOUND *, SRTBLK *);
   cs_float   realt(CSOUND *, cs_float);
   uintptr_t event_insert_thread(void *);
+  /* PARCS dispatch uses compiler atomics even in serial-fallback builds. */
+#if defined(PARCS) && !defined(MSVC) && !defined(HAVE_ATOMIC_BUILTIN)
+#define PERF_ATOMIC_GET(var) __atomic_load_n(&(var), __ATOMIC_SEQ_CST)
+#define PERF_ATOMIC_SET(var, val) __atomic_store_n(&(var), (val), __ATOMIC_SEQ_CST)
+#define PERF_ATOMIC_ADD(var, val) __atomic_add_fetch(&(var), (val), __ATOMIC_SEQ_CST)
+#define PERF_ATOMIC_CMP_XCH(ptr, val, old) \
+  !__atomic_compare_exchange_n((ptr), &(old), (val), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
+#else
+#define PERF_ATOMIC_GET ATOMIC_GET
+#define PERF_ATOMIC_SET ATOMIC_SET
+#define PERF_ATOMIC_ADD ATOMIC_ADD
+#define PERF_ATOMIC_CMP_XCH ATOMIC_CMP_XCH
+#endif
+
+  typedef enum {
+    OPCODE_IDLE,
+    OPCODE_INIT,
+    OPCODE_PERF
+  } OPCODE_PHASE;
+  typedef struct {
+    volatile int32_t errors;
+    const struct _alloc_data_ *request;
+  } REINIT_EXECUTION;
+  typedef struct opcode_execution_s {
+    CSOUND *csound;
+    struct opcode_execution_s *outer;
+    OPCODE_PHASE phase;
+    INSDS *instrument;
+    OPDS *initOpcode;
+    AUXCH **auxiliary;
+    FDCH **files;
+    REINIT_EXECUTION *reinit;
+  } OPCODE_EXECUTION;
+  void opcode_execution_enter(CSOUND *, OPCODE_EXECUTION *, OPCODE_PHASE,
+                              INSDS *, OPDS *);
+  void opcode_execution_leave(const OPCODE_EXECUTION *);
+  void opcode_execution_copy(CSOUND *, OPCODE_EXECUTION *, INSDS *, AUXCH **);
+  int32_t opcode_execution_invoke(CSOUND *, OPDS *, SUBR, OPCODE_PHASE);
+  int32_t opcode_execution_init_depth(CSOUND *, INSTRTXT *);
+  OPCODE_PHASE opcode_execution_phase(CSOUND *);
+  INSDS *opcode_execution_instrument(CSOUND *);
+  void opcode_execution_sample_bounds(CSOUND *, const INSDS *,
+                                      uint32_t *, uint32_t *);
+  OPDS **opcode_execution_init_cursor(CSOUND *);
+  AUXCH **opcode_execution_auxiliary(CSOUND *);
+  FDCH **opcode_execution_files(CSOUND *);
+  void opcode_execution_unwind(const CSOUND *);
+#ifdef CSOUND_WASI_REALTIME
+  OPCODE_EXECUTION *opcode_execution_current(void);
+  void opcode_execution_restore(OPCODE_EXECUTION *);
+#endif
+  #define CSOUND_INIT_OP(csound) (*opcode_execution_init_cursor(csound))
+
   /* The landings of the init passes for a fatal jump, on the realtime init
      thread and in an API call (insert.c). The unwind does not return inside
      such a pass. */
@@ -210,6 +266,7 @@ extern "C" {
     jmp_buf target;
     struct init_landing_s *outer;
     int32_t opcodeCallbackDepth;
+    OPCODE_EXECUTION *execution;
   } INIT_LANDING;
   void init_pass_unwind(CSOUND *, int32_t n);
   /* Sets a landing, if this thread lands this instance's jumps, and says
@@ -259,20 +316,26 @@ extern "C" {
      jump and the call gives it (jumped), and the init thread's landings
      stand aside while it runs. A call that reads jumped after a jump makes
      its setjmp in a frame of its own, under the record's. linevent.c's
-     input_message takes its jumps on an init landing inside its call. */
+     input_message takes its jumps on an init landing inside its call.
+     A forwarding call owns pass landings and restores its context before
+     passing other jumps to its enclosing performance call. */
   typedef struct api_call_s {
     CSOUND *csound;
     struct api_call_s *outer;
     CSOUND *initThread;
     INIT_LANDING *initLanding;
+    OPCODE_EXECUTION *execution;
+    const CSOUND *noteInitOf;
     int32_t initJumped;
     int32_t jumped;             /* the jump a pass inside the call took */
     int32_t catching;           /* api_call_catch's */
+    int32_t forwardJumpDepth;   /* callback depth for a forwarded jump, or -1 */
     const CSOUND *ownerBefore;  /* api_call_nested's, when it gave exitjmp */
     jmp_buf target;             /* where a jump inside the call lands */
   } API_CALL;
   void api_call_begin(CSOUND *, API_CALL *);
   void api_call_end(const API_CALL *);
+  void api_call_unwind(const API_CALL *);
   API_CALL *api_call_of(const CSOUND *);
   /* The other calls catch their jumps as the frame that held exitjmp for
      their length did (api_call_catch): they stand aside for the passes and

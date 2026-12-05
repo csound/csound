@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include "csound_type_system.h"
 #include "csound_standard_types.h"
+#include "csound_orc_semantics.h"
 #include "csound_orc_structs.h"
 #include "arrays_internal.h"
 #include "csoundCore.h"
@@ -517,51 +518,6 @@ char *csoundFormatTypeList(CSOUND *csound, const char *signature)
   return result;
 }
 
-/**
- * Helper function to normalize type names for comparison.
- * Converts both ":TypeName;" and "TypeName" to the same format for comparison.
- * Returns a newly allocated string that must be freed by the caller.
- */
-static char* normalize_type_name_for_comparison(CSOUND *csound, const char* typeName) {
-  if (!typeName) return NULL;
-
-  // If it's already in internal format (:TypeName;), extract the core name
-  if (typeName[0] == ':' && typeName[strlen(typeName) - 1] == ';') {
-    size_t len = strlen(typeName) - 2; // Remove : and ;
-    char* result = csound->Malloc(csound, len + 1);
-    memcpy(result, typeName + 1, len);
-    result[len] = '\0';
-    return result;
-  }
-
-  // Otherwise, return a copy of the original name
-  return csoundStrdup(csound, typeName);
-}
-
-/**
- * Check if two type names represent the same type, handling both
- * internal format (:TypeName;) and external format (TypeName).
- */
-static int types_are_equivalent(CSOUND *csound, const char* type1, const char* type2) {
-  if (!type1 || !type2) return 0;
-
-  // Quick check for exact match
-  if (strcmp(type1, type2) == 0) return 1;
-
-  // Normalize both type names and compare
-  char* norm1 = normalize_type_name_for_comparison(csound, type1);
-  char* norm2 = normalize_type_name_for_comparison(csound, type2);
-
-  int result = (norm1 && norm2) ? (strcmp(norm1, norm2) == 0) : 0;
-
-  if (norm1) csound->Free(csound, norm1);
-  if (norm2) csound->Free(csound, norm2);
-
-  return result;
-}
-
-
-
 /* GENERIC VARIABLE COPYING */
 static int32_t copy_var_generic_impl(CSOUND *csound, void *p,
                                      CSOUND_STRUCT_COPY_MODE structCopyMode,
@@ -570,8 +526,8 @@ static int32_t copy_var_generic_impl(CSOUND *csound, void *p,
     const CS_TYPE* typeR = csoundGetTypeForArg(assign->r);
     const CS_TYPE* typeA = csoundGetTypeForArg(assign->a);
 
-    // Check for type equivalence, handling both internal (:Type;) and external (Type) formats
-    int types_different = (typeR != typeA) && !types_are_equivalent(csound, typeR->varTypeName, typeA->varTypeName);
+    int types_different = (typeR != typeA) &&
+      !type_names_equal(typeR->varTypeName, typeA->varTypeName);
 
     /* check_generic_assign (csound_orc_semantics.c) refuses any other pair
        when an = compiles: keep the two in step */

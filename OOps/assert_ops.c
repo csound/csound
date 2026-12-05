@@ -23,10 +23,10 @@ int32_t assert_true_opcode(CSOUND *csound, ASSERT_OP *p)
     return OK;
   }
 
-  csound->total_assert_cnt += 1;
+  PERF_ATOMIC_ADD(csound->total_assert_cnt, 1);
   int32_t value = (int32_t) *p->boolean;
   if (value == 0) {
-    csound->perferrcnt += 1;
+    PERF_ATOMIC_ADD(csound->perferrcnt, 1);
   }
 
   return OK;
@@ -38,10 +38,10 @@ int32_t assert_false_opcode(CSOUND *csound, ASSERT_OP *p)
     return OK;
   }
 
-  csound->total_assert_cnt += 1;
+  PERF_ATOMIC_ADD(csound->total_assert_cnt, 1);
   int32_t value = (int32_t) *p->boolean;
   if (value == 1) {
-    csound->perferrcnt += 1;
+    PERF_ATOMIC_ADD(csound->perferrcnt, 1);
   }
 
   return OK;
@@ -53,10 +53,10 @@ int32_t assert_true_opcode_numeric(CSOUND *csound, ASSERT_OP_NUMERIC *p)
     return OK;
   }
 
-  csound->total_assert_cnt += 1;
+  PERF_ATOMIC_ADD(csound->total_assert_cnt, 1);
   cs_float value = *p->value;
   if (value == FL(0.0)) {
-    csound->perferrcnt += 1;
+    PERF_ATOMIC_ADD(csound->perferrcnt, 1);
   }
 
   return OK;
@@ -68,10 +68,10 @@ int32_t assert_false_opcode_numeric(CSOUND *csound, ASSERT_OP_NUMERIC *p)
     return OK;
   }
 
-  csound->total_assert_cnt += 1;
+  PERF_ATOMIC_ADD(csound->total_assert_cnt, 1);
   cs_float value = *p->value;
   if (value != FL(0.0)) {
-    csound->perferrcnt += 1;
+    PERF_ATOMIC_ADD(csound->perferrcnt, 1);
   }
 
   return OK;

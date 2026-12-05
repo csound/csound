@@ -64,6 +64,41 @@ TEST_F(UGenTests, FactoryCreateDelete) {
     EXPECT_TRUE(csoundUgenFactoryDelete(factory));
 }
 
+namespace {
+struct UGenAuxProbe {
+    OPDS h;
+    AUXCH buffer;
+};
+
+int32_t ugenAuxInit(CSOUND *csound, void *data)
+{
+    auto &probe = *static_cast<UGenAuxProbe *>(data);
+    csound->AuxAlloc(csound, 32, &probe.buffer);
+    return probe.buffer.auxp != nullptr ? OK : NOTOK;
+}
+}
+
+TEST_F(UGenTests, AuxAllocationBelongsToTheCallbackInstance)
+{
+    ASSERT_EQ(OK, csoundAppendOpcode(csound, "ugen_aux_probe", sizeof(UGenAuxProbe),
+                                    0, "", "", ugenAuxInit, nullptr, nullptr));
+    UGEN_FACTORY *factory = csoundUgenFactoryNew(csound);
+    ASSERT_NE(nullptr, factory);
+    UGEN *first = csoundUgenNew(factory, const_cast<char *>("ugen_aux_probe"),
+                              const_cast<char *>(""), const_cast<char *>(""));
+    UGEN *second = csoundUgenNew(factory, const_cast<char *>("ugen_aux_probe"),
+                               const_cast<char *>(""), const_cast<char *>(""));
+    ASSERT_NE(nullptr, first);
+    ASSERT_NE(nullptr, second);
+    ASSERT_EQ(OK, csoundUgenInit(first));
+    ASSERT_EQ(OK, csoundUgenInit(second));
+    EXPECT_EQ(nullptr, factory->insds->auxchp);
+    EXPECT_TRUE(csoundUgenDelete(first));
+    EXPECT_EQ(OK, csoundUgenInit(second));
+    EXPECT_TRUE(csoundUgenDelete(second));
+    EXPECT_TRUE(csoundUgenFactoryDelete(factory));
+}
+
 TEST_F(UGenTests, FactoryDeleteNull) {
     EXPECT_FALSE(csoundUgenFactoryDelete(nullptr));
 }

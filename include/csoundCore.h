@@ -806,7 +806,7 @@ typedef struct _FFT_SETUP {
 #define ORTXT h.optext->t
 #define INOCOUNT ORTXT.inArgCount
 #define OUTOCOUNT ORTXT.outArgCount
-#define CURTIME (((cs_double)csound->icurTimeSamples) / ((cs_double)csound->esr))
+#define CURTIME (((cs_double)csound->GetCurrentTimeSamples(csound)) / ((cs_double)csound->esr))
 #define CURTIME_inc (((cs_double)csound->ksmps) / ((cs_double)csound->esr))
 
 /**@}*/
@@ -1326,6 +1326,15 @@ int32_t dag_publish_active_snapshot_locked(CSOUND *csound);
 void dag_cleanup_active_snapshots(CSOUND *csound);
 void dag_set_snapshot_alloc_for_test(void *(*alloc_fn)(size_t));
 #endif
+#endif
+
+#if defined(__BUILDING_LIBCSOUND) && !defined(MSVC) && \
+    defined(HAVE_ATOMIC_BUILTIN) && __GCC_ATOMIC_INT_LOCK_FREE == 2 && \
+    (__GCC_ATOMIC_LLONG_LOCK_FREE != 2 || defined(__i386__))
+#define CSOUND_SPLIT_ENGINE_CLOCK
+typedef struct {
+  uint32_t sequence, low, high;
+} ENGINE_CLOCK_WORDS;
 #endif
 
 /**
@@ -1980,8 +1989,8 @@ struct CSOUND_ {
   char *xfilename;                                           /* CSD file name */
   int32_t score_parser;                                      /* selected score parser */
   char *score_srt;                                           /* sorted score text */
-  char *op;                                                  /* current command-line option */
-  int32_t mode;                                              /* current operating mode */
+  char *op;                                                  /* reserved for ABI layout compatibility */
+  int32_t mode;                                              /* reserved for ABI layout compatibility */
   int32_t print_version;                                     /* print version on startup flag */
   char *opcodedir;                                           /* opcode search directory */
   int32_t aftouch;                                           /* default MIDI touch value */
@@ -2219,6 +2228,16 @@ struct CSOUND_ {
   struct dag_active_snapshot *dag_active_snapshot;           /* published active-chain snapshot for busy-lock PARCS fallback */
   struct dag_active_snapshot *dag_active_retired;            /* retired active-chain snapshots awaiting epoch reclamation */
   struct provisional_instr_entry *provisionalInstrs;         /* uncommitted parsed named instruments */
+  volatile long opcode_def_generation;                       /* registry and shadowing changes */
+  volatile long opcode_def_scanned_generation;               /* completed OpcodeDef scan */
+  OENTRIES *published_init_entries;                          /* latest exposed constructor snapshot */
+  const OENTRY *builtin_variadic_out;                        /* original out.a registration */
+  long parcs_jump;                                           /* fatal exit waiting for the PARCS barrier */
+  int32_t parcs_perf_error;                                  /* note turnoff pending after a partition */
+  int32_t parcs_instance_lock;                               /* instance lifecycle lock in non-realtime PARCS */
+#ifdef CSOUND_SPLIT_ENGINE_CLOCK
+  ENGINE_CLOCK_WORDS kcounter_words, global_kcounter_words, icurTimeSamples_words;
+#endif
   /*struct CSOUND_ **self;*/
   /**@}*/
 #endif /* __BUILDING_LIBCSOUND */

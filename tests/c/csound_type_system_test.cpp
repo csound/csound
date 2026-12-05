@@ -20,8 +20,10 @@
 #include "csoundCore.h"
 #include "arrays.h"
 extern "C" {
+#include "aops.h"
 #include "csound_orc_structs.h"
 #include "array_ops.h"
+#include "find_opcode.h"
 #include "struct_ops.h"
 int32_t struct_alias(CSOUND *, STRUCT_ALIAS *);
 int32_t struct_alias_deinit(CSOUND *, STRUCT_ALIAS *);
@@ -137,6 +139,44 @@ public:
 
     CSOUND* csound {nullptr};
 };
+
+TEST_F(TypeSystemTests, GenericAssignmentCopiesWrappedTypeWithoutAllocating)
+{
+    char assignment[] = "=";
+    char plainName[] = "AssignmentProbe";
+    char wrappedName[] = ":AssignmentProbe;";
+    OENTRY *entry = find_opcode_new(csound, assignment, wrappedName, wrappedName);
+    ASSERT_NE(nullptr, entry);
+    ASSERT_STREQ("=.generic", entry->opname);
+    ASSERT_NE(nullptr, entry->init);
+    ASSERT_NE(nullptr, entry->perf);
+
+    CS_TYPE plain = CS_VAR_TYPE_K;
+    CS_TYPE wrapped = CS_VAR_TYPE_K;
+    plain.varTypeName = plainName;
+    wrapped.varTypeName = wrappedName;
+    CS_VAR_MEM source{&wrapped, FL(12.0)};
+    CS_VAR_MEM destination{&plain, FL(0.0)};
+    ASSIGN copy{};
+    copy.a = &source.value;
+    copy.r = &destination.value;
+    copy.h.perf = entry->perf;
+
+    structAllocationCount = 0;
+    allocateStructMemory = csound->Malloc;
+    csound->Malloc = countStructAllocation;
+    const int32_t initResult = entry->init(csound, &copy);
+    const cs_float initialized = destination.value;
+    source.value = FL(21.0);
+    const int32_t perfResult = entry->perf(csound, &copy);
+    csound->Malloc = allocateStructMemory;
+
+    EXPECT_EQ(CSOUND_SUCCESS, initResult);
+    EXPECT_EQ(FL(12.0), initialized);
+    EXPECT_EQ(CSOUND_SUCCESS, perfResult);
+    EXPECT_EQ(FL(21.0), destination.value);
+    EXPECT_EQ(0u, structAllocationCount);
+}
 
 namespace {
 const CS_TYPE* constructorType = nullptr;

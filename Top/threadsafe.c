@@ -71,15 +71,15 @@ typedef struct _message_queue {
    on reset/destroy, so they do not need a separate teardown path. */
 void allocate_message_queue(CSOUND *csound) {
   if (csound->msg_queue == NULL) {
-    int32_t i;
-    csound->msg_queue = (message_queue_t **)
-      csound->Calloc(csound, sizeof(message_queue_t*) * API_MAX_QUEUE);
-    for (i = 0; i < API_MAX_QUEUE; i++) {
-      csound->msg_queue[i] = (message_queue_t *)
-        csound->Calloc(csound, sizeof(message_queue_t));
-    }
+    message_queue_t **queue =
+      csound->Calloc(csound, sizeof(*queue) * API_MAX_QUEUE);
+    message_queue_t *slots =
+      csound->Calloc(csound, sizeof(*slots) * API_MAX_QUEUE);
+    for (int32_t i = 0; i < API_MAX_QUEUE; i++)
+      queue[i] = &slots[i];
     ATOMIC_SET(csound->msg_queue_write, 0);
     ATOMIC_SET(csound->msg_queue_read, 0);
+    csound->msg_queue = queue;
   }
 }
 

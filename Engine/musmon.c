@@ -22,6 +22,7 @@
 */
 
 #include "csoundCore.h"         /*                         MUSMON.C     */
+#include "engine_clock.h"
 #include "midiops.h"
 #include "midifile.h"
 #include "soundfile.h"
@@ -198,7 +199,7 @@ static EVTNODE *rt_event_take_due(CSOUND *csound)
     return NULL;
   event = csound->OrcTrigEvts;
   if (event != NULL && event->start_kcnt <=
-      (uint32_t) csound->global_kcounter &&
+      (uint32_t) engine_global_kcounter(csound) &&
       !turnoff_waits(csound, &event->evt, &event->turnoff_waiting,
                      &event->turnoff_ticket)) {
     csound->OrcTrigEvts = event->nxt;
@@ -461,8 +462,8 @@ int32_t start_engine(CSOUND *csound)
 
     /* Initialize unit test counters */
     if (csound->oparms->runUnitTests) {
-        csound->total_assert_cnt = 0;
-        csound->perferrcnt = 0;
+        PERF_ATOMIC_SET(csound->total_assert_cnt, 0);
+        PERF_ATOMIC_SET(csound->perferrcnt, 0);
     }
 
     dbfs_init(csound, csound->e0dbfs);
@@ -481,7 +482,7 @@ int32_t start_engine(CSOUND *csound)
     note_inits_reset(csound);
     csound->prvbt = csound->curbt = csound->nxtbt = 0.0;
     csound->curp2 = csound->nxtim = csound->timeOffs = csound->beatOffs = 0.0;
-    csound->icurTimeSamples = 0L;
+    ENGINE_CLOCK_SET(csound, icurTimeSamples, 0);
     if (O->Beatmode && O->cmdTempo > 0.0) {
       /* if performing from beats, set the initial tempo */
       csound->curBeat_inc = O->cmdTempo / (60.0 * (cs_double) csound->ekr);
@@ -524,6 +525,22 @@ int32_t start_engine(CSOUND *csound)
 #endif
       return CSOUND_ERROR;
     }
+#ifdef PARCS
+    if (!O->realtime && O->numThreads > 1) {
+      if (UNLIKELY(realtime_spin_lock_init(&csound->async_ref_spinlock) != OK)) {
+        csound->ErrorMsg(csound, "%s",
+                         Str("Failed to initialise parallel instance lock\n"));
+        return CSOUND_ERROR;
+      }
+      if (UNLIKELY(realtime_spin_lock_init(&csound->instance_spinlock) != OK)) {
+        realtime_spin_lock_destroy(&csound->async_ref_spinlock);
+        csound->ErrorMsg(csound, "%s",
+                         Str("Failed to initialise parallel inactive instance lock\n"));
+        return CSOUND_ERROR;
+      }
+      csound->parcs_instance_lock = 1;
+    }
+#endif
 #endif
 
     /* diskin2 may be used by instr 0 before the realtime queue is started. */
@@ -564,6 +581,11 @@ int32_t start_engine(CSOUND *csound)
     /* apply score offset if non-zero */
     if (csound->csoundScoreOffsetSeconds_ > FL(0.0))
       csoundSetScoreOffsetSeconds(csound, csound->csoundScoreOffsetSeconds_);
+
+    /* Startup modules and global init code can register opcodes after the
+       first parse. Publish their definitions before realtime notes start. */
+    if (UNLIKELY(add_opcode_defs(csound) != CSOUND_SUCCESS))
+      return CSOUND_ERROR;
 
 #ifndef __EMSCRIPTEN__
     if (csound->oparms->realtime && ATOMIC_GET(csound->event_insert_loop) == 0){
@@ -708,7 +730,7 @@ static void stop_event_insert_thread(CSOUND *csound)
         csound->ids = NULL;
         csound->reinitflag = 0;
         csound->tieflag = 0;
-        csound->perferrcnt += csound->inerrcnt;
+        PERF_ATOMIC_ADD(csound->perferrcnt, csound->inerrcnt);
         csound->inerrcnt = 0;
       }
       csound->Free(csound, csound->alloc_queue);
@@ -828,6 +850,13 @@ int32_t csound_cleanup(CSOUND *csound)
 #endif
 #ifndef __EMSCRIPTEN__
     realtime_engine_locks_destroy(csound);
+#ifdef PARCS
+    if (csound->parcs_instance_lock) {
+      realtime_spin_lock_destroy(&csound->instance_spinlock);
+      realtime_spin_lock_destroy(&csound->async_ref_spinlock);
+      csound->parcs_instance_lock = 0;
+    }
+#endif
 #endif
     corfile_rm(csound, &csound->scstr);
 
@@ -860,23 +889,25 @@ int32_t csound_cleanup(CSOUND *csound)
           }
         }
       }
-      if(csound->perferrcnt > 0) {
+      int32_t errors = PERF_ATOMIC_GET(csound->perferrcnt);
+      if(errors > 0) {
         csound->ErrorMsg(csound, Str("\n%d errors in performance\n"),
-                         csound->perferrcnt);
+                         errors);
       } else  csound->MessageS(csound, CSOUNDMSG_INFO, "\n");
       
       /* Print unit test report if enabled */
       if (csound->oparms->runUnitTests) {
-        int32_t passed = csound->total_assert_cnt - csound->perferrcnt;
+        int32_t assertions = PERF_ATOMIC_GET(csound->total_assert_cnt);
+        int32_t passed = assertions - errors;
         csound->ErrorMsg(csound, "\n");
         csound->ErrorMsg(csound, "=====================================\n");
         csound->ErrorMsg(csound, Str("         UNIT TEST REPORT            \n"));
         csound->ErrorMsg(csound, "=====================================\n");
-        csound->ErrorMsg(csound, Str("  Total assertions: %d\n"), csound->total_assert_cnt);
+        csound->ErrorMsg(csound, Str("  Total assertions: %d\n"), assertions);
         csound->ErrorMsg(csound, Str("  Passed: %d\n"), passed);
-        csound->ErrorMsg(csound, Str("  Failed: %d\n"), csound->perferrcnt);
+        csound->ErrorMsg(csound, Str("  Failed: %d\n"), errors);
         csound->ErrorMsg(csound, "\n");
-        if (csound->perferrcnt == 0) {
+        if (errors == 0) {
           csound->ErrorMsg(csound, Str("  Result: ✓ ALL TESTS PASSED\n"));
         } else {
           csound->ErrorMsg(csound, Str("  Result: ✗ TESTS FAILED\n"));
@@ -931,7 +962,7 @@ int32_t turnon(CSOUND *csound, TURNON *p)
   evt.p[0] = (cs_float) insno;
   evt.p[1] = *p->itime;
   evt.p[2] = FL(-1.0);
-  return insert_event_at_sample(csound, &evt, pfields, csound->icurTimeSamples);
+  return insert_event_at_sample(csound, &evt, pfields, engine_time_samples(csound));
 }
 
 /* make list to turn on instrs for indef */
@@ -959,7 +990,7 @@ int32_t turnon_S(CSOUND *csound, TURNON *p)
   evt.p[0] = (cs_float) insno;
   evt.p[1] = *p->itime;
   evt.p[2] = FL(-1.0);
-  return insert_event_at_sample(csound, &evt, pfields, csound->icurTimeSamples);
+  return insert_event_at_sample(csound, &evt, pfields, engine_time_samples(csound));
 }
 
 /* Print current amplitude values, and update section amps. A negative
@@ -1114,7 +1145,7 @@ static CS_NOINLINE void print_score_error(CSOUND *p, int32_t rtEvt,
   va_start(args, fmt);
   p->ErrMsgV(p, NULL, fmt, args);
   va_end(args);
-  p->perferrcnt++;
+  PERF_ATOMIC_ADD(p->perferrcnt, 1);
 }
 
 static const char *realtime_event_error_reason(int32_t status)
@@ -1353,7 +1384,7 @@ static int32_t process_midi_event(CSOUND *csound, MEVENT *mep, MCHNBLK *chn,
           csound->ErrorMsg(csound, Str("\nINIT ERROR in instr %d: note deleted (%d init errors)\n"),
                           insno, n);
       }
-      csound->perferrcnt++;
+      PERF_ATOMIC_ADD(csound->perferrcnt, 1);
     }
   }
   else {                                          /* else midi note OFF:    */
@@ -1379,8 +1410,8 @@ static int32_t process_rt_score_event(CSOUND *csound, EVTNODE *e)
   EVTBLK *evt = &e->evt;
   int32_t retval;
 
-  if (csound->curp2 * csound->esr < (cs_double)csound->icurTimeSamples) {
-    csound->curp2 = (cs_double)csound->icurTimeSamples/csound->esr;
+  if (csound->curp2 * csound->esr < (cs_double)engine_time_samples(csound)) {
+    csound->curp2 = (cs_double)engine_time_samples(csound)/csound->esr;
     print_amp_values(csound, 0);
   }
   retval = process_score_event(csound, evt, 1);
@@ -1400,8 +1431,8 @@ static int32_t process_rt_event(CSOUND *csound, int32_t sensType)
     m_chanmsg(csound, csound->midiGlobals->Midevtblk);
     return 0;
   }
-  if (csound->curp2 * csound->esr < (cs_double)csound->icurTimeSamples) {
-    csound->curp2 = (cs_double)csound->icurTimeSamples/csound->esr;
+  if (csound->curp2 * csound->esr < (cs_double)engine_time_samples(csound)) {
+    csound->curp2 = (cs_double)engine_time_samples(csound)/csound->esr;
     print_amp_values(csound, 0);
   }
   if (sensType == 2) {                           /* Midievent:    */
@@ -1483,7 +1514,7 @@ int32_t sense_events(CSOUND *csound)
       if (csound->frstoff->offbet <= tval) beat_expire(csound, tval);
     }
     else {
-      tval = ((cs_double)csound->icurTimeSamples + csound->ksmps * 0.505)/csound->esr;
+      tval = ((cs_double)engine_time_samples(csound) + csound->ksmps * 0.505)/csound->esr;
       if (csound->frstoff->offtim <= tval)
         time_expire(csound, tval);
     }
@@ -1562,7 +1593,7 @@ int32_t sense_events(CSOUND *csound)
         /* Polling the init worker does not end a score segment. */
         STA(score_segment_polling) = 1;
         csound->nxtim =
-          (csound->icurTimeSamples + csound->ksmps) / csound->esr;
+          (engine_time_samples(csound) + csound->ksmps) / csound->esr;
         csound->nxtbt = csound->curBeat + csound->curBeat_inc;
         break;
       }
@@ -1601,7 +1632,7 @@ int32_t sense_events(CSOUND *csound)
         csound->ErrorMsg(csound,
                         Str("error in score.  illegal opcode %c (ASCII %d)\n"),
                         e->opcod, e->opcod);
-        csound->perferrcnt++;
+        PERF_ATOMIC_ADD(csound->perferrcnt, 1);
         continue;
       }
     }
@@ -1612,9 +1643,9 @@ int32_t sense_events(CSOUND *csound)
           RNDINT64((csound->nxtbt - csound->curBeat) / csound->curBeat_inc);
       else {
         csound->cyclesRemaining =
-          RNDINT64((csound->nxtim*csound->esr - csound->icurTimeSamples)/csound->ksmps);
+          RNDINT64((csound->nxtim*csound->esr - engine_time_samples(csound))/csound->ksmps);
         csound->nxtim =
-          (csound->cyclesRemaining*csound->ksmps+csound->icurTimeSamples)/csound->esr;
+          (csound->cyclesRemaining*csound->ksmps+engine_time_samples(csound))/csound->esr;
       }
     }
     else {
@@ -1627,9 +1658,9 @@ int32_t sense_events(CSOUND *csound)
       else {
         csound->cyclesRemaining = (int64_t)
           FLOOR((csound->nxtim*csound->esr -
-                 csound->icurTimeSamples+csound->onedsr*0.5) / csound->ksmps);
+                 engine_time_samples(csound)+csound->onedsr*0.5) / csound->ksmps);
         csound->nxtim =
-          (csound->cyclesRemaining*csound->ksmps+csound->icurTimeSamples)/csound->esr;
+          (csound->cyclesRemaining*csound->ksmps+engine_time_samples(csound))/csound->esr;
       }
     }
     /* A note initialised asynchronously in realtime mode can become active
@@ -1695,7 +1726,7 @@ int32_t sense_events(CSOUND *csound)
 
             if (bp->type == SCOR_EVT) {
               EVTBLK *evt = (EVTBLK*)bp->data;
-              evt->p[2] = (cs_double)csound->icurTimeSamples/csound->esr;
+              evt->p[2] = (cs_double)engine_time_samples(csound)/csound->esr;
               if ((retval = process_score_event(csound, evt, 1)) != 0) {
                 e->opcod = evt->opcod;        /* pass any s, e, or l */
 
@@ -1774,7 +1805,7 @@ int32_t sense_events(CSOUND *csound)
     if (O->Beatmode)
       csound->curbt = csound->curBeat;
     csound->curp2 = csound->nxtim =
-      csound->timeOffs = csound->icurTimeSamples/csound->esr;
+      csound->timeOffs = engine_time_samples(csound)/csound->esr;
     csound->prvbt = csound->nxtbt = csound->beatOffs = csound->curbt;
     section_amps(csound, 1);
   }
@@ -1926,7 +1957,7 @@ static int32_t insert_event_node(CSOUND *csound, EVTNODE *e, int64_t time_ofs) {
     if (pf[2] < FL(0.0))
       pf[2] = FL(0.0);
     /* start beat: this is possibly wrong */
-    evt->p2orig = (cs_float) (((start_time - st->icurTimeSamples/st->esr) /
+    evt->p2orig = (cs_float) (((start_time - engine_time_samples(st)/st->esr) /
                             st->ibeatTime)
                            + (st->curBeat - st->beatOffs));
     if (evt->p2orig < FL(0.0))
@@ -2150,14 +2181,15 @@ void rewind_score(CSOUND *csound)
   /* flush any pending real time events */
   delete_pending_rt_events(csound);
 
-  if (csound->global_kcounter != 0L) {
+  if (engine_global_kcounter(csound) != 0L) {
     /* reset score time */
-    csound->global_kcounter = csound->kcounter = 0L;
+    ENGINE_CLOCK_SET(csound, kcounter, 0);
+    ENGINE_CLOCK_SET(csound, global_kcounter, 0);
     csound->nxtbt = csound->curbt = csound->prvbt = 0.0;
     csound->nxtim = csound->curp2 = 0.0;
     csound->beatOffs = csound->timeOffs = 0.0;
     csound->curBeat  = 0.0;
-    csound->icurTimeSamples = 0L;
+    ENGINE_CLOCK_SET(csound, icurTimeSamples, 0);
     csound->cyclesRemaining = 0;
     STA(score_segment_polling) = 0;
     csound->evt.strarg = NULL;

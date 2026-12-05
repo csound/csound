@@ -30,7 +30,7 @@
 #include "csound_orc_structs.h"
 #include "new_orc_parser.h"
 #include "csmodule.h"
-void add_opcode_defs(CSOUND *csound);
+#include "opcode.h"
 
 #if defined(HAVE_DIRENT_H)
 #  include <dirent.h>
@@ -195,6 +195,7 @@ static int32_t preprocess_orc_scoped(CSOUND *csound, const char *str)
       int32_t result;
       context.csound = csound;
       context.enabled = 1;
+      context.execution = opcode_execution_current();
       csoundWasiSwapCompileJumpContext(&context);
       if (setjmp(context.target)) {
         result = CSOUND_ERROR;
@@ -429,7 +430,8 @@ TREE *csoundParseOrc(CSOUND *csound, const char *str)
                    != CSOUND_SUCCESS))
         return NULL;
     }
-    add_opcode_defs(csound);
+    if (UNLIKELY(add_opcode_defs(csound) != OK))
+      return NULL;
     if (preprocess_orc_scoped(csound, str) != CSOUND_SUCCESS)
       return NULL;
 #ifdef CSOUND_WASI_REALTIME
@@ -447,6 +449,7 @@ TREE *csoundParseOrc(CSOUND *csound, const char *str)
       previous = csoundWasiSwapAllocScope(&state->allocations);
       context.csound = csound;
       context.enabled = 1;
+      context.execution = opcode_execution_current();
       csoundWasiSwapCompileJumpContext(&context);
       if (setjmp(context.target)) {
         result = NULL;

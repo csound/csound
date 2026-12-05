@@ -95,8 +95,8 @@ PUBLIC char* cs_hash_table_put_key(CSOUND* csound,
                                    CS_HASH_TABLE* hashTable, char* key);
 
 /** Removes an entry from the hashtable using the given key.  If no
- entry found for key, simply returns. Calls csoundFree on the table
- item. */
+ entry found for key, simply returns. Frees the table item and leaves
+ its key and value allocated. */
 PUBLIC void cs_hash_table_remove(CSOUND* csound,
                                  CS_HASH_TABLE* hashTable, char* key);
 

@@ -20,6 +20,7 @@
     Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
 */
 #include "csoundCore.h"
+#include "engine_clock.h"
 #include "corfile.h"
 #include "sread.h"
 
@@ -47,7 +48,7 @@ int32_t csound_score_event(CSOUND *csound, char type,
   evt.scnt = 0;
   evt.opcod = type;
   evt.pcnt = (int16)numFields;
-  ret = insert_event_at_sample(csound, &evt, pfields, csound->icurTimeSamples);
+  ret = insert_event_at_sample(csound, &evt, pfields, engine_time_samples(csound));
   return ret;
 }
 
@@ -202,7 +203,7 @@ static void set_score_offset(CSOUND *csound, cs_float offset) {
     return;
   }
   /* otherwise seek to the requested time now */
-  aTime = (cs_double)offset - (csound->icurTimeSamples / csound->esr);
+  aTime = (cs_double)offset - (engine_time_samples(csound) / csound->esr);
   if (aTime < 0.0 || offset < prv) {
     csoundRewindScore(csound); /* will call csoundSetScoreOffsetSeconds */
     return;
@@ -217,7 +218,7 @@ static void set_score_offset(CSOUND *csound, cs_float offset) {
     evt.pcnt = 3;
     pfields[1] =  pfields[0] = FL(0.0);
     pfields[2] = (cs_float)aTime;
-    insert_event_at_sample(csound, &evt, pfields, csound->icurTimeSamples);
+    insert_event_at_sample(csound, &evt, pfields, engine_time_samples(csound));
   }
 }
 

@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "csdebug.h"
+#include "engine_clock.h"
 #include "udo.h"
 #include "pstream.h"   /* PVSDAT / CMPLX layout for csoundDebugSerializeFsig */
 
@@ -862,10 +863,11 @@ static inline void opcode_perf_debug(CSOUND *csound, csdebug_data_t *data,
       bp_node = bp_node->next;
     }
     opstart->insdshead->pds = opstart;
-    csound->mode = 2;
+    OPCODE_EXECUTION execution;
+    opcode_execution_enter(csound, &execution, OPCODE_PERF, ip, NULL);
     (*opstart->perf)(csound, opstart); /* run each opcode */
     opstart = opstart->insdshead->pds;
-    csound->mode = 0;
+    opcode_execution_leave(&execution);
   }
   mix_out(csound->spout, ip->spout, ip->ksmps * csound->nchnls);
 }
@@ -918,8 +920,7 @@ int32_t kperf_debug(CSOUND *csound) {
 
   if (!data || data->status != CSDEBUG_STATUS_STOPPED) {
     /* update orchestra time */
-    csound->kcounter = ++(csound->global_kcounter);
-    csound->icurTimeSamples += csound->ksmps;
+    engine_advance_clock(csound);
     csound->curBeat += csound->curBeat_inc;
   }
 
@@ -977,7 +978,7 @@ int32_t kperf_debug(CSOUND *csound) {
       /* DEBUGGER disabled for multicore performance */
       int32_t k;
       int32_t n = csound->oparms->numThreads;
-      if (ATOMIC_GET(csound->dag_changed))
+      if (PERF_ATOMIC_GET(csound->dag_changed))
         dag_build(csound, ip);
       else
         dag_reinit(csound);
@@ -985,8 +986,8 @@ int32_t kperf_debug(CSOUND *csound) {
 #ifdef PARCS_USE_LOCK_BARRIER
       csound->WaitBarrier(csound->barrier1);
 #else
-      int32_t parflag = !ATOMIC_GET(csound->parflag);
-      ATOMIC_SET(csound->parflag, parflag);
+      int32_t parflag = !PERF_ATOMIC_GET(csound->parflag);
+      PERF_ATOMIC_SET(csound->parflag, parflag);
 #endif
       csound_node_perf(csound, 0, n);
 #ifdef PARCS_USE_LOCK_BARRIER
@@ -996,7 +997,7 @@ int32_t kperf_debug(CSOUND *csound) {
         int32_t i;
         do {
           for(i = 1; i < n; i++)
-            if (ATOMIC_GET(csound->taskflag[i]) != parflag)
+            if (PERF_ATOMIC_GET(csound->taskflag[i]) != parflag)
               break;
         } while(i < n);
       }

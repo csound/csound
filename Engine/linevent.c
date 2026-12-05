@@ -21,6 +21,7 @@
 */
 
 #include "csoundCore.h"     /*                              LINEVENT.C      */
+#include "engine_clock.h"
 #include <ctype.h>
 #include "csound_pre_shared.h"
 
@@ -739,7 +740,7 @@ static void sense_line(CSOUND *csound, void *userData)
           e.p[2] = e.p[1];
           e.pcnt = 2;
         }
-        insert_event_at_sample(csound, &e, e.p+1, csound->icurTimeSamples);
+        insert_event_at_sample(csound, &e, e.p+1, engine_time_samples(csound));
         csound->Free(csound, e.strarg);         /* the event has its copy */
         continue;
       Lerr:

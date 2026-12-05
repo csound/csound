@@ -23,6 +23,7 @@
 
 /*                      BUS.C           */
 #include "csoundCore.h"
+#include "csound_data_structures_internal.h"
 #if defined(MSVC)
 #include <intrin.h> /* for ATOMIC_SET_SIZE */
 #endif
@@ -49,108 +50,6 @@ static int32_t pvs_frame_nbytes(int32_t N, size_t *nbytes)
     return CSOUND_ERROR;
   *nbytes = ((size_t) N + 2) * sizeof(float);
   return CSOUND_SUCCESS;
-}
-
-int32_t chani_opcode_perf_k(CSOUND *csound, CHNVAL *p){
-  int32_t     n = (int32_t)CS_FLOAT2LRND(*(p->a));
-  char chan_name[16];
-  int32_t   err;
-  cs_float *val;
-
-  if (UNLIKELY(n < 0))
-    return csound->PerfError(csound, &(p->h),Str("chani: invalid index\n"));
-
-  snprintf(chan_name, 16, "%i", n);
-  err = csoundGetChannelPtr(csound, (void **) &val, chan_name,
-                            CSOUND_CONTROL_CHANNEL | CSOUND_INPUT_CHANNEL);
-
-  if (UNLIKELY(err))
-    return csound->PerfError(csound, &(p->h),
-                             Str("chani error %d:"
-                                 "channel not found or not right type\n"),
-                             err);
-  *(p->r) = *val;
-  return OK;
-}
-
-int32_t chano_opcode_perf_k(CSOUND *csound, CHNVAL *p){
-  int32_t     n = (int32_t)CS_FLOAT2LRND(*(p->a));
-  char chan_name[16];
-  int32_t   err;
-  cs_float *val;
-
-  if (UNLIKELY(n < 0))
-    return csound->PerfError(csound,&(p->h),Str("chani: invalid index\n"));
-
-  snprintf(chan_name, 16, "%i", n);
-  err = csoundGetChannelPtr(csound, (void **) &val, chan_name,
-                            CSOUND_CONTROL_CHANNEL | CSOUND_INPUT_CHANNEL);
-
-  if (UNLIKELY(err))
-    return csound->PerfError(csound, &(p->h),
-                             Str("chano error %d:"
-                                 "channel not found or not right type\n"),
-                             err);
-  *val = *(p->r);
-  return OK;
-}
-
-int32_t chani_opcode_perf_a(CSOUND *csound, CHNVAL *p){
-  int32_t     n = (int32_t)CS_FLOAT2LRND(*(p->a));
-  uint32_t offset = p->h.insdshead->ksmps_offset;
-  uint32_t early  = p->h.insdshead->ksmps_no_end;
-
-  char chan_name[16];
-  int32_t   err;
-  cs_float *val;
-
-  if (UNLIKELY(n < 0))
-    return csound->PerfError(csound, &(p->h),Str("chani: invalid index\n"));
-
-  snprintf(chan_name, 16, "%i", n);
-  err = csoundGetChannelPtr(csound, (void **) &val, chan_name,
-                            CSOUND_AUDIO_CHANNEL | CSOUND_INPUT_CHANNEL);
-  if (UNLIKELY(err))
-    return csound->PerfError(csound, &(p->h),
-                             Str("chani error %d:"
-                                 "channel not found or not right type\n"),
-                             err);
-  if (UNLIKELY(offset)) memset(p->r, '\0', offset * sizeof(cs_float));
-  memcpy(&p->r[offset], &val[offset],
-         sizeof(cs_float) * (CS_KSMPS-offset-early));
-  if (UNLIKELY(early))
-    memset(&p->r[CS_KSMPS-early], '\0', early * sizeof(cs_float));
-  return OK;
-}
-
-int32_t chano_opcode_perf_a(CSOUND *csound, CHNVAL *p){
-  int32_t     n = (int32_t)CS_FLOAT2LRND(*(p->a));
-  uint32_t offset = p->h.insdshead->ksmps_offset;
-  uint32_t early  = p->h.insdshead->ksmps_no_end;
-
-  char chan_name[16];
-  int32_t   err;
-  cs_float *val;
-
-  if (UNLIKELY(n < 0))
-    return csound->PerfError(csound, &(p->h),Str("chani: invalid index\n"));
-
-  snprintf(chan_name, 16, "%i", n);
-  err = csoundGetChannelPtr(csound, (void **) &val, chan_name,
-                            CSOUND_AUDIO_CHANNEL | CSOUND_OUTPUT_CHANNEL);
-  if (UNLIKELY(err))
-    return csound->PerfError(csound, &(p->h),
-                             Str("chano error %d:"
-                                 "channel not found or not right type\n"),
-                             err);
-
-  if (UNLIKELY(offset)) memset(&val, '\0', offset * sizeof(cs_float));
-  memcpy(&val[offset], &p->r[offset],
-         sizeof(cs_float) * (CS_KSMPS-offset-early));
-
-  if (UNLIKELY(early))
-    memset(&val[CS_KSMPS-early], '\0', early * sizeof(cs_float));
-  return OK;
 }
 
 int32_t pvsin_init(CSOUND *csound, FCHAN *p){
@@ -484,15 +383,6 @@ static inline CHNENTRY *find_channel(CSOUND *csound, const char *name){
   return channel;
 }
 
-static uint32_t channel_name_hash(const char *name, int32_t tableSize)
-{
-  /* Keep the bucket index compatible with cs_hash_table_get(). */
-  uint32_t hash = 0;
-  while (*name != '\0')
-    hash = (hash << 4) ^ *name++;
-  return hash % tableSize;
-}
-
 /* Constructors run before this call; no partially initialized entry is
    visible. A competing creator wins without replacing any cached pointers. */
 static int32_t publish_channel(CSOUND *csound, CHNENTRY *prepared,
@@ -557,7 +447,7 @@ static int32_t publish_channel(CSOUND *csound, CHNENTRY *prepared,
         CS_HASH_TABLE_ITEM *entry = oldBuckets[index];
         while (entry != NULL) {
           CS_HASH_TABLE_ITEM *next = entry->next;
-          uint32_t bucket = channel_name_hash(entry->key, capacity);
+          uint32_t bucket = cs_name_hash(entry->key) % capacity;
           entry->next = buckets[bucket];
           buckets[bucket] = entry;
           entry = next;
@@ -567,7 +457,7 @@ static int32_t publish_channel(CSOUND *csound, CHNENTRY *prepared,
       table->table_size = capacity;
       buckets = NULL;
     }
-    uint32_t bucket = channel_name_hash(item->key, table->table_size);
+    uint32_t bucket = cs_name_hash(item->key) % table->table_size;
     item->next = table->buckets[bucket];
     table->buckets[bucket] = item;
     table->count++;
@@ -761,6 +651,124 @@ static int32_t bind_channel(CSOUND *csound, CHNENTRY **cached,
   if (err == CSOUND_SUCCESS)
     *cached = entry;
   return err;
+}
+
+static inline cs_float load_control_channel(CHNENTRY *channel)
+{
+  cs_float *value = &channel->var->memBlock->value;
+  union {
+    cs_float d;
+    CS_FLOAT_INT_TYPE i;
+  } x;
+#if defined(MSVC) && defined(USE_DOUBLE)
+  x.i = InterlockedExchangeAdd64((CS_FLOAT_INT_TYPE *) value, 0);
+#elif defined(MSVC)
+  x.i = InterlockedExchangeAdd((CS_FLOAT_INT_TYPE *) value, 0);
+#elif defined(HAVE_ATOMIC_BUILTIN)
+  x.i = __atomic_load_n((CS_FLOAT_INT_TYPE *) value, __ATOMIC_SEQ_CST);
+#else
+  csoundSpinLock(&channel->lock);
+  x.d = *value;
+  csoundSpinUnLock(&channel->lock);
+#endif
+  return x.d;
+}
+
+static inline void store_control_channel(CHNENTRY *channel, cs_float sample)
+{
+  cs_float *value = &channel->var->memBlock->value;
+#if defined(MSVC) || defined(HAVE_ATOMIC_BUILTIN)
+  union {
+    cs_float d;
+    CS_FLOAT_INT_TYPE i;
+  } x;
+  x.d = sample;
+#endif
+#if defined(MSVC) && defined(USE_DOUBLE)
+  InterlockedExchange64((CS_FLOAT_INT_TYPE *) value, x.i);
+#elif defined(MSVC)
+  InterlockedExchange((CS_FLOAT_INT_TYPE *) value, x.i);
+#elif defined(HAVE_ATOMIC_BUILTIN)
+  __atomic_store_n((CS_FLOAT_INT_TYPE *) value, x.i, __ATOMIC_SEQ_CST);
+#else
+  csoundSpinLock(&channel->lock);
+  *value = sample;
+  csoundSpinUnLock(&channel->lock);
+#endif
+}
+
+static inline int32_t bind_numeric_channel(CSOUND *csound, CHNVAL *p,
+                                           int32_t type)
+{
+  int32_t index = (int32_t) CS_FLOAT2LRND(*p->a);
+  if (p->channel != NULL && p->index == index)
+    return OK;
+
+  const char *opcode = (type & CSOUND_OUTPUT_CHANNEL) ? "chano" : "chani";
+  if (UNLIKELY(index < 0))
+    return csound->PerfError(csound, &p->h, Str("%s: invalid index\n"), opcode);
+
+  char name[16];
+  snprintf(name, sizeof(name), "%i", index);
+  CHNENTRY *entry;
+  int32_t err = get_channel_entry(csound, &entry, name, type);
+  if (UNLIKELY(err))
+    return csound->PerfError(csound, &p->h,
+                             Str("%s error %d: channel not found or not right type\n"),
+                             opcode, err);
+  p->channel = entry;
+  p->index = index;
+  return OK;
+}
+
+int32_t chani_opcode_perf_k(CSOUND *csound, CHNVAL *p)
+{
+  int32_t err = bind_numeric_channel(csound, p, CSOUND_CONTROL_CHANNEL |
+                                                CSOUND_INPUT_CHANNEL);
+  if (UNLIKELY(err))
+    return err;
+  *p->r = load_control_channel(p->channel);
+  return OK;
+}
+
+int32_t chano_opcode_perf_k(CSOUND *csound, CHNVAL *p)
+{
+  int32_t err = bind_numeric_channel(csound, p, CSOUND_CONTROL_CHANNEL |
+                                                CSOUND_OUTPUT_CHANNEL);
+  if (UNLIKELY(err))
+    return err;
+  store_control_channel(p->channel, *p->r);
+  return OK;
+}
+
+int32_t chani_opcode_perf_a(CSOUND *csound, CHNVAL *p)
+{
+  int32_t err = bind_numeric_channel(csound, p, CSOUND_AUDIO_CHANNEL |
+                                                CSOUND_INPUT_CHANNEL);
+  if (UNLIKELY(err))
+    return err;
+  CHNENTRY *channel = p->channel;
+  csoundSpinLock(&channel->lock);
+  channel_copy_audio_block(p->r, &channel->var->memBlock->value, CS_KSMPS,
+                           p->h.insdshead->ksmps_offset,
+                           p->h.insdshead->ksmps_no_end);
+  csoundSpinUnLock(&channel->lock);
+  return OK;
+}
+
+int32_t chano_opcode_perf_a(CSOUND *csound, CHNVAL *p)
+{
+  int32_t err = bind_numeric_channel(csound, p, CSOUND_AUDIO_CHANNEL |
+                                                CSOUND_OUTPUT_CHANNEL);
+  if (UNLIKELY(err))
+    return err;
+  CHNENTRY *channel = p->channel;
+  csoundSpinLock(&channel->lock);
+  channel_copy_audio_block(&channel->var->memBlock->value, p->r, CS_KSMPS,
+                           p->h.insdshead->ksmps_offset,
+                           p->h.insdshead->ksmps_no_end);
+  csoundSpinUnLock(&channel->lock);
+  return OK;
 }
 
 static int32_t bind_string_channel(CSOUND *csound, CHNGET *p, int32_t mode)
@@ -1239,38 +1247,14 @@ int32_t chnget_opcode_generic_perf(CSOUND *csound, CHNGET *p) {
 }
 
 /* receive control value from bus at init time */
-int32_t chnget_opcode_init_i(CSOUND *csound, CHNGET *p){
-  int32_t   err;
-  err = csoundGetChannelPtr(csound, (void **)&(p->fp), p->iname->data,
-                            CSOUND_CONTROL_CHANNEL | CSOUND_INPUT_CHANNEL);
+int32_t chnget_opcode_init_i(CSOUND *csound, CHNGET *p)
+{
+  CHNENTRY *channel;
+  int32_t err = get_channel_entry(csound, &channel, p->iname->data,
+                                  CSOUND_CONTROL_CHANNEL | CSOUND_INPUT_CHANNEL);
   if (UNLIKELY(err))
     return print_chn_err(p, err);
-#if defined(MSVC)
-  {
-    union {
-      cs_float d;
-      CS_FLOAT_INT_TYPE i;
-    } x;
-#if defined(USE_DOUBLE)
-    x.i = InterlockedExchangeAdd64((CS_FLOAT_INT_TYPE *) p->fp, 0);
-#else
-    x.i = InterlockedExchangeAdd((CS_FLOAT_INT_TYPE *) p->fp, 0);
-#endif
-    *(p->arg) = x.d;
-  }
-#elif defined(HAVE_ATOMIC_BUILTIN)
-  {
-    union {
-      cs_float d;
-      CS_FLOAT_INT_TYPE i;
-    } x;
-    x.i = __atomic_load_n((CS_FLOAT_INT_TYPE *) p->fp, __ATOMIC_SEQ_CST);
-    *(p->arg) =  x.d;
-  }
-#else
-  *(p->arg) = *(p->fp);
-#endif
-
+  *p->arg = load_control_channel(channel);
   return OK;
 }
 
@@ -1287,15 +1271,8 @@ int32_t chnget_opcode_init_k(CSOUND *csound, CHNGET *p){
     return csound->InitError(csound,
                              Str("local sampling rate not supported\n"));
 
-  int32_t   err;
-  err = csoundGetChannelPtr(csound, (void **)&(p->fp), (char*) p->iname->data,
-                            CSOUND_CONTROL_CHANNEL | CSOUND_INPUT_CHANNEL);
-
-  if (LIKELY(!err)) {
-    p->lock =   (spin_lock_t *)
-      get_channel_lock(csound, (char*) p->iname->data);
-    strNcpy(p->chname, p->iname->data, MAX_CHAN_NAME);
-  }
+  get_channel_entry(csound, &p->channel, p->iname->data,
+                     CSOUND_CONTROL_CHANNEL | CSOUND_INPUT_CHANNEL);
 
   p->h.perf = (SUBR) chnget_opcode_perf_k;
   return OK;
@@ -1324,47 +1301,15 @@ int32_t chnget_opcode_init_a(CSOUND* csound, CHNGET* p)
 }
 
 /* receive control value from bus at performance time */
-static int32_t chnget_opcode_perf_k(CSOUND* csound, CHNGET* p)
+static int32_t chnget_opcode_perf_k(CSOUND *csound, CHNGET *p)
 {
-  if (strncmp(p->chname, p->iname->data, MAX_CHAN_NAME)
-      || !strcmp(p->iname->data, ""))
-    {
-      int32_t err = csoundGetChannelPtr(csound, (void **)&(p->fp),
-                                        (char*) p->iname->data,
-                                        CSOUND_CONTROL_CHANNEL |
-                                        CSOUND_INPUT_CHANNEL);
-      if (err==0){
-        p->lock = (spin_lock_t*)
-          get_channel_lock(csound, (char*) p->iname->data);
-        strNcpy(p->chname, p->iname->data, MAX_CHAN_NAME);
-      }
-      else {
-        print_chn_err_perf(p, err);
-        return OK;
-      }
-    }
-
-#if defined(MSVC)
-  volatile union {
-    cs_float d;
-    CS_FLOAT_INT_TYPE i;
-  } x;
-#if defined(USE_DOUBLE)
-  x.i = InterlockedExchangeAdd64((CS_FLOAT_INT_TYPE *) p->fp, 0);
-#else
-  x.i = InterlockedExchangeAdd((CS_FLOAT_INT_TYPE *) p->fp, 0);
-#endif
-  *(p->arg) = x.d;
-#elif defined(HAVE_ATOMIC_BUILTIN)
-  volatile union {
-    cs_float d;
-    CS_FLOAT_INT_TYPE i;
-  } x;
-  x.i = __atomic_load_n((CS_FLOAT_INT_TYPE*) p->fp, __ATOMIC_SEQ_CST);
-  *(p->arg) = x.d;
-#else
-  *(p->arg) = *(p->fp);
-#endif
+  int32_t err = bind_channel(csound, &p->channel, p->iname->data,
+                             CSOUND_CONTROL_CHANNEL | CSOUND_INPUT_CHANNEL);
+  if (UNLIKELY(err)) {
+    print_chn_err_perf(p, err);
+    return OK;
+  }
+  *p->arg = load_control_channel(p->channel);
   return OK;
 }
 
@@ -1479,42 +1424,12 @@ int32_t chnget_opcode_perf_S(CSOUND* csound, CHNGET* p){
 /* send control value to bus at init time */
 int32_t chnset_opcode_init_i(CSOUND *csound, CHNGET *p)
 {
-  int32_t   err;
-  err = csoundGetChannelPtr(csound, (void **)&(p->fp), (char*) p->iname->data,
-                            CSOUND_CONTROL_CHANNEL | CSOUND_OUTPUT_CHANNEL);
+  CHNENTRY *channel;
+  int32_t err = get_channel_entry(csound, &channel, p->iname->data,
+                                  CSOUND_CONTROL_CHANNEL | CSOUND_OUTPUT_CHANNEL);
   if (UNLIKELY(err))
     return print_chn_err(p, err);
-#if defined(MSVC)
-  volatile union {
-    cs_float d;
-    CS_FLOAT_INT_TYPE i;
-  } x;
-  x.d = *(p->arg);
-
-#if defined(USE_DOUBLE)
-  InterlockedExchange64((CS_FLOAT_INT_TYPE *) p->fp, x.i);
-#else
-  InterlockedExchange((CS_FLOAT_INT_TYPE *) p->fp, x.i);
-#endif
-
-#elif defined(HAVE_ATOMIC_BUILTIN)
-  union {
-    cs_float d;
-    CS_FLOAT_INT_TYPE i;
-  } x;
-  x.d = *(p->arg);
-  __atomic_store_n((CS_FLOAT_INT_TYPE *)(p->fp),x.i, __ATOMIC_SEQ_CST);
-#else
-  {
-    spin_lock_t *lock;
-    p->lock = lock =  (spin_lock_t *)
-      get_channel_lock(csound, (char*) p->iname->data);
-    csoundSpinLock(lock);
-    *(p->fp) = *(p->arg);
-    csoundSpinUnLock(lock);
-  }
-#endif
-
+  store_control_channel(channel, *p->arg);
   return OK;
 }
 
@@ -1525,12 +1440,10 @@ int32_t chnset_opcode_init_k(CSOUND* csound, CHNGET* p)
     return csound->InitError(csound,
                              Str("local sampling rate not supported\n"));
 
-  int32_t err;
-  err = csoundGetChannelPtr(csound, (void **)&(p->fp), (char*) p->iname->data,
-                            CSOUND_CONTROL_CHANNEL | CSOUND_OUTPUT_CHANNEL);
-  if (LIKELY(!err)) {
-    p->lock = (spin_lock_t*) get_channel_lock(csound, (char*) p->iname->data);
-  } else return print_chn_err(p, err);
+  int32_t err = get_channel_entry(csound, &p->channel, p->iname->data,
+                                  CSOUND_CONTROL_CHANNEL | CSOUND_OUTPUT_CHANNEL);
+  if (UNLIKELY(err))
+    return print_chn_err(p, err);
 
   p->h.perf = (SUBR) chnset_opcode_perf_k;
   return OK;
@@ -1597,43 +1510,13 @@ int32_t chnclear_opcode_init(CSOUND *csound, CHNCLEAR *p)
 /* send control value to bus at performance time */
 static int32_t chnset_opcode_perf_k(CSOUND *csound, CHNGET *p)
 {
-  if(strncmp(p->chname, p->iname->data, MAX_CHAN_NAME)){
-    int32_t err = csoundGetChannelPtr(csound, (void **)&(p->fp), (char*) p->iname->data,
-                                      CSOUND_CONTROL_CHANNEL | CSOUND_INPUT_CHANNEL);
-    if(err == 0) {
-      p->lock = (spin_lock_t *)
-        get_channel_lock(csound, (char*) p->iname->data);
-      strNcpy(p->chname, p->iname->data, MAX_CHAN_NAME);
-    }
-    else {
-      print_chn_err_perf(p, err);
-      return OK;
-    }
+  int32_t err = bind_channel(csound, &p->channel, p->iname->data,
+                             CSOUND_CONTROL_CHANNEL | CSOUND_OUTPUT_CHANNEL);
+  if (UNLIKELY(err)) {
+    print_chn_err_perf(p, err);
+    return OK;
   }
-
-#if defined(MSVC)
-  volatile union {
-    cs_float d;
-    CS_FLOAT_INT_TYPE i;
-  } x;
-  x.d = *(p->arg);
-#if defined(USE_DOUBLE)
-  InterlockedExchange64((CS_FLOAT_INT_TYPE *) p->fp, x.i);
-#else
-  InterlockedExchange((CS_FLOAT_INT_TYPE *) p->fp, x.i);
-#endif
-#elif defined(HAVE_ATOMIC_BUILTIN)
-  union {
-    cs_float d;
-    CS_FLOAT_INT_TYPE i;
-  } x;
-  x.d = *(p->arg);
-  __atomic_store_n((CS_FLOAT_INT_TYPE *)(p->fp),x.i, __ATOMIC_SEQ_CST);
-#else
-  csoundSpinLock(p->lock);
-  *(p->fp) = *(p->arg);
-  csoundSpinUnLock(p->lock);
-#endif
+  store_control_channel(p->channel, *p->arg);
   return OK;
 }
 
@@ -3254,66 +3137,22 @@ int32_t chnclear_opcode_init_ARRAY(CSOUND *csound, CHNCLEAR *p)
 */
 cs_float csoundGetControlChannel(CSOUND *csound, const char *name, int32_t *err)
 {
-  cs_float *pval;
-  int32_t err_;
-  union {
-    cs_float d;
-    CS_FLOAT_INT_TYPE i;
-  } x;
-  x.d = FL(0.0);
+  CHNENTRY *channel;
   if (UNLIKELY(strlen(name) == 0)) return FL(.0);
-  if ((err_ = csoundGetChannelPtr(csound, (void **) &pval, name,
-                                  CSOUND_CONTROL_CHANNEL |
-                                  CSOUND_OUTPUT_CHANNEL))
-      == CSOUND_SUCCESS) {
-#if defined(MSVC)
-#if defined(USE_DOUBLE)
-    x.i = InterlockedExchangeAdd64((CS_FLOAT_INT_TYPE *)pval, 0);
-#else
-    x.i = InterlockedExchangeAdd((CS_FLOAT_INT_TYPE *)pval, 0);
-#endif
-#elif defined(HAVE_ATOMIC_BUILTIN)
-    x.i = __atomic_load_n((CS_FLOAT_INT_TYPE *)pval, __ATOMIC_SEQ_CST);
-#else
-    x.d = *pval;
-#endif
-  }
-  if (err) {
-    *err = err_;
-  }
-  return x.d;
+  int32_t result = get_channel_entry(csound, &channel, name,
+                                     CSOUND_CONTROL_CHANNEL | CSOUND_OUTPUT_CHANNEL);
+  if (err != NULL)
+    *err = result;
+  return result == CSOUND_SUCCESS ? load_control_channel(channel) : FL(0.0);
 }
 
-void csoundSetControlChannel(CSOUND *csound, const char *name, cs_float val){
-  cs_float *pval;
-#if (defined(MSVC) || defined(HAVE_ATOMIC_BUILTIN))
-  union {
-    cs_float d;
-    CS_FLOAT_INT_TYPE i;
-  } x;
-  x.d = val;
-#endif
-  if (csoundGetChannelPtr(csound, (void **) &pval, name,
-                          CSOUND_CONTROL_CHANNEL | CSOUND_INPUT_CHANNEL)
+void csoundSetControlChannel(CSOUND *csound, const char *name, cs_float val)
+{
+  CHNENTRY *channel;
+  if (get_channel_entry(csound, &channel, name,
+                         CSOUND_CONTROL_CHANNEL | CSOUND_INPUT_CHANNEL)
       == CSOUND_SUCCESS)
-
-#if defined(MSVC)
-#if defined(USE_DOUBLE)
-    InterlockedExchange64((CS_FLOAT_INT_TYPE *)pval, x.i);
-#else
-    InterlockedExchange((CS_FLOAT_INT_TYPE *)pval, x.i);
-#endif
-#elif defined(HAVE_ATOMIC_BUILTIN)
-  __atomic_store_n((CS_FLOAT_INT_TYPE *)pval, x.i, __ATOMIC_SEQ_CST);
-#else
-  {
-    spin_lock_t *lock = (spin_lock_t *)
-      get_channel_lock(csound, (char*) name);
-    csoundSpinLock(lock);
-    *pval  = val;
-    csoundSpinUnLock(lock);
-  }
-#endif
+    store_control_channel(channel, val);
 }
 
 void csoundGetAudioChannel(CSOUND *csound, const char *name,

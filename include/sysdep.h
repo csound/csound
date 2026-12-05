@@ -578,7 +578,7 @@ char *strNcpy(char *dst, const char *src, size_t siz);
 #elif defined(HAVE_ATOMIC_BUILTIN)
 #define ATOMIC_INCR(var) __atomic_add_fetch(&var, 1, __ATOMIC_SEQ_CST)
 #else
-#define ATOMIC_INCR(var) var += 1
+#define ATOMIC_INCR(var) ((var) += 1)
 #endif
 
 #ifdef MSVC

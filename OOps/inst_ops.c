@@ -22,6 +22,7 @@
 
 
 #include "csoundCore.h"
+#include "engine_clock.h"
 #include "inst_ops.h"
 #include "namedins.h"
 #include "interlocks.h"
@@ -102,7 +103,7 @@ static int32_t prealloc_(CSOUND *csound, AOP *p, int32_t instname)
   if (UNLIKELY(n == NOT_AN_INSTRUMENT)) return NOTOK;
   if (csound->oparms->realtime)
     csoundSpinLock(&csound->alloc_spinlock);
-  a = (int32_t) *p->a - csound->engineState.instrtxtp[n]->active;
+  a = (int32_t) *p->a - PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->active);
   for ( ; a > 0; a--)
     instance(csound, n);
   if (csound->oparms->realtime)
@@ -310,40 +311,37 @@ int32 sa_early(CSOUND *csound, AOP *p){
    Returns CSOUND_SUCCESS or an error code.
 */
 static int32_t perf_instance(CSOUND *csound, INSDS *ip) {
+  OPCODE_EXECUTION execution;
+  opcode_execution_enter(csound, &execution, OPCODE_PERF, ip, NULL);
   int32_t error = CSOUND_SUCCESS;
   OPDS  *opstart = (OPDS*) ip;
   ip->spin = csound->spin;
   ip->spout = csound->spout_tmp;
-  ip->kcounter =  csound->kcounter;
+  ip->kcounter =  engine_kcounter(csound);
   if (ip->ksmps == csound->ksmps) {
-    csound->mode = 2;
     while (error == 0 && opstart != NULL &&
            (opstart = opstart->nxtp) != NULL && ip->actflg) {
       opstart->insdshead->pds = opstart;
-      csound->op = opstart->optext->t.opcod;
       error = (*opstart->perf)(csound, opstart); /* run each opcode */
       opstart = opstart->insdshead->pds;
     }
-    csound->mode = 0;
   } else {
     int32_t i, n = csound->nspout, start = 0;
     int32_t lksmps = ip->ksmps;
     int32_t incr = csound->nchnls*lksmps;
-    ip->kcounter = (csound->kcounter-1)*csound->ksmps/lksmps;
+    ip->kcounter = (engine_kcounter(csound)-1)*csound->ksmps/lksmps;
     for (i=start; i < n; i+=incr, ip->spin+=incr, ip->spout+=incr) {
       ip->kcounter++;
       opstart = (OPDS*) ip;
-      csound->mode = 2;
       while (error ==  0 && (opstart = opstart->nxtp) != NULL &&
              ip->actflg) {
         opstart->insdshead->pds = opstart;
-        csound->op = opstart->optext->t.opcod;
         error = (*opstart->perf)(csound, opstart); /* run each opcode */
         opstart = opstart->insdshead->pds;
       }
-      csound->mode = 0;
     }
   }
+  opcode_execution_leave(&execution);
   return error;
 }
 
@@ -477,7 +475,7 @@ int32_t play_instr(CSOUND *csound, LINEVENT2 *p) {
         }
 #endif
         if (csound->oparms->numThreads > 1) {
-          ATOMIC_INCR(csound->dag_changed);
+          PERF_ATOMIC_ADD(csound->dag_changed, 1);
         } else {
           csound->dag_changed++;
         }
@@ -794,7 +792,7 @@ int32_t splice_instance(CSOUND *csound, SPLICE_INSTR *p) {
 #endif
     if (res == CSOUND_SUCCESS) {
       if (csound->oparms->numThreads > 1) {
-        ATOMIC_INCR(csound->dag_changed);
+        PERF_ATOMIC_ADD(csound->dag_changed, 1);
       } else {
         csound->dag_changed++;
       }

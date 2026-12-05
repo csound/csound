@@ -28,7 +28,7 @@ char* csoundGetArgString(CSOUND *csound, cs_float p)
 {
     int32 n;
     char *ss;
-    INSDS* ip = csound->ids->insdshead;
+    INSDS* ip = opcode_execution_instrument(csound);
     while (ip->opcod_iobufs != NULL) {
       ip = ((OPCOD_IOBUFS*)ip->opcod_iobufs)->parent_ip;
     }

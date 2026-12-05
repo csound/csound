@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <string.h>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -12,6 +13,7 @@
 #include "csound_type_system.h"
 #include "csdl.h"
 #include "pstream.h"
+#include "bus.h"
 
 #define csoundCompileOrc(a,b) csoundCompileOrc(a,b,0)
 #define csoundScoreEvent(a,b,c,d) csoundEvent(a,0,c,d,0)
@@ -238,7 +240,114 @@ TEST_F (ChannelTests, ChannelOpcodes)
     ASSERT_EQ(7.0, csoundGetControlChannel(csound, "4", NULL));
 }
 
+TEST_F(ChannelTests, ChannelOpcodesRebindWithTheCorrectDirection)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"ORC(
+        ksmps = 8
+        instr 1
+          kRoute chnget "route"
+          SName chnget "target"
+          kInput chani 10 + kRoute
+          aInput chani 20 + kRoute
+          chano kInput + 1, 30 + kRoute
+          chano aInput, 40 + kRoute
+          chnset kInput + 2, SName
+        endin
+        schedule(1, 0, -1)
+    )ORC"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    csoundSetStringChannel(csound, "target", "named0");
 
+    const auto checkType = [&](const char *name, int32_t type) {
+        void *data = nullptr;
+        EXPECT_EQ(type, csoundGetChannelPtr(csound, &data, name, 0)) << name;
+    };
+    for (int route : {0, 1, 0}) {
+        const std::string controlInput = std::to_string(10 + route);
+        const std::string audioInput = std::to_string(20 + route);
+        const std::string controlOutput = std::to_string(30 + route);
+        const std::string audioOutput = std::to_string(40 + route);
+        const std::string namedOutput = "named" + std::to_string(route);
+        const cs_float control = 5 + route;
+        const std::array<cs_float, 8> input{control, 1, 2, 3, 4, 5, 6, 7};
+        std::array<cs_float, 8> output{};
+        csoundSetControlChannel(csound, "route", route);
+        csoundSetStringChannel(csound, "target", namedOutput.c_str());
+        csoundSetControlChannel(csound, controlInput.c_str(), control);
+        csoundSetAudioChannel(csound, audioInput.c_str(), input.data());
+
+        ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+
+        checkType(controlInput.c_str(), CSOUND_CONTROL_CHANNEL | CSOUND_INPUT_CHANNEL);
+        checkType(audioInput.c_str(), CSOUND_AUDIO_CHANNEL | CSOUND_INPUT_CHANNEL);
+        checkType(controlOutput.c_str(), CSOUND_CONTROL_CHANNEL | CSOUND_OUTPUT_CHANNEL);
+        checkType(audioOutput.c_str(), CSOUND_AUDIO_CHANNEL | CSOUND_OUTPUT_CHANNEL);
+        checkType(namedOutput.c_str(), CSOUND_CONTROL_CHANNEL | CSOUND_OUTPUT_CHANNEL);
+        EXPECT_EQ(control + 1, csoundGetControlChannel(csound, controlOutput.c_str(), nullptr));
+        EXPECT_EQ(control + 2, csoundGetControlChannel(csound, namedOutput.c_str(), nullptr));
+        csoundGetAudioChannel(csound, audioOutput.c_str(), output.data());
+        EXPECT_EQ(input, output);
+    }
+}
+
+TEST_F(ChannelTests, NumericAudioChannelsUseTheLocalBlockLength)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"ORC(
+        ksmps = 8
+        instr 1
+          setksmps 4
+          aInput chani 10
+          chano aInput, 20
+        endin
+        schedule(1, 0, -1)
+    )ORC"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    const std::array<cs_float, 8> input{1, 2, 3, 4, 5, 6, 7, 8};
+    std::array<cs_float, 8> output;
+    output.fill(-1);
+    csoundSetAudioChannel(csound, "10", input.data());
+    csoundSetAudioChannel(csound, "20", output.data());
+
+    ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+    csoundGetAudioChannel(csound, "20", output.data());
+    const std::array<cs_float, 8> expected{1, 2, 3, 4, -1, -1, -1, -1};
+    EXPECT_EQ(expected, output);
+}
+
+TEST_F(ChannelTests, NumericAudioOutputClearsTheTailAtAnEarlyNoteEnd)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "--sample-accurate"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"ORC(
+        sr = 64
+        ksmps = 8
+        nchnls = 1
+        instr 1
+          aSignal init 0.375
+          chano aSignal, 20
+        endin
+        schedule(1, 0, 5 / sr)
+    )ORC"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    std::array<cs_float, 8> output;
+    output.fill(-1);
+    csoundSetAudioChannel(csound, "20", output.data());
+
+    ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+    csoundGetAudioChannel(csound, "20", output.data());
+    const std::array<cs_float, 8> expected{0.375, 0.375, 0.375, 0.375, 0.375,
+                                           0, 0, 0};
+    EXPECT_EQ(expected, output);
+}
+
+TEST(ChannelCopies, AudioCopyClearsTheInactiveSamplesWithinItsDestination)
+{
+    const std::array<cs_float, 8> input{1, 2, 3, 4, 5, 6, 7, 8};
+    std::array<cs_float, 10> guarded;
+    guarded.fill(-1);
+    channel_copy_audio_block(guarded.data() + 1, input.data(), 8, 2, 3);
+    const std::array<cs_float, 10> expected{-1, 0, 0, 3, 4, 5, 0, 0, 0, -1};
+    EXPECT_EQ(expected, guarded);
+}
 
 const char orc5[] = "chn_k \"winsize\", 3\n"
         "instr 1\n"
@@ -310,6 +419,38 @@ TEST_F (ChannelTests, PVSOpcodes)
     ASSERT_NE(nullptr, outputFrame);
     for (size_t i = 0; i < frameLength; ++i)
       EXPECT_EQ(frame[i], outputFrame[i]) << "frame index " << i;
+}
+
+TEST_F (ChannelTests, HostPvsAllocationSurvivesRecompileAndReset)
+{
+    constexpr int32_t fftSize = 64;
+    constexpr int32_t overlap = 16;
+    std::array<float, fftSize + 2> frame{};
+    frame[1] = 0.125f;
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "instr 1\nendin\n"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+
+    PVSDAT *initial = csoundInitPvsChannel(csound, "host-pvs", fftSize,
+                                          overlap, fftSize, PVS_WIN_HANN,
+                                          PVS_AMP_FREQ);
+    ASSERT_NE(nullptr, initial);
+    csoundSetPvsData(initial, frame.data());
+
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "instr 2\nendin\n"));
+    EXPECT_NE(nullptr, csoundInitPvsChannel(csound, "new-host-pvs", fftSize,
+                                           overlap, fftSize, PVS_WIN_HANN,
+                                           PVS_AMP_FREQ));
+    EXPECT_EQ(frame[1], csoundGetPvsData(initial)[1]);
+
+    csoundReset(csound);
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "instr 1\nendin\n"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    PVSDAT *afterReset = csoundInitPvsChannel(csound, "host-pvs", fftSize,
+                                             overlap, fftSize, PVS_WIN_HANN,
+                                             PVS_AMP_FREQ);
+    ASSERT_NE(nullptr, afterReset);
+    EXPECT_EQ(0.0f, csoundGetPvsData(afterReset)[1]);
 }
 
 TEST_F (ChannelTests, InvalidChannel)
@@ -1081,6 +1222,77 @@ bool orchestraStarted(CSOUND *csound)
     return csoundGetControlChannel(csound, "started", nullptr) == 1;
 }
 }
+
+#if CSOUND_SPINLOCK_AVAILABLE
+TEST_F(ChannelTests, NumericAudioChannelsWaitForHostLocks)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"ORC(
+        ksmps = 8
+        instr 1
+          kCycle timeinstk
+          chnset kCycle, "reading"
+          aInput chani 10
+          chnset kCycle, "writing"
+          chano aInput, 20
+        endin
+        schedule(1, 0, -1)
+    )ORC"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    const std::array<cs_float, 8> input{1, 2, 3, 4, 5, 6, 7, 8};
+    std::array<cs_float, 8> output{};
+    csoundSetAudioChannel(csound, "10", input.data());
+    csoundSetAudioChannel(csound, "20", output.data());
+
+    int32_t result = 0;
+    const auto render = [&]() { result = csoundPerformKsmps(csound); };
+    EXPECT_FALSE(returnsUnderChannelLock(
+        csound, "10", render,
+        [&]() { return csoundGetControlChannel(csound, "reading", nullptr) == 1; },
+        []() {}));
+    EXPECT_EQ(CSOUND_SUCCESS, result);
+    EXPECT_FALSE(returnsUnderChannelLock(
+        csound, "20", render,
+        [&]() { return csoundGetControlChannel(csound, "writing", nullptr) == 2; },
+        []() {}));
+    EXPECT_EQ(CSOUND_SUCCESS, result);
+    csoundGetAudioChannel(csound, "20", output.data());
+    EXPECT_EQ(input, output);
+}
+
+TEST_F(ChannelTests, NumericControlChannelsSupportConcurrentHostAccess)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"ORC(
+        instr 1
+          kInput chani 10
+          chano kInput, 20
+        endin
+        schedule(1, 0, -1)
+    )ORC"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    constexpr cs_float first = -1024.125;
+    constexpr cs_float second = 0.015625;
+    csoundSetControlChannel(csound, "10", first);
+    ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+
+    std::atomic<bool> started{false};
+    std::atomic<bool> finished{false};
+    std::thread host([&]() {
+        do {
+            csoundSetControlChannel(csound, "10", first);
+            csoundSetControlChannel(csound, "10", second);
+            const cs_float value = csoundGetControlChannel(csound, "20", nullptr);
+            EXPECT_TRUE(value == first || value == second) << value;
+            started.store(true);
+        } while (!finished.load());
+    });
+    while (!started.load())
+        std::this_thread::yield();
+    for (int cycle = 0; cycle < 256; ++cycle)
+        EXPECT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+    finished.store(true);
+    host.join();
+}
+#endif
 
 // chnarray replaces an array channel's storage under the channel's lock, so
 // a host holding the lock reads data that nothing replaces or frees.

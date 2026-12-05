@@ -585,7 +585,7 @@ static int32_t chnset_scalar_csobj(CSOUND *csound, AOP *p) {
     csobj_get_state((const CS_OBJ *)p->r, &engine);
     if (UNLIKELY(engine == NULL)) {
       const char *msg = Str("Csound chnset: invalid or destroyed Csound object");
-      return (csound->mode == 1)
+      return (opcode_execution_phase(csound) == OPCODE_INIT)
         ? csound->InitError(csound, "%s\n", msg)
         : csound->PerfError(csound, &p->h, "%s\n", msg);
     }
@@ -618,7 +618,7 @@ static int32_t chnget_scalar_csobj(CSOUND *csound, AOP *p) {
     if (UNLIKELY(engine == NULL)) {
       const char *msg = Str("Csound chnget: invalid or destroyed Csound object");
       *p->r = FL(0.0);
-      return (csound->mode == 1)
+      return (opcode_execution_phase(csound) == OPCODE_INIT)
         ? csound->InitError(csound, "%s\n", msg)
         : csound->PerfError(csound, &p->h, "%s\n", msg);
     }
