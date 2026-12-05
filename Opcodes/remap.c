@@ -208,19 +208,40 @@ static cs_float remap_diff_tail(cs_float a, cs_float b, cs_float difference) {
     volatile cs_float applied = a - difference;
     return applied - b;
 }
+
+static CS_NOINLINE int32_t remap_nearest_wide(cs_float x, cs_float x0, cs_float x1) {
+    cs_float left = x - x0;
+    cs_float right = x1 - x;
+    if (left != right) return left < right;
+    if (!isfinite(left)) {
+        /* A finite distance that overflowed is still smaller in magnitude
+           than the distance to an infinite breakpoint. */
+        int32_t left_infinite = !!isinf(x0), right_infinite = !!isinf(x1);
+        return left_infinite == right_infinite ||
+               left_infinite == (left < FL(0.0));
+    }
+
+    volatile cs_float rounded_left = left, rounded_right = right;
+    return remap_diff_tail(x, x0, rounded_left) <=
+           remap_diff_tail(x1, x, rounded_right);
+}
 #endif
 
 static cs_float nearest(cs_float x, cs_float x0, cs_float x1, cs_float y0, cs_float y1) {
 #ifdef USE_FLOAT
-    cs_float left = x - x0;
-    cs_float right = x1 - x;
-    if (left == right && isfinite(left)) {
-        volatile cs_float rounded_left = left, rounded_right = right;
-        return remap_diff_tail(x, x0, rounded_left) <=
-               remap_diff_tail(x1, x, rounded_right)
-            ? y0 : y1;
-    }
-    return left <= right ? y0 : y1;
+    cs_float twice = x + x;
+    cs_float sum = x0 + x1;
+    if (LIKELY(islessgreater(twice, sum)))
+        return twice < sum ? y0 : y1;
+    if (UNLIKELY(!isfinite(sum)))
+        return remap_nearest_wide(x, x0, x1) ? y0 : y1;
+
+    /* With ordered breakpoints the sign of their sum selects the endpoint
+       with greater magnitude. Subtract it to recover the rounded sum's
+       contribution from the smaller endpoint and resolve the tie. */
+    cs_float larger = sum < FL(0.0) ? x0 : x1;
+    cs_float smaller = sum < FL(0.0) ? x1 : x0;
+    return smaller >= (twice - larger) ? y0 : y1;
 #else
     return ((cs_double)x - x0) <= ((cs_double)x1 - x) ? y0 : y1;
 #endif
