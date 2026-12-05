@@ -129,6 +129,22 @@ instr 1
   fails += assert_k(remap(k(-1e24), wide_x, wide_y, $MODE_NEAREST, $BOUNDS_CLAMP), -1, 215)
   fails += assert_k(remap(k(0), wide_x, wide_y, $MODE_NEAREST, $BOUNDS_CLAMP), -1, 216)
 
+  ; A distance can overflow binary32 and still be smaller than infinity.
+  far:i = 3.402823466e38
+  infinity:i = -log(p4)
+  left_x:i[] = fillarray(-infinity, far)
+  right_x:i[] = fillarray(-far, infinity)
+  infinite_x:i[] = fillarray(-infinity, infinity)
+  fails += assert_k(remap(k(-far), left_x, wide_y, $MODE_NEAREST, $BOUNDS_CLAMP), 1, 217)
+  fails += assert_k(remap(k(far), right_x, wide_y, $MODE_NEAREST, $BOUNDS_CLAMP), -1, 218)
+  fails += assert_k(remap(k(0), infinite_x, wide_y, $MODE_NEAREST, $BOUNDS_CLAMP), -1, 219)
+  ; The sum rounds to 1 in binary32. Its exact midpoint is below 0.5.
+  rounded_midpoint_x:i[] = fillarray(-(2 ^ -26), 1)
+  fails += assert_k(remap(k(0.5), rounded_midpoint_x, wide_y, $MODE_NEAREST, $BOUNDS_CLAMP), 1, 222)
+  ; If the sum overflows, the residual of each distance still matters.
+  overflowing_sum_x:i[] = fillarray(6.412482056748351e37, 2.8881348092179674e38)
+  fails += assert_k(remap(k(1.7646915327994133e38), overflowing_sum_x, wide_y, $MODE_NEAREST, $BOUNDS_CLAMP), 1, 223)
+
   ; previous / next inside a segment
   fails += assert_k(remap(k(0.5), xd, yd, $MODE_PREVIOUS, $BOUNDS_EXTRAPOLATE), 0, 220)
   fails += assert_k(remap(k(3.5), xd, yd, $MODE_PREVIOUS, $BOUNDS_EXTRAPOLATE), 2, 221)
