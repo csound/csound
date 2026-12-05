@@ -22,6 +22,7 @@
 
 #include "csoundCore.h"         /*                      UGENS1.C        */
 #include "ugens1.h"
+#include "csound_smoothing.h"
 #include <math.h>
 #include <float.h>
 
@@ -124,19 +125,19 @@ int32_t aline(CSOUND *csound, LINE *p)
     ((output) = (cs_float)EXPSEG_LDEXP((value), (exponent)))
 #endif
 
-/* Preserve the rounding steps without spilling on RV32 with hardware float. */
-#if defined(USE_FLOAT) && defined(BARE_METAL) && defined(__GNUC__) && \
-    !defined(__clang__) && defined(__riscv_float_abi_single) && __riscv_xlen == 32
-#define EXPSEG_ROUND(name, expression)                                      \
-  cs_double name = (expression);                                           \
-  __asm__ __volatile__ ("" : "+f" (name))
+/* Preserve the rounding steps without spilling on targets that support it. */
+#ifdef USE_FLOAT
+#define EXPSEG_ORDER CS_SMOOTH_ORDER
+#define EXPSEG_ROUND(name, expression) CS_SMOOTH_ROUND(name, expression)
 #else
+#define EXPSEG_ORDER
 #define EXPSEG_ROUND(name, expression) volatile cs_double name = (expression)
 #endif
 
 /* Store a slow curve's change from one directly, then retain updates that
    fall below the spacing of val. */
 #define EXPSEG_ADVANCE(value, multiplier, delta, correction, exponent) do {           \
+  EXPSEG_ORDER                                                             \
   cs_double *const expseg_value = &(value);                                 \
   cs_double *const expseg_correction = (correction);                        \
   const cs_double expseg_current = *expseg_value;                           \
@@ -1221,6 +1222,7 @@ int32_t expsegr(CSOUND *csound, EXPSEG *p)
 #endif
 #undef EXPSEG_ADVANCE
 #undef EXPSEG_ROUND
+#undef EXPSEG_ORDER
 #undef EXPSEG_ABS
 #undef EXPSEG_FREXP
 #undef EXPSEG_LDEXP

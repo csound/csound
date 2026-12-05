@@ -34,13 +34,17 @@ instr 1
     kCarValue = 1e-6
     kModValue = 1e38
     kExpected = 16
-  else
+  elseif p5 == 2 then
     ; A normal binary32 depth gives a finite gain even on hosts that
     ; flush subnormals to zero. The unweighted quotient still overflows.
     kCarValue = 2 ^ (-2)
     kModValue = 2 ^ 126
     kDepth = 2 ^ (-125)
     kExpected = 9
+  else
+    kCarValue = 1
+    kModValue = 0.25
+    kExpected = 0.5 + 0.5 * sqrt(30/32) * kModValue
   endif
   kIndex = 0
   while kIndex < 64 do
@@ -48,6 +52,13 @@ instr 1
     kMod[kIndex] = kModValue
     kIndex += 1
   od
+  if p5 == 3 then
+    ; Nonfinite coefficients count as silence when measuring power.
+    kNegative init -1
+    kLarge init 1000
+    kMod[0] = sqrt(kNegative)
+    kMod[1] = exp(kLarge)
+  endif
   wCar:swt swtset wIn, kCar, -1
   wMod:swt swtset wIn, kMod, -1
   wOut:swt swtvoc wCar, wMod, 1, kDepth, p4, 3, 0
@@ -63,7 +74,7 @@ instr 1
 endin
 
 instr 9
-  if i(gkChecks) != 54 then
+  if i(gkChecks) != 60 then
     prints "swtvoc range checks did not complete: %d\n", i(gkChecks)
     exitnow(-1)
   endif
@@ -79,7 +90,8 @@ i 1 0.10 0.015 2 1
 i 1 0.12 0.015 0 2
 i 1 0.14 0.015 1 2
 i 1 0.16 0.015 2 2
-i 9 0.18 0.01
+i 1 0.18 0.015 0 3
+i 9 0.20 0.01
 e
 </CsScore>
 </CsoundSynthesizer>

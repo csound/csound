@@ -1761,6 +1761,15 @@ static SWTVOC_POWER swt_voc_frame_power(const cs_float *frame, int32_t offset,
   int32_t i;
   if (frame == NULL) return power;
   for (i = 0; i < count; i++) {
+    cs_float x = frame[offset + i];
+    power.value += x * x;
+  }
+  power.value /= (cs_double) count;
+  /* A moving window can sum up to INT32_MAX powers bounded by 2^96.
+     NaN, infinity, and larger powers need the range-checked path. */
+  if (LIKELY(power.value <= 0x1p96f)) return power;
+  power.value = 0;
+  for (i = 0; i < count; i++) {
     cs_float x = swt_voc_finite(frame[offset + i], 0);
     if (UNLIKELY(x > 0x1p48f || x < -0x1p48f)) break;
     power.value += x * x;
