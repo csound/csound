@@ -348,6 +348,7 @@ static inline int32_t csound_array_size_to_int32(cs_float requestedSize,
 static inline int32_t tabcheck(CSOUND *csound, ARRAYDAT *p, int32_t size, OPDS *q)
 {
     size_t bytes;
+    size_t capacity;
 
     if (UNLIKELY(p == NULL || size < 0)) {
       return csound->PerfError(csound, q, "%s\n", Str("Invalid array size"));
@@ -368,11 +369,22 @@ static inline int32_t tabcheck(CSOUND *csound, ARRAYDAT *p, int32_t size, OPDS *
       return csound->PerfError(csound, q, "%s\n",
                                Str("Array size overflow"));
     }
-    if (bytes > p->allocated) { /* was arr->allocate */
+    capacity = p->allocated;
+    /* A shared slice (and a legacy non-owning view) has no owned capacity in
+       allocated. Its capacity is its own logical extent. */
+    if (UNLIKELY(capacity == 0 && p->arrayMemberSize > 0)) {
+      size_t count;
+      if (csound_array_member_count(p, &count) == OK &&
+          csound_array_allocation_size(p->arrayMemberSize, count,
+                                        &capacity) != OK) {
+        capacity = 0;
+      }
+    }
+    if (bytes > capacity) { /* was arr->allocate */
       return csound->PerfError(csound, q,
         Str("Array too small (allocated %zu < needed %zu), but cannot "
             "allocate during performance pass. Allocate a bigger array at init time\n"),
-        p->allocated, bytes);
+        capacity, bytes);
     }
     p->sizes[0] = size;
     return OK;
