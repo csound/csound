@@ -37,6 +37,7 @@
 #include "spectra.h"
 #include "pitch.h"
 #include "uggab.h"
+#include "csound_smoothing.h"
 #include <inttypes.h>
 
 #define STARTING  1
@@ -1936,6 +1937,190 @@ int32_t impulse(CSOUND *csound, IMPULSE *p)
 /* or                                                                     */
 /*         y0 + (y1 - y0) * t if alpha is zero                            */
 /* ********************************************************************** */
+#ifdef USE_FLOAT
+/* Keep the exact product through the old half-up sample rounding and the
+   control-period truncation. Both inputs have 24-bit significands. */
+static bool trnseg_release_count(cs_float duration, cs_float rate, bool audio,
+                                 int32_t *count)
+{
+    *count = 0;
+    if (duration <= FL(0.0))
+      return true;
+    if (UNLIKELY(!isfinite(duration)))
+      return false;
+
+    int dur_exp, rate_exp;
+    const uint32_t dur_sig = (uint32_t)(frexpf(duration, &dur_exp) * 0x1p24f);
+    const uint32_t rate_sig = (uint32_t)(frexpf(rate, &rate_exp) * 0x1p24f);
+    const uint64_t product = (uint64_t)dur_sig * rate_sig;
+    const int shift = 48 - dur_exp - rate_exp;
+    if (shift >= 49)
+      return true; /* Fewer than half a sample. */
+    if (UNLIKELY(shift < 16))
+      return false; /* At least 2^31 samples. */
+
+    const uint32_t whole = (uint32_t)(product >> shift);
+    const uint64_t rest = product - ((uint64_t)whole << shift);
+    if (UNLIKELY(whole > MAXPOS - 1 || (whole == MAXPOS - 1 && rest != 0)))
+      return false;
+    *count = (int32_t)whole + (audio && (rest >> (shift - 1)) != 0);
+    return true;
+}
+
+static void trnseg_coefficients(NSEG *segp, cs_float start, cs_float end,
+                               cs_float curve, cs_float length, cs_float tail)
+{
+    segp->start = start;
+    segp->span = end - start;
+    segp->tail = tail;
+    segp->inv_length = length > FL(0.0) ? FL(1.0) / length : FL(0.0);
+    segp->curve = curve;
+    segp->slope = FL(0.0);
+    const cs_float bend = fabsf(curve);
+    if (bend == FL(0.0) && length > FL(0.0)) {
+      const cs_float slope = segp->span / length;
+      if (isnormal(slope))
+        segp->slope = slope;
+    }
+    else if (bend >= 0x1p-22f) {
+      const cs_float norm = -expm1f(-bend);
+      segp->inv_norm = FL(1.0) / norm;
+      segp->midpoint = -log1pf(-FL(0.5) * norm);
+      if (bend <= FL(80.0))
+        segp->end_factor = expf(-bend) * segp->inv_norm;
+    }
+}
+
+/* A wide span can overflow before multiplication even when the answer fits. */
+static CS_NOINLINE cs_float trnseg_wide_mix(cs_float base, cs_float from,
+                                          cs_float to, cs_float weight)
+{
+    CS_SMOOTH_ORDER
+    CS_SMOOTH_ROUND(half_to, to * FL(0.5));
+    CS_SMOOTH_ROUND(half_from, from * FL(0.5));
+    CS_SMOOTH_ROUND(half_value, fmaf(half_to - half_from, weight,
+                                   base * FL(0.5)));
+    return half_value * FL(2.0);
+}
+
+#define TRNSEG_MIX(base, from, to, span, weight) \
+    (LIKELY(isfinite(span)) ? (base) + (span) * (weight) \
+                             : trnseg_wide_mix((base), (from), (to), (weight)))
+
+static cs_float trnseg_linear(const NSEG *segp, cs_float base, cs_float t,
+                             cs_float u)
+{
+    if (u < t && base == segp->start)
+      return TRNSEG_MIX(segp->nxtpt, segp->nxtpt, segp->start, -segp->span, u);
+    return TRNSEG_MIX(base, segp->start, segp->nxtpt, segp->span, t);
+}
+
+/* Apply a tiny exponential factor after scaling the endpoint span. This
+   retains representable outputs even when the weight alone underflows. */
+static cs_float trnseg_tiny_tail(cs_float from, cs_float to, cs_float span,
+                                cs_float exponent, cs_float norm)
+{
+    CS_SMOOTH_ORDER
+    if (exponent < FL(-194.0))
+      return from;
+    const cs_float factor = expf(exponent * FL(0.25));
+    CS_SMOOTH_ROUND(scaled_to, to * factor);
+    CS_SMOOTH_ROUND(scaled_from, from * factor);
+    CS_SMOOTH_ROUND(first, isfinite(span) ? span * factor : scaled_to - scaled_from);
+    CS_SMOOTH_ROUND(second, first * factor);
+    CS_SMOOTH_ROUND(third, second * factor);
+    return from + ((third * factor) * norm);
+}
+
+static CS_NOINLINE cs_float trnseg_curved(const NSEG *segp, cs_float t, cs_float u)
+{
+    const cs_float curve = segp->curve;
+    const cs_float bend = fabsf(curve);
+    if (u == FL(0.0) || (curve > FL(0.0) && u < FL(0.0)))
+      return segp->nxtpt;
+    if (bend < 0x1p-22f) {
+      /* Keep the first-order correction separate from the linear weight.
+         It can still matter when the linear part crosses zero. */
+      CS_SMOOTH_ORDER
+      CS_SMOOTH_ROUND(scaled_end, segp->nxtpt * curve);
+      CS_SMOOTH_ROUND(scaled_start, segp->start * curve);
+      const cs_float scaled_span = isfinite(segp->span) ? segp->span * curve
+        : scaled_end - scaled_start;
+      return trnseg_linear(segp, segp->start, t, u)
+        - ((FL(0.5) * t * u) * scaled_span);
+    }
+
+    /* A positive curve runs backward from the endpoint. Use the closer
+       endpoint so its small weight does not come from subtracting from one. */
+    const bool reverse = curve > FL(0.0);
+    const cs_float from = reverse ? segp->nxtpt : segp->start;
+    const cs_float to = reverse ? segp->start : segp->nxtpt;
+    const cs_float span = reverse ? -segp->span : segp->span;
+    const cs_float distance = bend * (reverse ? u : t);
+    const cs_float other = bend * (reverse ? t : u);
+    if (distance <= segp->midpoint ||
+        bend <= FL(64.0) || (bend <= FL(80.0) && other >= FL(0.125))) {
+      const bool near_start = distance <= segp->midpoint;
+      const cs_float argument = near_start ? -distance : other;
+      const cs_float factor = near_start ? -segp->inv_norm : segp->end_factor;
+      const cs_float weight = expm1f(argument) * factor;
+      if (near_start)
+        return TRNSEG_MIX(from, from, to, span, weight);
+      return TRNSEG_MIX(to, to, from, -span, weight);
+    }
+
+    const cs_float exponent = other >= FL(0.0) ? -distance : -bend;
+    const cs_float norm = (other >= FL(0.0) ? -expm1f(-other) : expm1f(other))
+      * segp->inv_norm;
+    if (UNLIKELY(exponent < FL(-64.0)))
+      return trnseg_tiny_tail(to, from, -span, exponent, norm);
+    const cs_float weight = expf(exponent) * norm;
+    return TRNSEG_MIX(to, to, from, -span, weight);
+}
+
+#define TRNSEG_FLOAT_VALUE(value, segp, base, count, remaining) do { \
+    const int32_t trn_remaining = (remaining); \
+    const int32_t trn_elapsed = (count) - trn_remaining; \
+    const cs_float trn_slope = (segp)->slope; \
+    if (trn_slope != FL(0.0)) { \
+      if (trn_remaining < trn_elapsed && (base) == (segp)->start) { \
+        const cs_float u = (cs_float)trn_remaining + (segp)->tail; \
+        (value) = (segp)->nxtpt - trn_slope * u; \
+      } \
+      else \
+        (value) = (base) + trn_slope * (cs_float)trn_elapsed; \
+    } \
+    else if ((segp)->curve != FL(0.0)) { \
+      const cs_float trn_inv_length = (segp)->inv_length; \
+      const cs_float t = (cs_float)trn_elapsed * trn_inv_length; \
+      const cs_float u = ((cs_float)trn_remaining + (segp)->tail) * trn_inv_length; \
+      (value) = trnseg_curved((segp), t, u); \
+    } \
+    else { \
+      const cs_float trn_inv_length = (segp)->inv_length; \
+      const cs_float t = (cs_float)trn_elapsed * trn_inv_length; \
+      const cs_float u = ((cs_float)trn_remaining + (segp)->tail) * trn_inv_length; \
+      (value) = trnseg_linear((segp), (base), t, u); \
+    } \
+  } while (0)
+
+static int32_t trnseg_plain_coefficients(CSOUND *csound, TRANSEG *p, NSEG *segp,
+                                         cs_float dur, cs_float start,
+                                         cs_float end, cs_float curve)
+{
+    const cs_float samples = dur * CS_ESR;
+    const cs_float periods = dur * CS_EKR;
+    if (UNLIKELY(isnan(samples) || samples >= 0x1p31f || periods >= 0x1p31f))
+      return csound->InitError(csound, "%s\n", Str("transeg: invalid segment duration"));
+    segp->acnt = samples > FL(0.0) ? (int32_t)CS_FLOAT2LONG(samples) : 0;
+    segp->cnt = periods > FL(0.0) ? (int32_t)periods : 0;
+    const bool audio = IS_ASIG_ARG(p->rslt);
+    const cs_float length = audio ? samples : samples / (cs_float)CS_KSMPS;
+    trnseg_coefficients(segp, start, end, curve, length,
+                        length - (cs_float)(audio ? segp->acnt : segp->cnt));
+    return OK;
+}
+#else
 /* Positive curves run backward from the endpoint so all exponents stay
    nonpositive. expm1 preserves small curves without subtracting near equals. */
 static void trnseg_coefficients(NSEG *segp, cs_float64 start, cs_float64 end,
@@ -1960,6 +2145,7 @@ static void trnseg_coefficients(NSEG *segp, cs_float64 start, cs_float64 end,
 #define TRNSEG_VALUE(p, segp) \
     ((segp)->val - (p)->curinc * \
      expm1((p)->curx < 0.0 ? (p)->curx : 0.0))
+#endif
 
 int32_t trnset(CSOUND *csound, TRANSEG *p)
 {
@@ -1975,8 +2161,10 @@ int32_t trnset(CSOUND *csound, TRANSEG *p)
       csound->AuxAlloc(csound, (int32)nsegs*sizeof(NSEG), &p->auxch);
       p->cursegp = segp = (NSEG *) p->auxch.auxp;
     }
+#ifndef USE_FLOAT
     segp[nsegs-1].cnt = MAXPOS;       /* set endcount for safety */
     segp[nsegs-1].acnt = MAXPOS;       /* set endcount for safety */
+#endif
     argp = p->argums;
     val = **argp++;
     if (**argp <= FL(0.0)) return OK; /* if idur1 <= 0, skip init  */
@@ -1984,25 +2172,34 @@ int32_t trnset(CSOUND *csound, TRANSEG *p)
     p->curcnt = 0;
     p->cursegp = segp - 1;            /* else setup null seg0 */
     p->segsrem = nsegs + 1;
+#ifndef USE_FLOAT
     p->curx = FL(0.0);
+#endif
     do {                              /* init each seg ..  */
       cs_float dur = **argp++;
       cs_float alpha = **argp++;
       cs_float nxtval = **argp++;
+#ifdef USE_FLOAT
+      if (trnseg_plain_coefficients(csound, p, segp, dur, val, nxtval, alpha) != OK)
+        return NOTOK;
+#else
       cs_float d = dur * CS_ESR;
       if ((segp->acnt = segp->cnt = (int32)CS_FLOAT2LONG(d)) < 0)
         segp->acnt = segp->cnt = 0;
       else
         segp->cnt = (int32)(dur * CS_EKR);
-      segp->nxtpt = nxtval;
       segp->val = val;
       trnseg_coefficients(segp, val, nxtval, alpha, d);
+#endif
+      segp->nxtpt = nxtval;
       val = nxtval;
       segp++;
     } while (--nsegs);
     p->xtra = -1;
+#ifndef USE_FLOAT
     p->alpha = ((NSEG*)p->auxch.auxp)[0].alpha;
     p->curinc = ((NSEG*)p->auxch.auxp)[0].c1;
+#endif
     return OK;
 }
 
@@ -2021,7 +2218,9 @@ int32_t trnset_bkpt(CSOUND *csound, TRANSEG *p)
       csound->AuxAlloc(csound, (int32)nsegs*sizeof(NSEG), &p->auxch);
       p->cursegp = segp = (NSEG *) p->auxch.auxp;
     }
+#ifndef USE_FLOAT
     segp[nsegs-1].cnt = MAXPOS;       /* set endcount for safety */
+#endif
     argp = p->argums;
     val = **argp++;
     if (**argp <= FL(0.0)) return OK; /* if idur1 <= 0, skip init  */
@@ -2029,28 +2228,36 @@ int32_t trnset_bkpt(CSOUND *csound, TRANSEG *p)
     p->curcnt = 0;
     p->cursegp = segp - 1;            /* else setup null seg0 */
     p->segsrem = nsegs + 1;
+#ifndef USE_FLOAT
     p->curx = FL(0.0);
+#endif
     do {                              /* init each seg ..  */
       cs_float dur = **argp++;
       cs_float alpha = **argp++;
       cs_float nxtval = **argp++;
-      cs_float d;
       dur -= totdur;
       totdur += dur;
-      d = dur * CS_ESR;
+#ifdef USE_FLOAT
+      if (trnseg_plain_coefficients(csound, p, segp, dur, val, nxtval, alpha) != OK)
+        return NOTOK;
+#else
+      cs_float d = dur * CS_ESR;
       if ((segp->acnt = segp->cnt = (int32)CS_FLOAT2LONG(d)) < 0)
         segp->acnt = segp->cnt = 0;
       else
         segp->cnt = (int32)(dur * CS_EKR);
-      segp->nxtpt = nxtval;
       segp->val = val;
       trnseg_coefficients(segp, val, nxtval, alpha, d);
+#endif
+      segp->nxtpt = nxtval;
       val = nxtval;
       segp++;
     } while (--nsegs);
     p->xtra = -1;
+#ifndef USE_FLOAT
     p->alpha = ((NSEG*)p->auxch.auxp)[0].alpha;
     p->curinc = ((NSEG*)p->auxch.auxp)[0].c1;
+#endif
     return OK;
 }
 
@@ -2074,22 +2281,35 @@ int32_t ktrnseg(CSOUND *csound, TRANSEG *p)
           p->curval = segp->nxtpt;      /*   poslen = new slope */
           goto chk1;
         }
+#ifdef USE_FLOAT
+        p->linear_start = p->curval;
+#else
         p->curinc = segp->c1;
         p->alpha = segp->alpha;
         p->curx = segp->x;
+#endif
       }
+#ifdef USE_FLOAT
+      const NSEG *segp = p->cursegp;
+      TRNSEG_FLOAT_VALUE(p->curval, segp, p->linear_start, segp->cnt, p->curcnt - 1);
+#else
       p->curx += (cs_float)CS_KSMPS*p->alpha;
       if (p->alpha == FL(0.0))
         p->curval += p->curinc*CS_KSMPS;   /* advance the cur val  */
       else
         p->curval = TRNSEG_VALUE(p, p->cursegp);
+#endif
     }
     return OK;
 }
 
 int32_t trnseg(CSOUND *csound, TRANSEG *p)
 {
+#ifdef USE_FLOAT
+    cs_float val;
+#else
     cs_float64 val;
+#endif
     cs_float *rs = p->rslt;
     uint32_t offset = p->h.insdshead->ksmps_offset;
     uint32_t early  = p->h.insdshead->ksmps_no_end;
@@ -2119,11 +2339,19 @@ int32_t trnseg(CSOUND *csound, TRANSEG *p)
           val = p->curval = segp->nxtpt;  /*   nonlen = discontin */
           goto chk1;
         }                                 /*   poslen = new slope */
+#ifdef USE_FLOAT
+        p->linear_start = val;
+#else
         p->curinc = segp->c1;
         p->alpha = segp->alpha;
         p->curx = segp->x;
+#endif
         p->curval = val;
       }
+#ifdef USE_FLOAT
+      rs[n] = val;
+      TRNSEG_FLOAT_VALUE(val, segp, p->linear_start, segp->acnt, p->curcnt - 1);
+#else
       if (p->alpha == FL(0.0)) {
           rs[n] = val;
           val += p->curinc;
@@ -2133,6 +2361,7 @@ int32_t trnseg(CSOUND *csound, TRANSEG *p)
           p->curx += p->alpha;
           val = TRNSEG_VALUE(p, segp);
        }
+#endif
     }
     else{
     putk:
@@ -2150,7 +2379,11 @@ int32_t trnsetr(CSOUND *csound, TRANSEG *p)
     int32_t nsegs, release_periods;
     cs_float **argp = p->argums;
     int32_t audio = IS_ASIG_ARG(p->rslt);
+#ifdef USE_FLOAT
+    cs_float val;
+#else
     cs_float64 val;
+#endif
 
     if (UNLIKELY(p->INOCOUNT%3!=1))
       return csound->InitError(csound, "%s\n", Str("Incorrect argument count in transegr"));
@@ -2167,8 +2400,21 @@ int32_t trnsetr(CSOUND *csound, TRANSEG *p)
     p->curcnt = 0;
     p->cursegp = segp - 1;
     p->segsrem = nsegs + 1;
+#ifndef USE_FLOAT
     p->curx = 0.0;
+#endif
     do {
+#ifdef USE_FLOAT
+      cs_float dur = **argp++;
+      cs_float curve = **argp++;
+      cs_float next = **argp++;
+      if (UNLIKELY(!trnseg_release_count(dur, CS_ESR, true, &segp->acnt) ||
+                   !trnseg_release_count(dur, CS_EKR, false, &segp->cnt)))
+        return csound->InitError(csound, "%s\n", Str("transegr: invalid segment duration"));
+      trnseg_coefficients(segp, val, next, curve,
+                          (cs_float)(audio ? segp->acnt : segp->cnt), FL(0.0));
+      segp->nxtpt = next;
+#else
       cs_float64 dur = **argp++;
       cs_float64 curve = **argp++;
       cs_float next = **argp++;
@@ -2182,6 +2428,7 @@ int32_t trnsetr(CSOUND *csound, TRANSEG *p)
       segp->nxtpt = next;
       trnseg_coefficients(segp, val, next, curve,
                           audio ? segp->acnt : (cs_float64)segp->cnt * CS_KSMPS);
+#endif
       val = next;
       p->lastalpha = curve;
       p->finalval = next;
@@ -2207,8 +2454,13 @@ int32_t ktrnsegr(CSOUND *csound, TRANSEG *p)
         p->cursegp += p->segsrem - 1;
         p->segsrem = 1;
         segp = p->cursegp;
+#ifdef USE_FLOAT
+        trnseg_coefficients(segp, p->curval, p->finalval, p->lastalpha,
+                            (cs_float)segp->cnt, FL(0.0));
+#else
         trnseg_coefficients(segp, p->curval, p->finalval, p->lastalpha,
                             (cs_float64)segp->cnt * CS_KSMPS);
+#endif
         goto newseg;
       }
       if (p->curcnt == 0) {
@@ -2221,19 +2473,30 @@ int32_t ktrnsegr(CSOUND *csound, TRANSEG *p)
           p->curval = segp->nxtpt;
           goto nextseg;
         }
+#ifdef USE_FLOAT
+        p->linear_start = p->curval;
+#else
         p->curinc = segp->c1;
         p->alpha = segp->alpha;
         p->curx = segp->x;
+#endif
       }
       *p->rslt = (cs_float)p->curval;
       if (--p->curcnt == 0)
         p->curval = p->cursegp->nxtpt;
+#ifdef USE_FLOAT
+      else {
+        segp = p->cursegp;
+        TRNSEG_FLOAT_VALUE(p->curval, segp, p->linear_start, segp->cnt, p->curcnt);
+      }
+#else
       else if (p->alpha == 0.0)
         p->curval += p->curinc * CS_KSMPS;
       else {
         p->curx += (cs_float64)CS_KSMPS * p->alpha;
         p->curval = TRNSEG_VALUE(p, p->cursegp);
       }
+#endif
       return OK;
     }
 output:
@@ -2243,7 +2506,11 @@ output:
 
 int32_t trnsegr(CSOUND *csound, TRANSEG *p)
 {
+#ifdef USE_FLOAT
+    cs_float val;
+#else
     cs_float64 val;
+#endif
     cs_float *rs = p->rslt;
     uint32_t offset = p->h.insdshead->ksmps_offset;
     uint32_t early = p->h.insdshead->ksmps_no_end;
@@ -2261,7 +2528,12 @@ int32_t trnsegr(CSOUND *csound, TRANSEG *p)
           p->cursegp += p->segsrem - 1;
           p->segsrem = 1;
           segp = p->cursegp;
+#ifdef USE_FLOAT
+          trnseg_coefficients(segp, val, p->finalval, p->lastalpha,
+                              (cs_float)segp->acnt, FL(0.0));
+#else
           trnseg_coefficients(segp, val, p->finalval, p->lastalpha, segp->acnt);
+#endif
           goto newseg;
         }
         if (p->curcnt == 0) {
@@ -2274,19 +2546,30 @@ int32_t trnsegr(CSOUND *csound, TRANSEG *p)
             val = segp->nxtpt;
             goto nextseg;
           }
+#ifdef USE_FLOAT
+          p->linear_start = val;
+#else
           p->curinc = segp->c1;
           p->alpha = segp->alpha;
           p->curx = segp->x;
+#endif
         }
         rs[n] = (cs_float)val;
         if (--p->curcnt == 0)
           val = p->cursegp->nxtpt;
+#ifdef USE_FLOAT
+        else {
+          segp = p->cursegp;
+          TRNSEG_FLOAT_VALUE(val, segp, p->linear_start, segp->acnt, p->curcnt);
+        }
+#else
         else if (p->alpha == 0.0)
           val += p->curinc;
         else {
           p->curx += p->alpha;
           val = TRNSEG_VALUE(p, p->cursegp);
         }
+#endif
         continue;
       }
     output:
@@ -2297,6 +2580,8 @@ int32_t trnsegr(CSOUND *csound, TRANSEG *p)
 }
 
 #undef TRNSEG_VALUE
+#undef TRNSEG_FLOAT_VALUE
+#undef TRNSEG_MIX
 
 extern int32 randint31(int32);
 

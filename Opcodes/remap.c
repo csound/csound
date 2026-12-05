@@ -83,6 +83,7 @@
 #include "arrays.h"
 #include "coreDefs.h"
 #include "csdl.h"
+#include "csound_smoothing.h"
 #include "csound.h"
 #include "sysdep.h"
 #include <float.h>
@@ -187,9 +188,134 @@ static void find_lerp_interval(LERP_INTERVAL *interval, cs_float x, const cs_flo
  * LINEAR INTERPOLATION
  * y = (y0 (x1 - x) + y1 (x - x0)) / (x1 - x0)
  */
+#ifdef USE_FLOAT
+/* Extend the range of interpolation intermediates with an integer exponent.
+   A second significand term retains rounding errors through cancellation. */
+static REMAP_WIDE remap_wide(cs_float value)
+{
+    REMAP_WIDE out = {value, 0, 0};
+    if (value != 0 && isfinite(value)) out.hi = frexpf(value, &out.exponent);
+    return out;
+}
+
+static REMAP_WIDE remap_wnormalize(cs_float a, cs_float b, int exponent)
+{
+    CS_SMOOTH_ORDER
+    cs_float large = FABS(a) >= FABS(b) ? a : b;
+    cs_float small = FABS(a) >= FABS(b) ? b : a;
+    CS_SMOOTH_ROUND(sum, large + small);
+    CS_SMOOTH_ROUND(applied, sum - large);
+    REMAP_WIDE out = remap_wide(sum);
+    if (sum != 0 && isfinite(sum)) {
+        out.lo = scalbnf(small - applied, -out.exponent);
+        out.exponent += exponent;
+    }
+    return out;
+}
+
+static REMAP_WIDE remap_wadd(REMAP_WIDE a, REMAP_WIDE b)
+{
+    CS_SMOOTH_ORDER
+    if (!isfinite(a.hi) || !isfinite(b.hi)) return remap_wide(a.hi + b.hi);
+    if (a.hi == 0) return b;
+    if (b.hi == 0) return a;
+    if (a.exponent < b.exponent) {
+        REMAP_WIDE tmp = a;
+        a = b;
+        b = tmp;
+    }
+    cs_float part = scalbnf(b.hi, b.exponent - a.exponent);
+    cs_float small = scalbnf(b.lo, b.exponent - a.exponent);
+    CS_SMOOTH_ROUND(sum, a.hi + part);
+    CS_SMOOTH_ROUND(right, sum - a.hi);
+    CS_SMOOTH_ROUND(left, sum - right);
+    CS_SMOOTH_ROUND(left_error, a.hi - left);
+    CS_SMOOTH_ROUND(right_error, part - right);
+    CS_SMOOTH_ROUND(error, left_error + right_error);
+    CS_SMOOTH_ROUND(carry, a.lo + small);
+    return remap_wnormalize(sum, carry + error, a.exponent);
+}
+
+static REMAP_WIDE remap_wsub(REMAP_WIDE a, REMAP_WIDE b)
+{
+    b.hi = -b.hi;
+    b.lo = -b.lo;
+    return remap_wadd(a, b);
+}
+
+static REMAP_WIDE remap_wmul(REMAP_WIDE a, REMAP_WIDE b)
+{
+    CS_SMOOTH_ORDER
+    CS_SMOOTH_ROUND(product, a.hi * b.hi);
+    if (product == 0 || !isfinite(product)) return remap_wide(product);
+    cs_float residual;
+    CS_PRODUCT_RESIDUAL(residual, a.hi, b.hi, product);
+    return remap_wnormalize(product, residual + a.hi * b.lo + a.lo * b.hi,
+                            a.exponent + b.exponent);
+}
+
+static REMAP_WIDE remap_wdiv(REMAP_WIDE a, REMAP_WIDE b)
+{
+    CS_SMOOTH_ORDER
+    CS_SMOOTH_ROUND(quotient, a.hi / b.hi);
+    if (quotient == 0 || !isfinite(quotient)) return remap_wide(quotient);
+    cs_float residual;
+    CS_PRODUCT_RESIDUAL(residual, -quotient, b.hi, -a.hi);
+    residual += a.lo - quotient * b.lo;
+    return remap_wnormalize(quotient, residual / b.hi, a.exponent - b.exponent);
+}
+
+static cs_float remap_woutput(REMAP_WIDE value)
+{
+    return scalbnf(value.hi, value.exponent);
+}
+
+static CS_NOINLINE cs_float remap_wide_lerp(cs_float x, cs_float x0, cs_float x1,
+                                          cs_float y0, cs_float y1)
+{
+    if (!isfinite(x) || !isfinite(x0) || !isfinite(x1) ||
+        !isfinite(y0) || !isfinite(y1)) {
+        return (y0 * (x1 - x) + y1 * (x - x0)) / (x1 - x0);
+    }
+    if (x0 != x1 && y0 == y1) return y0;
+    REMAP_WIDE left = remap_wide(x0), right = remap_wide(x1);
+    REMAP_WIDE a = remap_wide(y0), b = remap_wide(y1);
+    REMAP_WIDE at = remap_wide(x);
+    /* Expand the weighted numerator before rounding the distances. Sum
+       its largest terms first so wide cancellations expose small terms. */
+    REMAP_WIDE term[] = {
+        remap_wmul(a, right), remap_wmul(b, at),
+        remap_wmul(a, remap_wide(-x)), remap_wmul(b, remap_wide(-x0))
+    };
+    for (int i = 1; i < 4; ++i) {
+        REMAP_WIDE next = term[i];
+        int j = i;
+        while (j > 0 && term[j - 1].exponent < next.exponent) {
+            term[j] = term[j - 1];
+            --j;
+        }
+        term[j] = next;
+    }
+    REMAP_WIDE sum = remap_wadd(remap_wadd(remap_wadd(term[0], term[1]), term[2]), term[3]);
+    return remap_woutput(remap_wdiv(sum, remap_wsub(right, left)));
+}
+
+static cs_float lerp(cs_float x, cs_float x0, cs_float x1, cs_float y0, cs_float y1)
+{
+    cs_float width = x1 - x0;
+    cs_float left = y0 * (x1 - x), right = y1 * (x - x0);
+    cs_float sum = left + right;
+    cs_float size = FABS(left) + FABS(right);
+    if (LIKELY(isfinite(width) && isfinite(size) && FABS(width) >= 0x1p-90f &&
+               size >= 0x1p-90f && FABS(sum) >= size * 0x1p-3f))
+        return sum / width;
+    return remap_wide_lerp(x, x0, x1, y0, y1);
+}
+#else
 static cs_float64 lerp(cs_float64 x, cs_float64 x0, cs_float64 x1, cs_float64 y0, cs_float64 y1) {
     return (y0 * (x1 - x) + y1 * (x - x0)) / (x1 - x0);
 }
+#endif
 
 /*
  * NEAREST INTERPOLATION
@@ -250,6 +376,262 @@ static cs_float nearest(cs_float x, cs_float x0, cs_float x1, cs_float y0, cs_fl
 /*
  * CUBIC PCHIP
  */
+#ifdef USE_FLOAT
+static cs_float pchip_endpoint(cs_float h0, cs_float h1, cs_float d0, cs_float d1)
+{
+    const cs_float m = ((FL(2.0) * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+    if ((m > FL(0.0)) != (d0 > FL(0.0))) return FL(0.0);
+    if ((d0 > FL(0.0)) != (d1 > FL(0.0)) && FABS(m) > FL(3.0) * FABS(d0))
+        return FL(3.0) * d0;
+    return m;
+}
+
+static cs_float pchip_interior(cs_float h0, cs_float h1, cs_float d0, cs_float d1)
+{
+    if (d0 == FL(0.0) || d1 == FL(0.0) || (d0 > FL(0.0)) != (d1 > FL(0.0)))
+        return FL(0.0);
+    const cs_float w0 = FL(2.0) * h1 + h0, w1 = h1 + FL(2.0) * h0;
+    return (w0 + w1) / (w0 / d0 + w1 / d1);
+}
+
+static cs_float pchip_slope(const cs_float *x, const cs_float *y, int32_t n,
+                           int32_t i)
+{
+    if (n == 2) return (y[1] - y[0]) / (x[1] - x[0]);
+    const int32_t j = i == 0 ? 0 : (i == n - 1 ? i - 2 : i - 1);
+    const cs_float h0 = x[j + 1] - x[j], h1 = x[j + 2] - x[j + 1];
+    const cs_float d0 = (y[j + 1] - y[j]) / h0, d1 = (y[j + 2] - y[j + 1]) / h1;
+    if (i == 0) return pchip_endpoint(h0, h1, d0, d1);
+    if (i == n - 1) return pchip_endpoint(h1, h0, d1, d0);
+    return pchip_interior(h0, h1, d0, d1);
+}
+
+static REMAP_WIDE pchip_wdiff(cs_float a, cs_float b)
+{
+    return remap_wsub(remap_wide(a), remap_wide(b));
+}
+
+static REMAP_WIDE pchip_wneg(REMAP_WIDE a)
+{
+    a.hi = -a.hi;
+    a.lo = -a.lo;
+    return a;
+}
+
+static REMAP_WIDE pchip_wendpoint(REMAP_WIDE h0, REMAP_WIDE h1,
+                                 REMAP_WIDE d0, REMAP_WIDE d1)
+{
+    const REMAP_WIDE h = remap_wadd(h0, h1);
+    const REMAP_WIDE first = remap_wmul(remap_wadd(h0, h), d0);
+    const REMAP_WIDE second = remap_wmul(h0, d1);
+    const REMAP_WIDE m = remap_wdiv(remap_wsub(first, second), h);
+    const bool rising = d0.hi > FL(0.0);
+    if (d0.hi == FL(0.0) || (m.hi > FL(0.0)) != rising) return remap_wide(FL(0.0));
+    if (rising != (d1.hi > FL(0.0)) &&
+        remap_woutput(remap_wdiv(m, d0)) > FL(3.0))
+        return remap_wmul(remap_wide(FL(3.0)), d0);
+    return m;
+}
+
+static REMAP_WIDE pchip_wslope(const cs_float *x, const cs_float *y, int32_t n,
+                              int32_t i)
+{
+    const int32_t j = i == 0 ? 0 : (i == n - 1 ? i - 2 : i - 1);
+    const REMAP_WIDE h0 = pchip_wdiff(x[j + 1], x[j]);
+    const REMAP_WIDE h1 = pchip_wdiff(x[j + 2], x[j + 1]);
+    const REMAP_WIDE d0 = remap_wdiv(pchip_wdiff(y[j + 1], y[j]), h0);
+    const REMAP_WIDE d1 = remap_wdiv(pchip_wdiff(y[j + 2], y[j + 1]), h1);
+    if (i == 0) return pchip_wendpoint(h0, h1, d0, d1);
+    if (i == n - 1) return pchip_wendpoint(h1, h0, d1, d0);
+    if (d0.hi == FL(0.0) || d1.hi == FL(0.0) || (d0.hi > FL(0.0)) != (d1.hi > FL(0.0)))
+        return remap_wide(FL(0.0));
+    const REMAP_WIDE h = remap_wadd(h0, h1);
+    const REMAP_WIDE w0 = remap_wadd(h1, h), w1 = remap_wadd(h0, h);
+    return remap_wdiv(remap_wadd(w0, w1),
+                      remap_wadd(remap_wdiv(w0, d0), remap_wdiv(w1, d1)));
+}
+
+static bool pchip_wlinear(const PCHIP_SEGMENT *s, REMAP_WIDE delta)
+{
+    /* Compare secants before division. Rounding artifacts in coefficients
+       of a straight line can grow without bound under extrapolation. */
+    const int32_t first = s->index == 0 ? 0 : s->index - 1;
+    const int32_t last = s->index == s->count - 2 ? s->index : s->index + 1;
+    for (int32_t j = first; j <= last; ++j) {
+        if (j != s->index) {
+            const REMAP_WIDE h = pchip_wdiff(s->xdata[j + 1], s->xdata[j]);
+            const REMAP_WIDE dy = pchip_wdiff(s->ydata[j + 1], s->ydata[j]);
+            const REMAP_WIDE left = remap_wmul(delta, h);
+            const REMAP_WIDE right = remap_wmul(dy, s->width);
+            if (left.hi != right.hi || left.lo != right.lo || left.exponent != right.exponent)
+                return false;
+        }
+    }
+    return true;
+}
+
+static void pchip_wsegment(PCHIP_SEGMENT *s)
+{
+    s->width = pchip_wdiff(s->x1, s->x0);
+    const REMAP_WIDE delta = pchip_wdiff(s->y1, s->y0);
+    s->wide_ready = true;
+    s->wide_linear = pchip_wlinear(s, delta);
+    if (s->wide_linear) return;
+    const REMAP_WIDE m0 = pchip_wslope(s->xdata, s->ydata, s->count, s->index);
+    const REMAP_WIDE m1 = pchip_wslope(s->xdata, s->ydata, s->count, s->index + 1);
+    const REMAP_WIDE twice_delta = remap_wadd(delta, delta);
+    s->wide_b0 = remap_wmul(m0, s->width);
+    s->wide_b1 = remap_wmul(m1, s->width);
+    s->wide_d = remap_wsub(remap_wadd(s->wide_b0, s->wide_b1), twice_delta);
+    /* With unit-width coordinates, c0 = delta - b0 - d and
+       c1 = b1 - delta + d, the latter measured from the right. */
+    s->wide_c0 = remap_wsub(remap_wsub(delta, s->wide_b0), s->wide_d);
+    s->wide_c1 = remap_wadd(remap_wsub(s->wide_b1, delta), s->wide_d);
+}
+
+static CS_NOINLINE cs_float pchip_wsegment_eval(PCHIP_SEGMENT *s, cs_float x)
+{
+    if (!s->wide_ready) pchip_wsegment(s);
+    if (s->wide_linear)
+        return isfinite(x) ? lerp(x, s->x0, s->x1, s->y0, s->y1) : FL(0.0) * x;
+    if (!isfinite(x)) return s->wide_d.hi * x;
+
+    const bool right = x > s->midpoint;
+    const REMAP_WIDE t = remap_wdiv(right ? pchip_wdiff(s->x1, x)
+                                         : pchip_wdiff(x, s->x0), s->width);
+    const REMAP_WIDE b = right ? pchip_wneg(s->wide_b1) : s->wide_b0;
+    const REMAP_WIDE c = right ? s->wide_c1 : s->wide_c0;
+    const REMAP_WIDE d = right ? pchip_wneg(s->wide_d) : s->wide_d;
+    const REMAP_WIDE y = remap_wide(right ? s->y1 : s->y0);
+    const REMAP_WIDE inner = remap_wadd(remap_wmul(d, t), c);
+    const REMAP_WIDE slope = remap_wadd(remap_wmul(inner, t), b);
+    return remap_woutput(remap_wadd(remap_wmul(slope, t), y));
+}
+
+static void pchip_segment(PCHIP_SEGMENT *s, const cs_float *xdata,
+                          const cs_float *ydata, int32_t n, int32_t i)
+{
+    s->x0 = xdata[i];
+    s->x1 = xdata[i + 1];
+    s->y0 = ydata[i];
+    s->y1 = ydata[i + 1];
+    s->midpoint = FL(0.5) * s->x0 + FL(0.5) * s->x1;
+    s->xdata = xdata;
+    s->ydata = ydata;
+    s->count = n;
+    s->index = i;
+    s->wide_ready = false;
+    s->mode = PCHIP_NATIVE;
+    const int32_t first = i == 0 ? 0 : i - 1;
+    const int32_t last = i == n - 2 ? i : i + 1;
+    cs_float widths[3], secants[3];
+    for (int32_t j = first; j <= last; ++j) {
+        const cs_float h = xdata[j + 1] - xdata[j];
+        const cs_float dy = ydata[j + 1] - ydata[j], magnitude = FABS(dy);
+        /* Bound all native secants and coefficients through the setup.
+           The scaled path also preserves intervals whose subtraction overflows. */
+        if (h >= 0x1p-16f && h <= 0x1p16f && magnitude <= 0x1p16f &&
+            (magnitude == FL(0.0) || magnitude >= 0x1p-16f)) {
+            widths[j - first] = h;
+            secants[j - first] = dy / h;
+            continue;
+        }
+        if (!isfinite(xdata[j]) || !isfinite(xdata[j + 1]) ||
+            !isfinite(ydata[j]) || !isfinite(ydata[j + 1]) || h <= FL(0.0)) {
+            s->mode = PCHIP_IEEE;
+            break;
+        }
+        s->mode = PCHIP_SCALED;
+    }
+    if (s->mode != PCHIP_IEEE && n == 2) {
+        s->mode = PCHIP_LINE;
+        return;
+    }
+    if (s->mode == PCHIP_SCALED) return;
+
+    const cs_float h = s->x1 - s->x0;
+    if (h <= FL(0.0)) {
+        s->b0 = s->c0 = s->d = FL(0.0);
+        return;
+    }
+
+    const cs_float d = s->y1 - s->y0;
+    if (s->mode == PCHIP_IEEE) {
+        /* Preserve the direct IEEE polynomial for nonfinite input tables. */
+        const cs_float m0 = pchip_slope(xdata, ydata, n, i);
+        const cs_float m1 = pchip_slope(xdata, ydata, n, i + 1);
+        const cs_float delta = d / h;
+        s->b0 = m0;
+        s->c0 = (FL(3.0) * delta - FL(2.0) * m0 - m1) / h;
+        s->d = (m0 + m1 - FL(2.0) * delta) / (h * h);
+        return;
+    }
+
+    const int32_t center = i - first;
+    const cs_float secant = secants[center];
+    const cs_float m0 = i == 0
+        ? pchip_endpoint(h, widths[1], secant, secants[1])
+        : pchip_interior(widths[center - 1], h, secants[center - 1], secant);
+    const cs_float m1 = i == n - 2
+        ? pchip_endpoint(h, widths[center - 1], secant, secants[center - 1])
+        : pchip_interior(h, widths[center + 1], secant, secants[center + 1]);
+
+    const cs_float b0 = m0 * h, b1 = m1 * h;
+    const cs_float cubic = b0 + b1 - FL(2.0) * d;
+    /* Use the same polynomial across the segment so rounding cannot cause
+       a discontinuity at its midpoint. Anchor it at the smaller endpoint
+       to retain small values near that end. */
+    if (FABS(s->y1) < FABS(s->y0)) {
+        s->native_x = s->x1;
+        s->native_y = s->y1;
+        s->inverse_width = -FL(1.0) / h;
+        s->b0 = -b1;
+        s->c0 = b1 - d + cubic;
+        s->d = -cubic;
+    } else {
+        s->native_x = s->x0;
+        s->native_y = s->y0;
+        s->inverse_width = FL(1.0) / h;
+        s->b0 = b0;
+        s->c0 = d - b0 - cubic;
+        s->d = cubic;
+    }
+}
+
+static cs_float pchip_segment_eval(PCHIP_SEGMENT *s, cs_float x)
+{
+    if (LIKELY(s->mode == PCHIP_NATIVE)) {
+        const cs_float distance = x - s->native_x;
+        const cs_float t = distance * s->inverse_width;
+        if (UNLIKELY(t >= 0x1.fffffep-1f)) {
+            if (x == s->x0) return s->y0;
+            if (x == s->x1) return s->y1;
+        }
+        if (LIKELY(FABS(t) >= 0x1p-40f && FABS(t) <= 0x1p16f)) {
+            return ((s->d * t + s->c0) * t + s->b0) * t + s->native_y;
+        }
+        if (distance == FL(0.0)) return s->native_y;
+        return pchip_wsegment_eval(s, x);
+    }
+    if (s->mode == PCHIP_IEEE) {
+        const cs_float t = x - s->x0;
+        return ((s->d * t + s->c0) * t + s->b0) * t + s->y0;
+    }
+    if (x == s->x0) return s->y0;
+    if (x == s->x1) return s->y1;
+    if (s->mode == PCHIP_LINE)
+        return isfinite(x) ? lerp(x, s->x0, s->x1, s->y0, s->y1) : FL(0.0) * x;
+    return pchip_wsegment_eval(s, x);
+}
+
+static cs_float pchip_eval(cs_float x, const cs_float *xdata,
+                           const cs_float *ydata, int32_t n, int32_t i)
+{
+    PCHIP_SEGMENT s;
+    pchip_segment(&s, xdata, ydata, n, i);
+    return pchip_segment_eval(&s, x);
+}
+#else
 static cs_float64 pchip_endpoint(cs_float64 h0, cs_float64 h1, cs_float64 d0, cs_float64 d1) {
     cs_float64 m = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
     if ((m > 0.0) != (d0 > 0.0)) {
@@ -347,6 +729,7 @@ static cs_float64 pchip_eval(cs_float64 x, const cs_float *xdata, const cs_float
     pchip_segment(&s, xdata, ydata, n, i);
     return pchip_segment_eval(&s, x);
 }
+#endif
 
 /*
  * Whether an array holds i-rate values. Read from the array itself: the

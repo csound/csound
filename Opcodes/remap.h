@@ -83,13 +83,30 @@ typedef struct{
    INTERVAL_BOUNDS_MODE bmode;
 } LERP_INTERVAL;
 
+#ifdef USE_FLOAT
+typedef struct {
+    cs_float hi, lo;
+    int exponent;
+} REMAP_WIDE;
+#endif
+
 /* cubic Hermite coefficients of a single PCHIP segment, relative to x0 */
 typedef struct {
+#ifdef USE_FLOAT
+    cs_float x0, x1, y0, y1, midpoint;
+    cs_float native_x, native_y, inverse_width, b0, c0, d;
+    const cs_float *xdata, *ydata;
+    int32_t count, index;
+    REMAP_WIDE width, wide_b0, wide_b1, wide_c0, wide_c1, wide_d;
+    enum { PCHIP_NATIVE, PCHIP_SCALED, PCHIP_IEEE, PCHIP_LINE } mode;
+    bool wide_ready, wide_linear;
+#else
     cs_float64 x0;
     cs_float64 a;
     cs_float64 b;
     cs_float64 c;
     cs_float64 d;
+#endif
 } PCHIP_SEGMENT;
 
 typedef struct {

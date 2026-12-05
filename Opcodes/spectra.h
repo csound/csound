@@ -270,9 +270,14 @@ typedef struct {
 
 typedef struct {
         int32   cnt,acnt;
+#ifdef USE_FLOAT
+        cs_float   start, nxtpt, span, slope;
+        cs_float   inv_length, tail, curve, inv_norm, end_factor, midpoint;
+#else
         cs_float64  alpha, x;
         cs_float   nxtpt;
         cs_float64  val, c1;
+#endif
 } NSEG;
 
 typedef struct {
@@ -281,7 +286,11 @@ typedef struct {
         NSEG    *cursegp;
         int32   nsegs;
         int32   segsrem, curcnt;
+#ifdef USE_FLOAT
+        cs_float   curval, linear_start;
+#else
         cs_float64  curval, curinc, alpha, curx;
+#endif
         AUXCH   auxch;
         int32   xtra;
         cs_float   finalval, lastalpha;
