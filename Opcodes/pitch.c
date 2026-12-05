@@ -1938,8 +1938,8 @@ int32_t impulse(CSOUND *csound, IMPULSE *p)
 /* ********************************************************************** */
 /* Positive curves run backward from the endpoint so all exponents stay
    nonpositive. expm1 preserves small curves without subtracting near equals. */
-static void trnseg_coefficients(NSEG *segp, double start, double end,
-                               double curve, double samples)
+static void trnseg_coefficients(NSEG *segp, cs_float64 start, cs_float64 end,
+                               cs_float64 curve, cs_float64 samples)
 {
     segp->x = curve > 0.0 ? -curve : 0.0;
     segp->val = curve > 0.0 ? end : start;
@@ -2089,7 +2089,7 @@ int32_t ktrnseg(CSOUND *csound, TRANSEG *p)
 
 int32_t trnseg(CSOUND *csound, TRANSEG *p)
 {
-    double val;
+    cs_float64 val;
     cs_float *rs = p->rslt;
     uint32_t offset = p->h.insdshead->ksmps_offset;
     uint32_t early  = p->h.insdshead->ksmps_no_end;
@@ -2150,7 +2150,7 @@ int32_t trnsetr(CSOUND *csound, TRANSEG *p)
     int32_t nsegs, release_periods;
     cs_float **argp = p->argums;
     int32_t audio = IS_ASIG_ARG(p->rslt);
-    double val;
+    cs_float64 val;
 
     if (UNLIKELY(p->INOCOUNT%3!=1))
       return csound->InitError(csound, "%s\n", Str("Incorrect argument count in transegr"));
@@ -2169,11 +2169,11 @@ int32_t trnsetr(CSOUND *csound, TRANSEG *p)
     p->segsrem = nsegs + 1;
     p->curx = 0.0;
     do {
-      double dur = **argp++;
-      double curve = **argp++;
+      cs_float64 dur = **argp++;
+      cs_float64 curve = **argp++;
       cs_float next = **argp++;
-      double samples = dur * CS_ESR;
-      if (UNLIKELY(!(samples <= (double)MAXPOS - 1.0)))
+      cs_float64 samples = dur * CS_ESR;
+      if (UNLIKELY(!(samples <= (cs_float64)MAXPOS - 1.0)))
         return csound->InitError(csound, "%s\n",
                                 Str("transegr: invalid segment duration"));
       /* Preserve sample rounding and control-period truncation. */
@@ -2181,7 +2181,7 @@ int32_t trnsetr(CSOUND *csound, TRANSEG *p)
       segp->cnt = dur > 0.0 ? (int32_t)(dur * CS_EKR) : 0;
       segp->nxtpt = next;
       trnseg_coefficients(segp, val, next, curve,
-                          audio ? segp->acnt : (double)segp->cnt * CS_KSMPS);
+                          audio ? segp->acnt : (cs_float64)segp->cnt * CS_KSMPS);
       val = next;
       p->lastalpha = curve;
       p->finalval = next;
@@ -2208,7 +2208,7 @@ int32_t ktrnsegr(CSOUND *csound, TRANSEG *p)
         p->segsrem = 1;
         segp = p->cursegp;
         trnseg_coefficients(segp, p->curval, p->finalval, p->lastalpha,
-                            (double)segp->cnt * CS_KSMPS);
+                            (cs_float64)segp->cnt * CS_KSMPS);
         goto newseg;
       }
       if (p->curcnt == 0) {
@@ -2231,7 +2231,7 @@ int32_t ktrnsegr(CSOUND *csound, TRANSEG *p)
       else if (p->alpha == 0.0)
         p->curval += p->curinc * CS_KSMPS;
       else {
-        p->curx += (double)CS_KSMPS * p->alpha;
+        p->curx += (cs_float64)CS_KSMPS * p->alpha;
         p->curval = TRNSEG_VALUE(p, p->cursegp);
       }
       return OK;
@@ -2243,7 +2243,7 @@ output:
 
 int32_t trnsegr(CSOUND *csound, TRANSEG *p)
 {
-    double val;
+    cs_float64 val;
     cs_float *rs = p->rslt;
     uint32_t offset = p->h.insdshead->ksmps_offset;
     uint32_t early = p->h.insdshead->ksmps_no_end;

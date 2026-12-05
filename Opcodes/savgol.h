@@ -73,7 +73,7 @@
    the d-th derivative of the fit for a sample spacing of 1, before the
    1 / delta^d scaling applied by get_coeffs(). */
 typedef struct {
-    double *coeffs;
+    cs_float64 *coeffs;
     uint32_t nrows; // order + 1
     uint32_t ncols; // winsize
 } SAVGOL_BUFFER;

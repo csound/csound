@@ -36,8 +36,8 @@
 /* Spectral Extraction.  Based on ideas from Tom Erbe's SoundHack  */
 
 void SpectralExtract(
-    float   *inp,       /* pointer to input data */
-    float   *pvcopy,
+    cs_float32   *inp,       /* pointer to input data */
+    cs_float32   *pvcopy,
     int32    fsize,      /* frame size we're working with */
     int32    MaxFrame,
     int32_t     mode,
@@ -45,12 +45,12 @@ void SpectralExtract(
     )
 {
     int32    i, j, k;
-    float   *frm_1;
+    cs_float32   *frm_1;
     int32    ampindex, freqindex;
     cs_float   freqTemp, freqframes[10]={0.0}, freqdiff=FL(0.0), ampscale;
     int32            framecurb;
 
-    memcpy(pvcopy, inp, (fsize+2L)*MaxFrame*sizeof(float));
+    memcpy(pvcopy, inp, (fsize+2L)*MaxFrame*sizeof(cs_float32));
     frm_1 = pvcopy;
     for (j=0; j<(fsize/2L + 1L); j++) {
       ampindex = j + j;
@@ -90,13 +90,13 @@ void SpectralExtract(
 }
 
 cs_float PvocMaxAmp(
-    float   *inp,       /* pointer to input data */
+    cs_float32   *inp,       /* pointer to input data */
     int32    fsize,      /* frame size we're working with */
     int32    MaxFrame
     )
 {
     int32    j, k;
-    float   *frm_0, *frmx;
+    cs_float32   *frm_0, *frmx;
     int32    ampindex;
     cs_float   MaxAmpInData = FL(0.0);
 

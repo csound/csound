@@ -10,20 +10,24 @@
 #error "USE_DOUBLE and USE_FLOAT cannot be enabled together"
 #endif
 
+/* Fixed-width floating point for layouts and interfaces that require it. */
+typedef float cs_float32;
+typedef double cs_float64;
+
 /* Audio samples and opcode arguments; USE_DOUBLE keeps the CS7 default. */
 #ifdef USE_DOUBLE
-typedef double cs_float;
+typedef cs_float64 cs_float;
 #else
-typedef float cs_float;
+typedef cs_float32 cs_float;
 #endif
 
 /* Internal calculations that normally need double precision. */
 #ifdef USE_FLOAT
-typedef float cs_double;
+typedef cs_float32 cs_double;
 #define CS_DOUBLE_SCAN "f"
 #define cs_modf modff
 #else
-typedef double cs_double;
+typedef cs_float64 cs_double;
 #define CS_DOUBLE_SCAN "lf"
 #define cs_modf modf
 #endif

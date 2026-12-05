@@ -22,6 +22,7 @@
 
 #include "csoundCore.h"         /*                      UGENS1.C        */
 #include "ugens1.h"
+#include "csound_smoothing.h"
 #include <math.h>
 #include <float.h>
 
@@ -39,8 +40,13 @@ int32_t linset(CSOUND *csound, LINE *p)
       cs_double scale = CS_ONEDSR / dur;
       /* Apply the time scale before the overflowing operation.  fma keeps
          the compiler from factoring the endpoint difference back out. */
-      p->incr = isinf(difference) ? fma(b, scale, -a * scale)
-                                  : difference * scale;
+      p->incr = isinf(difference)
+#ifdef USE_FLOAT
+        ? fmaf(b, scale, -a * scale)
+#else
+        ? fma(b, scale, -a * scale)
+#endif
+        : difference * scale;
     }
     p->kincr = p->incr*CS_KSMPS;
     p->val = a;
@@ -84,26 +90,160 @@ int32_t aline(CSOUND *csound, LINE *p)
   return OK;
 }
 
+#ifdef USE_FLOAT
+#define EXPSEG_ABS FABS
+#define EXPSEG_FREXP frexpf
+#define EXPSEG_LDEXP ldexpf
+#define EXPSEG_EXP_LIMIT (2 * FLT_MAX_EXP)
+#define EXPSEG_COUNT(time) roundf(time)
+#else
+#define EXPSEG_ABS fabs
+#define EXPSEG_FREXP frexp
+#define EXPSEG_LDEXP ldexp
+#define EXPSEG_EXP_LIMIT (2 * DBL_MAX_EXP)
+#define EXPSEG_COUNT(time) floor((time) + 0.5)
+#endif
+
+#if defined(USE_FLOAT) && FLT_RADIX == 2 && FLT_MANT_DIG == 24 && \
+    FLT_MIN_EXP == -125 && FLT_MAX_EXP == 128
+/* Replacing a normal exponent is exact when the result stays normal. */
+#define EXPSEG_OUTPUT(output, current, exponent) do {                       \
+    const cs_double scale_value = (current);                                \
+    const int scale_exponent = (exponent);                                   \
+    union { cs_double value; uint32_t bits; } scaled = { scale_value };       \
+    const uint32_t field = (scaled.bits >> 23) & UINT32_C(255);               \
+    const uint32_t adjusted = field + (uint32_t)scale_exponent;               \
+    if (LIKELY(sizeof(cs_double) == sizeof(uint32_t) &&                       \
+               field - 1U < 254U && adjusted - 1U < 254U)) {                 \
+      scaled.bits = (scaled.bits & UINT32_C(0x807fffff)) | (adjusted << 23); \
+      (output) = scaled.value;                                             \
+    } else                                                                  \
+      (output) = EXPSEG_LDEXP(scale_value, scale_exponent);                 \
+  } while (0)
+#else
+#define EXPSEG_OUTPUT(output, value, exponent) \
+    ((output) = (cs_float)EXPSEG_LDEXP((value), (exponent)))
+#endif
+
+/* Preserve the rounding steps without spilling on targets that support it. */
+#ifdef USE_FLOAT
+#define EXPSEG_ORDER CS_SMOOTH_ORDER
+#define EXPSEG_ROUND(name, expression) CS_SMOOTH_ROUND(name, expression)
+#else
+#define EXPSEG_ORDER
+#define EXPSEG_ROUND(name, expression) volatile cs_double name = (expression)
+#endif
+
+/* Store a slow curve's change from one directly, then retain updates that
+   fall below the spacing of val. */
+#define EXPSEG_ADVANCE(value, multiplier, delta, correction, exponent) do {           \
+  EXPSEG_ORDER                                                             \
+  cs_double *const expseg_value = &(value);                                 \
+  cs_double *const expseg_correction = (correction);                        \
+  const cs_double expseg_current = *expseg_value;                           \
+  const cs_double expseg_multiplier = (multiplier);                         \
+  const cs_double expseg_delta = (delta);                                   \
+  if (expseg_delta > FL(-0.5) && expseg_delta < FL(0.5)) {                  \
+    EXPSEG_ROUND(expseg_update,                                             \
+                 (expseg_current - *expseg_correction) * expseg_delta);     \
+    EXPSEG_ROUND(expseg_step, expseg_update - *expseg_correction);           \
+    EXPSEG_ROUND(expseg_next, expseg_current + expseg_step);                 \
+    EXPSEG_ROUND(expseg_applied, expseg_next - expseg_current);              \
+    *expseg_correction = expseg_applied - expseg_step;                      \
+    *expseg_value = expseg_next;                                            \
+  }                                                                         \
+  else {                                                                    \
+    *expseg_correction = FL(0.0);                                           \
+    *expseg_value = expseg_current * expseg_multiplier;                     \
+  }                                                                         \
+  const cs_double magnitude = EXPSEG_ABS(*expseg_value);                    \
+  if (magnitude >= FL(1.0) || (magnitude > FL(0.0) && magnitude < FL(0.5))) { \
+    int shift = 0;                                                          \
+    *expseg_value = EXPSEG_FREXP(*expseg_value, &shift);                      \
+    *expseg_correction = EXPSEG_LDEXP(*expseg_correction, -shift);            \
+    (exponent) += shift;                                                     \
+    if ((exponent) > EXPSEG_EXP_LIMIT) (exponent) = EXPSEG_EXP_LIMIT;       \
+    else if ((exponent) < -EXPSEG_EXP_LIMIT) (exponent) = -EXPSEG_EXP_LIMIT; \
+  }                                                                         \
+} while (0)
+
+#ifdef USE_FLOAT
+static cs_double exponential_log_ratio(cs_double start, cs_double end)
+{
+  const cs_double ratio = end / start;
+  if (ratio >= FL(0.5) && ratio <= FL(2.0))
+    return log1pf((end - start) / start);
+  return logf(fabsf(end)) - logf(fabsf(start));
+}
+
+static void exponential_step(cs_double step, cs_double *multiplier,
+                             cs_double *delta, int *exponent)
+{
+  if (LIKELY(step > FL(-80.0) && step < FL(80.0)) || isnan(step)) {
+    *multiplier = expf(step);
+    *delta = expm1f(step);
+    *exponent = 0;
+  }
+  else {
+    /* A large ratio can span the whole sample range in one update. Split
+       the power into a bounded multiplier and an integer exponent. */
+    if (step >= FL(800.0) || step <= FL(-800.0)) {
+      *multiplier = FL(1.0);
+      *exponent = step > FL(0.0) ? 2 * EXPSEG_EXP_LIMIT : -2 * EXPSEG_EXP_LIMIT;
+    }
+    else {
+      *exponent = (int)floorf(step * FL(1.4426950408889634));
+      const cs_double integral = (cs_double)*exponent;
+      const cs_double remainder = fmaf(-integral, FL(0.6931471805599453), step)
+                                 + integral * FL(1.904654299957768e-9);
+      *multiplier = expf(remainder);
+    }
+    *delta = FL(1.0);
+  }
+}
+
+#define EXPON_ADVANCE(value, multiplier, delta, correction, exponent, step_scale) do { \
+    EXPSEG_ADVANCE(value, multiplier, delta, correction, exponent); \
+    if (UNLIKELY((step_scale) != 0)) { \
+      (exponent) += (step_scale); \
+      if ((exponent) > EXPSEG_EXP_LIMIT) (exponent) = EXPSEG_EXP_LIMIT; \
+      else if ((exponent) < -EXPSEG_EXP_LIMIT) (exponent) = -EXPSEG_EXP_LIMIT; \
+    } \
+  } while (0)
+#endif
+
 int32_t expset(CSOUND *csound, EXPON *p)
 {
-  double       dur, a, b;
+  cs_double dur, a, b;
   //printf("kr = %f , 1/kr = %f \n",CS_EKR, CS_ONEDKR);
   if (LIKELY((dur = *p->idur) > FL(0.0) )) {
     a = *p->ia;
     b = *p->ib;
-    if (LIKELY((a > 0.0 && b > 0.0) || (a < 0.0 && b < 0.0))) {
-      double ratio = b/a;
+    if (LIKELY((a > FL(0.0) && b > FL(0.0)) || (a < FL(0.0) && b < FL(0.0)))) {
+#ifdef USE_FLOAT
+      const cs_double log_ratio = exponential_log_ratio(a, b);
+      const cs_double audio_step = log_ratio == FL(0.0)
+        ? FL(0.0) : (log_ratio * CS_ONEDSR) / dur;
+      const cs_double control_step = log_ratio == FL(0.0)
+        ? FL(0.0) : (log_ratio * CS_ONEDKR) / dur;
+      exponential_step(audio_step, &p->mlt, &p->delta, &p->step_exponent);
+      exponential_step(control_step, &p->kmlt, &p->kdelta, &p->kstep_exponent);
+      p->val = frexpf(a, &p->exponent);
+      p->correction = FL(0.0);
+#else
+      cs_double ratio = b/a;
       if (LIKELY(ratio >= DBL_MIN && ratio <= DBL_MAX)) {
         p->mlt = pow(ratio, CS_ONEDSR/dur);
         p->kmlt = pow(ratio, CS_ONEDKR/dur);
       }
       else {
         /* Avoid overflow and underflow in the endpoint ratio. */
-        double logratio = log(fabs(b)) - log(fabs(a));
+        cs_double logratio = log(fabs(b)) - log(fabs(a));
         p->mlt = exp(logratio * CS_ONEDSR/dur);
         p->kmlt = exp(logratio * CS_ONEDKR/dur);
       }
       p->val = a;
+#endif
     }
     else if (a == FL(0.0))
       return csound->InitError(csound, Str("arg1 is zero\n"));
@@ -117,15 +257,21 @@ int32_t expset(CSOUND *csound, EXPON *p)
 int32_t kexpon(CSOUND *csound, EXPON *p)
 {
   IGN(csound);
+#ifdef USE_FLOAT
+  EXPSEG_OUTPUT(*p->xr, p->val, p->exponent);
+  EXPON_ADVANCE(p->val, p->kmlt, p->kdelta, &p->correction,
+                p->exponent, p->kstep_exponent);
+#else
   *p->xr = p->val;            /* rslt = val   */
   p->val *= p->kmlt;           /* val *= mlt  */
+#endif
   return OK;
 }
 
 int32_t expon(CSOUND *csound, EXPON *p)
 {
   IGN(csound);
-  double val, mlt;//, inc;//, nxtval;
+  cs_double val, mlt;
   cs_float *ar;
   uint32_t offset = p->h.insdshead->ksmps_offset;
   uint32_t early  = p->h.insdshead->ksmps_no_end;
@@ -133,20 +279,29 @@ int32_t expon(CSOUND *csound, EXPON *p)
 
   val = p->val;
   mlt = p->mlt;
-  // nxtval = val * mlt;
   ar = p->xr;
   if (UNLIKELY(offset)) memset(ar, '\0', offset*sizeof(cs_float));
   if (UNLIKELY(early)) {
     nsmps -= early;
     memset(&ar[nsmps], '\0', early*sizeof(cs_float));
   }
-  //inc = nxtval - val;
-  //inc /= (nsmps - offset);   /* increment per sample */
+#ifdef USE_FLOAT
+  int exponent = p->exponent;
+  cs_double correction = p->correction;
+  const cs_double delta = p->delta;
+  const int step_exponent = p->step_exponent;
+  for (n=offset; n<nsmps; n++) {
+    EXPSEG_OUTPUT(ar[n], val, exponent);
+    EXPON_ADVANCE(val, mlt, delta, &correction, exponent, step_exponent);
+  }
+  p->exponent = exponent;
+  p->correction = correction;
+#else
   for (n=offset; n<nsmps; n++) {
     ar[n] = (cs_float)val;
     val *= mlt;               /* interp val for ksmps */
   }
-  // p->val = nxtval;            /* store next value */
+#endif
   p->val = val;
   return OK;
 }
@@ -610,39 +765,6 @@ int32_t linsegr(CSOUND *csound, LINSEG *p)
   return OK;
 }
 
-#ifdef USE_FLOAT
-#define EXPSEG_ABS FABS
-#define EXPSEG_FREXP frexpf
-#define EXPSEG_LDEXP ldexpf
-#define EXPSEG_EXP_LIMIT (2 * FLT_MAX_EXP)
-#else
-#define EXPSEG_ABS fabs
-#define EXPSEG_FREXP frexp
-#define EXPSEG_LDEXP ldexp
-#define EXPSEG_EXP_LIMIT (2 * DBL_MAX_EXP)
-#endif
-
-#if defined(USE_FLOAT) && FLT_RADIX == 2 && FLT_MANT_DIG == 24 && \
-    FLT_MIN_EXP == -125 && FLT_MAX_EXP == 128
-/* Replacing a normal exponent is exact when the result stays normal. */
-#define EXPSEG_OUTPUT(output, current, exponent) do {                       \
-    const cs_double scale_value = (current);                                \
-    const int scale_exponent = (exponent);                                   \
-    union { cs_double value; uint32_t bits; } scaled = { scale_value };       \
-    const uint32_t field = (scaled.bits >> 23) & UINT32_C(255);               \
-    const uint32_t adjusted = field + (uint32_t)scale_exponent;               \
-    if (LIKELY(sizeof(cs_double) == sizeof(uint32_t) &&                       \
-               field - 1U < 254U && adjusted - 1U < 254U)) {                 \
-      scaled.bits = (scaled.bits & UINT32_C(0x807fffff)) | (adjusted << 23); \
-      (output) = scaled.value;                                             \
-    } else                                                                  \
-      (output) = EXPSEG_LDEXP(scale_value, scale_exponent);                 \
-  } while (0)
-#else
-#define EXPSEG_OUTPUT(output, value, exponent) \
-    ((output) = (cs_float)EXPSEG_LDEXP((value), (exponent)))
-#endif
-
 /* Shared initialization for duration and absolute-time exponential segments.
    rate is the rate used by cnt/mlt; acnt/amlt always use the sample rate. */
 static int32_t expseg_init(CSOUND *csound, cs_float **args, int32_t nargs,
@@ -695,8 +817,8 @@ static int32_t expseg_init(CSOUND *csound, cs_float **args, int32_t nargs,
     count = (cs_double)dur * rate;
     audio_count = (cs_double)dur * sample_rate;
     if (absolute) {
-      cs_double end = floor((cs_double)time * rate + 0.5);
-      cs_double audio_end = floor((cs_double)time * sample_rate + 0.5);
+      cs_double end = EXPSEG_COUNT((cs_double)time * rate);
+      cs_double audio_end = EXPSEG_COUNT((cs_double)time * sample_rate);
       /* Round absolute positions so interval rounding cannot shift later points. */
       count = steps = end - previous_count;
       audio_count = audio_steps = audio_end - previous_audio_count;
@@ -704,28 +826,37 @@ static int32_t expseg_init(CSOUND *csound, cs_float **args, int32_t nargs,
       previous_audio_count = audio_end;
     }
     else {
-      steps = floor(count + 0.5);
-      audio_steps = floor(audio_count + 0.5);
+      steps = EXPSEG_COUNT(count);
+      audio_steps = EXPSEG_COUNT(audio_count);
     }
     /* Reserve MAXPOS for continuation and check before converting to int. */
-    if (UNLIKELY(!(steps >= 0.0 && steps < (MAXPOS + 0.0) &&
-                   audio_steps >= 0.0 && audio_steps < (MAXPOS + 0.0))))
+    if (UNLIKELY(!(steps >= FL(0.0) && steps < (cs_double)MAXPOS &&
+                   audio_steps >= FL(0.0) && audio_steps < (cs_double)MAXPOS)))
       return csound->InitError(csound, "%s\n",
                                Str("exponential segment duration out of range"));
     segp = &segments[n];
     segp->cnt = (int32_t)steps;
     segp->acnt = (int32_t)audio_steps;
-    segp->correction = 0.0;
-    if (absolute && count == 0.0) {
+    segp->correction = FL(0.0);
+    if (absolute && count == FL(0.0)) {
       /* Points at the same update jump immediately, including the final point. */
       segp->val = next;
       segp->mlt = segp->amlt = FL(1.0);
       segp->delta = segp->adelta = FL(0.0);
     }
     else {
+      segp->val = val;
+#ifdef USE_FLOAT
+      const cs_double logratio = exponential_log_ratio(val, next);
+      const cs_double step = logratio / count;
+      const cs_double audio_step = logratio / audio_count;
+      segp->mlt = expf(step);
+      segp->amlt = expf(audio_step);
+      segp->delta = expm1f(step);
+      segp->adelta = expm1f(audio_step);
+#else
       cs_double ratio = (cs_double)next / val;
       cs_double logratio;
-      segp->val = val;
       if (ratio >= FL(0.5) && ratio <= FL(2.0))
         logratio = log1p(((cs_double)next - val) / val);
       else
@@ -735,6 +866,7 @@ static int32_t expseg_init(CSOUND *csound, cs_float **args, int32_t nargs,
       segp->amlt = exp(logratio / audio_count);
       segp->delta = expm1(logratio / count);
       segp->adelta = expm1(logratio / audio_count);
+#endif
     }
     segp->val = EXPSEG_FREXP(segp->val, &segp->exponent);
   }
@@ -767,48 +899,6 @@ int32_t xsgset2(CSOUND *csound, EXPSEG2 *p)
   return expseg_init(csound, p->argums, p->INOCOUNT, &p->auxch,
                      &p->cursegp, CS_ESR, CS_ESR, 0);
 }
-
-/* Preserve the rounding steps without spilling on RV32 with hardware float. */
-#if defined(USE_FLOAT) && defined(BARE_METAL) && defined(__GNUC__) && \
-    !defined(__clang__) && defined(__riscv_float_abi_single) && __riscv_xlen == 32
-#define EXPSEG_ROUND(name, expression)                                      \
-  cs_double name = (expression);                                           \
-  __asm__ __volatile__ ("" : "+f" (name))
-#else
-#define EXPSEG_ROUND(name, expression) volatile cs_double name = (expression)
-#endif
-
-/* Store a slow curve's change from one directly, then retain updates that
-   fall below the spacing of val. */
-#define EXPSEG_ADVANCE(value, multiplier, delta, correction, exponent) do {           \
-  cs_double *const expseg_value = &(value);                                 \
-  cs_double *const expseg_correction = (correction);                        \
-  const cs_double expseg_current = *expseg_value;                           \
-  const cs_double expseg_multiplier = (multiplier);                         \
-  const cs_double expseg_delta = (delta);                                   \
-  if (expseg_delta > FL(-0.5) && expseg_delta < FL(0.5)) {                  \
-    EXPSEG_ROUND(expseg_update,                                             \
-                 (expseg_current - *expseg_correction) * expseg_delta);     \
-    EXPSEG_ROUND(expseg_step, expseg_update - *expseg_correction);           \
-    EXPSEG_ROUND(expseg_next, expseg_current + expseg_step);                 \
-    EXPSEG_ROUND(expseg_applied, expseg_next - expseg_current);              \
-    *expseg_correction = expseg_applied - expseg_step;                      \
-    *expseg_value = expseg_next;                                            \
-  }                                                                         \
-  else {                                                                    \
-    *expseg_correction = FL(0.0);                                           \
-    *expseg_value = expseg_current * expseg_multiplier;                     \
-  }                                                                         \
-  const cs_double magnitude = EXPSEG_ABS(*expseg_value);                    \
-  if (magnitude >= FL(1.0) || (magnitude > FL(0.0) && magnitude < FL(0.5))) { \
-    int shift = 0;                                                          \
-    *expseg_value = EXPSEG_FREXP(*expseg_value, &shift);                      \
-    *expseg_correction = EXPSEG_LDEXP(*expseg_correction, -shift);            \
-    (exponent) += shift;                                                     \
-    if ((exponent) > EXPSEG_EXP_LIMIT) (exponent) = EXPSEG_EXP_LIMIT;       \
-    else if ((exponent) < -EXPSEG_EXP_LIMIT) (exponent) = -EXPSEG_EXP_LIMIT; \
-  }                                                                         \
-} while (0)
 
 /***************************************/
 
@@ -897,13 +987,25 @@ int32_t expseg(CSOUND *csound, EXXPSEG *p)
                            Str("expseg (arate): not initialised\n"));
 }
 
-#undef EXPSEG_ADVANCE
-#undef EXPSEG_ROUND
-#undef EXPSEG_ABS
-#undef EXPSEG_FREXP
-#undef EXPSEG_LDEXP
-#undef EXPSEG_OUTPUT
-#undef EXPSEG_EXP_LIMIT
+#ifdef USE_FLOAT
+static cs_double exponential_scaled_log_ratio(cs_double start, int scale,
+                                              cs_double end)
+{
+  int end_scale;
+  const cs_double end_value = frexpf(end, &end_scale);
+  const int shift = end_scale - scale;
+  if (shift >= -1 && shift <= 1)
+    return log1pf((ldexpf(end_value, shift) - start) / start);
+  return logf(end_value / start) + (cs_double)shift * FL(0.6931471805599453);
+}
+
+#define EXP_RELEASE_RESET(value, correction, exponent, target) do { \
+    (value) = frexpf((target), &(exponent)); \
+    (correction) = FL(0.0); \
+  } while (0)
+#else
+#define EXP_RELEASE_RESET(value, correction, exponent, target) ((value) = (target))
+#endif
 
 int32_t xsgrset(CSOUND *csound, EXPSEG *p)
 {
@@ -929,7 +1031,7 @@ int32_t xsgrset(CSOUND *csound, EXPSEG *p)
   argp = p->argums;
   prvpt = **argp++;
   if (**argp < FL(0.0))  return OK; /* if idur1 < 0, skip init      */
-  p->curval  = prvpt;
+  EXP_RELEASE_RESET(p->curval, p->correction, p->exponent, prvpt);
   p->curcnt  = 0;                   /* else setup null seg0         */
   p->cursegp = segp - 1;
   p->segsrem = nsegs + 1;
@@ -938,7 +1040,8 @@ int32_t xsgrset(CSOUND *csound, EXPSEG *p)
     segp->nxtpt = **argp++;
     if ((segp->cnt = (int32_t)(dur * CS_EKR + FL(0.5))) <= 0)
       segp->cnt = 0;
-    else if (segp->nxtpt * prvpt <= FL(0.0))
+    else if (!((segp->nxtpt > FL(0.0) && prvpt > FL(0.0)) ||
+               (segp->nxtpt < FL(0.0) && prvpt < FL(0.0))))
       goto experr;
     if ((segp->acnt = (int32_t)(dur * CS_ESR )) <= 0)
       segp->acnt = 0;
@@ -982,32 +1085,57 @@ int32_t kxpsegr(CSOUND *csound, EXPSEG *p)
     chk2:
       if (p->segsrem == 2) goto putk; /*   seg Y rpts lastval */
       if (!(--p->segsrem)) {         /*   seg Z now done all */
-        p->curval = p->cursegp->nxtpt;
+        EXP_RELEASE_RESET(p->curval, p->correction, p->exponent,
+                          p->cursegp->nxtpt);
         goto putk;
       }
       segp = ++p->cursegp;            /*   else find nextseg  */
     newm:
       if (!(p->curcnt = segp->cnt)) { /*   nonlen = discontin */
-        p->curval = segp->nxtpt;      /*     reload & rechk   */
+        EXP_RELEASE_RESET(p->curval, p->correction, p->exponent,
+                          segp->nxtpt);  /* reload & recheck */
         goto chk2;
       }
+#ifdef USE_FLOAT
+      const cs_double log_ratio =
+        exponential_scaled_log_ratio(p->curval, p->exponent, segp->nxtpt);
+      exponential_step(log_ratio / (cs_double)segp->cnt, &p->curmlt,
+                       &p->delta, &p->step_exponent);
+#else
       if (segp->nxtpt == p->curval)   /*   else get new mlt   */
         p->curmlt = FL(1.0);
       else p->curmlt = pow(segp->nxtpt/p->curval, 1.0/segp->cnt);
+#endif
     }
+#ifdef USE_FLOAT
+    EXPSEG_OUTPUT(*p->rslt, p->curval, p->exponent);
+    EXPON_ADVANCE(p->curval, p->curmlt, p->delta, &p->correction,
+                  p->exponent, p->step_exponent);
+#else
     *p->rslt = p->curval;
     p->curval *= p->curmlt;           /* advance the cur val  */
+#endif
     return OK;
   }
  putk:
+#ifdef USE_FLOAT
+  EXPSEG_OUTPUT(*p->rslt, p->curval, p->exponent);
+#else
   *p->rslt = p->curval;
+#endif
   return OK;
 }
 
 int32_t expsegr(CSOUND *csound, EXPSEG *p)
 {
   IGN(csound);
-  double val, amlt;
+  cs_double val;
+#ifdef USE_FLOAT
+  cs_double correction = p->correction;
+  int exponent = p->exponent;
+#else
+  cs_double amlt;
+#endif
   cs_float *rs = p->rslt;
   uint32_t offset = p->h.insdshead->ksmps_offset;
   uint32_t early  = p->h.insdshead->ksmps_no_end;
@@ -1037,15 +1165,21 @@ int32_t expsegr(CSOUND *csound, EXPSEG *p)
       chk2:
         if (p->segsrem == 2) goto putk; /*   seg Y rpts lastval */
         if (!(--p->segsrem)) {         /*   seg Z now done all */
-          val = p->cursegp->nxtpt;
+          EXP_RELEASE_RESET(val, correction, exponent, p->cursegp->nxtpt);
           goto putk;
         }
         segp = ++p->cursegp;            /*   else find nextseg  */
       newm:
         if (!(p->curcnt = segp->acnt)) { /*   nonlen = discontin */
-          val = p->curval = segp->nxtpt; /*   reload & rechk  */
+          EXP_RELEASE_RESET(val, correction, exponent, segp->nxtpt);
           goto chk2;
         }                               /*   else get new mlts  */
+#ifdef USE_FLOAT
+        const cs_double log_ratio =
+          exponential_scaled_log_ratio(val, exponent, segp->nxtpt);
+        exponential_step(log_ratio / (cs_double)segp->acnt, &p->curamlt,
+                         &p->delta, &p->step_exponent);
+#else
         if (segp->nxtpt == val) {
           p->curamlt = 1.0;
           goto putk;
@@ -1053,19 +1187,48 @@ int32_t expsegr(CSOUND *csound, EXPSEG *p)
         else {
           p->curamlt = pow(segp->nxtpt/val, 1.0/segp->acnt);
         }
+#endif
       }
+#ifdef USE_FLOAT
+      EXPSEG_OUTPUT(rs[n], val, exponent);
+      EXPON_ADVANCE(val, p->curamlt, p->delta, &correction,
+                    exponent, p->step_exponent);
+#else
       if ((amlt = p->curamlt) == FL(1.0)) goto putk;
       rs[n] = val;
       val *= amlt;
+#endif
     }
     else {
     putk:
+#ifdef USE_FLOAT
+      EXPSEG_OUTPUT(rs[n], val, exponent);
+#else
       rs[n] =  val;
+#endif
     }
   }
   p->curval = val;
+#ifdef USE_FLOAT
+  p->exponent = exponent;
+  p->correction = correction;
+#endif
   return OK;
 }
+
+#undef EXP_RELEASE_RESET
+#ifdef USE_FLOAT
+#undef EXPON_ADVANCE
+#endif
+#undef EXPSEG_ADVANCE
+#undef EXPSEG_ROUND
+#undef EXPSEG_ORDER
+#undef EXPSEG_ABS
+#undef EXPSEG_FREXP
+#undef EXPSEG_LDEXP
+#undef EXPSEG_OUTPUT
+#undef EXPSEG_EXP_LIMIT
+#undef EXPSEG_COUNT
 
 /* Compatibility: the unrounded +0.5 in linen's decay divisor can leave
  * a positive value at idur. Fractional times can also shift the decay start.

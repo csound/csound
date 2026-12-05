@@ -247,7 +247,7 @@ TEST(SwtFilterInit, ReportsOutputAllocationFailure) {
   csoundDestroy(csound);
 }
 
-CS_VAR_MEM makeKSlot(CSOUND *csound, double value) {
+CS_VAR_MEM makeKSlot(CSOUND *csound, cs_float value) {
   CS_VAR_MEM slot{};
   slot.varType = csound->GetType(csound, "k");
   slot.value = static_cast<cs_float>(value);

@@ -71,7 +71,7 @@ typedef ComponentDescription AudioComponentDescription;
 #define AudioComponentFindNext FindNextComponent
 #define AudioComponentInstanceNew OpenAComponent
 #define  AudioComponentInstanceDispose CloseComponent
-typedef float AudioUnitSampleType;
+typedef cs_float32 AudioUnitSampleType;
 #endif
 
 

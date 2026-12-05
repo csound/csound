@@ -81,8 +81,8 @@ static void rotate_point(cs_float  cx, cs_float  cy, cs_float  angle, cs_float *
   *x -= cx;
   *y -= cy;
 
-  float xnew = *x * c - *y * s;
-  float ynew = *x * s + *y * c;
+  cs_float32 xnew = *x * c - *y * s;
+  cs_float32 ynew = *x * s + *y * c;
 
   *x = xnew + cx;
   *y = ynew + cy;

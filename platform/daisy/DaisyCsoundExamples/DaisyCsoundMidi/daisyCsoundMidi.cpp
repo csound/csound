@@ -67,7 +67,7 @@ const int numAdcChannels = 12;
 CSOUND   *csound;
 Pin       adcPins[numAdcChannels]
     = {A0, A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11};
-float       adcVals[12]                         = {0};
+cs_float32       adcVals[12]                         = {0};
 const char *controlChannelNames[numAdcChannels] = {"AnalogIn0",
                                                    "AnalogIn1",
                                                    "AnalogIn2",

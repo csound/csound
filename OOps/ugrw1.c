@@ -606,20 +606,6 @@ int32_t printks(CSOUND *csound, PRINTKS *p)
 {
     char        string[8192]; /* matt ingals replacement */
 
-    if (IsStringCode(*p->ifilcod) == 0) {
-      char *sarg;
-      sarg = ((STRINGDAT*)p->ifilcod)->data;
-      if (sarg == NULL)
-        return csoundPerfError(csound, &(p->h), Str("null string\n"));
-      if (p->old==NULL || strcmp(sarg, p->old) != 0) {
-        if (UNLIKELY(printksset_(p, sarg) != OK))
-          return csound->PerfError(csound, &(p->h),
-                                   Str("format too long in formatted printing\n"));
-        csound->Free(csound, p->old);
-        p->old = csoundStrdup(csound, sarg);
-      }
-    }
-
     /*-----------------------------------*/
     if (UNLIKELY(p->initialised != -1))
       csound->PerfError(csound, &(p->h), Str("printks not initialised\n"));
@@ -634,6 +620,22 @@ int32_t printks(CSOUND *csound, PRINTKS *p)
       p->printat = CS_KCNT + p->ctime -1;
     }
     return OK;
+}
+
+/* The string overload may receive a new format during performance. */
+int32_t printks_S(CSOUND *csound, PRINTKS *p)
+{
+    char *sarg = ((STRINGDAT *) p->ifilcod)->data;
+    if (UNLIKELY(sarg == NULL))
+      return csoundPerfError(csound, &(p->h), Str("null string\n"));
+    if (p->old == NULL || strcmp(sarg, p->old) != 0) {
+      if (UNLIKELY(printksset_(p, sarg) != OK))
+        return csound->PerfError(csound, &(p->h),
+                                 Str("format too long in formatted printing\n"));
+      csound->Free(csound, p->old);
+      p->old = csoundStrdup(csound, sarg);
+    }
+    return printks(csound, p);
 }
 
 /* matt ingalls --  i-rate prints */

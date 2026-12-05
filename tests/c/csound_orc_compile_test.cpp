@@ -4525,7 +4525,7 @@ endin
         }
         EXPECT_GT(perfStatus, 0);
         int32_t err = 0;
-        EXPECT_DOUBLE_EQ(33.0, (double)csoundGetControlChannel(csound, "sum", &err));
+        EXPECT_DOUBLE_EQ(33.0, (cs_float64)csoundGetControlChannel(csound, "sum", &err));
         EXPECT_EQ(0, err);
         csoundReset(csound);
         csoundDestroy(csound);

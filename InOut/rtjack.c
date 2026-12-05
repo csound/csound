@@ -721,7 +721,7 @@ static void rtJack_CopyDevParams(RtJackGlobals *p,
       }
     }
     p->sampleRate = (int32_t) parm->sampleRate;
-    if (UNLIKELY((float) p->sampleRate != parm->sampleRate))
+    if (UNLIKELY((cs_float32) p->sampleRate != parm->sampleRate))
       rtJack_Error(csound, -1, Str("sample rate must be an integer"));
     if (isOutput) p->nChannels = parm->nChannels;
     else p->nChannels_i = parm->nChannels;

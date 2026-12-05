@@ -1,4 +1,4 @@
-name: Static and const correctness
+name: Lint
 
 on:
   pull_request:
@@ -56,3 +56,21 @@ jobs:
         run: >
           /usr/bin/python3 scripts/check_static_const.py -p build-lint
           --clang clang-19 --clang-tidy clang-tidy-19 --jobs "$(nproc)"
+
+  precision-types:
+    name: Precision types
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install libclang bindings
+        uses: ./.github/actions/install-apt
+        with:
+          install-recommends: 'false'
+          packages: python3-clang-19
+      - name: Check the precision lint runner
+        run: /usr/bin/python3 tests/test_precision_types.py
+      - name: Check Csound precision types
+        run: /usr/bin/python3 scripts/check_precision_types.py

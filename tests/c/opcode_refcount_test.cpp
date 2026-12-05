@@ -1786,7 +1786,7 @@ TEST_F(OpcodeRefcountTests, SetpFSignalKeepsAuxiliaryChainWithStorage) {
   void *savedFrame = saved->frame.auxp;
   ASSERT_NE(savedFrame, nullptr);
   ASSERT_EQ(liveCallocs.count(savedFrame), 1u);
-  ASSERT_GE(saved->frame.size, (size_t)(saved->N + 2) * sizeof(float));
+  ASSERT_GE(saved->frame.size, (size_t)(saved->N + 2) * sizeof(cs_float32));
   const std::vector<uint8_t> frameBefore((const uint8_t *) savedFrame,
                                           (const uint8_t *) savedFrame +
                                             saved->frame.size);
@@ -1838,7 +1838,7 @@ TEST_F(OpcodeRefcountTests, SetpRejectsShortFSignalFrameBeforeRebinding) {
 
   source.value.sliding = 1;
   source.value.NB = source.value.N / 2 + 1;
-  source.value.frame.size = (size_t)(source.value.N + 2) * sizeof(float);
+  source.value.frame.size = (size_t)(source.value.N + 2) * sizeof(cs_float32);
   EXPECT_NE(set_opcode_param(csound, &call), OK);
   EXPECT_EQ(capturedObject->inargp[0], bound);
   EXPECT_NE(messages().find("invalid f-signal frame"), std::string::npos);

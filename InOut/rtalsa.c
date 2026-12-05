@@ -281,7 +281,7 @@ static void CS_FLOAT_to_long(int32_t nSmps, const cs_float *inBuf, int32_t *outB
     }
 }
 
-static void CS_FLOAT_to_float(int32_t nSmps, const cs_float *inBuf, float *outBuf,
+static void CS_FLOAT_to_float(int32_t nSmps, const cs_float *inBuf, cs_float32 *outBuf,
     /* The playback callback shares writable dither state. */
     /* NOLINTNEXTLINE(readability-non-const-parameter) */
                               int32_t *seed)
@@ -289,7 +289,7 @@ static void CS_FLOAT_to_float(int32_t nSmps, const cs_float *inBuf, float *outBu
     (void) seed;
     int32_t n;
     for (n=0; n<nSmps; n++)
-      outBuf[n] = (float) inBuf[n];
+      outBuf[n] = (cs_float32) inBuf[n];
 }
 
 /* sample conversion routines for recording */
@@ -310,7 +310,7 @@ static void long_to_CS_FLOAT(int32_t nSmps, const int32_t *inBuf, cs_float *outB
       outBuf[n] = (cs_float) inBuf[n] * adjust;
 }
 
-static void float_to_CS_FLOAT(int32_t nSmps, const float *inBuf, cs_float *outBuf)
+static void float_to_CS_FLOAT(int32_t nSmps, const cs_float32 *inBuf, cs_float *outBuf)
 {
     int32_t n;
     for (n=0; n<nSmps; n++)

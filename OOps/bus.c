@@ -45,9 +45,9 @@ int32_t *get_channel_lock(CSOUND *csound, const char *name);
 static int32_t pvs_frame_nbytes(int32_t N, size_t *nbytes)
 {
   if (UNLIKELY(N < 0 ||
-               (size_t) N > SIZE_MAX / sizeof(float) - 2))
+               (size_t) N > SIZE_MAX / sizeof(cs_float32) - 2))
     return CSOUND_ERROR;
-  *nbytes = ((size_t) N + 2) * sizeof(float);
+  *nbytes = ((size_t) N + 2) * sizeof(cs_float32);
   return CSOUND_SUCCESS;
 }
 
@@ -180,8 +180,8 @@ int32_t pvsin_init(CSOUND *csound, FCHAN *p){
   p->init.framecount = 0;
   memcpy(p->r, &p->init, sizeof(PVSDAT)-sizeof(AUXCH));
   if (p->r->frame.auxp == NULL ||
-      p->r->frame.size < sizeof(float) * (N + 2))
-    csound->AuxAlloc(csound, (N + 2) * sizeof(float), &p->r->frame);
+      p->r->frame.size < sizeof(cs_float32) * (N + 2))
+    csound->AuxAlloc(csound, (N + 2) * sizeof(cs_float32), &p->r->frame);
   return OK;
 }
 
@@ -216,8 +216,8 @@ int32_t pvsin_perf(CSOUND *csound, FCHAN *p){
   csoundSpinLock(p->lock);
   memcpy(fout, p->f, sizeof(PVSDAT)-sizeof(AUXCH));
   if(p->f->frame.auxp != NULL)
-    memcpy(fout->frame.auxp, p->f->frame.auxp, sizeof(float)*(size+2));
-  else memset(fout->frame.auxp, 0, sizeof(float)*(size+2));
+    memcpy(fout->frame.auxp, p->f->frame.auxp, sizeof(cs_float32)*(size+2));
+  else memset(fout->frame.auxp, 0, sizeof(cs_float32)*(size+2));
   csoundSpinUnLock(p->lock);
   return OK;
 }
@@ -283,7 +283,7 @@ int32_t pvsout_perf(CSOUND *csound, FCHAN *p){
   size = fin->N < p->f->N ? fin->N : p->f->N;
   memcpy(p->f, fin, sizeof(PVSDAT)-sizeof(AUXCH));
   if(p->f->frame.auxp != NULL)
-    memcpy(p->f->frame.auxp, fin->frame.auxp, sizeof(float)*(size+2));
+    memcpy(p->f->frame.auxp, fin->frame.auxp, sizeof(cs_float32)*(size+2));
   csoundSpinUnLock(p->lock);
   return OK;
 }
@@ -308,11 +308,11 @@ uint32_t csoundPvsDataFramecount(const PVSDAT *pvsdat) {
   return pvsdat->framecount;
 }
 
-const float *csoundGetPvsData(const PVSDAT *pvsdat) {
-  return (const float *) pvsdat->frame.auxp;
+const cs_float32 *csoundGetPvsData(const PVSDAT *pvsdat) {
+  return (const cs_float32 *) pvsdat->frame.auxp;
 }
 
-void csoundSetPvsData(PVSDAT *pvsdat, const float *frame) {
+void csoundSetPvsData(PVSDAT *pvsdat, const cs_float32 *frame) {
   memcpy(pvsdat->frame.auxp, frame, pvsdat->frame.size);
 }
 
@@ -331,7 +331,7 @@ PVSDAT *csoundInitPvsChannel(CSOUND *csound, const char* name,
       p->wintype = (int32_t) wintype;
       p->format = (int32_t) format;
       p->framecount = 0;
-      csound->AuxAlloc(csound, (p->N + 2) * sizeof(float), &p->frame);
+      csound->AuxAlloc(csound, (p->N + 2) * sizeof(cs_float32), &p->frame);
     }
     return (PVSDAT *) p;
   } else return NULL;

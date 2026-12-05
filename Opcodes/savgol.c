@@ -73,8 +73,8 @@
 #include <string.h>
 
 
-static double dot(const double *a, const double *b, uint32_t n) {
-    double sum = 0.0;
+static cs_float64 dot(const cs_float64 *a, const cs_float64 *b, uint32_t n) {
+    cs_float64 sum = 0.0;
     for (uint32_t i = 0; i < n; i++) {
         sum += a[i] * b[i];
     }
@@ -87,24 +87,24 @@ static double dot(const double *a, const double *b, uint32_t n) {
    the centre of the window, for a sample spacing of 1. NOTOK if the basis
    breaks down, which distinct abscissae rule out unless arithmetic fails. */
 static int32_t calculate_savgol_coeffs(CSOUND *csound, SAVGOL_BUFFER *sg, uint32_t winsize, uint32_t ncoef) {
-    double half = (double) (winsize - 1U) * 0.5;
-    double *t = (double *) csound->Calloc(csound, sizeof(double) * (size_t) winsize);
-    double *q = (double *) csound->Calloc(csound, sizeof(double) * (size_t) ncoef * winsize);
-    double *h = (double *) csound->Calloc(csound, sizeof(double) * (size_t) ncoef * ncoef);
-    double *deriv = (double *) csound->Calloc(csound, sizeof(double) * (size_t) ncoef * ncoef);
+    cs_float64 half = (cs_float64) (winsize - 1U) * 0.5;
+    cs_float64 *t = (cs_float64 *) csound->Calloc(csound, sizeof(cs_float64) * (size_t) winsize);
+    cs_float64 *q = (cs_float64 *) csound->Calloc(csound, sizeof(cs_float64) * (size_t) ncoef * winsize);
+    cs_float64 *h = (cs_float64 *) csound->Calloc(csound, sizeof(cs_float64) * (size_t) ncoef * ncoef);
+    cs_float64 *deriv = (cs_float64 *) csound->Calloc(csound, sizeof(cs_float64) * (size_t) ncoef * ncoef);
     int32_t res = OK;
 
     for (uint32_t i = 0; i < winsize; i++) {
-        t[i] = ((double) i - half) / half;
-        q[i] = 1.0 / sqrt((double) winsize);
+        t[i] = ((cs_float64) i - half) / half;
+        q[i] = 1.0 / sqrt((cs_float64) winsize);
     }
 
     /* Arnoldi: q_k = (t * q_{k-1} - sum_j h[j][k] q_j) / h[k][k], with the
        Gram-Schmidt pass run twice so that the columns stay orthonormal to
        working precision at any order. */
     for (uint32_t k = 1; k < ncoef && res == OK; k++) {
-        double *qk = q + (size_t) k * winsize;
-        const double *prev = qk - winsize;
+        cs_float64 *qk = q + (size_t) k * winsize;
+        const cs_float64 *prev = qk - winsize;
 
         for (uint32_t i = 0; i < winsize; i++) {
             qk[i] = t[i] * prev[i];
@@ -112,8 +112,8 @@ static int32_t calculate_savgol_coeffs(CSOUND *csound, SAVGOL_BUFFER *sg, uint32
 
         for (int32_t pass = 0; pass < 2; pass++) {
             for (uint32_t j = 0; j < k; j++) {
-                const double *qj = q + (size_t) j * winsize;
-                double c = dot(qj, qk, winsize);
+                const cs_float64 *qj = q + (size_t) j * winsize;
+                cs_float64 c = dot(qj, qk, winsize);
                 h[j * ncoef + k] += c;
                 for (uint32_t i = 0; i < winsize; i++) {
                     qk[i] -= c * qj[i];
@@ -121,7 +121,7 @@ static int32_t calculate_savgol_coeffs(CSOUND *csound, SAVGOL_BUFFER *sg, uint32
             }
         }
 
-        double norm = sqrt(dot(qk, qk, winsize));
+        cs_float64 norm = sqrt(dot(qk, qk, winsize));
         if (UNLIKELY(!(norm > 0.0) || !isfinite(norm))) {
             res = NOTOK;
             break;
@@ -137,11 +137,11 @@ static int32_t calculate_savgol_coeffs(CSOUND *csound, SAVGOL_BUFFER *sg, uint32
         /* deriv[d][k] is the d-th derivative of q_k at t = 0, from the same
            recurrence differentiated d times; q_k has degree k, so the higher
            derivatives stay zero. */
-        deriv[0] = 1.0 / sqrt((double) winsize);
+        deriv[0] = 1.0 / sqrt((cs_float64) winsize);
         for (uint32_t k = 1; k < ncoef; k++) {
-            double hkk = h[k * ncoef + k];
+            cs_float64 hkk = h[k * ncoef + k];
             for (uint32_t d = 0; d <= k; d++) {
-                double sum = d > 0 ? (double) d * deriv[(d - 1) * ncoef + k - 1] : 0.0;
+                cs_float64 sum = d > 0 ? (cs_float64) d * deriv[(d - 1) * ncoef + k - 1] : 0.0;
                 for (uint32_t j = 0; j < k; j++) {
                     sum -= h[j * ncoef + k] * deriv[d * ncoef + j];
                 }
@@ -152,11 +152,11 @@ static int32_t calculate_savgol_coeffs(CSOUND *csound, SAVGOL_BUFFER *sg, uint32
         /* The fit is sum_k (q_k . y) q_k, so its d-th derivative at the
            centre weights sample i by sum_k deriv[d][k] q_k[i]; 1 / half^d
            converts from t back to samples. */
-        double scale = 1.0;
+        cs_float64 scale = 1.0;
         for (uint32_t d = 0; d < ncoef && res == OK; d++) {
-            double *row = sg->coeffs + (size_t) d * winsize;
+            cs_float64 *row = sg->coeffs + (size_t) d * winsize;
             for (uint32_t i = 0; i < winsize; i++) {
-                double sum = 0.0;
+                cs_float64 sum = 0.0;
                 for (uint32_t k = d; k < ncoef; k++) {
                     sum += deriv[d * ncoef + k] * q[(size_t) k * winsize + i];
                 }
@@ -181,9 +181,9 @@ static int32_t calculate_savgol_coeffs(CSOUND *csound, SAVGOL_BUFFER *sg, uint32
 
 /* Row deriv of the coefficient matrix, scaled by 1 / delta^deriv so that the
    convolution yields the deriv-th derivative per unit of delta. */
-static void get_coeffs(const SAVGOL_BUFFER *sg, double *coeffs_buffer, uint32_t deriv, double delta) {
-    double scale = 1.0 / pow(delta, (double) deriv);
-    const double *row = sg->coeffs + (size_t) deriv * sg->ncols;
+static void get_coeffs(const SAVGOL_BUFFER *sg, cs_float64 *coeffs_buffer, uint32_t deriv, cs_float64 delta) {
+    cs_float64 scale = 1.0 / pow(delta, (cs_float64) deriv);
+    const cs_float64 *row = sg->coeffs + (size_t) deriv * sg->ncols;
     for (uint32_t i = 0; i < sg->ncols; i++) {
         coeffs_buffer[i] = row[i] * scale;
     }
@@ -226,15 +226,15 @@ static int32_t savgol_setup(CSOUND *csound, SAVGOL *p) {
     }
 
     SAVGOL_BUFFER sg = { NULL, 0, 0 };
-    sg.coeffs = (double *) csound->Calloc(csound, sizeof(double) * (size_t) ncoef * winsize);
+    sg.coeffs = (cs_float64 *) csound->Calloc(csound, sizeof(cs_float64) * (size_t) ncoef * winsize);
 
     if (UNLIKELY(calculate_savgol_coeffs(csound, &sg, winsize, ncoef) != OK)) {
         csound->Free(csound, sg.coeffs);
         return csound->InitError(csound, "[savgol] could not compute savgol coefficients\n");
     }
 
-    csound->AuxAlloc(csound, sizeof(double) * (size_t) winsize, &p->coeffs);
-    get_coeffs(&sg, (double *) p->coeffs.auxp, (uint32_t) deriv, (double) *p->delta);
+    csound->AuxAlloc(csound, sizeof(cs_float64) * (size_t) winsize, &p->coeffs);
+    get_coeffs(&sg, (cs_float64 *) p->coeffs.auxp, (uint32_t) deriv, (cs_float64) *p->delta);
     csound->Free(csound, sg.coeffs);
 
     p->winsize_i = winsize;
@@ -257,7 +257,7 @@ int32_t savgol_audio_perf(CSOUND *csound, SAVGOL *p) {
     (void) csound;
 
     cs_float *out = p->y;
-    const double *coeffs = (const double *) p->coeffs.auxp;
+    const cs_float64 *coeffs = (const cs_float64 *) p->coeffs.auxp;
     uint32_t winsize = p->winsize_i;
     uint32_t win_offset = winsize - 1U;
 
@@ -287,9 +287,9 @@ int32_t savgol_audio_perf(CSOUND *csound, SAVGOL *p) {
        coefficient order; out[i] is the fit at the window centre, so the
        opcode has a latency of (winsize - 1) / 2 samples. */
     for (uint32_t i = offset; i < nsmps; i++) {
-        double sum = 0.0;
+        cs_float64 sum = 0.0;
         for (uint32_t j = 0; j < winsize; j++) {
-            sum += coeffs[j] * (double) p->buffer_ptr[i + j];
+            sum += coeffs[j] * (cs_float64) p->buffer_ptr[i + j];
         }
         out[i] = (cs_float) sum;
     }
@@ -315,7 +315,7 @@ int32_t savgol_control_init(CSOUND *csound, SAVGOL *p) {
 int32_t savgol_control_perf(CSOUND *csound, SAVGOL *p) {
     (void) csound;
 
-    const double *coeffs = (const double *) p->coeffs.auxp;
+    const cs_float64 *coeffs = (const cs_float64 *) p->coeffs.auxp;
     cs_float *buffer = p->buffer_ptr;
     uint32_t winsize = p->winsize_i;
     uint32_t oldest = p->write_pos;
@@ -330,14 +330,14 @@ int32_t savgol_control_perf(CSOUND *csound, SAVGOL *p) {
        the same zero-padded transient the a-rate variant produces. Two
        contiguous runs keep the wrap out of the inner loop. */
     uint32_t head = winsize - oldest;
-    double sum = 0.0;
+    cs_float64 sum = 0.0;
 
     for (uint32_t i = 0; i < head; i++) {
-        sum += coeffs[i] * (double) buffer[oldest + i];
+        sum += coeffs[i] * (cs_float64) buffer[oldest + i];
     }
 
     for (uint32_t i = 0; i < oldest; i++) {
-        sum += coeffs[head + i] * (double) buffer[i];
+        sum += coeffs[head + i] * (cs_float64) buffer[i];
     }
 
     *p->y = (cs_float) sum;
@@ -352,7 +352,7 @@ int32_t savgol_matrix(CSOUND *csound, SAVGOL_MATRIX *p) {
     }
 
     SAVGOL_BUFFER sg = { NULL, 0, 0 };
-    sg.coeffs = (double *) csound->Calloc(csound, sizeof(double) * (size_t) ncoef * winsize);
+    sg.coeffs = (cs_float64 *) csound->Calloc(csound, sizeof(cs_float64) * (size_t) ncoef * winsize);
 
     if (UNLIKELY(calculate_savgol_coeffs(csound, &sg, winsize, ncoef) != OK)) {
         csound->Free(csound, sg.coeffs);
@@ -370,10 +370,10 @@ int32_t savgol_matrix(CSOUND *csound, SAVGOL_MATRIX *p) {
     tabinit(csound, p->mat, (int32_t) (ncoef * winsize), p->h.insdshead);
 
     cs_float *out = (cs_float *) p->mat->data;
-    double *row = (double *) csound->Calloc(csound, sizeof(double) * (size_t) sg.ncols);
+    cs_float64 *row = (cs_float64 *) csound->Calloc(csound, sizeof(cs_float64) * (size_t) sg.ncols);
 
     for (uint32_t i = 0; i < sg.nrows; i++) {
-        get_coeffs(&sg, row, i, (double) *p->delta);
+        get_coeffs(&sg, row, i, (cs_float64) *p->delta);
         for (uint32_t j = 0; j < sg.ncols; j++) {
             out[i * sg.ncols + j] = (cs_float) row[j];
         }

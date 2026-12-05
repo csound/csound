@@ -30,8 +30,8 @@
 {
     CGRect circleRect;
 	
-	float xChannelValue, yChannelValue;
-    float *xChannelPtr, *yChannelPtr;
+	cs_float32 xChannelValue, yChannelValue;
+    cs_float *xChannelPtr, *yChannelPtr;
 
     CGFloat borderWidth;
     BOOL shouldTrack;

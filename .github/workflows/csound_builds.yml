@@ -398,7 +398,7 @@ jobs:
       - name: Run selected unit tests
         run: >
           ctest --test-dir build-linux64-float
-          --tests-regex '^(TypeSystemTests\.|numeric_type_compatibility$|LfsrTests\.|OscBlobTest\.|InternalOscDecodeTests\.|Inputs/NextPowerTests\.|RmsTests\.)'
+          --tests-regex '^(TypeSystemTests\.|numeric_type_compatibility$|LfsrTests\.|OscBlobTest\.|InternalOscDecodeTests\.|Inputs/NextPowerTests\.|RmsTests\.|RealtimeRewindOpcodeTests\.)'
           --parallel "$(nproc)"
           --output-on-failure
           --no-tests=error

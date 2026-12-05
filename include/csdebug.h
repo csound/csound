@@ -425,7 +425,7 @@ PUBLIC debug_variable_t *csoundDebugGetGlobalVariables(CSOUND *csound);
  * or on invalid input.
  */
 PUBLIC int32_t csoundDebugSerializeFsig(CSOUND *csound, void *varData,
-                                        float *outBuf, int32_t bufMax,
+                                        cs_float32 *outBuf, int32_t bufMax,
                                         debug_fsig_info_t *infoOut,
                                         int32_t localKsmps);
 

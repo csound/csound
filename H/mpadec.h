@@ -22,6 +22,8 @@
 #ifndef __MPADEC_H
 #define __MPADEC_H
 
+#include "csound_types.h"
+
 #undef FALSE
 #undef TRUE
 #define FALSE 0
@@ -74,7 +76,7 @@ typedef struct {
   uint8_t skip;
   uint8_t crc;
   uint8_t dblsync;
-  float gain;
+  cs_float32 gain;
 } mpadec_config_t;
 
 typedef struct {
