@@ -878,8 +878,15 @@ TEST(SwtSeamixProcess, SelectsStrongerStreamWithoutRmsOverflow) {
   in2.startSample = 0;
   in1.framecount = 1;
   in2.framecount = 1;
-  fillSwt(in1, 1e200);
-  fillSwt(in2, 2e200);
+  /* On double-precision builds use amplitudes whose squares overflow a naive
+     double sum-of-squares; single-precision builds cannot represent 1e200, so
+     use the largest amplitudes that stay finite there. */
+  const bool wide = sizeof(cs_float) == sizeof(double);
+  const cs_float amp1 = (cs_float) (wide ? 1.0e200 : 1.0e18);
+  const cs_float amp2 = (cs_float) (wide ? 2.0e200 : 2.0e18);
+  const cs_float floorValue = (cs_float) (wide ? 1.5e200 : 1.5e18);
+  fillSwt(in1, amp1);
+  fillSwt(in2, amp2);
 
   ASSERT_EQ(swtseamixset(csound, &mix), OK);
   ASSERT_EQ(swtseamix(csound, &mix), OK);
@@ -894,7 +901,7 @@ TEST(SwtSeamixProcess, SelectsStrongerStreamWithoutRmsOverflow) {
   ASSERT_GE(offset, 0);
   ASSERT_GT(count, 0);
   cs_float last = static_cast<cs_float *>(output.frame.auxp)[offset + count - 1];
-  EXPECT_GT(last, 1.5e200);
+  EXPECT_GT(last, floorValue);
 
   csound->Free(csound, mix.prevWin.auxp);
   csound->Free(csound, mix.prevG1.auxp);
