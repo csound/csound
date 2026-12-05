@@ -153,7 +153,7 @@ static int32_t scale2_init(CSOUND *csound, SCALE2 *p)
     return OK;
 }
 
-static int32_t scale2_process(CSOUND *csound, SCALE2 *p)
+static int32_t scale2_map(SCALE2 *p, cs_double *target)
 {
     cs_double max = *p->imax;
     cs_double min = *p->imin;
@@ -162,8 +162,7 @@ static int32_t scale2_process(CSOUND *csound, SCALE2 *p)
     cs_double val = *p->kinval;
     cs_double span, from_min, from_max;
     if (UNLIKELY(!(max > min)))
-      return csound->PerfError(csound, &p->h, "%s\n",
-                               Str("scale2: input maximum must exceed minimum"));
+      return NOTOK;
     if (val > max) val = max;
     else if (val < min) val = min;
 
@@ -182,9 +181,28 @@ static int32_t scale2_process(CSOUND *csound, SCALE2 *p)
       from_max = halfmax - halfval;
     }
     if (from_max < from_min)
-      SCALE2_LERP(val, kmax, kmin, from_max / span);
+      SCALE2_LERP(*target, kmax, kmin, from_max / span);
     else
-      SCALE2_LERP(val, kmin, kmax, from_min / span);
+      SCALE2_LERP(*target, kmin, kmax, from_min / span);
+    return OK;
+}
+
+static int32_t scale2_i(CSOUND *csound, SCALE2 *p)
+{
+    cs_double val;
+    if (UNLIKELY(scale2_map(p, &val) != OK))
+      return csound->InitError(csound, "%s\n",
+                               Str("scale2: input maximum must exceed minimum"));
+    *p->koutval = (cs_float)val;
+    return OK;
+}
+
+static int32_t scale2_process(CSOUND *csound, SCALE2 *p)
+{
+    cs_double val;
+    if (UNLIKELY(scale2_map(p, &val) != OK))
+      return csound->PerfError(csound, &p->h, "%s\n",
+                               Str("scale2: input maximum must exceed minimum"));
     if (p->c2 == FL(0.0)) {
       p->yt1 = val;
       p->correction = 0.0;
@@ -274,6 +292,7 @@ gainslider_perf(CSOUND *csound, gainslider *p)
 static OENTRY ugakbari_localops[] = {
   { "scale", sizeof(scale), 0,  "k", "kkkPO", NULL, (SUBR)scale_process, NULL },
   { "scale2", sizeof(SCALE2), 0,  "k", "kkkOPo", (SUBR)scale2_init, (SUBR)scale2_process, NULL },
+  { "scale2", sizeof(SCALE2), 0,  "i", "iiiop", (SUBR)scale2_i, NULL, NULL },
   { "expcurve", sizeof(expcurve), 0,  "k", "kk", NULL,
     (SUBR)expcurve_perf, NULL },
   { "logcurve", sizeof(logcurve), 0,  "k", "kk", NULL,
