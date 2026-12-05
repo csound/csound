@@ -2064,7 +2064,6 @@ static int32_t swt_mix_common_init(CSOUND *csound, SWTDAT *out, SWTDAT *in1, SWT
                                     uint64_t *generation1, uint64_t *generation2,
                                     int64_t *streamStart1, int64_t *streamStart2,
                                     const char *name) {
-  int64_t outputStart = 0;
   if (swt_mix_validate_streams(csound, NULL, in1, in2, out, name) != OK)
     return NOTOK;
   *lastFrame = 0;
@@ -2080,6 +2079,8 @@ static int32_t swt_mix_common_init(CSOUND *csound, SWTDAT *out, SWTDAT *in1, SWT
   out->framecount = 0;
   out->latency = in1->latency > in2->latency ? in1->latency : in2->latency;
   out->generation = in1->generation;
+  int64_t outputStart;
+  swt_mix_sync_cursors(in1, in2, cursor1, cursor2, &outputStart);
   out->startSample = outputStart;
   out->revision++;
   return OK;
@@ -2094,6 +2095,8 @@ static int32_t swt_mix_common_check(CSOUND *csound, OPDS *h,
                                     uint64_t *generation1, uint64_t *generation2,
                                     int64_t *streamStart1, int64_t *streamStart2,
                                     const char *name) {
+  int32_t restart = 0;
+  int64_t outputStart = 0;
   (void) N; (void) H; (void) J; (void) bands;
   if (!swt_layout_equal_core(in1, in2) ||
       !swt_layout_equal_core(in1, out) ||
@@ -2109,27 +2112,50 @@ static int32_t swt_mix_common_check(CSOUND *csound, OPDS *h,
       in2->generation != *generation2 ||
       in1->startSample != *streamStart1 ||
       in2->startSample != *streamStart2) {
-    int64_t outputStart;
     swt_mix_sync_cursors(in1, in2, cursor1, cursor2, &outputStart);
     *lastFrame = 0;
     *generation1 = in1->generation;
     *generation2 = in2->generation;
     *streamStart1 = in1->startSample;
     *streamStart2 = in2->startSample;
+    restart = 1;
+  }
+  if ((*cursor1 <= in1->framecount && swt_history_overrun(in1, *cursor1)) ||
+      (*cursor2 <= in2->framecount && swt_history_overrun(in2, *cursor2))) {
+    /* The inputs advanced beyond the retained history because this opcode was
+       skipped (e.g. disabled downstream).  Drop the unrecoverable frames and
+       realign to the oldest frames still available instead of aborting. */
+    swt_mix_sync_cursors(in1, in2, cursor1, cursor2, &outputStart);
+    *lastFrame = 0;
+    *generation1 = in1->generation;
+    *generation2 = in2->generation;
+    *streamStart1 = in1->startSample;
+    *streamStart2 = in2->startSample;
+    restart = 1;
+  }
+  if (restart)
     swt_mix_restart_output(out, in1->revision, outputStart);
-  }
-  if ((*cursor1 <= in1->framecount &&
-       swt_history_overrun(in1, *cursor1)) ||
-      (*cursor2 <= in2->framecount &&
-       swt_history_overrun(in2, *cursor2))) {
-    return csound->PerfError(csound, h, Str("%s: SWT history overrun\n"), name);
-  }
   return OK;
 }
 
 int32_t swtmixset(CSOUND *csound, SWTMIX *p) {
+  if (swt_mix_validate_streams(csound, &p->h, p->in1, p->in2, p->out, "swtmix") != OK)
+    return NOTOK;
   p->N = p->in1->framesize; p->H = p->in1->hopsize; p->J = p->in1->levels;
   p->bands = p->J + 1; p->capacity = p->in1->capacity; p->historyCount = p->in1->historyCount;
+  /* Output frame and history must be allocated before init */
+  swt_copy_frame(csound, p->out, p->in1);
+  if (p->out->frame.auxp == NULL || p->out->history.auxp == NULL) {
+    return csound->InitError(csound, Str("swtmix: output memory allocation failed\n"));
+  }
+  swt_clear_output(p->out);
+  p->out->framecount = 0;
+  p->out->latency = p->in1->latency > p->in2->latency ? p->in1->latency : p->in2->latency;
+  p->out->generation = p->in1->generation;
+  int64_t outputStart;
+  swt_mix_sync_cursors(p->in1, p->in2, &p->cursor1, &p->cursor2, &outputStart);
+  p->out->startSample = outputStart;
+  p->out->revision++;
   /* Cursor sync deferred to first performance call */
   p->lastFrame = 0;
   p->generation1 = UINT64_MAX;
@@ -2265,7 +2291,6 @@ static void swt_seamix_reset_state(SWTSEAMIX *p) {
 }
 
 int32_t swtseamixset(CSOUND *csound, SWTSEAMIX *p) {
-  int64_t outputStart;
   if (swt_mix_validate_streams(csound, &p->h, p->in1, p->in2, p->out, "swtseamix") != OK)
     return NOTOK;
   p->N = p->in1->framesize;
@@ -2274,24 +2299,7 @@ int32_t swtseamixset(CSOUND *csound, SWTSEAMIX *p) {
   p->bands = p->J + 1;
   p->capacity = p->in1->capacity;
   p->historyCount = p->in1->historyCount;
-  swt_mix_sync_cursors(p->in1, p->in2, &p->cursor1, &p->cursor2,
-                       &outputStart);
-  p->lastFrame = 0;
-  p->generation1 = p->in1->generation;
-  p->generation2 = p->in2->generation;
-  p->streamStart1 = p->in1->startSample;
-  p->streamStart2 = p->in2->startSample;
-  p->activeMode = -1;
-  p->activeMetric = -1;
-
-  csound->AuxAlloc(csound, (size_t) p->bands * sizeof(int32_t), &p->prevWin);
-  csound->AuxAlloc(csound, (size_t) p->bands * sizeof(cs_float), &p->prevG1);
-  csound->AuxAlloc(csound, (size_t) p->bands * sizeof(cs_float), &p->prevG2);
-  if (p->prevWin.auxp == NULL || p->prevG1.auxp == NULL || p->prevG2.auxp == NULL) {
-    return csound->InitError(csound, Str("swtseamix: memory allocation failed\n"));
-  }
-  swt_seamix_reset_state(p);
-
+  /* Output frame and history must be allocated before init */
   swt_copy_frame(csound, p->out, p->in1);
   if (p->out->frame.auxp == NULL || p->out->history.auxp == NULL) {
     return csound->InitError(csound, Str("swtseamix: output memory allocation failed\n"));
@@ -2300,8 +2308,31 @@ int32_t swtseamixset(CSOUND *csound, SWTSEAMIX *p) {
   p->out->framecount = 0;
   p->out->latency = p->in1->latency > p->in2->latency ? p->in1->latency : p->in2->latency;
   p->out->generation = p->in1->generation;
+  int64_t outputStart;
+  swt_mix_sync_cursors(p->in1, p->in2, &p->cursor1, &p->cursor2, &outputStart);
   p->out->startSample = outputStart;
   p->out->revision++;
+  /* Cursor sync and state reset deferred to first performance call */
+  p->lastFrame = 0;
+  p->generation1 = UINT64_MAX;
+  p->generation2 = UINT64_MAX;
+  p->streamStart1 = p->in1->startSample;
+  p->streamStart2 = p->in2->startSample;
+  p->activeMode = -1;
+  p->activeMetric = -1;
+  /* Initialize per-band state */
+  if (p->prevWin.auxp == NULL) {
+    csound->AuxAlloc(csound, p->bands * sizeof(int32_t), &p->prevWin);
+  }
+  if (p->prevG1.auxp == NULL) {
+    csound->AuxAlloc(csound, p->bands * sizeof(cs_float), &p->prevG1);
+  }
+  if (p->prevG2.auxp == NULL) {
+    csound->AuxAlloc(csound, p->bands * sizeof(cs_float), &p->prevG2);
+  }
+  if (p->prevWin.auxp == NULL || p->prevG1.auxp == NULL || p->prevG2.auxp == NULL) {
+    return csound->InitError(csound, Str("swtseamix: state memory allocation failed\n"));
+  }
   return OK;
 }
 
@@ -2338,9 +2369,6 @@ int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p) {
     swt_seamix_reset_state(p);
     swt_mix_restart_output(p->out, p->in1->revision, outputStart);
   }
-  firstFrame = p->lastFrame;
-
-
 
   if (swt_mix_common_check(csound, &p->h, p->in1, p->in2, p->out,
                            p->N, p->H, p->J, p->bands, p->capacity, p->historyCount,
@@ -2349,6 +2377,7 @@ int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p) {
                            &p->streamStart1, &p->streamStart2,
                            "swtseamix") != OK)
     return NOTOK;
+  firstFrame = p->lastFrame;
   {
     MYFLT modeValue = *p->kmode;
     if (!(modeValue == modeValue)) modeValue = 0;
