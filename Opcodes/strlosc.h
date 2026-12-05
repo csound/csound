@@ -198,6 +198,25 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef USE_FLOAT
+typedef struct {
+    cs_double hi, lo;
+    int exponent;
+} STRLOSC_SCALED;
+
+typedef struct {
+    uint64_t phase, step;
+    cs_double re_error, im_error;
+    int re_exp, im_exp;
+    cs_double cosine, sine;
+    cs_double projected_re, projected_im;
+    STRLOSC_SCALED impulse_re, impulse_im;
+    bool scaled_projection, scaled_impulse;
+    cs_double sample_rate, lambda, decay_time, delta, pole;
+    bool valid_step;
+} STRLOSC_ROTATION;
+#endif
+
 
 typedef struct {
     OPDS h;
@@ -214,10 +233,13 @@ typedef struct {
     cs_float *enable;
     cs_float *reset;
     // private
-    cs_float64 state_re;
-    cs_float64 state_im;
-    cs_float64 start_amp;
-    cs_float64 start_phase;
+    cs_double state_re;
+    cs_double state_im;
+    cs_double start_amp;
+    cs_double start_phase;
+#ifdef USE_FLOAT
+    STRLOSC_ROTATION rotation;
+#endif
     bool prev_reset;
 } STRLOSC;
 
@@ -238,10 +260,13 @@ typedef struct {
     cs_float *enable;
     cs_float *reset;
     // private
-    cs_float64 state_re;
-    cs_float64 state_im;
-    cs_float64 start_amp;
-    cs_float64 start_phase;
+    cs_double state_re;
+    cs_double state_im;
+    cs_double start_amp;
+    cs_double start_phase;
+#ifdef USE_FLOAT
+    STRLOSC_ROTATION rotation;
+#endif
     bool prev_reset;
 } STRLOSC_FORCE;
 
@@ -262,7 +287,7 @@ typedef struct {
     cs_float *enable;
     cs_float *reset;
     // private
-    cs_float64 *buffer; // state re/im | initial amp | initial phase | rotation | cx/cy
+    cs_double *buffer; // state re/im | initial amp | initial phase | rotation | cx/cy
     bool prev_reset;
     size_t n_osc;
 } STRLOSC_ARR;
@@ -286,7 +311,7 @@ typedef struct {
     cs_float *enable;
     cs_float *reset;
     // private
-    cs_float64 *buffer; // state re/im | initial amp | initial phase | rotation | cx/cy
+    cs_double *buffer; // state re/im | initial amp | initial phase | rotation | cx/cy
     bool prev_reset;
     size_t n_osc;
     size_t n_forces;

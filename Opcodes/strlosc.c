@@ -197,36 +197,516 @@
 #include "arrays.h"
 #include "arrays_internal.h"
 #include "sysdep.h"
+#include <float.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
-static int32_t strlosc_init_helper(CSOUND *csound, cs_float64 *re, cs_float64 *im, const cs_float *amp_init, const cs_float *phase_init, cs_float64 *start_amp, cs_float64 *start_phase, bool *prev_reset) {
+#ifdef USE_FLOAT
+#define STRLOSC_COS COS
+#define STRLOSC_SIN SIN
+#define STRLOSC_EXTRA(p) , &(p)->rotation
+#define STRLOSC_PARAM , STRLOSC_ROTATION *rotation
+#define STRLOSC_RESET() do {                                      \
+    rotation->re_exp = rotation->im_exp = 0;                       \
+    rotation->phase = 0;                                         \
+    rotation->re_error = rotation->im_error = FL(0.0);            \
+} while (0)
+
+/* Keep the base phase out of the feedback state. Rounded rotations would
+   otherwise change the radius even when lambda and beta are both zero. */
+static void strlosc_prepare(STRLOSC_ROTATION *state, cs_double frequency,
+                            cs_double sr, cs_double lambda, cs_double dt)
+{
+    const cs_double reduced = remainderf(frequency, sr);
+    state->valid_step = isfinite(reduced);
+    if (state->valid_step) {
+        const cs_double positive = FABS(reduced);
+        volatile cs_double turns = positive / sr;
+        cs_double remainder;
+        CS_PRODUCT_RESIDUAL(remainder, -turns, sr, -positive);
+        const cs_double detail = remainder / sr;
+        const uint64_t step = (uint64_t)(turns * FL(0x1p64)) +
+                              (uint64_t)(int64_t)(detail * FL(0x1p64));
+        state->step = reduced < FL(0.0) ? -step : step;
+    }
+
+    state->sample_rate = sr;
+    state->lambda = lambda;
+    state->decay_time = lambda * dt;
+    state->delta = -expm1f(-FL(2.0) * state->decay_time);
+    state->pole = EXP(-FL(2.0) * state->decay_time);
+}
+
+static void strlosc_projection(STRLOSC_ROTATION *state)
+{
+    const uint32_t phase = (uint32_t)((state->phase + (UINT64_C(1) << 31)) >> 32);
+    const uint32_t nearest = phase + (UINT32_C(1) << 29);
+    const uint32_t quadrant = nearest >> 30;
+    const int32_t centered = (int32_t)(nearest & UINT32_C(0x3fffffff)) -
+                             (INT32_C(1) << 29);
+    cs_double angle = (cs_double)centered * FL(TWOPI * 0x1p-32);
+    /* Keep sub-tick angles visible when a quadrature component is near zero. */
+    if (centered >= -(INT32_C(1) << 24) && centered < (INT32_C(1) << 24)) {
+        const int32_t fractional = (int32_t)(uint32_t)state->phase;
+        angle = fmaf((cs_double)fractional, FL(TWOPI * 0x1p-64), angle);
+    }
+    const cs_double square = angle * angle;
+    /* The angle is in [-pi/4, pi/4]. Use the same polynomial as mvmfilter. */
+    cs_double sine = fmaf(FL(1.0 / 362880.0), square, FL(-1.0 / 5040.0));
+    sine = fmaf(sine, square, FL(1.0 / 120.0));
+    sine = fmaf(sine, square, FL(-1.0 / 6.0));
+    sine = angle * fmaf(sine, square, FL(1.0));
+    cs_double cosine = fmaf(FL(-1.0 / 3628800.0), square, FL(1.0 / 40320.0));
+    cosine = fmaf(cosine, square, FL(-1.0 / 720.0));
+    cosine = fmaf(cosine, square, FL(1.0 / 24.0));
+    cosine = fmaf(cosine, square, FL(-0.5));
+    cosine = fmaf(cosine, square, FL(1.0));
+    switch (quadrant) {
+    case 0: state->cosine = cosine; state->sine = sine; break;
+    case 1: state->cosine = -sine; state->sine = cosine; break;
+    case 2: state->cosine = -cosine; state->sine = -sine; break;
+    default: state->cosine = sine; state->sine = -cosine; break;
+    }
+}
+
+/* Keep updates below one sample ULP in the state. */
+#if defined(__clang__)
+# define STRLOSC_ORDERED _Pragma("clang fp reassociate(off)") _Pragma("clang fp contract(off)")
+# define STRLOSC_ROUND(name, expression) const cs_double name = (expression)
+#elif defined(__has_builtin)
+# if __has_builtin(__builtin_assoc_barrier)
+#  define STRLOSC_ROUND(name, expression) \
+    const cs_double name = __builtin_assoc_barrier(expression)
+# endif
+#endif
+#ifndef STRLOSC_ORDERED
+# define STRLOSC_ORDERED
+#endif
+#ifndef STRLOSC_ROUND
+# define STRLOSC_ROUND(name, expression) volatile cs_double name = (expression)
+#endif
+#define STRLOSC_ADD(value, carry, increment) do {                    \
+    STRLOSC_ORDERED                                                 \
+    STRLOSC_ROUND(str_delta, (increment) + (carry));                 \
+    STRLOSC_ROUND(str_next, (value) + str_delta);                    \
+    STRLOSC_ROUND(str_applied, str_next - (value));                 \
+    (carry) = str_delta - str_applied;                              \
+    (value) = str_next;                                             \
+} while (0)
+
+/* An impulse or radius can exceed the sample range before the radial step
+   brings it back. Carry a binary exponent separately on that path only. */
+static STRLOSC_SCALED strlosc_scaled(cs_double hi, cs_double lo, int exponent)
+{
+    STRLOSC_ORDERED
+    STRLOSC_ROUND(sum, hi + lo);
+    if (!isfinite(sum) || sum == FL(0.0))
+        return (STRLOSC_SCALED){sum, FL(0.0), 0};
+
+    STRLOSC_ROUND(applied, FABS(hi) >= FABS(lo) ? sum - hi : sum - lo);
+    const cs_double rest = FABS(hi) >= FABS(lo) ? lo - applied : hi - applied;
+    int shift;
+    const cs_double fraction = frexpf(sum, &shift);
+    return (STRLOSC_SCALED){fraction, scalbnf(rest, -shift), exponent + shift};
+}
+
+#define STRLOSC_SCALED_FLOAT(x) strlosc_scaled((x), FL(0.0), 0)
+#define STRLOSC_SCALED_NEG(x) ((STRLOSC_SCALED){-(x).hi, -(x).lo, (x).exponent})
+#define STRLOSC_SCALED_VALUE(x) scalbnf((x).hi, (x).exponent)
+
+static STRLOSC_SCALED strlosc_scaled_add(STRLOSC_SCALED x, STRLOSC_SCALED y)
+{
+    STRLOSC_ORDERED
+    if (y.hi == FL(0.0)) return x;
+    if (x.hi == FL(0.0)) return y;
+    if (!isfinite(x.hi) || !isfinite(y.hi))
+        return STRLOSC_SCALED_FLOAT(x.hi + y.hi);
+    if (x.exponent < y.exponent) {
+        const STRLOSC_SCALED swap = x;
+        x = y;
+        y = swap;
+    }
+    const int shift = y.exponent - x.exponent;
+    /* Drop terms too far below the leading term to change its residual. */
+    if (shift < -100) return x;
+
+    STRLOSC_ROUND(yh, scalbnf(y.hi, shift));
+    STRLOSC_ROUND(sum, x.hi + yh);
+    STRLOSC_ROUND(applied, FABS(x.hi) >= FABS(yh) ? sum - x.hi : sum - yh);
+    const cs_double rest = FABS(x.hi) >= FABS(yh) ? yh - applied : x.hi - applied;
+    return strlosc_scaled(sum, rest + (x.lo + scalbnf(y.lo, shift)), x.exponent);
+}
+
+static STRLOSC_SCALED strlosc_scaled_mul(STRLOSC_SCALED x, STRLOSC_SCALED y)
+{
+    STRLOSC_ORDERED
+    STRLOSC_ROUND(product, x.hi * y.hi);
+    if (!isfinite(product) || product == FL(0.0))
+        return (STRLOSC_SCALED){product, FL(0.0), 0};
+    const cs_double rest = fmaf(x.hi, y.hi, -product);
+    return strlosc_scaled(product, rest + x.hi*y.lo + x.lo*y.hi,
+                          x.exponent + y.exponent);
+}
+
+static STRLOSC_SCALED strlosc_scaled_inv_sqrt(STRLOSC_SCALED x)
+{
+    const int odd = x.exponent & 1;
+    const cs_double root = SQRT(odd ? x.hi * FL(2.0) : x.hi);
+    return strlosc_scaled(FL(1.0) / root, FL(0.0), -(x.exponent - odd) / 2);
+}
+
+static STRLOSC_SCALED strlosc_scaled_exp(cs_double time)
+{
+    if (isnan(time)) return STRLOSC_SCALED_FLOAT(time);
+    /* Beyond this range exp() also overflows or underflows in binary64.
+       Keep the limiting sign of the radial denominator in the scaled form. */
+    time = fminf(FL(1024.0), fmaxf(FL(-1024.0), time));
+    const cs_double power = floorf(time * FL(0x1.715476p0));
+    const cs_double rem = fmaf(-power, FL(0x1.62e400p-1), time);
+    return strlosc_scaled(EXP(fmaf(-power, FL(0x1.7f7d1cp-20), rem)),
+                          FL(0.0), (int)power);
+}
+
+static STRLOSC_SCALED strlosc_scaled_inverse(STRLOSC_SCALED x)
+{
+    STRLOSC_ORDERED
+    STRLOSC_ROUND(inverse, FL(1.0) / x.hi);
+    const cs_double rest = fmaf(-inverse, x.hi, FL(1.0)) - inverse * x.lo;
+    return strlosc_scaled(inverse, inverse * rest, -x.exponent);
+}
+
+/* Near repulsive radial divergence, an error in the exponential can flip
+   the sign of the denominator. Range-reduce and sum the exponential in
+   compensated float to keep the smaller term in the subtraction. */
+static STRLOSC_SCALED strlosc_repelling_pole(const STRLOSC_ROTATION *state)
+{
+    const STRLOSC_SCALED rate = STRLOSC_SCALED_FLOAT(state->sample_rate);
+    const STRLOSC_SCALED multiplier = STRLOSC_SCALED_FLOAT(-state->lambda);
+    STRLOSC_SCALED time = strlosc_scaled_mul(multiplier, strlosc_scaled_inverse(rate));
+    time.exponent++;
+    const cs_double seconds = STRLOSC_SCALED_VALUE(time);
+    if (!(seconds < FL(1024.0))) return strlosc_scaled_exp(seconds);
+
+    const cs_double power = floorf(seconds * FL(0x1.715476p0));
+    const STRLOSC_SCALED log_two = {FL(0x1.62e43p-1), FL(-0x1.05c61p-29), 0};
+    const STRLOSC_SCALED log_power = strlosc_scaled_mul(STRLOSC_SCALED_FLOAT(-power),
+                                                        log_two);
+    const STRLOSC_SCALED reduced = strlosc_scaled_add(time, log_power);
+    STRLOSC_SCALED term = {FL(0.5), FL(0.0), 1};
+    STRLOSC_SCALED sum = term;
+    for (int i = 1; i <= 16; i++) {
+        const STRLOSC_SCALED divisor = STRLOSC_SCALED_FLOAT((cs_double)i);
+        term = strlosc_scaled_mul(strlosc_scaled_mul(term, reduced),
+                                  strlosc_scaled_inverse(divisor));
+        sum = strlosc_scaled_add(sum, term);
+    }
+    sum.exponent += (int)power;
+    return sum;
+}
+
+static STRLOSC_SCALED strlosc_state_value(cs_double hi, cs_double lo, int exponent)
+{
+    return exponent ? (STRLOSC_SCALED){hi, lo, exponent} : strlosc_scaled(hi, lo, 0);
+}
+
+static void strlosc_store_scaled(STRLOSC_SCALED state, cs_double *sample,
+                                 cs_double *carry, int *exponent)
+{
+    const cs_double value = STRLOSC_SCALED_VALUE(state);
+    if (isfinite(value) && (FABS(value) >= FL(FLT_MIN) || state.hi == FL(0.0))) {
+        *sample = value;
+        *carry = scalbnf(state.lo, state.exponent);
+        *exponent = 0;
+    } else {
+        *sample = state.hi;
+        *carry = state.lo;
+        *exponent = state.exponent;
+    }
+}
+
+static void strlosc_scaled_project(cs_double x, cs_double y,
+                                   const STRLOSC_ROTATION *state,
+                                   STRLOSC_SCALED *re, STRLOSC_SCALED *im)
+{
+    const STRLOSC_SCALED wx = strlosc_state_value(x, state->re_error, state->re_exp);
+    const STRLOSC_SCALED wy = strlosc_state_value(y, state->im_error, state->im_exp);
+    const STRLOSC_SCALED c = STRLOSC_SCALED_FLOAT(state->cosine);
+    const STRLOSC_SCALED s = STRLOSC_SCALED_FLOAT(state->sine);
+    const STRLOSC_SCALED sx = strlosc_scaled_mul(s, wx);
+    const STRLOSC_SCALED sy = strlosc_scaled_mul(s, wy);
+    *re = strlosc_scaled_add(strlosc_scaled_mul(c, wx), STRLOSC_SCALED_NEG(sy));
+    *im = strlosc_scaled_add(sx, strlosc_scaled_mul(c, wy));
+}
+
+static CS_NOINLINE void strlosc_scaled_step(STRLOSC_ROTATION *state, cs_double *re,
+                                cs_double *im, cs_double amp, cs_double beta,
+                                cs_double dt, STRLOSC_SCALED force_re,
+                                STRLOSC_SCALED force_im)
+{
+    STRLOSC_SCALED x = strlosc_state_value(*re, state->re_error, state->re_exp);
+    STRLOSC_SCALED y = strlosc_state_value(*im, state->im_error, state->im_exp);
+    if (force_re.hi != FL(0.0) || force_im.hi != FL(0.0)) {
+        const STRLOSC_SCALED c = STRLOSC_SCALED_FLOAT(state->cosine);
+        const STRLOSC_SCALED s = STRLOSC_SCALED_FLOAT(state->sine);
+        const STRLOSC_SCALED sx = strlosc_scaled_mul(s, force_re);
+        const STRLOSC_SCALED fx = strlosc_scaled_add(strlosc_scaled_mul(c, force_re),
+                                                    strlosc_scaled_mul(s, force_im));
+        const STRLOSC_SCALED fy = strlosc_scaled_add(strlosc_scaled_mul(c, force_im),
+                                                    STRLOSC_SCALED_NEG(sx));
+        x = strlosc_scaled_add(x, fx);
+        y = strlosc_scaled_add(y, fy);
+    }
+    const STRLOSC_SCALED radius = strlosc_scaled_add(strlosc_scaled_mul(x, x),
+                                                       strlosc_scaled_mul(y, y));
+    const STRLOSC_SCALED a = STRLOSC_SCALED_FLOAT(amp);
+    const STRLOSC_SCALED a_square = strlosc_scaled_mul(a, a);
+    const STRLOSC_SCALED difference = strlosc_scaled_add(a_square,
+                                                         STRLOSC_SCALED_NEG(radius));
+    if (radius.hi != FL(0.0) && difference.hi != FL(0.0) &&
+        state->lambda != FL(0.0)) {
+        const STRLOSC_SCALED d = state->delta != FL(0.0)
+            ? STRLOSC_SCALED_FLOAT(state->delta)
+            : strlosc_scaled_mul(STRLOSC_SCALED_FLOAT(state->lambda),
+                                 STRLOSC_SCALED_FLOAT(FL(2.0)*dt));
+        const STRLOSC_SCALED fraction = strlosc_scaled(
+            -FL(1.0) / a_square.hi, FL(0.0), -a_square.exponent);
+        const STRLOSC_SCALED q = strlosc_scaled_mul(
+            strlosc_scaled_mul(d, difference), fraction);
+        const cs_double relative = STRLOSC_SCALED_VALUE(q);
+        if (FABS(relative) <= FL(0.5)) {
+            const cs_double root = SQRT(FL(1.0) + relative);
+            const STRLOSC_SCALED gain_delta = strlosc_scaled_mul(
+                q, STRLOSC_SCALED_FLOAT(-FL(1.0) / (root * (FL(1.0) + root))));
+            x = strlosc_scaled_add(x, strlosc_scaled_mul(x, gain_delta));
+            y = strlosc_scaled_add(y, strlosc_scaled_mul(y, gain_delta));
+        } else {
+            STRLOSC_SCALED divisor;
+            if (state->lambda >= FL(0.0)) {
+                const STRLOSC_SCALED pole = strlosc_scaled_exp(-FL(2.0)*state->decay_time);
+                divisor = strlosc_scaled_add(strlosc_scaled_mul(radius, d),
+                                             strlosc_scaled_mul(a_square, pole));
+            } else {
+                const STRLOSC_SCALED pole = difference.hi < FL(0.0)
+                    ? strlosc_repelling_pole(state)
+                    : strlosc_scaled_exp(-FL(2.0)*state->decay_time);
+                divisor = strlosc_scaled_add(radius, strlosc_scaled_mul(difference, pole));
+            }
+            if (!(divisor.hi > FL(0.0))) {
+                *re = *im = NAN;
+                return;
+            }
+
+            const STRLOSC_SCALED g = strlosc_scaled_mul(a, strlosc_scaled_inv_sqrt(divisor));
+            x = strlosc_scaled_mul(x, g);
+            y = strlosc_scaled_mul(y, g);
+        }
+    }
+    if (beta != FL(0.0) && difference.hi != FL(0.0)) {
+        STRLOSC_SCALED t = strlosc_scaled_mul(STRLOSC_SCALED_FLOAT(beta),
+                                              STRLOSC_SCALED_FLOAT(dt * FL(0.5)));
+        t = strlosc_scaled_mul(t, difference);
+        if (FABS(STRLOSC_SCALED_VALUE(t)) > FL(1.0)) {
+            t = strlosc_scaled(-FL(1.0) / t.hi, FL(0.0), -t.exponent);
+            x = STRLOSC_SCALED_NEG(x);
+            y = STRLOSC_SCALED_NEG(y);
+        }
+        const cs_double shear = STRLOSC_SCALED_VALUE(t);
+        const STRLOSC_SCALED u = STRLOSC_SCALED_NEG(t);
+        const STRLOSC_SCALED v = strlosc_scaled_mul(t, STRLOSC_SCALED_FLOAT(
+            FL(2.0) / (FL(1.0) + shear*shear)));
+        x = strlosc_scaled_add(x, strlosc_scaled_mul(u, y));
+        y = strlosc_scaled_add(y, strlosc_scaled_mul(v, x));
+        x = strlosc_scaled_add(x, strlosc_scaled_mul(u, y));
+    }
+
+    state->phase += state->step;
+    strlosc_store_scaled(x, re, &state->re_error, &state->re_exp);
+    strlosc_store_scaled(y, im, &state->im_error, &state->im_exp);
+}
+
+/* Leave room for a weighted sum, its radius squared and small impulses
+   without relying on an exceptional intermediate already rounding to zero. */
+static bool strlosc_in_working_range(cs_double value)
+{
+    const cs_double magnitude = FABS(value);
+    return (magnitude >= FL(0x1p-40) && magnitude <= FL(0x1p40)) ||
+           magnitude == FL(0.0);
+}
+
+static bool strlosc_needs_scaling(const STRLOSC_ROTATION *state,
+                                   cs_double x, cs_double y, cs_double amp,
+                                   cs_double beta)
+{
+    return state->re_exp || state->im_exp ||
+           !strlosc_in_working_range(x) || !strlosc_in_working_range(y) ||
+           !strlosc_in_working_range(amp) || !strlosc_in_working_range(beta) ||
+           FABS(state->decay_time) > FL(40.0) ||
+           (state->decay_time == FL(0.0) && state->lambda != FL(0.0));
+}
+
+static CS_NOINLINE void strlosc_project_wide(STRLOSC_ROTATION *state,
+                                             cs_double x, cs_double y)
+{
+    STRLOSC_SCALED re, im;
+    strlosc_scaled_project(x, y, state, &re, &im);
+    state->projected_re = STRLOSC_SCALED_VALUE(re);
+    state->projected_im = STRLOSC_SCALED_VALUE(im);
+}
+
+static void strlosc_project(STRLOSC_ROTATION *state, cs_double x, cs_double y,
+                            cs_float *re, cs_float *im)
+{
+    strlosc_projection(state);
+    if (UNLIKELY(state->re_exp || state->im_exp)) {
+        strlosc_project_wide(state, x, y);
+    } else {
+        state->projected_re = fmaf(x, state->cosine, -y * state->sine);
+        state->projected_im = fmaf(x, state->sine, y * state->cosine);
+    }
+    *re = state->projected_re;
+    *im = state->projected_im;
+}
+
+static void strlosc_float_step(STRLOSC_ROTATION *state, cs_double *re,
+                               cs_double *im, cs_double amp, cs_double beta,
+                               cs_double beta_dt, cs_double force_re,
+                               cs_double force_im)
+{
+    cs_double x = *re, y = *im;
+    if (force_re != FL(0.0) || force_im != FL(0.0)) {
+        /* Express Cartesian impulses in the frame that rotates with freq. */
+        STRLOSC_ADD(x, state->re_error,
+                    fmaf(force_re, state->cosine, force_im * state->sine));
+        STRLOSC_ADD(y, state->im_error,
+                    fmaf(force_im, state->cosine, -force_re * state->sine));
+    }
+
+    if (!state->valid_step) {
+        *re = *im = NAN;
+        return;
+    }
+    if ((state->delta == FL(0.0) && beta_dt == FL(0.0)) ||
+        (x == FL(0.0) && y == FL(0.0))) {
+        state->phase += state->step;
+        *re = x;
+        *im = y;
+        return;
+    }
+
+    const cs_double a_square = amp * amp;
+    const cs_double r_square = fmaf(x, x, y * y);
+    const cs_double difference = a_square - r_square;
+    cs_double shear = beta_dt * difference;
+    if (UNLIKELY(!(a_square >= FL(FLT_MIN)) || !isfinite(a_square) ||
+                 !(r_square >= FL(FLT_MIN)) || !isfinite(r_square) || !isfinite(shear)))
+        goto scaled;
+
+    if (state->delta != FL(0.0) && difference != FL(0.0)) {
+        const cs_double change = -difference * state->delta;
+        if (FABS(change) <= FL(0.5) * a_square) {
+            const cs_double q = change / a_square;
+            cs_double gain;
+            if (FABS(q) <= FL(0x1p-7)) {
+                /* The first omitted term is below a float ULP of the update
+                   in this range. Avoid a square root and division. */
+                const cs_double p = fmaf(FL(35.0 / 128.0), q, FL(-5.0 / 16.0));
+                gain = q * fmaf(fmaf(p, q, FL(3.0 / 8.0)), q, FL(-0.5));
+            } else {
+                const cs_double root = SQRT(FL(1.0) + q);
+                /* sqrt(1/(1+q)) - 1 without losing a small update. */
+                gain = -q / (root * (FL(1.0) + root));
+            }
+            STRLOSC_ADD(x, state->re_error, (x + state->re_error) * gain);
+            STRLOSC_ADD(y, state->im_error, (y + state->im_error) * gain);
+        } else {
+            const cs_double divisor = fmaf(r_square, state->delta, a_square * state->pole);
+            if (UNLIKELY(!(divisor >= FL(FLT_MIN)) || !isfinite(divisor) ||
+                         (state->lambda < FL(0.0) && difference < FL(0.0) &&
+                          divisor < FL(0x1p-10) * r_square)))
+                goto scaled;
+
+            const cs_double gain = amp / SQRT(divisor);
+            volatile cs_double gx = x * gain, gy = y * gain;
+            state->re_error = fmaf(x, gain, -gx) + state->re_error * gain;
+            state->im_error = fmaf(y, gain, -gy) + state->im_error * gain;
+            x = gx;
+            y = gy;
+        }
+    }
+    if (shear != FL(0.0)) {
+        /* Three shears implement the Cayley rotation. Their determinant
+           stays one even when the coefficients round independently. */
+        if (FABS(shear) > FL(1.0)) {
+            shear = -FL(1.0) / shear;
+            x = -x;
+            y = -y;
+            state->re_error = -state->re_error;
+            state->im_error = -state->im_error;
+        }
+        const cs_double sq = shear * shear;
+        const cs_double twice = FL(2.0) * shear;
+        const cs_double s = FABS(shear) <= FL(0x1p-7)
+                          ? fmaf(-sq, twice, twice)
+                          : twice / (FL(1.0) + sq);
+        STRLOSC_ADD(x, state->re_error, -shear * (y + state->im_error));
+        STRLOSC_ADD(y, state->im_error, s * (x + state->re_error));
+        STRLOSC_ADD(x, state->re_error, -shear * (y + state->im_error));
+    }
+    state->phase += state->step;
+    *re = x;
+    *im = y;
+    return;
+
+scaled:
+    *re = x;
+    *im = y;
+    strlosc_scaled_step(state, re, im, amp, beta, FL(1.0) / state->sample_rate,
+                        (STRLOSC_SCALED){0}, (STRLOSC_SCALED){0});
+}
+
+#undef STRLOSC_ADD
+#undef STRLOSC_ROUND
+#undef STRLOSC_ORDERED
+#else
+#define STRLOSC_COS cos
+#define STRLOSC_SIN sin
+#define STRLOSC_EXTRA(p)
+#define STRLOSC_PARAM
+#define STRLOSC_RESET()
+#endif
+
+static int32_t strlosc_init_helper(CSOUND *csound, cs_double *re, cs_double *im, const cs_float *amp_init, const cs_float *phase_init, cs_double *start_amp, cs_double *start_phase, bool *prev_reset STRLOSC_PARAM) {
     if (*amp_init < FL(0.0)) {
         return csound->InitError(csound, "[strlosc] initial amplitude must be >= 0\n");
     }
 
-    cs_float64 amp = (cs_float64) *amp_init;
-    cs_float64 phase = (fmod((cs_float64) *phase_init, TWOPI));
+    cs_double amp = (cs_double) *amp_init;
+    cs_double phase = *phase_init;
+#ifndef USE_FLOAT
+    phase = fmod(phase, TWOPI);
     if (phase < 0.0) { phase += TWOPI; }
-    *re = amp * cos(phase);
-    *im = amp * sin(phase);
+#endif
+    *re = amp * STRLOSC_COS(phase);
+    *im = amp * STRLOSC_SIN(phase);
+    STRLOSC_RESET();
     *start_amp = amp;
     *start_phase = phase;
     *prev_reset = false;
     return OK;
 }
 
-static int32_t strlosc_perf_helper(OPDS *h, cs_float *real, cs_float *imag, const cs_float *a, const cs_float *f, const cs_float *l, const cs_float *b,  cs_float64 *state_re, cs_float64 *state_im, const cs_float64 *start_amp, const cs_float64 *start_phase, const cs_float *enable, const cs_float *reset, bool *prev_reset, const cs_float *force, const cs_float *gain) {
+static int32_t strlosc_perf_helper(OPDS *h, cs_float *real, cs_float *imag, const cs_float *a, const cs_float *f, const cs_float *l, const cs_float *b,  cs_double *state_re, cs_double *state_im, const cs_double *start_amp, const cs_double *start_phase, const cs_float *enable, const cs_float *reset, bool *prev_reset, const cs_float *force, const cs_float *gain STRLOSC_PARAM) {
     bool advance = *enable != FL(0.0);
     bool curr_reset = *reset != FL(0.0);
     bool trig = curr_reset && !*prev_reset;
     *prev_reset = curr_reset;
 
     if (trig || !isfinite(*state_re) || !isfinite(*state_im)) {
-        *state_re = *start_amp * cos(*start_phase);
-        *state_im = *start_amp * sin(*start_phase);
+        *state_re = *start_amp * STRLOSC_COS(*start_phase);
+        *state_im = *start_amp * STRLOSC_SIN(*start_phase);
+        STRLOSC_RESET();
     }
 
     uint32_t ksmps = h->insdshead->ksmps;
@@ -234,7 +714,7 @@ static int32_t strlosc_perf_helper(OPDS *h, cs_float *real, cs_float *imag, cons
     uint32_t early = h->insdshead->ksmps_no_end;
     cs_float *re = real;
     cs_float *im = imag;
-    cs_float64 dt = 1.0 / (cs_float64) h->insdshead->esr;
+    cs_double dt = (cs_double)1 / h->insdshead->esr;
 
     size_t n_samples = (size_t) ksmps;
     if (offset > 0) {
@@ -248,60 +728,102 @@ static int32_t strlosc_perf_helper(OPDS *h, cs_float *real, cs_float *imag, cons
         memset(im + n_samples, 0, sizeof(cs_float) * early);
     }
 
-    cs_float64 amp = (cs_float64) *a;
-    cs_float64 a_square = amp * amp;
+    cs_double amp = (cs_double) *a;
+#ifdef USE_FLOAT
+    if (amp == FL(0.0)) {
+#else
+    cs_double a_square = amp * amp;
     if (a_square == 0.0) {
+#endif
         if (n_samples > offset) {
             memset(re + offset, 0, sizeof(cs_float) * (n_samples - offset));
             memset(im + offset, 0, sizeof(cs_float) * (n_samples - offset));
         }
         return OK;
     }
-    cs_float64 freq = (cs_float64) *f;
-    cs_float64 lam = (cs_float64) *l;
-    cs_float64 beta = (cs_float64) *b;
-    cs_float64 x = *state_re;
-    cs_float64 y = *state_im;
+    cs_double freq = (cs_double) *f;
+    cs_double lam = (cs_double) *l;
+    cs_double beta = (cs_double) *b;
+    cs_double x = *state_re;
+    cs_double y = *state_im;
 
+#ifdef USE_FLOAT
+    strlosc_prepare(rotation, freq, h->insdshead->esr, lam, dt);
+    const bool forced = gain != NULL && force != NULL && *gain != FL(0.0);
+    const bool scaled_gain = forced && !strlosc_in_working_range(*gain);
+    const cs_double fdt = forced ? *gain * dt : FL(0.0);
+    const cs_double beta_dt = FL(0.5) * dt * beta;
+    amp = FABS(amp);
+    if (!forced && lam == FL(0.0) && beta == FL(0.0) && rotation->valid_step) {
+        const uint64_t step = advance ? rotation->step : 0;
+        for (size_t i = offset; i < n_samples; i++) {
+            strlosc_project(rotation, x, y, &re[i], &im[i]);
+            rotation->phase += step;
+        }
+        return OK;
+    }
+
+    for (size_t i = offset; i < n_samples; i++) {
+        strlosc_project(rotation, x, y, &re[i], &im[i]);
+        if (advance) {
+            const cs_double input = forced ? force[i] : FL(0.0);
+            const bool scaled = strlosc_needs_scaling(rotation, x, y, amp, beta) ||
+                                scaled_gain || !strlosc_in_working_range(input);
+            if (UNLIKELY(scaled && rotation->valid_step)) {
+                STRLOSC_SCALED fx = {0};
+                if (forced && (input != FL(0.0) || !isfinite(*gain))) {
+                    const STRLOSC_SCALED g = STRLOSC_SCALED_FLOAT(*gain);
+                    const STRLOSC_SCALED fi = STRLOSC_SCALED_FLOAT(input);
+                    fx = strlosc_scaled_mul(g, strlosc_scaled_mul(fi, STRLOSC_SCALED_FLOAT(dt)));
+                }
+                strlosc_scaled_step(rotation, &x, &y, amp, beta, dt,
+                                    fx, (STRLOSC_SCALED){0});
+            } else {
+                strlosc_float_step(rotation, &x, &y, amp, beta, beta_dt, fdt * input, FL(0.0));
+            }
+        }
+    }
+#else
     /* base rotation by omega * dt, exact and constant over the block */
-    cs_float64 rot_c = cos(TWOPI * freq * dt);
-    cs_float64 rot_s = sin(TWOPI * freq * dt);
+    cs_double rot_c = cos(TWOPI * freq * dt);
+    cs_double rot_s = sin(TWOPI * freq * dt);
 
     bool forced = gain != NULL && force != NULL;
-    cs_float64 fdt = 0.0;
+    cs_double fdt = 0.0;
     if (forced) {
-        fdt = (cs_float64) *gain * dt;
+        fdt = (cs_double) *gain * dt;
         forced = fdt != 0.0;
     }
 
     /* exact radial step: |z|^2 follows a logistic equation, solved in
        closed form; e is constant over the block */
-    cs_float64 e = exp(-2.0 * lam * dt);
+    cs_double e = exp(-2.0 * lam * dt);
 
     for (size_t i = offset; i < n_samples; i++) {
         re[i] = (cs_float) x;
         im[i] = (cs_float) y;
         if (advance) {
             if (forced) {
-                x += fdt * (cs_float64) force[i];
+                x += fdt * (cs_double) force[i];
             }
 
-            cs_float64 r_square = x * x + y * y;
-            cs_float64 g = sqrt(a_square / (r_square * (1.0 - e) + a_square * e));
+            cs_double r_square = x * x + y * y;
+            cs_double g = sqrt(a_square / (r_square * (1.0 - e) + a_square * e));
             x *= g;
             y *= g;
             /* (Cayley form, no trig per sample) */
-            cs_float64 t = 0.5 * beta * (a_square - r_square) * dt;
-            cs_float64 inv = 1.0 / (1.0 + t * t);
-            cs_float64 sh_c = (1.0 - t * t) * inv;
-            cs_float64 sh_s = 2.0 * t * inv;
-            cs_float64 xs = sh_c * x - sh_s * y;
-            cs_float64 ys = sh_s * x + sh_c * y;
+            cs_double t = 0.5 * beta * (a_square - r_square) * dt;
+            cs_double inv = 1.0 / (1.0 + t * t);
+            cs_double sh_c = (1.0 - t * t) * inv;
+            cs_double sh_s = 2.0 * t * inv;
+            cs_double xs = sh_c * x - sh_s * y;
+            cs_double ys = sh_s * x + sh_c * y;
 
             x = rot_c * xs - rot_s * ys;
             y = rot_s * xs + rot_c * ys;
         }
     }
+#endif
 
     *state_re = x;
     *state_im = y;
@@ -309,7 +831,7 @@ static int32_t strlosc_perf_helper(OPDS *h, cs_float *real, cs_float *imag, cons
     return OK;
 }
 
-static int32_t strlosc_arr_deinit_helper(CSOUND *csound, cs_float64 **buffer) {
+static int32_t strlosc_arr_deinit_helper(CSOUND *csound, cs_double **buffer) {
     if (*buffer != NULL) {
         csound->Free(csound, *buffer);
         *buffer = NULL;
@@ -328,7 +850,7 @@ static bool strlosc_params_ok(size_t n, const ARRAYDAT *amp, const ARRAYDAT *fre
     return strlosc_vector_ok(amp, n) && strlosc_vector_ok(freq, n) && strlosc_vector_ok(lambda, n) && strlosc_vector_ok(beta, n);
 }
 
-static int32_t strlosc_arr_init_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, ARRAYDAT *imag, cs_float64 **buffer_in, const ARRAYDAT *amp, const ARRAYDAT *freq, const ARRAYDAT *beta, const ARRAYDAT *lambda, const ARRAYDAT *forces, const ARRAYDAT *gains, const ARRAYDAT *weights, const ARRAYDAT *amp_init, const ARRAYDAT *phase_init, bool *prev_reset, size_t *n_osc, size_t *n_forces) {
+static int32_t strlosc_arr_init_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, ARRAYDAT *imag, cs_double **buffer_in, const ARRAYDAT *amp, const ARRAYDAT *freq, const ARRAYDAT *beta, const ARRAYDAT *lambda, const ARRAYDAT *forces, const ARRAYDAT *gains, const ARRAYDAT *weights, const ARRAYDAT *amp_init, const ARRAYDAT *phase_init, bool *prev_reset, size_t *n_osc, size_t *n_forces) {
     if (*buffer_in != NULL) {
         csound->Free(csound, *buffer_in);
         *buffer_in = NULL;
@@ -376,7 +898,15 @@ static int32_t strlosc_arr_init_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
         }
     }
 
-    cs_float64 *buffer = csound->Calloc(csound, sizeof(cs_float64) * (n * 9));
+#ifdef USE_FLOAT
+    const size_t voice_bytes = 4 * sizeof(cs_double) + sizeof(STRLOSC_ROTATION);
+    if (n > SIZE_MAX / voice_bytes)
+        return csound->InitError(csound, "[strlosc] oscillator array is too large\n");
+    /* Four float values per voice leave the rotation state 8-byte aligned. */
+    cs_double *buffer = csound->Calloc(csound, n * voice_bytes);
+#else
+    cs_double *buffer = csound->Calloc(csound, sizeof(cs_double) * (n * 9));
+#endif
     if (buffer == NULL) {
         return csound->InitError(csound, "[strlosc] internal error: memory allocation failed\n");
     }
@@ -397,12 +927,14 @@ static int32_t strlosc_arr_init_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
     }
 
     for (size_t i = 0; i < n; i++) {
-        cs_float64 amp = (cs_float64) amp_init->data[i];
-        cs_float64 phs = (cs_float64) phase_init->data[i];
+        cs_double amp = (cs_double) amp_init->data[i];
+        cs_double phs = (cs_double) phase_init->data[i];
+#ifndef USE_FLOAT
         phs = fmod(phs, TWOPI);
         if (phs < 0.0) { phs += TWOPI; }
-        buffer[i * 2] = amp * cos(phs);
-        buffer[i * 2 + 1] = amp * sin(phs);
+#endif
+        buffer[i * 2] = amp * STRLOSC_COS(phs);
+        buffer[i * 2 + 1] = amp * STRLOSC_SIN(phs);
         buffer[n * 2 + i] = amp;
         buffer[n * 3 + i] = phs;
     }
@@ -417,7 +949,88 @@ static int32_t strlosc_arr_init_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
     return OK;
 }
 
-static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, ARRAYDAT *imag, cs_float64 *buffer_in, const ARRAYDAT *amp, const ARRAYDAT *freq, const ARRAYDAT *beta, const ARRAYDAT *lambda, const ARRAYDAT *forces, const ARRAYDAT *gains, const ARRAYDAT *weights, const cs_float k, bool *prev_reset, size_t n_osc, const cs_float *enable, const cs_float *reset, size_t n_forces) {
+#ifdef USE_FLOAT
+static STRLOSC_SCALED strlosc_force_mix(const cs_float *gains, const cs_float *forces,
+                                       size_t stride, size_t count)
+{
+    STRLOSC_SCALED sum = {0};
+    for (size_t m = 0; m < count; m++) {
+        if (gains[m] == FL(0.0)) continue;
+        const STRLOSC_SCALED gain = STRLOSC_SCALED_FLOAT(gains[m]);
+        const STRLOSC_SCALED input = STRLOSC_SCALED_FLOAT(forces[m * stride]);
+        sum = strlosc_scaled_add(sum, strlosc_scaled_mul(gain, input));
+    }
+    return sum;
+}
+
+static void strlosc_couple_scaled(cs_double *buffer, STRLOSC_ROTATION *rotations,
+                                  const cs_float *weights, const cs_float *amps,
+                                  size_t n, size_t count, STRLOSC_SCALED *re,
+                                  STRLOSC_SCALED *im)
+{
+    STRLOSC_SCALED rx, ry;
+    strlosc_scaled_project(buffer[n * 2], buffer[n * 2 + 1], &rotations[n], &rx, &ry);
+    STRLOSC_SCALED sx = {0}, sy = {0};
+    for (size_t j = 0; j < count; j++) {
+        if (weights[j] == FL(0.0) || j == n || amps[j] == FL(0.0)) continue;
+        STRLOSC_SCALED ox, oy;
+        strlosc_scaled_project(buffer[j * 2], buffer[j * 2 + 1], &rotations[j], &ox, &oy);
+        const STRLOSC_SCALED weight = STRLOSC_SCALED_FLOAT(weights[j]);
+        const STRLOSC_SCALED dx = strlosc_scaled_add(ox, STRLOSC_SCALED_NEG(rx));
+        const STRLOSC_SCALED dy = strlosc_scaled_add(oy, STRLOSC_SCALED_NEG(ry));
+        sx = strlosc_scaled_add(sx, strlosc_scaled_mul(weight, dx));
+        sy = strlosc_scaled_add(sy, strlosc_scaled_mul(weight, dy));
+    }
+    *re = sx;
+    *im = sy;
+}
+
+static bool strlosc_couple(const STRLOSC_ROTATION *rotations, const cs_float *weights,
+                           const cs_float *amps, size_t n, size_t count,
+                           cs_double *re, cs_double *im)
+{
+    const STRLOSC_ROTATION *state = &rotations[n];
+    if (state->scaled_projection) return false;
+    cs_double cx = FL(0.0), cy = FL(0.0);
+    for (size_t j = 0; j < count; j++) {
+        const cs_double w = weights[j];
+        if (w == FL(0.0) || j == n || amps[j] == FL(0.0)) continue;
+        const STRLOSC_ROTATION *other = &rotations[j];
+        if (other->scaled_projection || !strlosc_in_working_range(w))
+            return false;
+        const cs_double dx = other->projected_re - state->projected_re;
+        const cs_double dy = other->projected_im - state->projected_im;
+        const cs_double nx = fmaf(w, dx, cx), ny = fmaf(w, dy, cy);
+        if (FABS(nx) < FL(0x1p-16) * FABS(cx) || FABS(ny) < FL(0x1p-16) * FABS(cy))
+            return false;
+        cx = nx;
+        cy = ny;
+    }
+    *re = cx;
+    *im = cy;
+    return true;
+}
+
+static bool strlosc_mix_inputs(const cs_float *gains, const cs_float *forces,
+                               size_t stride, size_t count, cs_double *result)
+{
+    cs_double sum = FL(0.0);
+    for (size_t m = 0; m < count; m++) {
+        const cs_double gain = gains[m];
+        if (gain == FL(0.0)) continue;
+        const cs_double input = forces[m * stride];
+        if (!strlosc_in_working_range(gain) || !strlosc_in_working_range(input))
+            return false;
+        const cs_double next = fmaf(gain, input, sum);
+        if (FABS(next) < FL(0x1p-16) * FABS(sum)) return false;
+        sum = next;
+    }
+    *result = sum;
+    return true;
+}
+#endif
+
+static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, ARRAYDAT *imag, cs_double *buffer_in, const ARRAYDAT *amp, const ARRAYDAT *freq, const ARRAYDAT *beta, const ARRAYDAT *lambda, const ARRAYDAT *forces, const ARRAYDAT *gains, const ARRAYDAT *weights, const cs_float k, bool *prev_reset, size_t n_osc, const cs_float *enable, const cs_float *reset, size_t n_forces) {
     if (UNLIKELY(!strlosc_params_ok(n_osc, amp, freq, beta, lambda))) {
         return csound->PerfError(csound, h, "[strlosc] amp, freq, lambda and beta must keep length N\n");
     }
@@ -427,12 +1040,19 @@ static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
     bool trig = curr_reset && !*prev_reset;
     *prev_reset = curr_reset;
 
-    cs_float64 *buffer = buffer_in;
+    cs_double *buffer = buffer_in;
 
+#ifdef USE_FLOAT
+    STRLOSC_ROTATION *rotations = (void *)(buffer + n_osc * 4);
+#endif
     for (size_t i = 0; i < n_osc; i++) {
         if (trig || !isfinite(buffer[i * 2]) || !isfinite(buffer[i * 2 + 1])) {
-            buffer[i * 2] = buffer[n_osc * 2 + i] * cos(buffer[n_osc * 3 + i]);
-            buffer[i * 2 + 1] = buffer[n_osc * 2 + i] * sin(buffer[n_osc * 3 + i]);
+            buffer[i * 2] = buffer[n_osc * 2 + i] * STRLOSC_COS(buffer[n_osc * 3 + i]);
+            buffer[i * 2 + 1] = buffer[n_osc * 2 + i] * STRLOSC_SIN(buffer[n_osc * 3 + i]);
+#ifdef USE_FLOAT
+            STRLOSC_ROTATION *rotation = &rotations[i];
+            STRLOSC_RESET();
+#endif
         }
     }
 
@@ -441,7 +1061,7 @@ static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
     uint32_t early = h->insdshead->ksmps_no_end;
     cs_float *re = real->data;
     cs_float *im = imag->data;
-    cs_float64 dt = 1.0 / (cs_float64) h->insdshead->esr;
+    cs_double dt = (cs_double)1 / h->insdshead->esr;
 
     size_t stride = real->arrayMemberSize / sizeof(cs_float);
 
@@ -466,18 +1086,102 @@ static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
     cs_float *lam = lambda->data;
     cs_float *betas = beta->data;
 
+#ifdef USE_FLOAT
+    const bool coupled = advance && k != FL(0.0);
+    const bool forced = gains != NULL && forces != NULL;
+    const size_t force_stride = forced ? forces->arrayMemberSize / sizeof(cs_float) : 0;
+    const bool large_k = coupled && !strlosc_in_working_range(k);
+    const cs_double coupling_step = k * dt;
+    for (size_t n = 0; n < n_osc; n++)
+        strlosc_prepare(&rotations[n], freqs[n], h->insdshead->esr, lam[n], dt);
+
+    for (size_t i = offset; i < n_samples; i++) {
+        for (size_t n = 0; n < n_osc; n++) {
+            if (amps[n] == FL(0.0)) {
+                re[n * stride + i] = im[n * stride + i] = FL(0.0);
+                continue;
+            }
+
+            STRLOSC_ROTATION *state = &rotations[n];
+            strlosc_project(state, buffer[n * 2], buffer[n * 2 + 1],
+                            &re[n * stride + i], &im[n * stride + i]);
+            if (coupled) {
+                state->scaled_projection =
+                    (state->re_exp || state->im_exp ||
+                     !strlosc_in_working_range(state->projected_re) ||
+                     !strlosc_in_working_range(state->projected_im));
+            }
+        }
+        if (!advance) continue;
+
+        /* Gather every impulse before any oscillator advances. Wide
+           recomputation sees the same states and keeps force and coupling
+           contributions together until after cancellation. */
+        for (size_t n = 0; n < n_osc; n++) {
+            if (amps[n] == FL(0.0)) continue;
+            STRLOSC_ROTATION *state = &rotations[n];
+            const cs_float *row = coupled ? weights->data + n * n_osc : NULL;
+            const cs_float *g = forced ? gains->data + n * n_forces : NULL;
+            const cs_float *f = forced ? forces->data + i : NULL;
+            const cs_double amp = FABS(amps[n]), beta = betas[n];
+            cs_double cx = FL(0.0), cy = FL(0.0), fx = FL(0.0);
+            bool wide = strlosc_needs_scaling(state, buffer[n * 2], buffer[n * 2 + 1],
+                                              amp, beta);
+            if (coupled && !wide)
+                wide = large_k || !strlosc_couple(rotations, row, amps, n, n_osc, &cx, &cy);
+            if (forced && !wide)
+                wide = !strlosc_mix_inputs(g, f, force_stride, n_forces, &fx);
+            if (!wide) {
+                cx *= coupling_step;
+                cy *= coupling_step;
+                const cs_double sum = fmaf(fx, dt, cx);
+                wide = FABS(sum) < FL(0x1p-16) * FABS(cx);
+                state->impulse_re.hi = sum;
+                state->impulse_im.hi = cy;
+            }
+            state->scaled_impulse = wide;
+            if (UNLIKELY(wide)) {
+                STRLOSC_SCALED rx = {0}, ry = {0};
+                if (coupled) {
+                    const STRLOSC_SCALED k_scale = STRLOSC_SCALED_FLOAT(k);
+                    strlosc_couple_scaled(buffer, rotations, row, amps, n, n_osc, &rx, &ry);
+                    rx = strlosc_scaled_mul(rx, k_scale);
+                    ry = strlosc_scaled_mul(ry, k_scale);
+                }
+                if (forced)
+                    rx = strlosc_scaled_add(rx, strlosc_force_mix(g, f, force_stride, n_forces));
+                const STRLOSC_SCALED seconds = STRLOSC_SCALED_FLOAT(dt);
+                state->impulse_re = strlosc_scaled_mul(rx, seconds);
+                state->impulse_im = strlosc_scaled_mul(ry, seconds);
+            }
+        }
+        for (size_t n = 0; n < n_osc; n++) {
+            if (amps[n] == FL(0.0)) continue;
+            STRLOSC_ROTATION *state = &rotations[n];
+            const cs_double amp = FABS(amps[n]), beta = betas[n];
+            cs_double *x = &buffer[n * 2], *y = &buffer[n * 2 + 1];
+            if (UNLIKELY(state->scaled_impulse && state->valid_step)) {
+                strlosc_scaled_step(state, x, y, amp, beta, dt,
+                                    state->impulse_re, state->impulse_im);
+            } else {
+                strlosc_float_step(state, x, y, amp, beta, FL(0.5) * dt * beta,
+                                   state->impulse_re.hi, state->impulse_im.hi);
+            }
+        }
+    }
+#else
     size_t r_offset = n_osc * 4;
     /* per-oscillator factor of the exact radial step, see the scalar variant */
     size_t e_offset = n_osc * 8;
     for (size_t n = 0; n < n_osc; n++) {
-        buffer[r_offset + n * 2] = cos(TWOPI * (cs_float64) freqs[n] * dt);
-        buffer[r_offset + n * 2 + 1] = sin(TWOPI * (cs_float64) freqs[n] * dt);
-        buffer[e_offset + n] = exp(-2.0 * (cs_float64) lam[n] * dt);
+        buffer[r_offset + n * 2] = cos(TWOPI * (cs_double) freqs[n] * dt);
+        buffer[r_offset + n * 2 + 1] = sin(TWOPI * (cs_double) freqs[n] * dt);
+        buffer[e_offset + n] = exp(-2.0 * (cs_double) lam[n] * dt);
     }
 
     bool coupled = advance && k != 0.0;
 
-    cs_float64 *cpl = buffer + n_osc * 6;
+    cs_double *cpl = buffer + n_osc * 6;
 
     bool forced = gains != NULL && forces != NULL;
     size_t force_stride = 0;
@@ -488,13 +1192,13 @@ static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
     for (size_t i = offset; i < n_samples; i++) {
         if (coupled) {
             for (size_t n = 0; n < n_osc; n++) {
-                cs_float64 cx = 0.0;
-                cs_float64 cy = 0.0;
+                cs_double cx = 0.0;
+                cs_double cy = 0.0;
                 if (amps[n] != FL(0.0)) {
-                    cs_float64 xcpl = buffer[n * 2];
-                    cs_float64 ycpl = buffer[n * 2 + 1];
+                    cs_double xcpl = buffer[n * 2];
+                    cs_double ycpl = buffer[n * 2 + 1];
                     for (size_t j = 0; j < n_osc; j++) {
-                        cs_float64 w = (cs_float64) weights->data[n * n_osc + j];
+                        cs_double w = (cs_double) weights->data[n * n_osc + j];
                         if (w == 0.0 || j == n || amps[j] == 0.0) { continue; }
                         cx += w * (buffer[j * 2] - xcpl);
                         cy += w * (buffer[j * 2 + 1] - ycpl);
@@ -506,13 +1210,13 @@ static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
             }
         }
         for (size_t n = 0; n < n_osc; n++) {
-            cs_float64 rot_c = buffer[r_offset + n * 2];
-            cs_float64 rot_s = buffer[r_offset + n * 2 + 1];
-            cs_float64 e = buffer[e_offset + n];
-            cs_float64 x = buffer[n * 2];
-            cs_float64 y = buffer[n * 2 + 1];
+            cs_double rot_c = buffer[r_offset + n * 2];
+            cs_double rot_s = buffer[r_offset + n * 2 + 1];
+            cs_double e = buffer[e_offset + n];
+            cs_double x = buffer[n * 2];
+            cs_double y = buffer[n * 2 + 1];
 
-            cs_float64 a_square = (cs_float64) (amps[n] * amps[n]);
+            cs_double a_square = (cs_double) (amps[n] * amps[n]);
             if (a_square == 0.0) {
                 re[n * stride + i] = FL(0.0);
                 im[n * stride + i] = FL(0.0);
@@ -529,26 +1233,26 @@ static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
 
                 if (forced) {
                     const cs_float *g_row = gains->data + n * n_forces;
-                    cs_float64 fx = 0.0;
+                    cs_double fx = 0.0;
                     for (size_t m = 0; m < n_forces; m++) {
-                        cs_float64 gm = (cs_float64) g_row[m];
+                        cs_double gm = (cs_double) g_row[m];
                         if (gm == 0.0) { continue; }
-                        fx += gm * (cs_float64) forces->data[m * force_stride + i];
+                        fx += gm * (cs_double) forces->data[m * force_stride + i];
                     }
                     x += fx * dt;
                 }
 
-                cs_float64 r_square = x * x + y * y;
-                cs_float64 g = sqrt(a_square / (r_square * (1.0 - e) + a_square * e));
+                cs_double r_square = x * x + y * y;
+                cs_double g = sqrt(a_square / (r_square * (1.0 - e) + a_square * e));
                 x *= g;
                 y *= g;
                 /* (Cayley form, no trig per sample) */
-                cs_float64 t = 0.5 * (cs_float64) betas[n] * (a_square - r_square) * dt;
-                cs_float64 inv = 1.0 / (1.0 + t * t);
-                cs_float64 sh_c = (1.0 - t * t) * inv;
-                cs_float64 sh_s = 2.0 * t * inv;
-                cs_float64 xs = sh_c * x - sh_s * y;
-                cs_float64 ys = sh_s * x + sh_c * y;
+                cs_double t = 0.5 * (cs_double) betas[n] * (a_square - r_square) * dt;
+                cs_double inv = 1.0 / (1.0 + t * t);
+                cs_double sh_c = (1.0 - t * t) * inv;
+                cs_double sh_s = 2.0 * t * inv;
+                cs_double xs = sh_c * x - sh_s * y;
+                cs_double ys = sh_s * x + sh_c * y;
 
                 x = rot_c * xs - rot_s * ys;
                 y = rot_s * xs + rot_c * ys;
@@ -558,25 +1262,26 @@ static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
             buffer[n * 2 + 1] = y;
         }
     }
+#endif
 
     return OK;
 }
 
 
 int32_t strlosc_init(CSOUND *csound, STRLOSC *p) {
-    return strlosc_init_helper(csound, &p->state_re, &p->state_im, p->amp_init, p->phase_init, &p->start_amp, &p->start_phase, &p->prev_reset);
+    return strlosc_init_helper(csound, &p->state_re, &p->state_im, p->amp_init, p->phase_init, &p->start_amp, &p->start_phase, &p->prev_reset STRLOSC_EXTRA(p));
 }
 
 int32_t strlosc_perf(CSOUND *csound, STRLOSC *p) {
-    return strlosc_perf_helper(&p->h, p->real, p->imag, p->amp, p->freq, p->lambda, p->beta, &p->state_re, &p->state_im, &p->start_amp, &p->start_phase, p->enable, p->reset, &p->prev_reset, NULL, NULL);
+    return strlosc_perf_helper(&p->h, p->real, p->imag, p->amp, p->freq, p->lambda, p->beta, &p->state_re, &p->state_im, &p->start_amp, &p->start_phase, p->enable, p->reset, &p->prev_reset, NULL, NULL STRLOSC_EXTRA(p));
 }
 
 int32_t strlosc_forced_init(CSOUND *csound, STRLOSC_FORCE *p) {
-    return strlosc_init_helper(csound, &p->state_re, &p->state_im, p->amp_init, p->phase_init, &p->start_amp, &p->start_phase, &p->prev_reset);
+    return strlosc_init_helper(csound, &p->state_re, &p->state_im, p->amp_init, p->phase_init, &p->start_amp, &p->start_phase, &p->prev_reset STRLOSC_EXTRA(p));
 }
 
 int32_t strlosc_forced_perf(CSOUND *csound, STRLOSC_FORCE *p) {
-    return strlosc_perf_helper(&p->h, p->real, p->imag, p->amp, p->freq, p->lambda, p->beta, &p->state_re, &p->state_im, &p->start_amp, &p->start_phase, p->enable, p->reset, &p->prev_reset, p->force, p->gain);
+    return strlosc_perf_helper(&p->h, p->real, p->imag, p->amp, p->freq, p->lambda, p->beta, &p->state_re, &p->state_im, &p->start_amp, &p->start_phase, p->enable, p->reset, &p->prev_reset, p->force, p->gain STRLOSC_EXTRA(p));
 }
 
 int32_t strlosc_arr_deinit(CSOUND *csound, STRLOSC_ARR *p) {
