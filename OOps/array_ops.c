@@ -4089,6 +4089,21 @@ int32_t sliceview_perf(CSOUND *csound, SLICEVIEW *p)
   return OK;
 }
 
+int32_t tabslice_kperf(CSOUND *csound, TABSLICE *p)
+{
+  int32_t start, inc, size;
+  const char *error = tabslice_bounds(p, &start, &inc, &size);
+  if (UNLIKELY(error != NULL))
+    return csound->PerfError(csound, &p->h, "%s\n", error);
+  /* The bounds are k-rate, so the requested length can grow on any control
+     block. tabcheck only claims write access and checks capacity; it never
+     allocates. A slice larger than the preallocated output fails here. */
+  if (UNLIKELY(tabcheck(csound, p->tab, size, &p->h) != OK))
+    return NOTOK;
+  tabslice_copy(csound, p, start, inc, size);
+  return OK;
+}
+
 
 /* The temporary call record holds one result and one argument, with no
    extra opcode state or deinitialization lifetime. */

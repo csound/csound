@@ -728,6 +728,14 @@ const OENTRY opcodlst_1[] = {
     (SUBR) tabslice, (SUBR) tabslice_perf, NULL },
   { "slicearray.S", sizeof(TABSLICE), 0, "S[]", "S[]ijp",
     (SUBR) tabslice, (SUBR) tabslice_perf, NULL },
+  /* k-rate bounds: the slice is recomputed each control block and the output
+     must already have room for it. No allocation is attempted at perf time. */
+  { "slicearray.k", sizeof(TABSLICE), 0, "k[]", "k[]kJp",
+    (SUBR) tabslice, (SUBR) tabslice_kperf, NULL },
+  { "slicearray.a", sizeof(TABSLICE), 0, "a[]", "a[]kJp",
+    (SUBR) tabslice, (SUBR) tabslice_kperf, NULL },
+  { "slicearray.S", sizeof(TABSLICE), 0, "S[]", "S[]kJp",
+    (SUBR) tabslice, (SUBR) tabslice_kperf, NULL },
   { "slicearray_i.i", sizeof(TABSLICE), 0, "i[]", "i[]iip",
     (SUBR) tabslice, NULL },
   { "slicearrayi.i", sizeof(TABSLICE), 0, "i[]", "i[]iip",

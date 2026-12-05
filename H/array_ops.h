@@ -317,6 +317,7 @@ int32_t tabslice(CSOUND *csound, TABSLICE *p);
 int32_t tabslice_perf(CSOUND *csound, TABSLICE *p);
 int32_t sliceview(CSOUND *csound, SLICEVIEW *p);
 int32_t sliceview_perf(CSOUND *csound, SLICEVIEW *p);
+int32_t tabslice_kperf(CSOUND *csound, TABSLICE *p);
 int32_t tabmap_set(CSOUND *csound, TABMAP *p);
 int32_t tabmap_perf(CSOUND *csound, TABMAP *p);
 int32_t tablength(CSOUND *csound, TABQUERY1 *p);
