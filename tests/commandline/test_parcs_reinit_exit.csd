@@ -3,8 +3,8 @@ description = "A fatal jump out of nested reinit reaches the PARCS caller after 
 
 [expect]
 exit = "nonzero"
-stderr = ["exiting from nested reinit"]
-stderr_excludes = ["continued after fatal reinit", "wrong mode"]
+output = ["exiting from nested reinit"]
+output_excludes = ["continued after fatal reinit", "wrong mode"]
 
 [profiles.wasm]
 skip = "WASI builds disable PARCS (--num-threads)."

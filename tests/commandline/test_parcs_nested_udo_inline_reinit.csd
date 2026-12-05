@@ -3,7 +3,7 @@ description = "Parallel inline reinit can initialize the same nested UDO in seve
 
 [expect]
 exit = 0
-stderr_regex = ['(?s)(?:nested UDO initialized.*?){8}']
+output_regex = ['(?s)(?:nested UDO initialized.*?){8}']
 
 [profiles.wasm]
 skip = "WASI builds disable PARCS (--num-threads)."
