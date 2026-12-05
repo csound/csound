@@ -21,8 +21,9 @@ stderr = ["Opcode[] run does not support managed array output elements"]
 ```
 
 `expect.exit` is an exact status from 0 to 255, or `"nonzero"`. An expected
-failure must also declare a stderr diagnostic. Signals, Windows exception
-statuses, timeouts, and runner errors always fail.
+failure must also require a diagnostic with `stderr`, `stderr_regex`, `output`,
+or `output_regex`. Signals, Windows exception statuses, timeouts, and runner
+errors always fail.
 
 `stderr` and `stdout` are lists of required substrings. `stderr_regex` and
 `stdout_regex` are lists of Python regular expressions, matched with `search`.
@@ -35,7 +36,7 @@ Successful tests can declare output checks too.
 Use `output` or `output_regex` when the text may appear on either stream.
 Csound's ordinary printed messages use stdout on Windows and stderr on Unix.
 Each pattern must match within one stream; the runner does not join the streams
-for matching. Expected failures still need an explicit stderr diagnostic.
+for matching.
 
 Other optional fields:
 

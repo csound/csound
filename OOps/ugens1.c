@@ -1074,7 +1074,7 @@ int32_t expsegr(CSOUND *csound, EXPSEG *p)
 int32_t lnnset(CSOUND *csound, LINEN *p)
 {
   cs_float a,b,dur;
-  cs_float len = csound->curip->p3.value;
+  cs_float len = opcode_execution_instrument(csound)->p3.value;
 
   if ((dur = *p->idur) > FL(0.0)) {
     cs_float iris = *p->iris, idec = *p->idec;
@@ -1106,7 +1106,7 @@ int32_t lnnset(CSOUND *csound, LINEN *p)
 int32_t alnnset(CSOUND *csound, LINEN *p)
 {
   cs_float a,b,dur;
-  cs_float len = csound->curip->p3.value;
+  cs_float len = opcode_execution_instrument(csound)->p3.value;
 
   if ((dur = *p->idur) > FL(0.0)) {
     cs_float iris = *p->iris, idec = *p->idec;
@@ -1334,7 +1334,7 @@ int32_t evxset(CSOUND *csound, ENVLPX *p)
   FUNC        *ftp;
   cs_float       ixmod, iatss, idur, prod, diff, asym, nk, denom, irise;
   int32_t       cnt1;
-  cs_float       len = csound->curip->p3.value;
+  cs_float       len = opcode_execution_instrument(csound)->p3.value;
 
   if ((ftp = csound->FTFind(csound, p->ifn)) == NULL)
     return NOTOK;
@@ -1481,7 +1481,7 @@ int32_t aevxset(CSOUND *csound, ENVLPX *p)
   FUNC        *ftp;
   cs_float       ixmod, iatss, idur, prod, diff, asym, nk, denom, irise;
   int32_t       cnt1;
-  cs_float       len = csound->curip->p3.value;
+  cs_float       len = opcode_execution_instrument(csound)->p3.value;
 
   if ((ftp = csound->FTFind(csound, p->ifn)) == NULL)
     return NOTOK;

@@ -43,6 +43,7 @@
  * */
 
 #include "ugen_internal.h"
+#include "engine_clock.h"
 #include "csound_standard_types.h"
 #include "csound_orc.h"
 #include "csound_orc_semantics.h"
@@ -122,7 +123,7 @@ static void insds_init_from_csound(INSDS* insds, CSOUND* csound) {
     insds->onedsr = csound->onedsr;
     insds->ksmps = csound->ksmps;
     insds->ekr = csound->ekr;
-    insds->kcounter = csound->kcounter;
+    insds->kcounter = engine_kcounter(csound);
     insds->onedksmps = csound->onedksmps;
     insds->onedkr = csound->onedkr;
     insds->kicvt = csound->kicvt;
@@ -451,6 +452,18 @@ UGEN* csoundUgenNew(UGEN_FACTORY* factory, char* opName,
     return ugen;
 }
 
+static int32_t ugen_invoke(UGEN *ugen, SUBR callback, OPCODE_PHASE phase)
+{
+    OPDS *op = ugen->opcodeMem;
+    OPCODE_EXECUTION execution;
+    opcode_execution_enter(ugen->csound, &execution, phase, op->insdshead, op);
+    execution.auxiliary = &ugen->auxiliary;
+    execution.files = &ugen->files;
+    int32_t result = callback(ugen->csound, op);
+    opcode_execution_leave(&execution);
+    return result;
+}
+
 bool csoundUgenDelete(UGEN* ugen) {
     if (ugen == NULL) return false;
     CSOUND* csound = ugen->csound;
@@ -458,7 +471,7 @@ bool csoundUgenDelete(UGEN* ugen) {
 
     /* Call deinit if available */
     if (opds != NULL && ugen->oentry != NULL && ugen->oentry->deinit != NULL) {
-        (*ugen->oentry->deinit)(csound, ugen->opcodeMem);
+        ugen_invoke(ugen, ugen->oentry->deinit, OPCODE_IDLE);
     }
 
     /* Free variable memory (e.g. STRINGDAT.data buffers) before
@@ -484,6 +497,9 @@ bool csoundUgenDelete(UGEN* ugen) {
             var = var->next;
         }
     }
+
+    fdchclose_chain(csound, &ugen->files);
+    auxchfree_chain(csound, &ugen->auxiliary);
 
     /* Free OPTXT */
     if (opds != NULL && opds->optext != NULL) {
@@ -716,7 +732,7 @@ int32_t csoundUgenInit(UGEN* ugen) {
     if (ugen == NULL) return CSOUND_ERROR;
     OENTRY* oentry = ugen->oentry;
     if (oentry->init != NULL) {
-        return (*oentry->init)(ugen->csound, ugen->opcodeMem);
+        return ugen_invoke(ugen, oentry->init, OPCODE_INIT);
     }
     return CSOUND_SUCCESS;
 }
@@ -725,7 +741,7 @@ int32_t csoundUgenPerform(UGEN* ugen) {
     if (ugen == NULL) return CSOUND_ERROR;
     OENTRY* oentry = ugen->oentry;
     if (oentry->perf != NULL) {
-        return (*oentry->perf)(ugen->csound, ugen->opcodeMem);
+        return ugen_invoke(ugen, oentry->perf, OPCODE_PERF);
     }
     return CSOUND_SUCCESS;
 }

@@ -7,9 +7,11 @@ Construction, common engine setup, tree deletion, and destruction are untimed.
 This synthetic workload measures compile latency, not audio performance.
 Nesting fillarray in lenarray prevents statement rewriting from bypassing
 expression-argument expansion. Use --source to measure an existing orchestra.
+For cold and warm parsing on the same engine, add --reuse-engine --phase parse.
 """
 import argparse
 import ctypes
+from itertools import repeat
 import json
 import platform
 import hashlib
@@ -34,6 +36,8 @@ def main():
     parser.add_argument("--instruments", type=int, default=8)
     parser.add_argument("--repeats", type=int, default=21)
     parser.add_argument("--warmups", type=int, default=3)
+    parser.add_argument("--reuse-engine", action="store_true",
+                        help="record the first call as cold_ms, then reuse that engine")
     args = parser.parse_args()
     if args.passes is not None:
         try:
@@ -74,7 +78,9 @@ def main():
             f"instr {number + 1}\niCount = lenarray(fillarray({expression}))\nendin"
             for number in range(args.instruments)).encode()
         samples = []
-        for iteration in range(args.warmups + args.repeats):
+        iterations = args.warmups + args.repeats
+        calls_per_engine = (iterations + 1,) if args.reuse_engine else repeat(1, iterations)
+        for calls in calls_per_engine:
             csound = lib.csoundCreate(None, b"")
             if not csound:
                 raise RuntimeError("csoundCreate failed")
@@ -89,28 +95,35 @@ def main():
                     controls = lib.csoundQueryGlobalVariable(csound, b"__orc_optimizer")
                     if not controls or controls[0] != args.passes:
                         raise RuntimeError("optimizer option was not applied")
-                if lib.csoundCompileOrc(csound, b"sr=48000\nksmps=64\nnchnls=1\n0dbfs=1", 0):
+                if not args.reuse_engine and lib.csoundCompileOrc(
+                    csound, b"sr=48000\nksmps=64\nnchnls=1\n0dbfs=1", 0
+                ):
                     raise RuntimeError("engine setup failed")
-                start = time.perf_counter_ns()
-                if args.phase == "parse":
-                    tree = lib.csoundParseOrc(csound, source)
-                    elapsed = time.perf_counter_ns() - start
-                    ok = bool(tree)
-                    if tree:
-                        lib.csoundDeleteTree(csound, tree)
-                else:
-                    status = lib.csoundCompileOrc(csound, source, 0)
-                    elapsed = time.perf_counter_ns() - start
-                    ok = status == 0
-                if not ok:
-                    raise RuntimeError(lib.csoundGetFirstMessage(csound))
-                if iteration >= args.warmups:
+                for _ in range(calls):
+                    if args.phase == "parse":
+                        start = time.perf_counter_ns()
+                        tree = lib.csoundParseOrc(csound, source)
+                        elapsed = time.perf_counter_ns() - start
+                        ok = bool(tree)
+                        if tree:
+                            lib.csoundDeleteTree(csound, tree)
+                    else:
+                        start = time.perf_counter_ns()
+                        status = lib.csoundCompileOrc(csound, source, 0)
+                        elapsed = time.perf_counter_ns() - start
+                        ok = status == 0
+                    if not ok:
+                        raise RuntimeError(lib.csoundGetFirstMessage(csound))
                     samples.append(elapsed / 1e6)
             finally:
                 lib.csoundDestroyMessageBuffer(csound)
                 lib.csoundDestroy(csound)
-        results.append({"arguments": count, "median_ms": statistics.median(samples),
-                        "samples_ms": samples})
+        warm_samples = samples[-args.repeats:]
+        result = {"arguments": count, "median_ms": statistics.median(warm_samples),
+                  "samples_ms": warm_samples}
+        if args.reuse_engine:
+            result["cold_ms"] = samples[0]
+        results.append(result)
     print(json.dumps({"library": str(args.library.resolve()), "phase": args.phase,
                       "source": str(args.source) if args.source else None,
                       "kind": args.kind if not args.source else None,

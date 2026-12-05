@@ -284,7 +284,13 @@ extern "C" {
     int32_t insno;
     EVTBLK blk;
     MCHNBLK *chn;
-    MEVENT mep;
+    union {
+      MEVENT mep;
+      struct {
+        uint32_t offset;
+        uint32_t no_end;
+      } reinit_bounds;
+    };
     INSDS *ip;
     OPDS *ids;
     ENGINE_STATE *engine_state;
@@ -422,6 +428,7 @@ extern "C" {
     CSOUND *csound;
     jmp_buf target;
     int32_t enabled;
+    struct opcode_execution_s *execution;
   } CSOUND_WASI_COMPILE_JUMP;
   CSOUND_WASI_COMPILE_JUMP *csoundWasiCompileJumpContext(CSOUND *csound);
   CSOUND_WASI_COMPILE_JUMP *csoundWasiSwapCompileJumpContext(

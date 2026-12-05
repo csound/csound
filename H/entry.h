@@ -260,6 +260,7 @@ int32_t outq3(CSOUND *, void *), outq4(CSOUND *, void *);
 /* int32_t outh(CSOUND *, void *), outo(CSOUND *, void *); */
 /* int32_t outx(CSOUND *, void *), outX(CSOUND *, void *); */
 int32_t outch(CSOUND *, void *), outall(CSOUND *, void *);
+int32_t out_single(CSOUND *, void *);
 int32_t igoto(CSOUND *, void *), kgoto(CSOUND *, void *);
 int32_t icgoto(CSOUND *, void *), kcgoto(CSOUND *, void *);
 int32_t timset(CSOUND *, void *), timout(CSOUND *, void *);

@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <ctype.h>
 #include "csoundCore.h"
+#include "csound_data_structures_internal.h"
 #include "csound_orc.h"
 #include "interlocks.h"
 #include "namedins.h"
@@ -1216,14 +1217,21 @@ static OENTRIES* get_entries(CSOUND* csound, int32_t count)
   return x;
 }
 
+OENTRIES *find_opcode_entries_locked(CSOUND *csound, char *shortName)
+{
+  CONS_CELL *head = cs_hash_table_get(csound, csound->opcodes, shortName);
+  OENTRIES *entries = get_entries(csound, cs_cons_length(head));
+  for (int32_t i = 0; head != NULL; i++, head = head->next)
+    entries->entries[i] = head->value;
+  return entries;
+}
+
 /* Finds OENTRIES that match the given opcode name.  May return multiple
  * OENTRY*'s for each entry in a polyMorphic opcode.
  */
 OENTRIES* find_opcode2(CSOUND* csound, char* opname)
 {
-  int32_t i = 0;
   char *shortName;
-  CONS_CELL *head;
   OENTRIES* retVal;
 #ifdef CSOUND_WASI_REALTIME
   CSOUND_WASI_COMPILE_JUMP *compile = csoundWasiCompileJumpContext(csound);
@@ -1245,12 +1253,7 @@ OENTRIES* find_opcode2(CSOUND* csound, char* opname)
   if (csound->init_pass_threadlock)
     csoundLockMutex(csound->init_pass_threadlock);
 
-  head = cs_hash_table_get(csound, csound->opcodes, shortName);
-  retVal = get_entries(csound, cs_cons_length(head));
-  while (head != NULL) {
-    retVal->entries[i++] = head->value;
-    head = head->next;
-  }
+  retVal = find_opcode_entries_locked(csound, shortName);
 
   if (csound->init_pass_threadlock)
     csoundUnlockMutex(csound->init_pass_threadlock);
@@ -1311,26 +1314,6 @@ static int32_t check_array_arg_in(const char* found, const char* required) {
 
 
 
-
-/* Zero-allocation comparison that ignores an internal ':...;' wrapper */
-static size_t strip_type_wrapper(const char *typeName, const char **core) {
-  size_t len = strlen(typeName);
-  if (len >= 2 && typeName[0] == ':' && typeName[len - 1] == ';') {
-    *core = typeName + 1;
-    return len - 2;
-  }
-  *core = typeName;
-  return len;
-}
-
-static int32_t type_names_equal(const char *a, const char *b) {
-  const char *ca, *cb;
-  size_t la, lb;
-  if (!a || !b) return 0;
-  la = strip_type_wrapper(a, &ca);
-  lb = strip_type_wrapper(b, &cb);
-  return la == lb && memcmp(ca, cb, la) == 0;
-}
 
 int32_t check_in_arg(const char* found, const char* required) {
   char* t;
@@ -2635,6 +2618,20 @@ static CS_VAR_POOL *get_var_pool(CSOUND *csound, TYPE_TABLE* typeTable,
     return NULL;
 }
 
+static void remove_var_binding(CSOUND *csound, CS_VAR_POOL *pool, char *name) {
+  if (pool != csound->engineState.varPool) {
+    cs_hash_table_remove_owned(csound, pool->table, name);
+    return;
+  }
+  void *mutex = opcode_registry_mutex(csound);
+  if (mutex != NULL)
+    csoundLockMutex(mutex);
+  cs_hash_table_remove_owned(csound, pool->table, name);
+  opcode_def_namespace_changed(csound, name);
+  if (mutex != NULL)
+    csoundUnlockMutex(mutex);
+}
+
 // on new-type UDOS type-annotations can
 // be used for optional types
 // this checks and converts it to i or k type names
@@ -2736,10 +2733,8 @@ void add_arg(CSOUND* csound, char* varName, char* annotation,
          || pool == typeTable->globalPool) {
         // remove var from pool
         if(var)
-          cs_hash_table_remove(csound,
-                               get_var_pool(csound,typeTable,
-                                            var->varName)->table,
-                               var->varName);
+          remove_var_binding(csound, get_var_pool(csound, typeTable,
+                                                  var->varName), var->varName);
       }
       // check to see if annotation is optional type
       char *nm = check_optional_type(csound, annotation);
@@ -2827,7 +2822,7 @@ void add_arg(CSOUND* csound, char* varName, char* annotation,
 	   csound->Warning(csound, Str("Replacing previous definition %s:%s by %s:%s, line %d\n"),
                               var->varName, previousType,
 			  lvarName, newType, tree->line);
-	  cs_hash_table_remove(csound, var_pool->table, var->varName);
+	  remove_var_binding(csound, var_pool, var->varName);
 	}
 	else if(pool == typeTable->globalPool)
 	  if(tree) // synterr should not happen tree is NULL, as arg is synthetic
@@ -2919,10 +2914,8 @@ void add_array_arg(CSOUND* csound, char* varName, char* annotation,
          || pool == typeTable->globalPool) {
         // remove var from pool
         if(var)
-          cs_hash_table_remove(csound, get_var_pool(csound,
-                                                    typeTable,
-                                                    var->varName)->table,
-                               var->varName);
+          remove_var_binding(csound, get_var_pool(csound, typeTable,
+                                                  var->varName), var->varName);
       }
       varType = csoundGetTypeWithVarTypeName(csound->typePool, annotation);
     } else {
@@ -2934,11 +2927,8 @@ void add_array_arg(CSOUND* csound, char* varName, char* annotation,
            pool = typeTable->globalPool;
        // remove var from pool
        if(var)
-         cs_hash_table_remove(csound,
-                              get_var_pool(csound,
-                                           typeTable,
-                                           var->varName)->table,
-                              var->varName);
+         remove_var_binding(csound, get_var_pool(csound, typeTable,
+                                                 var->varName), var->varName);
       }
       if (*t == 'g') t++;
 

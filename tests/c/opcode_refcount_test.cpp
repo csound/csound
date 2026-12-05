@@ -20,6 +20,7 @@
 #include "csound_type_system.h"
 
 extern "C" int32_t csound_cleanup(CSOUND *);
+extern "C" int32_t perform_buffer(CSOUND *);
 
 namespace {
 OPCODEOBJ *capturedObject = nullptr;
@@ -1920,6 +1921,48 @@ TEST_F(OpcodeRefcountTests, InitJumpReleasesOpcodeCallback) {
   ASSERT_NE(capturedObject, nullptr);
   EXPECT_EQ(opcode_dataspace_callback_depth(), 0);
   EXPECT_EQ(opcode_dataspace_refcount(capturedObject->dataspace), 2);
+}
+
+TEST_F(OpcodeRefcountTests, SoleParcsNoteReinitJumpReachesBufferPerformance) {
+#ifndef PARCS
+  GTEST_SKIP() << "Requires PARCS";
+#else
+  capturedObject = nullptr;
+  ASSERT_EQ(csoundSetOption(csound, "-j2"), 0);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, nullptr, nullptr), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "jump_init_probe",
+                               sizeof(JumpProbe), 0, "", "i",
+                               (SUBR) jump_probe, nullptr, nullptr), OK);
+  const std::string orchestra = std::string(header) + R"(
+shared@global:Opcode = create(opcoderef("jump_init_probe"))
+instr 1
+  capture_opcode_object shared
+  kContinued init 1
+  igoto startPerf
+fail:
+  init shared, 3
+  rireturn
+startPerf:
+  reinit fail
+  chnset kContinued, "continued"
+endin
+)";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.05\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  EXPECT_EQ(perform_buffer(csound), -3) << messages();
+  ASSERT_NE(capturedObject, nullptr);
+  ASSERT_NE(capturedCaller, nullptr);
+  EXPECT_EQ(csoundGetControlChannel(csound, "continued", nullptr), 0);
+  EXPECT_EQ(capturedCaller->reinitflag, 0);
+  EXPECT_EQ(ATOMIC_GET(csound->performance_epoch) & 1, 0);
+  EXPECT_EQ(api_call_of(csound), nullptr);
+  EXPECT_EQ(opcode_execution_phase(csound), OPCODE_IDLE);
+  EXPECT_EQ(opcode_dataspace_callback_depth(), 0);
+  EXPECT_EQ(opcode_dataspace_refcount(capturedObject->dataspace), 2);
+#endif
 }
 
 TEST_F(OpcodeRefcountTests, DeinitJumpRequeuesRetiredDataspace) {

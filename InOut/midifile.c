@@ -21,6 +21,7 @@
 */
 
 #include "csoundCore.h"
+#include "engine_clock.h"
 #include "midifile.h"
 #include <errno.h>
 
@@ -910,9 +911,9 @@ void csoundMIDIFileAdvance(CSOUND *csound)
          back). */
       if (midifile->rewound)
         midifile->rewound = 0;
-      else if (midifile->global_kcounter != csound->global_kcounter)
+      else if (midifile->global_kcounter != engine_global_kcounter(csound))
         midifile->counter += 1. / midifile->temposcal;
-      midifile->global_kcounter = csound->global_kcounter;
+      midifile->global_kcounter = engine_global_kcounter(csound);
     }
     midifile = midifile->nxt;
   }

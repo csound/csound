@@ -234,6 +234,37 @@ TEST_F(MidiRealtimeInputTests, TransportFlagsSurviveNoteMessages)
   cycle({}, 0);
 }
 
+class MidiNoteInstanceTests : public MidiRealtimeInputTests {
+ protected:
+  void options() override
+  {
+    ASSERT_EQ(csoundSetOption(csound, "--midi-key=31 --midi-velocity=32"), 0);
+    extraOrchestra = R"(
+      massign 1, 4
+      opcode MidiFrame(iKey:i, iVelocity:i):i
+        iCombined = iKey * 128 + iVelocity
+        xout iCombined
+      endop
+      instr 4
+        iCombined MidiFrame pindex(31), pindex(32)
+        chnset iCombined, "midiFrame"
+      endin
+    )";
+  }
+};
+
+TEST_F(MidiNoteInstanceTests, ExtraPfieldsReachUdoOnFreshAndReusedNotes)
+{
+  // pindex lets MIDI extend the p-fields beyond the instrument's parsed pmax.
+  for (unsigned char key : {60, 63}) {
+    const unsigned char velocity = key + 1;
+    cycle({0x90, key, velocity}, 0);
+    EXPECT_EQ(csoundGetControlChannel(csound, "midiFrame", nullptr),
+              key * 128 + velocity);
+    cycle({0x80, key, 0}, 0);
+  }
+}
+
 TEST_F(MidiRealtimeInputTests, ReadEndingOnAStatusIgnoresAnEarlierRead)
 {
   // The second read leaves the first one's 0x81 right after its status.

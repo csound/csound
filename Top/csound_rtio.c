@@ -20,6 +20,7 @@
     Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
 */
 #include "csoundCore.h"
+#include "engine_clock.h"
 #include "csmodule.h"
 
 /* dummy functions for the case when no real-time audio module is available */
@@ -339,7 +340,7 @@ csoundSetExternalMidiErrorStringCallback(CSOUND *csound,
 }
 
  cs_double csoundGetScoreTime(CSOUND *csound) {
-  cs_double curtime = csound->icurTimeSamples;
+  cs_double curtime = engine_time_samples(csound);
   cs_double esr = csound->esr;
   return curtime / esr;
 }

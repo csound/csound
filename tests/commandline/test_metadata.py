@@ -57,8 +57,9 @@ def validate_expectation(expect):
                     re.compile(pattern)
                 except re.error as error:
                     raise ValueError(f"invalid {stream}: {error}") from error
-    if status != 0 and not (expect.get("stderr") or expect.get("stderr_regex")):
-        raise ValueError("expected failures must declare a stderr diagnostic")
+    if status != 0 and not any(expect.get(key) for key in (
+            "stderr", "stderr_regex", "output", "output_regex")):
+        raise ValueError("expected failures must declare a stderr or output diagnostic")
 
 
 def load_test(path, root, profile="native"):

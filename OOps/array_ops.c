@@ -147,7 +147,7 @@ int32_t tabfill(CSOUND *csound, TABFILL *p)
           : status == OPCODE_COPY_CONTEXT
             ? Str("could not copy opcode object: incompatible context\n")
             : Str("opcode object changed during copy\n");
-        if (csound->mode == 1) return csound->InitError(csound, "%s", message);
+        if (opcode_execution_phase(csound) == OPCODE_INIT) return csound->InitError(csound, "%s", message);
         return csound->PerfError(csound, &p->h, "%s", message);
       }
       if (status == OPCODE_COPY_OK)

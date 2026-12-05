@@ -49,6 +49,22 @@ typedef struct _oparray {
 extern "C" {
 #endif
 
+#ifdef __BUILDING_LIBCSOUND
+static inline void *opcode_registry_mutex(CSOUND *csound) {
+  return csound->init_pass_threadlock != NULL ? csound->init_pass_threadlock
+                                             : csound->API_lock;
+}
+
+int32_t with_opcode_registry_lock(CSOUND *csound,
+                                 int32_t (*work)(CSOUND *, void *), void *data);
+OENTRIES *find_opcode_entries_locked(CSOUND *csound, char *shortName);
+int32_t add_opcode_defs(CSOUND *csound);
+int32_t add_opcode_def(CSOUND *csound, OENTRY *entry);
+void opcode_def_namespace_changed(CSOUND *csound, char *name);
+int32_t register_udo_entry(CSOUND *csound, const OENTRY *entry, int32_t prepend,
+                           struct opcodinfo *info);
+#endif
+
 int32_t opcode_info(CSOUND *csound, OPINFO *p);
 int32_t opcode_ref(CSOUND *csound, ASSIGN *p);
 int32_t opcode_object_info(CSOUND *csound, OPINFO *p);

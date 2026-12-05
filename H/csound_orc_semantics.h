@@ -23,6 +23,7 @@
 #ifndef CSOUND_ORC_SEMANTICS_H
 #define CSOUND_ORC_SEMANTICS_H
 
+#include <string.h>
 #include "csoundCore.h"
 #include "csound_orc.h"
 #include "csound_orc_structs.h"  /* CS_STRUCT_VAR public layout */
@@ -34,6 +35,26 @@
  on returned value.  Caller should compare the returned value with the
  passed in opname to see if it is different and thus requires csoundFree'ing. */
 #include "find_opcode.h"
+
+/* Compare the names in either spelling, ignoring an internal ':...;' wrapper. */
+static inline size_t strip_type_wrapper(const char *typeName, const char **core) {
+  size_t len = strlen(typeName);
+  if (len >= 2 && typeName[0] == ':' && typeName[len - 1] == ';') {
+    *core = typeName + 1;
+    return len - 2;
+  }
+  *core = typeName;
+  return len;
+}
+
+static inline int32_t type_names_equal(const char *a, const char *b) {
+  const char *ca, *cb;
+  size_t la, lb;
+  if (!a || !b) return 0;
+  la = strip_type_wrapper(a, &ca);
+  lb = strip_type_wrapper(b, &cb);
+  return la == lb && memcmp(ca, cb, la) == 0;
+}
 
 char *strip_extension(CSOUND *csound, const char *s);
 char* get_arg_type2(CSOUND* csound, TREE* tree, TYPE_TABLE* typeTable);

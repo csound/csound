@@ -1,0 +1,87 @@
+#ifndef CSOUND_ENGINE_CLOCK_H
+#define CSOUND_ENGINE_CLOCK_H
+
+#include "csoundCore.h"
+
+/* The render owner advances the clocks. Start and rewind reset them while
+   owning performance. A deferred init or host can observe an individual
+   clock at any time, without synchronizing unrelated engine state. */
+#if defined(CSOUND_SPLIT_ENGINE_CLOCK)
+/* Without aligned lock-free 64-bit accesses, publish each clock using
+   lock-free words. The single writer never retries. A reader retries only
+   if it crossed a publication, so it cannot combine halves of two values. */
+static inline void engine_clock_publish(ENGINE_CLOCK_WORDS *words,
+                                        uint64_t value)
+{
+  uint32_t seq = __atomic_load_n(&words->sequence, __ATOMIC_RELAXED);
+  __atomic_store_n(&words->sequence, seq + 1u, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&words->low, (uint32_t)value, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&words->high, (uint32_t)(value >> 32), __ATOMIC_SEQ_CST);
+  __atomic_store_n(&words->sequence, seq + 2u, __ATOMIC_SEQ_CST);
+}
+
+static inline uint64_t engine_clock_observe(const ENGINE_CLOCK_WORDS *words)
+{
+  for (;;) {
+    uint32_t seq = __atomic_load_n(&words->sequence, __ATOMIC_SEQ_CST);
+    if (seq & 1u)
+      continue;
+    uint32_t low = __atomic_load_n(&words->low, __ATOMIC_SEQ_CST);
+    uint32_t high = __atomic_load_n(&words->high, __ATOMIC_SEQ_CST);
+    if (seq == __atomic_load_n(&words->sequence, __ATOMIC_SEQ_CST))
+      return ((uint64_t)high << 32) | low;
+  }
+}
+
+#define ENGINE_CLOCK_GET(cs, field) engine_clock_observe(&(cs)->field##_words)
+#define ENGINE_CLOCK_SET(cs, field, value) do {                       \
+    (cs)->field = (value);                                           \
+    engine_clock_publish(&(cs)->field##_words, (uint64_t)(cs)->field); \
+  } while (0)
+
+#elif defined(MSVC)
+#define ENGINE_CLOCK_GET(cs, field) \
+  InterlockedCompareExchange64((volatile LONG64 *)&(cs)->field, 0, 0)
+#define ENGINE_CLOCK_SET(cs, field, value) \
+  ((void)InterlockedExchange64((volatile LONG64 *)&(cs)->field, (LONG64)(value)))
+
+#elif defined(HAVE_ATOMIC_BUILTIN) && __GCC_ATOMIC_LLONG_LOCK_FREE == 2
+#define ENGINE_CLOCK_GET(cs, field) __atomic_load_n(&(cs)->field, __ATOMIC_RELAXED)
+#define ENGINE_CLOCK_SET(cs, field, value) \
+  __atomic_store_n(&(cs)->field, (value), __ATOMIC_RELAXED)
+
+#else
+#define ENGINE_CLOCK_GET(cs, field) ((cs)->field)
+#define ENGINE_CLOCK_SET(cs, field, value) ((cs)->field = (value))
+#endif
+
+static inline uint64_t engine_kcounter(const CSOUND *csound)
+{
+  return (uint64_t)ENGINE_CLOCK_GET(csound, kcounter);
+}
+
+static inline uint64_t engine_global_kcounter(const CSOUND *csound)
+{
+  return (uint64_t)ENGINE_CLOCK_GET(csound, global_kcounter);
+}
+
+static inline int64_t engine_time_samples(const CSOUND *csound)
+{
+  return (int64_t)ENGINE_CLOCK_GET(csound, icurTimeSamples);
+}
+
+static inline void engine_advance_clock(CSOUND *csound)
+{
+#ifdef CSOUND_SPLIT_ENGINE_CLOCK
+  uint64_t cycle = csound->global_kcounter + 1u;
+  int64_t samples = csound->icurTimeSamples + csound->ksmps;
+#else
+  uint64_t cycle = engine_global_kcounter(csound) + 1u;
+  int64_t samples = engine_time_samples(csound) + csound->ksmps;
+#endif
+  ENGINE_CLOCK_SET(csound, global_kcounter, cycle);
+  ENGINE_CLOCK_SET(csound, kcounter, cycle);
+  ENGINE_CLOCK_SET(csound, icurTimeSamples, samples);
+}
+
+#endif

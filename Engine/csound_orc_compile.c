@@ -23,6 +23,8 @@
 */
 
 #include "csoundCore.h"
+#include "engine_clock.h"
+#include "csound_data_structures_internal.h"
 #include "csound_orc.h"
 #include "parse_param.h"
 #include <ctype.h>
@@ -38,6 +40,9 @@
 #include "namedins.h"
 #include "udo.h"
 #include "aops.h"
+#include "entry.h"
+#include "interlocks.h"
+#include "opcode.h"
 
 #include "csound_orc_expressions.h"
 
@@ -680,6 +685,12 @@ char* get_struct_expr_string(CSOUND* csound, TREE* structTree) {
 
 static char *strip_global_annotation(CSOUND *csound, const char *varName);
 
+/* Private to compiled call sites. Keep the resolved name and flags for
+   diagnostics and dependencies, with one argument slot after OPDS. */
+static OENTRY out_single_entry = {
+    "out.a", sizeof(OUTM), IR, "", "a", ochn, out_single
+};
+
 /**
  * Create an Opcode (OPTXT) from the AST node given for a given engineState
  */
@@ -741,13 +752,15 @@ static OPTXT *create_opcode(CSOUND *csound, TREE *root, INSTRTXT *ip,
       return NULL;
     }
     tp->opcod = strsav_string(csound, engineState, tp->oentry->opname);
-    ip->opdstot += tp->oentry->dsblksiz;
-
     /* BUILD ARG LISTS */
     {
       int32_t incount = tree_arg_list_count(root->right);
       int32_t outcount = tree_arg_list_count(root->left);
       int32_t argcount = 0;
+      if (tp->oentry == csound->builtin_variadic_out &&
+          incount == 1 && outcount == 0)
+        tp->oentry = &out_single_entry;
+      ip->opdstot += tp->oentry->dsblksiz;
       size_t m = sizeof(ARGLST) + (incount - 1) * sizeof(char *);
       tp->inlist = (ARGLST *)csound->ReAlloc(csound, tp->inlist, m);
       tp->inlist->count = incount;
@@ -1221,7 +1234,7 @@ static INSTRTXT *create_instrument0(CSOUND *csound, TREE *root,
   csound->kicvt = FMAXLEN / csound->ekr;
   csound->onedsr = FL(1.0) / csound->esr;
   csound->onedkr = FL(1.0) / csound->ekr;
-  csound->global_kcounter = csound->kcounter;
+  ENGINE_CLOCK_SET(csound, global_kcounter, engine_kcounter(csound));
 
   if (csound->ksmps != DFLT_KSMPS) {
     csoundReallocateVarPoolMemory(csound, engineState->varPool);
@@ -1603,8 +1616,8 @@ static int32_t named_instr_alloc(CSOUND *csound, char *s, INSTRTXT *ip,
               cs_hash_table_put(csound, engineState->instrumentNames,
                                 (char *)INSTR_NAME_FIRST, cur->next);
             } else {
-              cs_hash_table_remove(csound, engineState->instrumentNames,
-                                   (char *)INSTR_NAME_FIRST);
+              cs_hash_table_remove_owned(csound, engineState->instrumentNames,
+                                         INSTR_NAME_FIRST);
             }
           } else {
             prev->next = cur->next;
@@ -1773,8 +1786,8 @@ void named_instr_assign_numbers(CSOUND *csound,
     csound->Free(csound, inm);
     inm = nxtinm;
   }
-  cs_hash_table_remove(csound, engineState->instrumentNames,
-                       (char *)INSTR_NAME_FIRST);
+  cs_hash_table_remove_owned(csound, engineState->instrumentNames,
+                             INSTR_NAME_FIRST);
 }
 
 /** unlink it from instrument chain and
@@ -1851,7 +1864,7 @@ static void insert_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,
         csoundMessage(csound, Str("instr %" PRIi32 " redefined, "
                                   "replacing previous definition\n"), instrNum);
       /* inherit active & maxalloc flags */
-      instrtxt->active = engineState->instrtxtp[instrNum]->active;
+      instrtxt->active = PERF_ATOMIC_GET(engineState->instrtxtp[instrNum]->active);
       instrtxt->maxalloc = engineState->instrtxtp[instrNum]->maxalloc;
 
       /* here we should move the old instrument definition into a deadpool
@@ -1985,6 +1998,7 @@ static void varpool_merge(CSOUND *csound, ENGINE_STATE *current_state,
                                  gVar->varName, &varInit);
       csoundAddVariable(csound, current_state->varPool, var);
       var->memBlock = gVar->memBlock;
+      opcode_def_namespace_changed(csound, gVar->varName);
       if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
         csound->Message(csound, Str(" shadowing %p %d) %s:%s\n"), var, count,
                         gVar->varName, gVar->varType->varTypeName);
@@ -1994,6 +2008,7 @@ static void varpool_merge(CSOUND *csound, ENGINE_STATE *current_state,
       /* The parser's OpcodeDef is still in the linked list, but the hash now
          holds the InstrDef created for an instrument with the same name.
          Publish the current definition instead of the stale OpcodeDef. */
+      opcode_def_namespace_changed(csound, gVar->varName);
       if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
         csound->Message(csound, Str(" skipping stale %p %d) %s:%s\n"), gVar,
                         count, gVar->varName, gVar->varType->varTypeName);
@@ -2208,7 +2223,7 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   named_instr_publish_numbers(csound);
   csound_publish_latest_udos(csound);
   if (csound->oparms->numThreads > 1) {
-    ATOMIC_INCR(csound->dag_changed);
+    PERF_ATOMIC_ADD(csound->dag_changed, 1);
   }
 
   // VL 23-09-2022
@@ -3124,6 +3139,7 @@ int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async) {
     }
     context.csound = csound;
     context.enabled = 1;
+    context.execution = opcode_execution_current();
     previous = csoundWasiSwapCompileJumpContext(&context);
     /* Never borrow the render caller's jump buffer. Only parser failures
        recover here; compilation disables the target before publishing state. */

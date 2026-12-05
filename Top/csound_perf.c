@@ -21,6 +21,7 @@
 */
 
 #include "csoundCore.h"
+#include "engine_clock.h"
 #include "cs_par_base.h"
 #include "opcode.h"
 
@@ -42,6 +43,86 @@ inline static void mix_out(cs_float *out, const cs_float *in, uint32_t smps) {
 #ifdef PARCS
 #define INVALID (-1)
 #define WAIT (-2)
+/* The master and workers run the same vertex kernel. */
+static inline int32_t node_perf_instance(CSOUND *csound, INSDS *insds,
+                                        int32_t index, cs_double time_end,
+                                        OPCODE_EXECUTION *execution)
+{
+  if (!PERF_ATOMIC_GET(insds->init_done))
+    return 0;
+  execution->instrument = insds;
+  if (insds->offtim > 0 && time_end > insds->offtim) {
+    /* this is the last cycle of performance */
+    insds->ksmps_no_end = insds->no_end;
+  }
+  OPDS *opstart = (OPDS *)insds;
+  int32_t error = 0;
+  insds->spin = csound->spin;
+  insds->spout = csound->spout_tmp + index * csound->nspout;
+  if (insds->ksmps == csound->ksmps) {
+    insds->kcounter = csound->kcounter;
+    /* The chain belongs to insds; callbacks may redirect its pds. */
+    while (error == 0 && (opstart = opstart->nxtp) != NULL) {
+      /* In case of jumping need this repeat of opstart */
+      insds->pds = opstart;
+      error = (*opstart->perf)(csound, opstart); /* run each opcode */
+      opstart = insds->pds;
+    }
+  } else {
+    int32_t i, n = csound->nspout, start = 0;
+    int32_t lksmps = insds->ksmps;
+    int32_t incr = csound->nchnls * lksmps;
+    int32_t insmps = csound->inchnls * lksmps;
+    int32_t offset = insds->ksmps_offset;
+    int32_t early = insds->ksmps_no_end;
+    OPDS *opstart;
+
+    insds->kcounter = ((csound->kcounter - 1) * csound->ksmps / lksmps) + 1;
+    /* we have to deal with sample-accurate code
+       whole CS_KSMPS blocks are offset here, the
+       remainder is left to each opcode to deal with.
+    */
+    while (offset >= lksmps) {
+      offset -= lksmps;
+      start += incr;
+      insds->spin += csound->inchnls * lksmps;
+      insds->spout += lksmps;
+    }
+    insds->ksmps_offset = offset;
+    n -= early * csound->nchnls;
+    for (i = start; i < n;
+         i += incr, insds->spin += insmps, insds->spout += lksmps) {
+      insds->ksmps_no_end = i + incr >= n ? early % lksmps : 0;
+      opstart = (OPDS *)insds;
+      while (error == 0 &&
+             (opstart = opstart->nxtp) != NULL) {
+        insds->pds = opstart;
+        error = (*opstart->perf)(csound, opstart); /* run each opcode */
+        opstart = insds->pds;
+      }
+      insds->ksmps_offset = 0;
+      insds->kcounter++;
+    }
+  }
+  insds->ksmps_offset = 0; /* reset sample-accuracy offset */
+  insds->ksmps_no_end = 0; /* reset end of loop samples */
+  return error;
+}
+
+/* Fatal exits and deferred turnoffs run after the partition's readers finish. */
+static inline void parcs_finish(CSOUND *csound)
+{
+  int32_t jump = (int32_t)PERF_ATOMIC_GET(csound->parcs_jump);
+  if (UNLIKELY(jump != 0)) {
+    PERF_ATOMIC_SET(csound->parcs_jump, 0);
+    csoundLongJmp(csound, CSOUND_EXITJMP_SUCCESS - jump);
+  }
+  if (UNLIKELY(PERF_ATOMIC_GET(csound->parcs_perf_error))) {
+    PERF_ATOMIC_SET(csound->parcs_perf_error, 0);
+    instance_process_pending_turnoffs(csound);
+  }
+}
+
 /**
    Perform one partition of multicore execution
    essentially containing similar code as
@@ -49,9 +130,8 @@ inline static void mix_out(cs_float *out, const cs_float *in, uint32_t smps) {
    PARCS dispatching
 */
 inline static int32_t node_perf(CSOUND *csound, int32_t index,
-                               int32_t numThreads) {
-  INSDS *insds = NULL;
-  OPDS *opstart = NULL;
+                                int32_t numThreads,
+                                OPCODE_EXECUTION *execution) {
   int32_t errorcnt = 0;
   int32_t which_task;
   INSDS **task_map = (INSDS **)csound->dag_task_map;
@@ -59,8 +139,8 @@ inline static int32_t node_perf(CSOUND *csound, int32_t index,
   int32_t next_task = INVALID;
 
   while (1) {
-    int32_t done;
-    int32_t error = 0;
+    if (UNLIKELY(PERF_ATOMIC_GET(csound->parcs_jump) || init_jump_pending(csound)))
+      return errorcnt;
     which_task = dag_get_task(csound, index, numThreads, next_task);
     if(csoundGetDebug(csound) & DEBUG_PARCS)
       csound->Message(csound, "Select task %d %d\n", which_task, index);
@@ -70,90 +150,69 @@ inline static int32_t node_perf(CSOUND *csound, int32_t index,
       return errorcnt;
     /* VL: the validity of icurTime needs to be checked */
     time_end = (csound->ksmps + csound->icurTimeSamples) / csound->esr;
-    insds = task_map[which_task];
-#if defined(MSVC)
-    done = InterlockedExchangeAdd(&insds->init_done, 0);
-#elif defined(HAVE_ATOMIC_BUILTIN)
-    done = __atomic_load_n((int32_t *)&insds->init_done, __ATOMIC_SEQ_CST);
-#else
-    done = insds->init_done;
-#endif
-    if (done) {
-      if (insds->offtim > 0 && time_end > insds->offtim) {
-        /* this is the last cycle of performance */
-        insds->ksmps_no_end = insds->no_end;
-      }
-      opstart = (OPDS *)task_map[which_task];
-      if (insds->ksmps == csound->ksmps) {
-        insds->spin = csound->spin;
-        insds->spout = csound->spout_tmp + index * csound->nspout;
-        insds->kcounter = csound->kcounter;
-        csound->mode = 2;
-        /* The chain belongs to insds; callbacks may redirect its pds. */
-        while (error == 0 && (opstart = opstart->nxtp) != NULL) {
-          /* In case of jumping need this repeat of opstart */
-          insds->pds = opstart;
-          csound->op = opstart->optext->t.opcod;
-          error = (*opstart->perf)(csound, opstart); /* run each opcode */
-          opstart = insds->pds;
-        }
-        csound->mode = 0;
-      } else {
-        int32_t i, n = csound->nspout, start = 0;
-        int32_t lksmps = insds->ksmps;
-        int32_t incr = csound->nchnls * lksmps;
-        int32_t insmps = csound->inchnls * lksmps;
-        int32_t offset = insds->ksmps_offset;
-        int32_t early = insds->ksmps_no_end;
-        OPDS *opstart;
-        
-        insds->spin = csound->spin;
-        insds->spout = csound->spout_tmp + index * csound->nspout;
-        insds->kcounter = ((csound->kcounter - 1) * csound->ksmps / lksmps) + 1;
-        /* we have to deal with sample-accurate code
-           whole CS_KSMPS blocks are offset here, the
-           remainder is left to each opcode to deal with.
-        */
-        while (offset >= lksmps) {
-          offset -= lksmps;
-          start += incr;
-          insds->spin += csound->inchnls * lksmps;
-          insds->spout += lksmps;
-        }
-        insds->ksmps_offset = offset;
-        n -= early * csound->nchnls;
-        for (i = start; i < n;
-             i += incr, insds->spin += insmps, insds->spout += lksmps) {
-          insds->ksmps_no_end = i + incr >= n ? early % lksmps : 0;
-          opstart = (OPDS *)insds;
-          csound->mode = 2;
-          while (error == 0 &&
-                 (opstart = opstart->nxtp) != NULL) {
-            insds->pds = opstart;
-            csound->op = opstart->optext->t.opcod;
-            error = (*opstart->perf)(csound, opstart); /* run each opcode */
-            opstart = insds->pds;
-          }
-          csound->mode = 0;
-          insds->ksmps_offset = 0;
-          insds->kcounter++;
-        }
-      }
-      insds->ksmps_offset = 0; /* reset sample-accuracy offset */
-      insds->ksmps_no_end = 0; /* reset end of loop samples */
-    }
+    int32_t error = node_perf_instance(csound, task_map[which_task], index,
+                                       time_end, execution);
     if(csoundGetDebug(csound) & DEBUG_PARCS)
       csound->Message(csound, "Finished task %d\n", which_task);
     next_task = dag_end_task(csound, which_task);
     errorcnt += error; // update error count
-    error = 0;  // reset error check
   }
   return errorcnt;
 }
 
-int32_t csound_node_perf(CSOUND *csound, int32_t index,
-                         int32_t numThreads) {
-  return node_perf(csound, index, numThreads);
+/* A dispatched partition must report its exit and finish the barrier. */
+static CS_NOINLINE int32_t parcs_run_dag(CSOUND *csound, int32_t index,
+                                        int32_t numThreads, API_CALL *call)
+{
+  int32_t jump;
+  if ((jump = setjmp(call->target)) == 0) {
+    OPCODE_EXECUTION execution;
+    opcode_execution_enter(csound, &execution, OPCODE_PERF, NULL, NULL);
+    int32_t errors = node_perf(csound, index, numThreads, &execution);
+    opcode_execution_leave(&execution);
+    return errors;
+  }
+  call->jumped = jump;
+  return 0;
+}
+
+static int32_t parcs_partition(CSOUND *csound, int32_t index,
+                               int32_t numThreads, INSDS *sole)
+{
+  API_CALL call;
+  int32_t callbackDepth = opcode_dataspace_callback_depth();
+  int32_t errors;
+  api_call_begin(csound, &call);
+  if (sole != NULL) {
+    /* Init passes still need a local owner. With workers waiting for the next
+       dispatch, a fatal exit can unwind to the host's performance landing. */
+    call.forwardJumpDepth = callbackDepth;
+    OPCODE_EXECUTION execution;
+    opcode_execution_enter(csound, &execution, OPCODE_PERF, NULL, NULL);
+    cs_double time_end =
+      (csound->ksmps + csound->icurTimeSamples) / csound->esr;
+    if (UNLIKELY(csoundGetDebug(csound) & DEBUG_PARCS))
+      csound->Message(csound, "Select task 0 0\n");
+    errors = node_perf_instance(csound, sole, 0, time_end, &execution);
+    if (UNLIKELY(csoundGetDebug(csound) & DEBUG_PARCS))
+      csound->Message(csound, "Finished task 0 0\n");
+    opcode_execution_leave(&execution);
+  } else {
+    errors = parcs_run_dag(csound, index, numThreads, &call);
+  }
+  long jump = call.jumped;
+  if (UNLIKELY(jump != 0)) {
+    long expected = 0;
+    (void)PERF_ATOMIC_CMP_XCH(&csound->parcs_jump, jump, expected);
+    opcode_dataspace_unwind_to(callbackDepth);
+  }
+  api_call_end(&call);
+  return errors;
+}
+
+int32_t csound_node_perf(CSOUND *csound, int32_t index, int32_t numThreads)
+{
+  return parcs_partition(csound, index, numThreads, NULL);
 }
 
 /**
@@ -185,21 +244,21 @@ unsigned long kperf_thread(void *cs) {
 #ifdef PARCS_USE_LOCK_BARRIER
     csound->WaitBarrier(csound->barrier1);
 #else
-    do parflag = ATOMIC_GET(csound->parflag);
+    do parflag = PERF_ATOMIC_GET(csound->parflag);
     while(parflag == taskflag);
     taskflag = parflag;
 #endif
-    if (ATOMIC_GET(csound->multiThreadedComplete) == 1) {
+    if (PERF_ATOMIC_GET(csound->multiThreadedComplete) == 1) {
       // exit thread on performance end
       return 0UL;
     }
-    err = node_perf(csound, index, numThreads);
+    err = csound_node_perf(csound, index, numThreads);
     if(err)
       csoundErrorMsg(csound, "%s %d \n",  Str("error in thread"), index);
 #ifdef PARCS_USE_LOCK_BARRIER
     csound->WaitBarrier(csound->barrier2);
 #else
-    ATOMIC_SET(csound->taskflag[index], parflag);
+    PERF_ATOMIC_SET(csound->taskflag[index], parflag);
 #endif
   }
   return 0UL;
@@ -210,9 +269,11 @@ unsigned long kperf_thread(void *cs) {
    Run one active instrument instance for a single control cycle.
 */
 static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
-                                      cs_double time_end) {
+                                      cs_double time_end,
+                                      OPCODE_EXECUTION *execution) {
   int32_t done = ATOMIC_GET(ip->init_done);
   if (done == 1) { /* if init-pass has been done */
+    execution->instrument = ip;
     if (UNLIKELY(csound->oparms->sampleAccurate && ip->offtim > 0 &&
                  time_end > ip->offtim)) {
       /* this is the last cycle of performance */
@@ -228,16 +289,13 @@ static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
     ip->spout = csound->spout_tmp;
     ip->kcounter = csound->kcounter;
     if (ip->ksmps == csound->ksmps) {
-      csound->mode = 2;
       /* Keep the owner, but reread pds after callbacks for jumps. */
       while (error == 0 && opstart != NULL &&
              (opstart = opstart->nxtp) != NULL && ip->actflg) {
         ip->pds = opstart;
-        csound->op = opstart->optext->t.opcod;
         error = (*opstart->perf)(csound, opstart); /* run each opcode */
         opstart = ip->pds;
       }
-      csound->mode = 0;
     } else {
       int32_t inner_error = 0;
       int32_t i, n = csound->nspout, start = 0;
@@ -266,15 +324,12 @@ static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
         ip->ksmps_no_end = i + incr >= n ? early % lksmps : 0;
         ip->kcounter++;
         local_opstart = (OPDS *)ip;
-        csound->mode = 2;
         while (inner_error == 0 && (local_opstart = local_opstart->nxtp) != NULL &&
                ip->actflg) {
           ip->pds = local_opstart;
-          csound->op = local_opstart->optext->t.opcod;
           inner_error = (*local_opstart->perf)(csound, local_opstart); /* run each opcode */
           local_opstart = ip->pds;
         }
-        csound->mode = 0;
         ip->ksmps_offset = 0;
       }
     }
@@ -291,8 +346,7 @@ static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
 int32_t kperf(CSOUND *csound) {
   INSDS *ip;
   /* update orchestra time */
-  csound->kcounter = ++(csound->global_kcounter);
-  csound->icurTimeSamples += csound->ksmps;
+  engine_advance_clock(csound);
   csound->curBeat += csound->curBeat_inc;
 
   /* call message_dequeue to run API calls */
@@ -319,14 +373,22 @@ int32_t kperf(CSOUND *csound) {
   if (csound->multiThreadedThreadInfo != NULL) {
     /* multicore performance (must avoid unsynchronized actanchor walks) */
     int32_t use_multicore = 1;
-    if (ATOMIC_GET(csound->dag_changed)) {
+    if (PERF_ATOMIC_GET(csound->dag_changed)) {
       if (!dag_build(csound, NULL))
         use_multicore = 0;
-    } else if (csound->dag_num_active > 0) {
+    } else if (csound->dag_num_active > 1) {
       dag_reinit(csound); /* set to initial state */
     }
 
-    if (use_multicore) {
+    if (use_multicore && csound->dag_num_active == 1) {
+      /* Keep workers parked at the same phase through a sole-vertex block.
+         The master still owns a landing for init entered from performance. */
+      int32_t error = parcs_partition(csound, 0, 1, csound->dag_task_map[0]);
+      if (UNLIKELY(error != 0))
+        csoundErrorMsg(csound, "%s", Str("error in thread 1\n"));
+      parcs_finish(csound);
+      csound->multiThreadedDag = NULL;
+    } else if (use_multicore) {
       if (csound->dag_num_active > 0) {
         int32_t k, error = 0;
         int32_t n = csound->oparms->numThreads;
@@ -334,10 +396,10 @@ int32_t kperf(CSOUND *csound) {
 #ifdef PARCS_USE_LOCK_BARRIER
         csound->WaitBarrier(csound->barrier1);
 #else
-        int32_t parflag = !ATOMIC_GET(csound->parflag);
-        ATOMIC_SET(csound->parflag, parflag);
+        int32_t parflag = !PERF_ATOMIC_GET(csound->parflag);
+        PERF_ATOMIC_SET(csound->parflag, parflag);
 #endif
-        error = node_perf(csound, 0, n);
+        error = csound_node_perf(csound, 0, n);
         if (error)
           csoundErrorMsg(csound, "%s", Str("error in thread 1\n"));
 
@@ -349,11 +411,13 @@ int32_t kperf(CSOUND *csound) {
           int32_t i;
           do {
             for (i = 1; i < n; i++)
-              if (ATOMIC_GET(csound->taskflag[i]) != parflag)
+              if (PERF_ATOMIC_GET(csound->taskflag[i]) != parflag)
                 break;
           } while (i < n);
         }
 #endif
+        parcs_finish(csound);
+
         /* do the mixing of thread buffers */
         for (k = 1; k < csound->oparms->numThreads; k++)
           mix_out(csound->spout_tmp, csound->spout_tmp +
@@ -364,12 +428,15 @@ int32_t kperf(CSOUND *csound) {
       /* Contended dirty-DAG serial fallback: read published snapshot safely. */
       const DAG_ACTIVE_SNAPSHOT *snap = dag_load_active_snapshot(csound);
       if (snap != NULL && snap->count > 0) {
+        OPCODE_EXECUTION execution;
+        opcode_execution_enter(csound, &execution, OPCODE_PERF, NULL, NULL);
         int32_t idx;
         cs_double time_end =
           (csound->ksmps + csound->icurTimeSamples) / csound->esr;
         for (idx = 0; idx < snap->count; idx++) {
-          kperf_run_instance(csound, snap->items[idx], time_end);
+          kperf_run_instance(csound, snap->items[idx], time_end, &execution);
         }
+        opcode_execution_leave(&execution);
       }
     }
     csound->spoutran(csound); /* send to audio_out */
@@ -379,11 +446,13 @@ int32_t kperf(CSOUND *csound) {
 
   ip = csound->actanchor.nxtact;
   if (ip != NULL) {
+    OPCODE_EXECUTION execution;
+    opcode_execution_enter(csound, &execution, OPCODE_PERF, NULL, NULL);
     cs_double time_end = (csound->ksmps + csound->icurTimeSamples) / csound->esr;
 
     while (ip != NULL) { /* for each instr active:  */
       INSDS *nxt = ip->nxtact;
-      kperf_run_instance(csound, ip, time_end);
+      kperf_run_instance(csound, ip, time_end, &execution);
       if (nxt == NULL) {
         ip = ip->nxtact;
       /* VL 13.04.21 this allows for deletions to operate
@@ -396,6 +465,7 @@ int32_t kperf(CSOUND *csound) {
            in the chain making sure turnoff also works  */
       }
     }
+    opcode_execution_leave(&execution);
   }
   csound->spoutran(csound); /* send to audio_out */
   return 0;
@@ -435,7 +505,7 @@ static int32_t performance_jumped(CSOUND *csound, int32_t returnValue,
     csoundUnlockMutex(csound->API_lock);
 #ifdef PARCS
   if (csound->oparms->numThreads > 1)
-    ATOMIC_INCR(csound->dag_changed);
+    PERF_ATOMIC_ADD(csound->dag_changed, 1);
 #endif
   return ((returnValue - CSOUND_EXITJMP_SUCCESS) | CSOUND_EXITJMP_SUCCESS);
 }
@@ -472,11 +542,11 @@ static int32_t performance_jumped(CSOUND *csound, int32_t returnValue,
       if (!csound->oparms->realtime) // no API lock in realtime mode
         csoundUnlockMutex(csound->API_lock);
       if (csound->oparms->numThreads > 1) {
-        ATOMIC_SET(csound->multiThreadedComplete, 1);
+        PERF_ATOMIC_SET(csound->multiThreadedComplete, 1);
 #ifdef PARCS_USE_LOCK_BARRIER
         csound->WaitBarrier(csound->barrier1);
 #else
-        ATOMIC_SET(csound->parflag, !ATOMIC_GET(csound->parflag));
+        PERF_ATOMIC_SET(csound->parflag, !PERF_ATOMIC_GET(csound->parflag));
 #endif
       }
       csoundMessage(csound, Str("end of Performance\n"));
@@ -532,11 +602,11 @@ int32_t perform_buffer(CSOUND *csound) {
         if (!csound->oparms->realtime) // no API lock in realtime mode
           csoundUnlockMutex(csound->API_lock);
         if (csound->oparms->numThreads > 1) {
-        ATOMIC_SET(csound->multiThreadedComplete, 1);
+        PERF_ATOMIC_SET(csound->multiThreadedComplete, 1);
 #ifdef PARCS_USE_LOCK_BARRIER
         csound->WaitBarrier(csound->barrier1);
 #else
-        ATOMIC_SET(csound->parflag, !ATOMIC_GET(csound->parflag));
+        PERF_ATOMIC_SET(csound->parflag, !PERF_ATOMIC_GET(csound->parflag));
 #endif
         }
         api_call_end(&call);

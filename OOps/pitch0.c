@@ -82,20 +82,20 @@ int32_t instcount(CSOUND *csound, INSTCNT *p)
       int32_t tot = 1;
       for (n=1; n<csound->engineState.maxinsno; n++)
         if (csound->engineState.instrtxtp[n]) { /* If it exists */
-          tot += ((*p->opt) ? csound->engineState.instrtxtp[n]->instcnt :
-                              csound->engineState.instrtxtp[n]->active);
+          tot += ((*p->opt) ? PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->instcnt) :
+                              PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->active));
           if (*p->norel && !*p->opt)
-            tot -= csound->engineState.instrtxtp[n]->pending_release;
+            tot -= PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->pending_release);
         }
       *p->cnt = (cs_float)tot;
     }
     else {
       //csound->Message(csound, "Instr %p \n", csound->engineState.instrtxtp[n]);
       *p->cnt = ((*p->opt) ?
-                 (cs_float) csound->engineState.instrtxtp[n]->instcnt :
-                 (cs_float) csound->engineState.instrtxtp[n]->active);
+                 (cs_float) PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->instcnt) :
+                 (cs_float) PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->active));
       if (*p->norel && !*p->opt)
-        *p->cnt -= csound->engineState.instrtxtp[n]->pending_release;
+        *p->cnt -= PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->pending_release);
     }
 
     return OK;
@@ -114,19 +114,19 @@ int32_t instcount_S(CSOUND *csound, INSTCNT *p)
       int32_t tot = 1;
       for (n=1; n<csound->engineState.maxinsno; n++)
         if (csound->engineState.instrtxtp[n]) { /* If it exists */
-          tot += ((*p->opt) ? csound->engineState.instrtxtp[n]->instcnt :
-                              csound->engineState.instrtxtp[n]->active);
+          tot += ((*p->opt) ? PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->instcnt) :
+                              PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->active));
           if (*p->norel && !*p->opt)
-            tot -= csound->engineState.instrtxtp[n]->pending_release;
+            tot -= PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->pending_release);
         }
       *p->cnt = (cs_float)tot;
     }
     else {
       *p->cnt = ((*p->opt) ?
-                 (cs_float) csound->engineState.instrtxtp[n]->instcnt :
-                 (cs_float) csound->engineState.instrtxtp[n]->active);
+                 (cs_float) PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->instcnt) :
+                 (cs_float) PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->active));
       if (*p->norel && !*p->opt)
-        *p->cnt -= csound->engineState.instrtxtp[n]->pending_release;
+        *p->cnt -= PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->pending_release);
     }
 
     return OK;
