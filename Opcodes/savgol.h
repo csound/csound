@@ -89,12 +89,22 @@ typedef struct {
     cs_float *deriv;
     cs_float *delta;
     // private
-    AUXCH coeffs;     // winsize scaled doubles for the requested derivative
+    AUXCH coeffs;     // winsize taps for the requested derivative
     AUXCH buffer_mem; // a-rate: (winsize - 1) history samples + ksmps
                       // k-rate: winsize samples used as a ring buffer
     cs_float *buffer_ptr;
     uint32_t winsize_i;
     uint32_t write_pos; // k-rate only: next ring slot to overwrite
+#ifdef USE_FLOAT
+    int64_t scale_exponent;
+    int32_t kernel_exponent;
+    int32_t invalid_scale;
+    cs_float fast_scale;
+    cs_float fast_minimum;
+    uint32_t last_sample_bits;
+    uint32_t same_samples;
+    int32_t derivative;
+#endif
 } SAVGOL;
 
 typedef struct {
