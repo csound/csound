@@ -38,6 +38,8 @@ nchnls = 1
 giFont sfload "keynum.sf2"
 sfpassign 0, giFont, 0
 gkDone init 0
+gkLoopPeak0 init 0
+gkLoopPeak2 init 0
 
 instr 1
   kCycle init 0
@@ -64,7 +66,10 @@ instr 1
   kInstrM = abs(k(aI) - k(aJ)) + abs(k(aK) - k(aJ))
   kLoop = abs(k(aLL) - k(aSL)) + abs(k(aLR) - k(aSR)) + abs(k(aTL) - k(aSL)) + abs(k(aTR) - k(aSR))
   ; The ramp is never 0, so a zone that plays is never silent.
-  kSound = min(abs(k(aPL)) + abs(k(aPR)), abs(k(aRL)) + abs(k(aRR)), abs(k(aM)), abs(k(aO)), abs(k(aI)), abs(k(aK)))
+  kSound = min(abs(k(aPL)) + abs(k(aPR)), abs(k(aRL)) + abs(k(aRR)), abs(k(aM)), abs(k(aO)), abs(k(aIL)) + abs(k(aIR)), abs(k(aKL)) + abs(k(aKR)), abs(k(aI)), abs(k(aK)))
+  ; The looper fades in, so it may start at 0: check its peak at the end.
+  gkLoopPeak0 = max(gkLoopPeak0, abs(k(aLL)) + abs(k(aLR)))
+  gkLoopPeak2 = max(gkLoopPeak2, abs(k(aTL)) + abs(k(aTR)))
   if kPlay != 0 || kMono != 0 || kInstr != 0 || kInstrM != 0 || kLoop != 0 || kSound <= 0 then
     printks "SoundFont keynum mismatch, cycle %g: %g %g %g %g %g, level %g\n", 0, kCycle, kPlay, kMono, kInstr, kInstrM, kLoop, kSound
     exitnowk -1
@@ -76,7 +81,8 @@ instr 1
 endin
 
 instr 99
-  if i(gkDone) != 1 then
+  if i(gkDone) != 1 || i(gkLoopPeak0) <= 0 || i(gkLoopPeak2) <= 0 then
+    prints "SoundFont keynum: done %g, looper peaks %g %g\n", i(gkDone), i(gkLoopPeak0), i(gkLoopPeak2)
     exitnow -1
   endif
 endin
