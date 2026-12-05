@@ -853,32 +853,49 @@ static void lineto_ramp_start(LINETO_RAMP *ramp, cs_float target,
     ramp->inv_duration = FL(1.0) / duration;
     /* No finite binary32 count equals UINT64_MAX. Use it for an indefinite
        ramp, including a positive time whose period count overflows. */
-    ramp->remaining = duration < 0x1p64f ? (uint64_t)duration : UINT64_MAX;
+    if (LIKELY(duration < 0x1p32f))
+      ramp->remaining = (uint32_t)duration;
+    else
+      ramp->remaining = duration < 0x1p64f ? (uint64_t)duration : UINT64_MAX;
 }
 
 static void lineto_ramp_advance(LINETO_RAMP *ramp, cs_float target)
 {
-    if (ramp->remaining != UINT64_MAX && --ramp->remaining == 0) {
-      ramp->output = target;
-      return;
-    }
-
-    const uint64_t elapsed = ramp->elapsed;
-    ramp->elapsed += elapsed != UINT64_MAX;
-    const cs_float from_start = (cs_float)ramp->elapsed * ramp->inv_duration;
-    const cs_float from_end = ramp->remaining != UINT64_MAX
-      ? (cs_float)ramp->remaining * ramp->inv_duration
-      : FL(1.0) - from_start;
-    cs_double increment;
+    uint64_t remaining = ramp->remaining;
     /* Evaluate from the nearer endpoint. Small increments retain their
        effect, and halving an overflowing span keeps the product finite. */
-    if (from_start <= from_end || !isfinite(ramp->start) || !isfinite(target)) {
-      CS_SMOOTH_DELTA(increment, target, ramp->start, FL(0.0), from_start);
-      ramp->output = ramp->start + increment;
+    bool from_end;
+    cs_float progress;
+    if (LIKELY(remaining != UINT64_MAX)) {
+      ramp->remaining = --remaining;
+      if (remaining == 0) {
+        ramp->output = target;
+        return;
+      }
+
+      const uint64_t elapsed = ++ramp->elapsed;
+      from_end = elapsed > remaining && isfinite(ramp->start) && isfinite(target);
+      const uint64_t periods = from_end ? remaining : elapsed;
+      /* Most ramps fit a count that the hardware can convert directly. */
+      const cs_float count = periods <= UINT32_MAX
+        ? (cs_float)(uint32_t)periods : (cs_float)periods;
+      progress = count * ramp->inv_duration;
     }
     else {
-      CS_SMOOTH_DELTA(increment, ramp->start, target, FL(0.0), from_end);
+      ramp->elapsed += ramp->elapsed != UINT64_MAX;
+      progress = (cs_float)ramp->elapsed * ramp->inv_duration;
+      from_end = progress > FL(0.5) && isfinite(ramp->start) && isfinite(target);
+      if (from_end) progress = FL(1.0) - progress;
+    }
+
+    cs_double increment;
+    if (from_end) {
+      CS_SMOOTH_DELTA(increment, ramp->start, target, FL(0.0), progress);
       ramp->output = target + increment;
+    }
+    else {
+      CS_SMOOTH_DELTA(increment, target, ramp->start, FL(0.0), progress);
+      ramp->output = ramp->start + increment;
     }
 }
 

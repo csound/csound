@@ -1295,9 +1295,12 @@ static uint64_t stm_period_time_units(CSOUND *csound, const INSDS *ip) {
         uint32_t engine_rate = (uint32_t) engine_sr;
         uint32_t local_rate = (uint32_t) ip->esr;
         uint32_t half = local_rate / 2U;
+        /* Two 32-bit factors leave enough room for the rounding term.
+           Only very large blocks need the 64-bit overflow check. */
         if (engine_sr == (cs_double) engine_rate &&
             ip->esr == (cs_double) local_rate &&
-            frames <= (UINT64_MAX - half) / engine_rate)
+            (frames <= UINT32_MAX ||
+             frames <= (UINT64_MAX - half) / engine_rate))
             return (frames * engine_rate + half) / local_rate;
     }
 #endif

@@ -1,6 +1,24 @@
 #ifndef CSOUND_SMOOTHING_H
 #define CSOUND_SMOOTHING_H
 
+#ifdef USE_FLOAT
+/* Keep the rounding steps of compensated updates in registers where possible. */
+#if defined(__clang__)
+#define CS_SMOOTH_ORDER \
+    _Pragma("clang fp reassociate(off)") \
+    _Pragma("clang fp contract(off)")
+#define CS_SMOOTH_ROUND(name, expression) const cs_double name = (expression)
+#elif defined(__GNUC__) && defined(__riscv_float_abi_single) && __riscv_xlen == 32
+#define CS_SMOOTH_ORDER
+#define CS_SMOOTH_ROUND(name, expression) \
+    cs_double name = (expression); \
+    __asm__ __volatile__ ("" : "+f" (name))
+#else
+#define CS_SMOOTH_ORDER
+#define CS_SMOOTH_ROUND(name, expression) volatile cs_double name = (expression)
+#endif
+#endif
+
 typedef struct {
   cs_double pole;
 #ifdef USE_FLOAT
@@ -56,11 +74,12 @@ typedef struct {
     if (LIKELY(isfinite(smooth_difference))) \
       (result) = (weight) * (smooth_difference + (residual)); \
     else { \
-      volatile cs_double smooth_half_to = (to) * FL(0.5); \
-      volatile cs_double smooth_half_from = (from) * FL(0.5); \
-      volatile cs_double smooth_half_delta = smooth_half_to - smooth_half_from; \
-      volatile cs_double smooth_half_step = \
-        (weight) * (smooth_half_delta + (residual) * FL(0.5)); \
+      CS_SMOOTH_ORDER \
+      CS_SMOOTH_ROUND(smooth_half_to, (to) * FL(0.5)); \
+      CS_SMOOTH_ROUND(smooth_half_from, (from) * FL(0.5)); \
+      CS_SMOOTH_ROUND(smooth_half_delta, smooth_half_to - smooth_half_from); \
+      CS_SMOOTH_ROUND(smooth_half_step, \
+                      (weight) * (smooth_half_delta + (residual) * FL(0.5))); \
       (result) = smooth_half_step * FL(2.0); \
     } \
   } while (0)
@@ -74,11 +93,12 @@ typedef struct {
       (lost) = FL(0.0); \
     } \
     else { \
+      CS_SMOOTH_ORDER \
       CS_SMOOTH_DELTA(smooth_update, smooth_input, (state), (lost), (coeff).weight); \
       /* Retain additions below one ULP, also when fast-math is enabled. */ \
-      volatile cs_double smooth_step = smooth_update - (lost); \
-      volatile cs_double smooth_next = (state) + smooth_step; \
-      volatile cs_double smooth_applied = smooth_next - (state); \
+      CS_SMOOTH_ROUND(smooth_step, smooth_update - (lost)); \
+      CS_SMOOTH_ROUND(smooth_next, (state) + smooth_step); \
+      CS_SMOOTH_ROUND(smooth_applied, smooth_next - (state)); \
       (lost) = smooth_applied - smooth_step; \
       (state) = smooth_next; \
     } \
