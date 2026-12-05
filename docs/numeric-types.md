@@ -62,6 +62,21 @@ their required types. A few envelopes and accumulators keep `double` where
 single precision loses small updates. Bundled third-party code keeps its own
 types.
 
+## Precision lint
+
+The `Precision types` job in the `Lint` workflow reports explicit `float`
+and `double` keywords in tracked C-family sources and headers, including
+macros and inactive platform branches. It runs without a Csound build.
+Each finding gives the file, line, and column. The scan omits bundled
+third-party code and the declarations that define `cs_float` and `cs_double`.
+Review findings at fixed-width interfaces before changing their types.
+
+With `python3-clang-19` installed on Ubuntu 24.04, run the same check locally.
+
+```sh
+/usr/bin/python3 scripts/check_precision_types.py
+```
+
 ## Helper names and bindings
 
 Use `CS_FLOAT2LONG`, `CS_FLOAT2LRND`, `CS_FLOAT2LONG64`, `CS_FLOAT2LRND64`,
