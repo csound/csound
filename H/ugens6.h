@@ -39,7 +39,14 @@ typedef struct {
 typedef struct {
         OPDS    h;
         cs_float   *rslt, *xsig, *istor;
+#ifdef USE_FLOAT
+        struct {
+          cs_double value, tail;
+          int exponent;
+        } sum;
+#else
         cs_float64  prev;
+#endif
 } INTEGRATE;
 
 typedef struct {

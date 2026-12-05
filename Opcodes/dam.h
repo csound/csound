@@ -24,6 +24,13 @@
 #include "stdopcod.h"
 #define POWER_BUFSIZE 1000
 
+#ifdef USE_FLOAT
+typedef struct {
+   cs_double value, tail;
+   int exponent;
+} DAM_VALUE;
+#endif
+
 typedef struct {
    OPDS h ;
 
@@ -35,11 +42,16 @@ typedef struct {
    cs_float *rtime ;         /* Raise/Fall times */
    cs_float *ftime ;
 
+#ifdef USE_FLOAT
+   DAM_VALUE rspeed, fspeed, gain;
+   cs_double power, power_tail;
+#else
    cs_float64 rspeed ;
    cs_float64 fspeed ;
 
    cs_float64 gain ;     /* Preserve per-sample steps during slow gain changes. */
    cs_float64 power ;    /* Limit cancellation drift in the running sum. */
+#endif
    cs_float powerBuffer[POWER_BUFSIZE] ;
    cs_float *powerPos ;
    cs_float kthr;
