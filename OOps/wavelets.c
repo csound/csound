@@ -1855,16 +1855,9 @@ int32_t swtamp(CSOUND *csound, SWTAMP *p) {
     p->lastFrame++;
   }
   out->framecount = p->lastFrame;
-  if (p->lastFrame > 0) {
-    size_t slot = (size_t) ((p->lastFrame - 1) % (uint64_t) out->historyCount);
-    memcpy(out->frame.auxp,
-           (const cs_float *) out->history.auxp + slot * (size_t) p->capacity,
-           bytes);
-  } else {
-    memcpy(out->frame.auxp, in->frame.auxp, bytes);
-    swtamp_apply_frame((cs_float *) out->frame.auxp, p->capacity,
-                       gain, mode, drive, ftp);
-  }
+  memcpy(out->frame.auxp, in->frame.auxp, bytes);
+  swtamp_apply_frame((cs_float *) out->frame.auxp, p->capacity,
+                     gain, mode, drive, ftp);
   out->revision++;
   return OK;
 }
