@@ -4001,7 +4001,11 @@ int32_t tabslice_perf(CSOUND *csound, TABSLICE *p)
     }
   }
   p->tab->sizes[0] = size;
-  if (UNLIKELY((error = tabslice_string_capacity(p, start, inc, size)) != NULL))
+  /* Outside realtime, preserve the historical behaviour where string_copy_value
+     may grow a destination string buffer. Under --realtime there must be no
+     allocation, so reject before copying. */
+  if (csound->oparms->realtime &&
+      UNLIKELY((error = tabslice_string_capacity(p, start, inc, size)) != NULL))
     return csound->PerfError(csound, &p->h, "%s\n", error);
   tabslice_copy(csound, p, start, inc, size);
   return OK;
