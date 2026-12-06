@@ -282,6 +282,81 @@ int32_t swtamp_mul_kswt_perf(CSOUND *csound, SWTAMP_KSWT *p);
 int32_t swtamp_mul_swtk_init(CSOUND *csound, SWTAMP_SWTK *p);
 int32_t swtamp_mul_swtk_perf(CSOUND *csound, SWTAMP_SWTK *p);
 
+typedef struct {
+  OPDS h;
+  SWTDAT *out;
+  SWTDAT *in1;
+  SWTDAT *in2;
+  MYFLT *kbal;
+  int32_t N;
+  int32_t H;
+  int32_t J;
+  int32_t bands;
+  int32_t capacity;
+  int32_t historyCount;
+  uint64_t lastFrame;
+  uint64_t cursor1;
+  uint64_t cursor2;
+  uint64_t generation1;
+  uint64_t generation2;
+  int64_t streamStart1;
+  int64_t streamStart2;
+} SWTMIX;
+
+typedef struct {
+  OPDS h;
+  SWTDAT *out;
+  SWTDAT *in1;
+  SWTDAT *in2;
+  int32_t N;
+  int32_t H;
+  int32_t J;
+  int32_t bands;
+  int32_t capacity;
+  int32_t historyCount;
+  uint64_t lastFrame;
+  uint64_t cursor1;
+  uint64_t cursor2;
+  uint64_t generation1;
+  uint64_t generation2;
+  int64_t streamStart1;
+  int64_t streamStart2;
+} SWTMIXADD;
+
+typedef struct {
+  OPDS h;
+  SWTDAT *out;
+  SWTDAT *in1;
+  SWTDAT *in2;
+  MYFLT *kmode;
+  MYFLT *kparam;
+  int32_t N;
+  int32_t H;
+  int32_t J;
+  int32_t bands;
+  int32_t capacity;
+  int32_t historyCount;
+  uint64_t lastFrame;
+  uint64_t cursor1;
+  uint64_t cursor2;
+  uint64_t generation1;
+  uint64_t generation2;
+  int64_t streamStart1;
+  int64_t streamStart2;
+  int32_t activeMode;
+  int32_t activeMetric;
+  AUXCH prevWin;   /* bands: previous hop winner 0/1 */
+  AUXCH prevG1;    /* bands: previous hop gain for in1 */
+  AUXCH prevG2;    /* bands: previous hop gain for in2 */
+} SWTSEAMIX;
+
+int32_t swtmixset(CSOUND *csound, SWTMIX *p);
+int32_t swtmix(CSOUND *csound, SWTMIX *p);
+int32_t swtmixaddset(CSOUND *csound, SWTMIXADD *p);
+int32_t swtmixadd(CSOUND *csound, SWTMIXADD *p);
+int32_t swtseamixset(CSOUND *csound, SWTSEAMIX *p);
+int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p);
+
 #ifdef __cplusplus
 }
 #endif
