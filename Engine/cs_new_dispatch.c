@@ -41,6 +41,9 @@
 #include "entry.h"
 #include "opcode.h"
 #include "udo.h"
+#include "csound_standard_types.h"
+#include "arrays_internal.h"
+#include "csound_orc_structs.h"
 #include <stdbool.h>
 
 #if defined(_MSC_VER)
@@ -482,7 +485,135 @@ static inline OPCODINFO *load_latest_udo(const OPCODINFO *udo)
 #endif
 }
 
-static void dag_collect_instr_deps(INSTRTXT *instr, DAG_INSTR_DEPS *deps,
+/* A global array view and its owner have different variable pointers but the
+   same backing storage. Key dependencies by the sidecar so they cannot run in
+   parallel. Unshared arrays keep the established variable-pointer key. The
+   sidecar read is synchronized; the returned pointer is only compared during
+   this DAG build. */
+static void *dag_global_arg_key(CSOUND *csound, ARG *arg)
+{
+    CS_VARIABLE *var;
+    ARRAYDAT *array;
+    void *key;
+
+    if (arg == NULL || arg->type != ARG_GLOBAL || arg->argPtr == NULL ||
+        arg->structPath != NULL) {
+      return arg != NULL ? arg->argPtr : NULL;
+    }
+    var = (CS_VARIABLE *)arg->argPtr;
+    if (var->varType == &CS_VAR_TYPE_ARRAY && var->memBlock != NULL) {
+      array = (ARRAYDAT *)&var->memBlock->value;
+      key = csound_array_storage_key(csound, array);
+      if (key != NULL) {
+        return key;
+      }
+    }
+    return arg->argPtr;
+}
+
+/* Resolve the ARRAYDAT of a global struct-member array argument. Struct-member
+   arguments keep the parent variable as their dependency key, so a view of the
+   member also needs the member's storage key: otherwise a direct writer and the
+   view user share no key once the creating instrument is gone. Returns NULL
+   when the path does not name a resolvable array member. */
+static ARRAYDAT *dag_struct_member_array(ARG *arg)
+{
+    CS_VARIABLE *var;
+    cs_float *value;
+    const char *path;
+
+    if (arg == NULL || arg->type != ARG_GLOBAL || arg->argPtr == NULL ||
+        arg->structPath == NULL) {
+      return NULL;
+    }
+    var = (CS_VARIABLE *)arg->argPtr;
+    if (var->memBlock == NULL) {
+      return NULL;
+    }
+    value = &var->memBlock->value;
+    path = arg->structPath;
+    while (*path != '\0') {
+      const CS_TYPE *type;
+      CS_STRUCT_VAR *structVar;
+      CONS_CELL *members;
+      const char *end = strchr(path, '.');
+      size_t len = end != NULL ? (size_t)(end - path) : strlen(path);
+      int32_t index = 0;
+      int32_t found = 0;
+
+      type = csoundGetTypeForArg(value);
+      if (type == NULL || !type->userDefinedType || type->members == NULL) {
+        return NULL;
+      }
+      structVar = (CS_STRUCT_VAR *)value;
+      if (structVar->members == NULL || structVar->memberCount <= 0) {
+        return NULL;
+      }
+      for (members = type->members; members != NULL; members = members->next) {
+        CS_VARIABLE *member = (CS_VARIABLE *)members->value;
+        if (index >= structVar->memberCount) {
+          break;
+        }
+        if (member->varName != NULL && strlen(member->varName) == len &&
+            !strncmp(member->varName, path, len)) {
+          if (structVar->members[index] == NULL) {
+            return NULL;
+          }
+          value = &structVar->members[index]->value;
+          found = 1;
+          break;
+        }
+        index++;
+      }
+      if (!found) {
+        return NULL;
+      }
+      path = end != NULL ? end + 1 : path + len;
+    }
+    return csoundGetTypeForArg(value) == &CS_VAR_TYPE_ARRAY
+      ? (ARRAYDAT *)value : NULL;
+}
+
+/* Add the established global key and, when a struct-member array has a
+   sidecar, its storage key. The parent key is retained so whole-struct
+   accesses still conflict with member accesses. */
+static void dag_add_global_arg_deps(CSOUND *csound, DAG_INSTR_DEPS *deps,
+                                    DAG_PTR_POOLS *pools, int32_t is_write,
+                                    ARG *arg)
+{
+    ARRAYDAT *member;
+    void *key;
+
+    dag_deps_add_ptr(pools, is_write,
+                     is_write ? deps->write_off : deps->read_off,
+                     is_write ? &deps->nwrites : &deps->nreads,
+                     dag_global_arg_key(csound, arg));
+    member = dag_struct_member_array(arg);
+    if (member != NULL) {
+      key = csound_array_storage_key(csound, member);
+      if (key != NULL) {
+        dag_deps_add_ptr(pools, is_write,
+                         is_write ? deps->write_off : deps->read_off,
+                         is_write ? &deps->nwrites : &deps->nreads, key);
+      }
+    }
+}
+
+/* True for a global input that names an array, including a struct-path member.
+   A sliceview opcode aliases such an input for writing. */
+static int32_t dag_view_source_arg(ARG *arg)
+{
+    if (arg == NULL || arg->type != ARG_GLOBAL || arg->argPtr == NULL) {
+      return 0;
+    }
+    if (arg->structPath != NULL) {
+      return 1;
+    }
+    return ((CS_VARIABLE *)arg->argPtr)->varType == &CS_VAR_TYPE_ARRAY;
+}
+
+static void dag_collect_instr_deps(CSOUND *csound, INSTRTXT *instr,
+                                   DAG_INSTR_DEPS *deps,
                                    DAG_PTR_POOLS *pools, int32_t depth)
 {
     OPTXT *op;
@@ -514,9 +645,9 @@ static void dag_collect_instr_deps(INSTRTXT *instr, DAG_INSTR_DEPS *deps,
           OPCODINFO *udo = (OPCODINFO *)ep->useropinfo;
           OPCODINFO *latest = load_latest_udo(udo);
           deps->has_udo_call = 1;
-          dag_collect_instr_deps(udo->ip, deps, pools, depth + 1);
+          dag_collect_instr_deps(csound, udo->ip, deps, pools, depth + 1);
           if (latest != NULL && latest != udo) {
-            dag_collect_instr_deps(latest->ip, deps, pools, depth + 1);
+            dag_collect_instr_deps(csound, latest->ip, deps, pools, depth + 1);
           }
         } else if (ep->perf == (SUBR)subinstr ||
                    ep->init == (SUBR)subinstrset ||
@@ -533,22 +664,25 @@ static void dag_collect_instr_deps(INSTRTXT *instr, DAG_INSTR_DEPS *deps,
       }
       for (arg = op->t.outArgs; arg != NULL; arg = arg->next) {
         if (arg->type == ARG_GLOBAL && arg->argPtr != NULL)
-          dag_deps_add_ptr(pools, 1, deps->write_off,
-                           &deps->nwrites, arg->argPtr);
+          dag_add_global_arg_deps(csound, deps, pools, 1, arg);
       }
       for (arg = op->t.inArgs; arg != NULL; arg = arg->next) {
         if (arg->type == ARG_GLOBAL && arg->argPtr != NULL) {
-          dag_deps_add_ptr(pools, 0, deps->read_off,
-                           &deps->nreads, arg->argPtr);
-          if (is_inplace_global_write_op(ep))
-            dag_deps_add_ptr(pools, 1, deps->write_off,
-                             &deps->nwrites, arg->argPtr);
+          dag_add_global_arg_deps(csound, deps, pools, 0, arg);
+          /* A sliceview source is aliased for writing, even when the view
+             itself is a local variable. A UDO call is already treated as
+             writing its global inputs. */
+          if (is_inplace_global_write_op(ep) ||
+              ((ep->flags & VIEWW) && dag_view_source_arg(arg))) {
+            dag_add_global_arg_deps(csound, deps, pools, 1, arg);
+          }
         }
       }
     }
 }
 
-static void dag_collect_instance_deps(INSDS *insds, DAG_INSTR_DEPS *deps,
+static void dag_collect_instance_deps(CSOUND *csound, INSDS *insds,
+                                      DAG_INSTR_DEPS *deps,
                                       DAG_PTR_POOLS *pools)
 {
     INSDS *cur;
@@ -560,7 +694,7 @@ static void dag_collect_instance_deps(INSDS *insds, DAG_INSTR_DEPS *deps,
       deps->requires_order = 1;
       return;
     }
-    dag_collect_instr_deps(insds->instr, deps, pools, 0);
+    dag_collect_instr_deps(csound, insds->instr, deps, pools, 0);
     if (deps->has_udo_call && !ATOMIC_GET(insds->init_done)) {
       /* Async realtime init or reinit may still be unbound on the init thread
          and become runnable mid-cycle: preserve order until next DAG build. */
@@ -601,7 +735,7 @@ static void dag_collect_instance_deps(INSDS *insds, DAG_INSTR_DEPS *deps,
           if (nseen < 64) {
             seen[nseen++] = udoIp->instr;
           }
-          dag_collect_instr_deps(udoIp->instr, deps, pools, 1);
+          dag_collect_instr_deps(csound, udoIp->instr, deps, pools, 1);
         }
       }
       cur = udoIp;
@@ -709,7 +843,7 @@ int32_t dag_build(CSOUND *csound, INSDS *chain)
           memset(&task_deps[count], 0, sizeof(DAG_INSTR_DEPS));
           task_deps[count].read_off = pools.read_used;
           task_deps[count].write_off = pools.write_used;
-          dag_collect_instance_deps(cur, &task_deps[count], &pools);
+          dag_collect_instance_deps(csound, cur, &task_deps[count], &pools);
         } else {
           count_overflow = 1;
         }

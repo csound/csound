@@ -30,6 +30,15 @@ Record the compiler, CPU, precision and flags. Useful cases include block sizes
 positive and negative frequencies. Large frequencies also exercise multiple
 table wraps per sample. Do not use emulated x86 timings to justify an AVX2 path.
 
+## Array slice views
+
+[`sliceview/`](sliceview/README.md) compares windowed access through a shared
+`sliceview` against a copying `slicearray`. Each window is processed by the
+whole-array `sumarray` opcode, so the benchmark has no per-element Csound loop.
+It is a wall-clock microbenchmark, not a pass/fail CI check. Run it with the
+built `csound` executable; see the linked README for the workload and method.
+
+
 Timing alone does not establish correctness. Run
 `test_poscil_block_phase.csd` and `test_poscil_sample_bounds.csd` in the command-line
 suite. Compare rendered samples and long runs against the scalar version in

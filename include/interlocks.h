@@ -53,6 +53,9 @@
 
 #define OBJW (0x1000)
 
+// Array view creation: the opcode aliases a global input array for writing.
+#define VIEWW (0x2000)
+
 // Declare but not defined
 #define UNDEFINED (0x0800)
 

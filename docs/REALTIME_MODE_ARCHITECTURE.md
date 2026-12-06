@@ -365,6 +365,58 @@ When changing these paths, check both modes. A real-time growth request must
 fail before reaching an allocating helper. A preallocated output must still
 work. Cover any supported non-real-time fallback separately.
 
+### Shared array views
+
+`sliceview` is the non-copying counterpart of `slicearray`. It creates a
+contiguous one-dimensional view into an existing array's buffer. The view is a
+non-owning `ARRAYDAT` (`allocated == 0`) whose `data` points at the first
+selected element and whose `sizes[0]` is its own length. The private
+array-storage sidecar records the owner and counts live views.
+
+- Element writes through either side are visible through the other.
+- A view's capacity is its own length. It cannot be grown implicitly.
+- An owner with live views cannot be reinitialized, replaced, or grown in a way
+  that reallocates its buffer. The request fails rather than detaching views.
+- Freeing the owner does not free the buffer while views exist. The sidecar
+  keeps it alive until the last view is freed.
+- Whole-array assignment to a view variable rebinds it to the source array, so
+  later element writes through the variable reach the new source. Assigning to
+  a variable that is not a view still copies ordinarily and independently. A
+  rebinding assignment releases the opcode's claim on that variable, so a
+  `sliceview` perf callback stops re-establishing its old range.
+- Views are contiguous, one-dimensional arrays of `i`, `k`, `a`, `S`, or
+  `Complex` elements. User-defined struct element arrays are not supported yet.
+- A new-style pass-by-reference UDO that forwards the view as an array argument
+  writes through. Classic `xin`/`xout` UDOs receive an independent copy, as
+  usual. Audio arrays keep the established rate-conversion copy rules.
+- K-rate bounds update only the descriptor, never allocate.
+- A zero-length view stays zero-length: indexing it is refused rather than
+  inferring one element from the absent allocation.
+- A source with live views cannot itself become another view's destination.
+
+A `sliceview` opcode is marked `VIEWW`. The DAG treats a global array source as
+written as well as read, and keys global array dependencies by the storage
+sidecar. A global struct-member array keeps its parent key and also contributes
+the member's sidecar key once a view exists, so a direct member writer and the
+view user still conflict. Instruments that share a view or its owner are
+therefore ordered without serializing unrelated instruments. Regression
+coverage lives in
+[test_sliceview_write_through.csd](../tests/commandline/test_sliceview_write_through.csd),
+[test_sliceview_k_rate.csd](../tests/commandline/test_sliceview_k_rate.csd),
+[test_sliceview_types.csd](../tests/commandline/test_sliceview_types.csd),
+[test_sliceview_complex.csd](../tests/commandline/test_sliceview_complex.csd),
+[test_sliceview_lifetime.csd](../tests/commandline/test_sliceview_lifetime.csd),
+[test_sliceview_multithread_realtime.csd](../tests/commandline/test_sliceview_multithread_realtime.csd),
+[test_sliceview_struct_member_realtime.csd](../tests/commandline/test_sliceview_struct_member_realtime.csd),
+[test_sliceview_empty_access_refused.csd](../tests/commandline/test_sliceview_empty_access_refused.csd),
+[test_sliceview_replace_source_refused.csd](../tests/commandline/test_sliceview_replace_source_refused.csd),
+[test_sliceview_reshape_refused.csd](../tests/commandline/test_sliceview_reshape_refused.csd),
+[test_sliceview_rebind_shared.csd](../tests/commandline/test_sliceview_rebind_shared.csd),
+[test_sliceview_audio_rebind.csd](../tests/commandline/test_sliceview_audio_rebind.csd),
+[test_sliceview_udo_write_through.csd](../tests/commandline/test_sliceview_udo_write_through.csd),
+[test_sliceview_udo_classic_copy.csd](../tests/commandline/test_sliceview_udo_classic_copy.csd),
+and [sliceview_test.cpp](../tests/c/sliceview_test.cpp).
+
 ## Reviewing a change
 
 Trace the callers as well as the function being changed. Record which thread

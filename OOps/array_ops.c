@@ -35,8 +35,12 @@ static int32_t is_intentionally_empty_array(CSOUND *csound,
   return dat != NULL && dat->data != NULL && dat->dimensions == 1 &&
          dat->sizes != NULL && dat->sizes[0] == 0 &&
          dat->arrayMemberSize > 0 &&
-         csound_array_allocated_bytes(csound, dat) ==
-           (size_t)dat->arrayMemberSize;
+         (csound_array_allocated_bytes(csound, dat) ==
+            (size_t)dat->arrayMemberSize ||
+          /* A zero-length view has no owned capacity, but it is still
+             intentionally empty: keep its extent at zero instead of inferring
+             one element from the (absent) allocation. */
+          (dat->storage != NULL && csound_array_is_view(csound, dat)));
 }
 
 int32_t array_init(CSOUND *csound, ARRAYINIT *p)
@@ -50,6 +54,10 @@ int32_t array_init(CSOUND *csound, ARRAYINIT *p)
   if (UNLIKELY(arrayDat == NULL))
     return csound->InitError(csound, "%s\n",
                              Str("array_init: NULL output array"));
+  if (UNLIKELY(csound_array_has_views(csound, arrayDat)))
+    return csound->InitError(csound, "%s\n",
+      Str("array_init: cannot reinitialize an array while shared slices "
+          "refer to it"));
   if (UNLIKELY(inArgCount == 0))
     return
       csound->InitError(csound, "%s\n",
@@ -418,6 +426,13 @@ static int32_t array_set_common(CSOUND *csound, ARRAY_SET *p,
           Str("Array index %d out of range (negative) for dimension %d\n"),
           end, i+1);
       if (UNLIKELY(end >= dat->sizes[i])) {
+        /* A shared slice has its own fixed extent, and an array with live
+           slices must keep its buffer in place so writes stay visible. */
+        if (UNLIKELY(csound_array_is_view(csound, dat) ||
+                     csound_array_has_views(csound, dat))) {
+          return ARRAY_PHASE_ERROR(
+            Str("Cannot grow an array that is shared with a slice\n"));
+        }
         /* Auto-grow 1-D numeric arrays on demand to accommodate writes from fillarray */
         if (!(dat->arrayType && dat->arrayType->userDefinedType) && dat->dimensions == 1) {
           int32_t newSize = end + 1;
@@ -666,7 +681,14 @@ static int32_t array_get_common(CSOUND *csound, ARRAY_GET *p,
   size_t offset = (size_t)index * (size_t)dat->arrayMemberSize;
   size_t allocatedBytes = dat->allocated;
   if (UNLIKELY(allocatedBytes == 0)) {
-    allocatedBytes = csound_array_allocated_bytes(csound, dat);
+    size_t count;
+    /* The index has already been checked against sizes. A view or any other
+       non-owning alias therefore has a safe logical read extent; use it
+       instead of taking the shared-storage protocol lock per element. */
+    if (csound_array_member_count(dat, &count) == OK) {
+      (void)csound_array_allocation_size(dat->arrayMemberSize, count,
+                                         &allocatedBytes);
+    }
   }
   if (UNLIKELY(allocatedBytes > 0 &&
                offset + (size_t)dat->arrayMemberSize > allocatedBytes)) {
@@ -3660,6 +3682,24 @@ static int32_t tabcopy_audio(CSOUND *csound, TABCPY *p, int32_t initializing)
   if (UNLIKELY(csound_array_member_count(p->src, &count) != OK))
     return csound->InitError(csound, "%s\n",
                              Str("array-variable dimensions overflow"));
+  /* Whole-array assignment to a view variable rebinds it: the variable becomes
+     a shared view of the source instead of writing through the old slice. Only
+     non-view destinations, or sources a view cannot represent, take the copy
+     path below, which preserves the block-boundary rules. */
+  if (UNLIKELY(csound_array_is_view(csound, p->dst))) {
+    if (p->src->dimensions == 1 && p->src->sizes != NULL &&
+        p->src->data != NULL && count <= (size_t)INT32_MAX) {
+      if (p->dst->dimensions == 1 && p->dst->data == p->src->data &&
+          p->dst->arrayMemberSize == p->src->arrayMemberSize &&
+          p->dst->sizes != NULL && p->dst->sizes[0] == (int32_t)count &&
+          p->dst->storage == p->src->storage)
+        return OK;
+      if (csound_array_view_create(csound, p->dst, p->src, 0,
+                                   (int32_t)count, p->h.insdshead) == OK)
+        return OK;
+    }
+    csound_free_array_storage(csound, p->dst);
+  }
   if (UNLIKELY(tabinit_local(csound, p->dst, p->src,
                              p->h.insdshead) != OK))
     return csound_array_init_resize_error(csound);
@@ -3973,6 +4013,82 @@ int32_t tabslice_perf(CSOUND *csound, TABSLICE *p)
   return OK;
 }
 
+static const char *sliceview_bounds(SLICEVIEW *p, int32_t *start,
+                                    int32_t *size)
+{
+  ARRAYDAT *src = p->tabin;
+
+  if (UNLIKELY(p->tab == NULL || src == NULL || p->start == NULL ||
+               p->end == NULL || p->tab == src))
+    return Str("sliceview: output and source must be different arrays");
+  if (UNLIKELY(src->dimensions != 1 || src->sizes == NULL ||
+               src->data == NULL || src->sizes[0] < 0 ||
+               src->arrayMemberSize <= 0 || p->tab->dimensions > 1))
+    return Str("sliceview: expected one-dimensional arrays");
+  if (UNLIKELY(src->arrayType == NULL || src->arrayType->userDefinedType))
+    return Str("sliceview: struct arrays are not supported");
+  cs_double first = (cs_double)*p->start;
+  cs_double last = (cs_double)*p->end;
+  if (UNLIKELY(!(first >= 0 && first <= src->sizes[0] &&
+                 last >= INT32_MIN && last < (INT32_MAX + 0.0) + 1)))
+    return Str("sliceview: invalid slice bounds");
+  *start = (int32_t)first;
+  int32_t end = (int32_t)last;
+  if (end < 0) end = src->sizes[0] - 1;
+  if (UNLIKELY(end >= src->sizes[0]))
+    return Str("sliceview: slice larger than original size");
+  /* End is inclusive; reversed ranges and an empty input have no elements. */
+  *size = end >= *start ? end - *start + 1 : 0;
+  return NULL;
+}
+
+int32_t sliceview(CSOUND *csound, SLICEVIEW *p)
+{
+  int32_t start, size;
+  const char *error = sliceview_bounds(p, &start, &size);
+  p->bound = 0;
+  if (UNLIKELY(error != NULL))
+    return csound->InitError(csound, "%s\n", error);
+  if (UNLIKELY(csound_array_view_create(csound, p->tab, p->tabin, start,
+                                        size, p->h.insdshead) != OK))
+    return csound->InitError(csound, "%s\n",
+                             Str("sliceview: could not create shared slice"));
+  p->bound = 1;
+  p->boundData = p->tab->data;
+  p->boundLength = p->tab->sizes[0];
+  p->boundStorage = p->tab->storage;
+  return OK;
+}
+
+int32_t sliceview_perf(CSOUND *csound, SLICEVIEW *p)
+{
+  int32_t start, size;
+  const char *error;
+  /* A whole-array assignment rebinds the view variable. Once the descriptor no
+     longer matches what this opcode installed, stop owning it and let the
+     reassigned variable keep working. The update below only edits the
+     descriptor in place, so compare the recorded target and extent. */
+  if (UNLIKELY(!p->bound))
+    return OK;
+  if (p->tab->data != p->boundData || p->tab->sizes == NULL ||
+      p->tab->sizes[0] != p->boundLength ||
+      p->tab->storage != p->boundStorage) {
+    p->bound = 0;
+    return OK;
+  }
+  error = sliceview_bounds(p, &start, &size);
+  if (UNLIKELY(error != NULL))
+    return csound->PerfError(csound, &p->h, "%s\n", error);
+  if (UNLIKELY(csound_array_view_update(csound, p->tab, p->tabin, start,
+                                        size) != OK))
+    return csound->PerfError(csound, &p->h, "%s\n",
+                             Str("sliceview: could not update shared slice"));
+  p->boundData = p->tab->data;
+  p->boundLength = p->tab->sizes[0];
+  p->boundStorage = p->tab->storage;
+  return OK;
+}
+
 
 /* The temporary call record holds one result and one argument, with no
    extra opcode state or deinitialization lifetime. */
@@ -4113,9 +4229,11 @@ int32_t scalarset(CSOUND *csound, TABCOPY *p) {
   uint32_t dim = p->tab->dimensions;
   uint32_t i;
   uint32_t siz = 1;
-  // If not a real array, bail out defensively
+  // If not a real array, bail out defensively. Shared slices keep their
+  // capacity in their logical extent rather than in allocated.
   if (UNLIKELY(dim == 0 || p->tab->sizes == NULL || p->tab->data == NULL ||
-               p->tab->allocated == 0 || p->tab->arrayMemberSize == 0)) {
+               csound_array_allocated_bytes(csound, p->tab) == 0 ||
+               p->tab->arrayMemberSize == 0)) {
     return OK;
   }
   for (i = 0; i < dim; i++) {

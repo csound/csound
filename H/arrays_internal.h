@@ -36,6 +36,21 @@ size_t csound_array_allocated_bytes(CSOUND *csound, const ARRAYDAT *array);
 int32_t csound_array_storage_matches(CSOUND *csound,
                                      const ARRAYDAT *array);
 
+/* Shared, contiguous, one-dimensional views. A view keeps source storage
+   alive and writes through it. Its capacity is its own logical length;
+   growing or replacing the source while views exist is refused. */
+int32_t csound_array_is_view(CSOUND *csound, const ARRAYDAT *array);
+int32_t csound_array_has_views(CSOUND *csound, const ARRAYDAT *array);
+/* Under the storage protocol lock, return the sidecar pointer used to key
+   dependency analysis. NULL means the array has no shared backing. */
+void *csound_array_storage_key(CSOUND *csound, const ARRAYDAT *array);
+int32_t csound_array_view_create(CSOUND *csound, ARRAYDAT *view,
+                                 ARRAYDAT *source, int32_t start,
+                                 int32_t length, INSDS *ctx);
+int32_t csound_array_view_update(CSOUND *csound, ARRAYDAT *view,
+                                 ARRAYDAT *source, int32_t start,
+                                 int32_t length);
+
 #ifdef __cplusplus
 }
 #endif

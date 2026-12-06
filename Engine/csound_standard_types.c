@@ -167,6 +167,10 @@ static void string_copy_value(CSOUND* csound, const CS_TYPE* cstype, void* dest,
    requires its usual channel or engine lock. */
 typedef struct cs_array_storage {
     int32_t refs;
+    /* Number of live shared slices that point into this storage. A view keeps
+       the owner's buffer alive but never owns it. While views is non-zero the
+       owner must not move or replace its buffer, and writes are shared. */
+    int32_t views;
     int32_t dimensions;
     int32_t arrayMemberSize;
     const CS_TYPE *arrayType;
@@ -213,6 +217,24 @@ static int32_t cs_array_storage_is_write_owned(
     const CS_ARRAY_STORAGE *storage)
 {
     return storage == &cs_array_storage_write_owned;
+}
+
+/* A view owns its own size metadata and points somewhere inside the owner's
+   buffer. The owner and any ordinary CoW share keep both data and sizes equal
+   to the sidecar's. */
+static int32_t cs_array_storage_is_view(const ARRAYDAT *array,
+                                        const CS_ARRAY_STORAGE *storage)
+{
+    return storage != NULL && !cs_array_storage_is_write_owned(storage) &&
+      (array->data != storage->data || array->sizes != storage->sizes);
+}
+
+static int32_t cs_array_storage_is_owner(const ARRAYDAT *array,
+                                         const CS_ARRAY_STORAGE *storage)
+{
+    return storage != NULL && !cs_array_storage_is_write_owned(storage) &&
+      array->allocated > 0 &&
+      array->data == storage->data && array->sizes == storage->sizes;
 }
 
 static void csound_array_free_elements(CSOUND *csound,
@@ -377,6 +399,19 @@ int32_t csound_array_ensure_capacity_impl(CSOUND *csound, ARRAYDAT *array,
     if (!fresh && bytes <= oldAllocated) {
         return OK;
     }
+    if (!fresh && array->storage != NULL) {
+        /* A growth request must not move storage that views point into. Let
+           the write protocol detach a sole owner first; an owner with live
+           views (or a view itself) cannot grow. */
+        if (UNLIKELY(csound_array_prepare_write_impl(
+                       csound, array, ctx, 1) != OK)) {
+            return NOTOK;
+        }
+        if (UNLIKELY(csound_array_is_view(csound, array) ||
+                     csound_array_has_views(csound, array))) {
+            return NOTOK;
+        }
+    }
 
     if (!fresh) {
         var = array_element_create_variable(csound, array->arrayType, ctx);
@@ -436,7 +471,6 @@ static int32_t cs_array_storage_layout(
         storage->dimensions <= 0 ||
         storage->dimensions != array->dimensions ||
         storage->arrayType == NULL ||
-        !storage->arrayType->userDefinedType ||
         storage->arrayType->copyValue == NULL || storage->data == NULL ||
         storage->sizes != array->sizes || storage->data != array->data ||
         storage->arrayType != array->arrayType ||
@@ -489,7 +523,7 @@ static int32_t cs_array_storage_clone(
 size_t csound_array_allocated_bytes(CSOUND *csound, const ARRAYDAT *array)
 {
     const CS_ARRAY_STORAGE *storage;
-    size_t allocated;
+    size_t allocated = 0;
 
     if (array == NULL) {
         return 0;
@@ -503,8 +537,22 @@ size_t csound_array_allocated_bytes(CSOUND *csound, const ARRAYDAT *array)
         return 0;
     }
     storage = (const CS_ARRAY_STORAGE *)array->storage;
-    allocated = storage != NULL &&
-      !cs_array_storage_is_write_owned(storage) ? storage->allocated : 0;
+    if (storage != NULL && !cs_array_storage_is_write_owned(storage)) {
+        if (cs_array_storage_is_view(array, storage)) {
+            /* A view's capacity is its own logical length. The owner may have
+               more room after it, but growing a slice implicitly would write
+               into neighbours the caller did not ask for. */
+            size_t count;
+            if (csound_array_member_count(array, &count) == OK &&
+                csound_array_allocation_size(array->arrayMemberSize, count,
+                                             &allocated) != OK) {
+                allocated = 0;
+            }
+        }
+        else {
+            allocated = storage->allocated;
+        }
+    }
     cs_array_storage_protocol_unlock(csound);
     return allocated;
 }
@@ -552,6 +600,24 @@ static int32_t csound_array_values_alias(CSOUND *csound,
       left->arrayMemberSize == right->arrayMemberSize;
     cs_array_storage_protocol_unlock(csound);
     return aliases;
+}
+
+/* Two different descriptors backed by the same sidecar may overlap. A plain
+   element-wise copy is not safe for shifted ranges, so reject it. */
+static int32_t csound_array_storage_shared(CSOUND *csound,
+                                           const ARRAYDAT *left,
+                                           const ARRAYDAT *right)
+{
+    int32_t shared;
+
+    if (left == NULL || right == NULL ||
+        UNLIKELY(cs_array_storage_protocol_lock(csound) != OK)) {
+        return 0;
+    }
+    shared = left->storage != NULL && left->storage == right->storage &&
+      !cs_array_storage_is_write_owned(left->storage);
+    cs_array_storage_protocol_unlock(csound);
+    return shared;
 }
 
 static int32_t csound_array_share(CSOUND *csound, ARRAYDAT *destination,
@@ -704,6 +770,45 @@ static int32_t csound_array_copy(CSOUND *csound, ARRAYDAT *destination,
        to copy it back onto the other side. */
     if (csound_array_values_alias(csound, destination, source)) {
         return OK;
+    }
+    /* Replacing an array that has live views would either move its buffer or
+       change its size metadata. Both break the write-through contract. */
+    if (csound_array_has_views(csound, destination)) {
+        return NOTOK;
+    }
+    /* Whole-array assignment to a view variable rebinds it: the variable
+       becomes a shared view of the source rather than taking an independent
+       copy, so later element writes reach the new source. Sources that cannot
+       be viewed (structured, multidimensional, or unallocated) fall back to
+       the ordinary independent copy. */
+    if (shareStructured && allowAllocation &&
+        csound_array_is_view(csound, destination)) {
+        if (source->arrayType != NULL && !source->arrayType->userDefinedType &&
+            source->dimensions == 1 && source->sizes != NULL &&
+            source->data != NULL && memberCount <= (size_t)INT32_MAX) {
+            /* Already bound to this source: avoid churning the sidecar. */
+            if (destination->dimensions == 1 &&
+                destination->data == source->data &&
+                destination->arrayMemberSize == source->arrayMemberSize &&
+                destination->sizes != NULL &&
+                destination->sizes[0] == (int32_t)memberCount &&
+                destination->storage == source->storage) {
+                return OK;
+            }
+            if (csound_array_view_create(csound, destination,
+                                         (ARRAYDAT *)source, 0,
+                                         (int32_t)memberCount, ctx) == OK) {
+                return OK;
+            }
+        }
+        csound_free_array_storage(csound, destination);
+    }
+    else if (allowAllocation && csound_array_is_view(csound, destination)) {
+        csound_free_array_storage(csound, destination);
+    }
+    /* Two different descriptors backed by the same sidecar may overlap. */
+    if (csound_array_storage_shared(csound, destination, source)) {
+        return NOTOK;
     }
     if (source->data != NULL && memberCount > 0 &&
         source->arrayType == &CS_VAR_TYPE_A) {
@@ -861,7 +966,13 @@ static void array_copy_value(CSOUND *csound, const CS_TYPE *cstype, void *dest,
     IGN(cstype);
     if (UNLIKELY(csound_array_copy_shared(csound, (ARRAYDAT *)dest,
                                           (const ARRAYDAT *)src, ctx) != OK)) {
-        csound->ErrorMsg(csound, "%s\n", Str("array copy failed"));
+        if (csound_array_has_views(csound, (const ARRAYDAT *)dest)) {
+            csound->ErrorMsg(csound, "%s\n",
+              Str("array copy failed: destination has live shared slices"));
+        }
+        else {
+            csound->ErrorMsg(csound, "%s\n", Str("array copy failed"));
+        }
     }
 }
 
@@ -1251,15 +1362,30 @@ void csound_free_array_storage(CSOUND* csound, ARRAYDAT* dat) {
     }
     storage = (CS_ARRAY_STORAGE *)dat->storage;
     if (storage != NULL && !cs_array_storage_is_write_owned(storage)) {
+        int32_t *viewSizes = NULL;
+
         if (UNLIKELY(storage->refs <= 0)) {
             cs_array_storage_protocol_unlock(csound);
             csound->ErrorMsg(csound, "%s\n",
                              Str("invalid shared array reference count"));
             return;
         }
+        if (cs_array_storage_is_view(dat, storage)) {
+            if (UNLIKELY(storage->views <= 0)) {
+                cs_array_storage_protocol_unlock(csound);
+                csound->ErrorMsg(csound, "%s\n",
+                                 Str("invalid shared array view count"));
+                return;
+            }
+            if (dat->sizes != NULL && dat->sizes != storage->sizes) {
+                viewSizes = dat->sizes;
+            }
+            storage->views--;
+        }
         destroyStorage = --storage->refs == 0;
         array_clear_view(dat);
         cs_array_storage_protocol_unlock(csound);
+        csound->Free(csound, viewSizes);
         if (destroyStorage) {
             cs_array_storage_destroy(csound, storage);
         }
@@ -1314,6 +1440,13 @@ retry:
         result = CS_ARRAY_SHARE_INDEPENDENT;
         goto unlock;
     }
+    /* A view is not a whole-array share. An owner with live views is pinned
+       to write-through semantics and cannot gain a CoW share alongside them. */
+    if (cs_array_storage_is_view(src, storage) ||
+        (cs_array_storage_is_owner(src, storage) && storage->views > 0)) {
+        result = CS_ARRAY_SHARE_INDEPENDENT;
+        goto unlock;
+    }
     if (dest->data != NULL && dest->data == src->data &&
         dest->storage != NULL && dest->storage == storage) {
         alreadyShared = 1;
@@ -1339,6 +1472,7 @@ retry:
             goto retry;
         }
         candidate->refs = 1;
+        candidate->views = 0;
         candidate->dimensions = src->dimensions;
         candidate->arrayMemberSize = src->arrayMemberSize;
         candidate->arrayType = src->arrayType;
@@ -1393,6 +1527,251 @@ unlock:
     return OK;
 }
 
+/* Install an ownership sidecar on a non-structured array so that views can
+   retain its buffer. Returns the existing sidecar for a view or an owner that
+   already has one. */
+static int32_t cs_array_storage_promote(CSOUND *csound, ARRAYDAT *array,
+                                        CS_ARRAY_STORAGE **result)
+{
+    CS_ARRAY_STORAGE *candidate = NULL;
+    CS_ARRAY_STORAGE *storage;
+    size_t logicalCount, capacity, strideBytes;
+
+    if (array == NULL || result == NULL || array->arrayType == NULL ||
+        array->arrayType->userDefinedType || array->dimensions != 1 ||
+        array->sizes == NULL || array->data == NULL ||
+        array->arrayMemberSize <= 0 || array->sizes[0] < 0) {
+        return NOTOK;
+    }
+retry:
+    if (UNLIKELY(cs_array_storage_protocol_lock(csound) != OK)) {
+        csound->Free(csound, candidate);
+        return NOTOK;
+    }
+    storage = (CS_ARRAY_STORAGE *)array->storage;
+    if (storage != NULL) {
+        if (cs_array_storage_is_write_owned(storage) ||
+            storage->refs <= 0 ||
+            (!cs_array_storage_is_view(array, storage) &&
+             !cs_array_storage_is_owner(array, storage))) {
+            goto unlock;
+        }
+        *result = storage;
+        cs_array_storage_protocol_unlock(csound);
+        csound->Free(csound, candidate);
+        return OK;
+    }
+    if (array->allocated == 0) {
+        goto unlock;
+    }
+    if (candidate == NULL) {
+        cs_array_storage_protocol_unlock(csound);
+        candidate = (CS_ARRAY_STORAGE *)csound->Calloc(
+          csound, sizeof(CS_ARRAY_STORAGE));
+        if (UNLIKELY(candidate == NULL)) {
+            return NOTOK;
+        }
+        goto retry;
+    }
+    candidate->refs = 1;
+    candidate->views = 0;
+    candidate->dimensions = array->dimensions;
+    candidate->arrayMemberSize = array->arrayMemberSize;
+    candidate->arrayType = array->arrayType;
+    candidate->sizes = array->sizes;
+    candidate->data = array->data;
+    candidate->allocated = array->allocated;
+    if (UNLIKELY(cs_array_storage_layout(array, candidate, &logicalCount,
+                                         &capacity, &strideBytes) != OK)) {
+        goto unlock;
+    }
+    array->storage = candidate;
+    *result = candidate;
+    cs_array_storage_protocol_unlock(csound);
+    return OK;
+
+unlock:
+    cs_array_storage_protocol_unlock(csound);
+    csound->Free(csound, candidate);
+    return NOTOK;
+}
+
+static int32_t cs_array_view_range_valid(CSOUND *csound, ARRAYDAT *source,
+                                         int32_t start, int32_t length,
+                                         size_t *offsetBytes)
+{
+    size_t capacity, stride, requiredBytes;
+
+    if (source == NULL || source->data == NULL || source->sizes == NULL ||
+        source->dimensions != 1 || source->sizes[0] < 0 ||
+        source->arrayMemberSize <= 0 || start < 0 || length < 0) {
+        return NOTOK;
+    }
+    stride = (size_t)source->arrayMemberSize;
+    if ((size_t)start > (size_t)source->sizes[0] ||
+        (size_t)length > (size_t)source->sizes[0] - (size_t)start ||
+        (size_t)start > SIZE_MAX / stride ||
+        (size_t)length > SIZE_MAX / stride) {
+        return NOTOK;
+    }
+    *offsetBytes = (size_t)start * stride;
+    requiredBytes = (size_t)length * stride;
+    if (*offsetBytes > SIZE_MAX - requiredBytes) {
+        return NOTOK;
+    }
+    capacity = csound_array_allocated_bytes(csound, source);
+    if (capacity == 0 || *offsetBytes + requiredBytes > capacity) {
+        return NOTOK;
+    }
+    return OK;
+}
+
+int32_t csound_array_is_view(CSOUND *csound, const ARRAYDAT *array)
+{
+    const CS_ARRAY_STORAGE *storage;
+    int32_t isView;
+
+    if (array == NULL ||
+        UNLIKELY(cs_array_storage_protocol_lock(csound) != OK)) {
+        return 0;
+    }
+    storage = (const CS_ARRAY_STORAGE *)array->storage;
+    isView = cs_array_storage_is_view(array, storage);
+    cs_array_storage_protocol_unlock(csound);
+    return isView;
+}
+
+int32_t csound_array_has_views(CSOUND *csound, const ARRAYDAT *array)
+{
+    const CS_ARRAY_STORAGE *storage;
+    int32_t hasViews;
+
+    if (array == NULL ||
+        UNLIKELY(cs_array_storage_protocol_lock(csound) != OK)) {
+        return 0;
+    }
+    storage = (const CS_ARRAY_STORAGE *)array->storage;
+    hasViews = cs_array_storage_is_owner(array, storage) &&
+      storage->views > 0;
+    cs_array_storage_protocol_unlock(csound);
+    return hasViews;
+}
+
+void *csound_array_storage_key(CSOUND *csound, const ARRAYDAT *array)
+{
+    const CS_ARRAY_STORAGE *storage;
+    void *key = NULL;
+
+    if (array == NULL ||
+        UNLIKELY(cs_array_storage_protocol_lock(csound) != OK)) {
+        return NULL;
+    }
+    storage = (const CS_ARRAY_STORAGE *)array->storage;
+    if (storage != NULL && !cs_array_storage_is_write_owned(storage)) {
+        key = (void *)storage;
+    }
+    cs_array_storage_protocol_unlock(csound);
+    return key;
+}
+
+int32_t csound_array_view_create(CSOUND *csound, ARRAYDAT *view,
+                                 ARRAYDAT *source, int32_t start,
+                                 int32_t length, INSDS *ctx)
+{
+    CS_ARRAY_STORAGE *storage = NULL;
+    int32_t *viewSizes;
+    size_t offsetBytes;
+    cs_float *viewData;
+    int32_t memberSize;
+    const CS_TYPE *arrayType;
+
+    IGN(ctx);
+    if (csound == NULL || view == NULL || source == NULL || view == source ||
+        source->arrayType == NULL ||
+        source->arrayType->userDefinedType ||
+        csound_array_has_views(csound, view) ||
+        cs_array_view_range_valid(csound, source, start, length,
+                                   &offsetBytes) != OK) {
+        return NOTOK;
+    }
+    if (UNLIKELY(cs_array_storage_promote(csound, source, &storage) != OK)) {
+        return NOTOK;
+    }
+    viewSizes = (int32_t *)csound->Malloc(csound, sizeof(int32_t));
+    if (UNLIKELY(viewSizes == NULL)) {
+        return NOTOK;
+    }
+    viewSizes[0] = length;
+
+    /* Release the old destination outside the lock; it may itself need the
+       lock. The variable is briefly empty, which is safe. */
+    csound_free_array_storage(csound, view);
+
+    if (UNLIKELY(cs_array_storage_protocol_lock(csound) != OK)) {
+        csound->Free(csound, viewSizes);
+        return NOTOK;
+    }
+    /* Allocate outside the lock; revalidate the source before retaining it. */
+    if (UNLIKELY(source->storage != storage || storage->refs <= 0 ||
+                 storage->refs == INT32_MAX ||
+                 storage->views == INT32_MAX)) {
+        cs_array_storage_protocol_unlock(csound);
+        csound->Free(csound, viewSizes);
+        return NOTOK;
+    }
+    viewData = (cs_float *)((char *)source->data + offsetBytes);
+    memberSize = source->arrayMemberSize;
+    arrayType = source->arrayType;
+    storage->refs++;
+    storage->views++;
+    /* Publish the completed descriptor under the same storage protocol lock
+       that dependency analysis takes, so the storage key and shape are never
+       observed half-written. */
+    view->dimensions = 1;
+    view->sizes = viewSizes;
+    view->arrayMemberSize = memberSize;
+    view->arrayType = arrayType;
+    view->data = viewData;
+    ATOMIC_SET_SIZE(view->allocated, 0);
+    view->storage = storage;
+    cs_array_storage_protocol_unlock(csound);
+    return OK;
+}
+
+int32_t csound_array_view_update(CSOUND *csound, ARRAYDAT *view,
+                                 ARRAYDAT *source, int32_t start,
+                                 int32_t length)
+{
+    CS_ARRAY_STORAGE *storage;
+    size_t offsetBytes;
+
+    if (csound == NULL || view == NULL || source == NULL || view == source ||
+        source->arrayType == NULL ||
+        source->arrayType->userDefinedType ||
+        cs_array_view_range_valid(csound, source, start, length,
+                                   &offsetBytes) != OK) {
+        return NOTOK;
+    }
+    if (UNLIKELY(cs_array_storage_protocol_lock(csound) != OK)) {
+        return NOTOK;
+    }
+    storage = (CS_ARRAY_STORAGE *)view->storage;
+    if (UNLIKELY(storage == NULL || cs_array_storage_is_write_owned(storage) ||
+                 !cs_array_storage_is_view(view, storage) ||
+                 view->sizes == NULL || view->sizes == storage->sizes ||
+                 storage->refs <= 0 || storage->views <= 0 ||
+                 source->storage != storage)) {
+        cs_array_storage_protocol_unlock(csound);
+        return NOTOK;
+    }
+    view->data = (cs_float *)((char *)source->data + offsetBytes);
+    view->sizes[0] = length;
+    view->arrayMemberSize = source->arrayMemberSize;
+    view->arrayType = source->arrayType;
+    cs_array_storage_protocol_unlock(csound);
+    return OK;
+}
+
 int32_t csound_array_prepare_write_impl(CSOUND *csound, ARRAYDAT *array,
                                         INSDS *ctx, int32_t allowAllocation)
 {
@@ -1404,9 +1783,11 @@ int32_t csound_array_prepare_write_impl(CSOUND *csound, ARRAYDAT *array,
     if (array == NULL) {
         return NOTOK;
     }
-    /* The shared-storage protocol applies to arrays of user-defined structs. */
-    if (!allowAllocation && array->arrayType == &CS_VAR_TYPE_K &&
-        array->allocated > 0 && array->data != NULL && array->storage == NULL) {
+    /* Non-structured arrays never detach on write. The common performance
+       path has no sidecar and needs no protocol lock. */
+    if (array->arrayType != NULL && !array->arrayType->userDefinedType &&
+        array->allocated > 0 && array->data != NULL &&
+        array->storage == NULL) {
         return OK;
     }
     if (UNLIKELY(cs_array_storage_protocol_lock(csound) != OK)) {
@@ -1428,6 +1809,13 @@ int32_t csound_array_prepare_write_impl(CSOUND *csound, ARRAYDAT *array,
         cs_array_storage_protocol_unlock(csound);
         return OK;
     }
+    /* Views and owners with live views are explicitly shared and write
+       through. They never detach or clone. */
+    if (cs_array_storage_is_view(array, storage) ||
+        (cs_array_storage_is_owner(array, storage) && storage->views > 0)) {
+        cs_array_storage_protocol_unlock(csound);
+        return OK;
+    }
     if (UNLIKELY(cs_array_storage_layout(
                    array, storage, &logicalCount,
                    &capacity, &strideBytes) != OK || storage->refs <= 0)) {
@@ -1442,8 +1830,13 @@ int32_t csound_array_prepare_write_impl(CSOUND *csound, ARRAYDAT *array,
         array->sizes = storage->sizes;
         array->data = storage->data;
         ATOMIC_SET_SIZE(array->allocated, storage->allocated);
-        array->storage = allowAllocation
-          ? NULL : &cs_array_storage_write_owned;
+        /* Only structured arrays need the write-owned sentinel to keep later
+           CoW shares from installing a sidecar over changing performance
+           storage. A primitive array can simply return to inline ownership,
+           so a later init can promote it again for a new view. */
+        array->storage = (!allowAllocation && array->arrayType != NULL &&
+                          array->arrayType->userDefinedType)
+          ? &cs_array_storage_write_owned : NULL;
         cs_array_storage_protocol_unlock(csound);
         csound->Free(csound, storage);
         return OK;

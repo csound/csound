@@ -83,6 +83,18 @@ static inline int32_t csound_array_has_managed_elements(
        array->arrayType->freeVariableMemory != NULL);
 }
 
+/* True for a non-structured array that owns its buffer but currently has live
+   shared views. Call this after csound_array_prepare_write(): a NULL storage
+   then means the array is exclusively owned, and a view keeps allocated == 0.
+   Such an owner must not replace or rewrite its size metadata while slices
+   depend on the sidecar's copy of it. Shared element writes stay permitted. */
+static inline int32_t csound_array_layout_is_shared(const ARRAYDAT *array)
+{
+    return array != NULL && array->arrayType != NULL &&
+      !array->arrayType->userDefinedType && array->storage != NULL &&
+      array->allocated > 0;
+}
+
 typedef struct {
     OPDS    h;
     cs_float   *r, *a;
@@ -286,6 +298,15 @@ static inline int32_t tabinit_like_context(CSOUND *csound, ARRAYDAT *p,
         csound->Free(csound, newSizes);
         return OK;
     }
+    /* Replacing (rather than rewriting in place) an owner's sizes while slices
+       are live would detach the sidecar's metadata from the owner's and break
+       view cleanup. Rebinding a view itself is still allowed: its next copy
+       detaches it. */
+    if (UNLIKELY(csound_array_layout_is_shared(p) &&
+                 (tp->dimensions == 0 || newSizes != NULL))) {
+        csound->Free(csound, newSizes);
+        return NOTOK;
+    }
 
     capacity = elementCount > 0 ? elementCount : 1;
     p->arrayType = targetArrayType;
@@ -348,6 +369,7 @@ static inline int32_t csound_array_size_to_int32(cs_float requestedSize,
 static inline int32_t tabcheck(CSOUND *csound, ARRAYDAT *p, int32_t size, OPDS *q)
 {
     size_t bytes;
+    size_t capacity;
 
     if (UNLIKELY(p == NULL || size < 0)) {
       return csound->PerfError(csound, q, "%s\n", Str("Invalid array size"));
@@ -368,11 +390,22 @@ static inline int32_t tabcheck(CSOUND *csound, ARRAYDAT *p, int32_t size, OPDS *
       return csound->PerfError(csound, q, "%s\n",
                                Str("Array size overflow"));
     }
-    if (bytes > p->allocated) { /* was arr->allocate */
+    capacity = p->allocated;
+    /* A shared slice (and a legacy non-owning view) has no owned capacity in
+       allocated. Its capacity is its own logical extent. */
+    if (UNLIKELY(capacity == 0 && p->arrayMemberSize > 0)) {
+      size_t count;
+      if (csound_array_member_count(p, &count) == OK &&
+          csound_array_allocation_size(p->arrayMemberSize, count,
+                                        &capacity) != OK) {
+        capacity = 0;
+      }
+    }
+    if (bytes > capacity) { /* was arr->allocate */
       return csound->PerfError(csound, q,
         Str("Array too small (allocated %zu < needed %zu), but cannot "
             "allocate during performance pass. Allocate a bigger array at init time\n"),
-        p->allocated, bytes);
+        capacity, bytes);
     }
     p->sizes[0] = size;
     return OK;
