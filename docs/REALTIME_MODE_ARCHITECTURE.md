@@ -381,8 +381,8 @@ array-storage sidecar records the owner and counts live views.
   keeps it alive until the last view is freed.
 - Whole-array assignment to a view variable rebinds that variable and detaches
   the view. Ordinary array copy semantics are unchanged.
-- Views are contiguous, one-dimensional, and do not support user-defined
-  struct element arrays yet.
+- Views are contiguous, one-dimensional arrays of `i`, `k`, `a`, `S`, or
+  `Complex` elements. User-defined struct element arrays are not supported yet.
 - A new-style pass-by-reference UDO that forwards the view as an array argument
   writes through. Classic `xin`/`xout` UDOs receive an independent copy, as
   usual. Audio arrays keep the established rate-conversion copy rules.
@@ -395,6 +395,7 @@ without serializing unrelated instruments. Regression coverage lives in
 [test_sliceview_write_through.csd](../tests/commandline/test_sliceview_write_through.csd),
 [test_sliceview_k_rate.csd](../tests/commandline/test_sliceview_k_rate.csd),
 [test_sliceview_types.csd](../tests/commandline/test_sliceview_types.csd),
+[test_sliceview_complex.csd](../tests/commandline/test_sliceview_complex.csd),
 [test_sliceview_lifetime.csd](../tests/commandline/test_sliceview_lifetime.csd),
 [test_sliceview_multithread_realtime.csd](../tests/commandline/test_sliceview_multithread_realtime.csd),
 [test_sliceview_udo_write_through.csd](../tests/commandline/test_sliceview_udo_write_through.csd),
