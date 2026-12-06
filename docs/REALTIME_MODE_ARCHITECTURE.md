@@ -356,6 +356,11 @@ The slice can then change length without growing its buffer. Choose a realistic
 maximum: reserving an entire large source for every small slice can waste
 memory across many voices.
 
+The k-rate-bounds overloads of `slicearray` (`k[]kJp`, `a[]kJp`, `S[]kJp`)
+never grow their output during performance, even outside `--realtime`.
+Preallocate the output for the largest slice; a larger request fails with
+`Array too small` instead of reallocating.
+
 `slicearray` rereads its i-rate bounds during performance. It does not freeze
 them at initialization. Another note's init pass can change a directly supplied
 global such as `giLast`. Document this behavior and the capacity requirement
