@@ -189,13 +189,15 @@
    array variant only that oscillator is.
 */
 
+/* csdl.h first: sysdep.h only defines FL() when csdl.h precedes it, which
+   matters when this file is built into the stdopcodes plugin */
+#include "csdl.h"
 #include "csound.h"
 #include "coreDefs.h"
 #include "csound_types.h"
 #include "stdopcod.h"
 #include "strlosc.h"
 #include "arrays.h"
-#include "arrays_internal.h"
 #include "sysdep.h"
 #include <math.h>
 #include <stddef.h>
@@ -381,19 +383,17 @@ static int32_t strlosc_arr_init_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
         return csound->InitError(csound, "[strlosc] internal error: memory allocation failed\n");
     }
 
-    /* a reused instance may need more samples per array element */
-    if (real->data != NULL &&
-        (size_t) real->arrayMemberSize < h->insdshead->ksmps * sizeof(cs_float)) {
-        csound_free_array_storage(csound, real);
-    }
-    if (imag->data != NULL &&
-        (size_t) imag->arrayMemberSize < h->insdshead->ksmps * sizeof(cs_float)) {
-        csound_free_array_storage(csound, imag);
-    }
-
     if (tabinit(csound, real, (int32_t) n, h->insdshead) != OK || tabinit(csound, imag, (int32_t) n, h->insdshead) != OK) {
         csound->Free(csound, buffer);
         return csound_array_init_resize_error(csound);
+    }
+
+    /* each element must hold a full block; the perf pass writes ksmps
+       samples per oscillator at a stride of arrayMemberSize */
+    if ((size_t) real->arrayMemberSize < h->insdshead->ksmps * sizeof(cs_float) ||
+        (size_t) imag->arrayMemberSize < h->insdshead->ksmps * sizeof(cs_float)) {
+        csound->Free(csound, buffer);
+        return csound->InitError(csound, "[strlosc] output arrays are too small for ksmps\n");
     }
 
     for (size_t i = 0; i < n; i++) {
