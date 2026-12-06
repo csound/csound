@@ -181,6 +181,70 @@ typedef struct {
   int32_t activeWindow;
 } SWTVOC;
 
+typedef struct {
+  OPDS h;
+  SWTDAT *out;
+  SWTDAT *in;
+  cs_float *kgain;
+  cs_float *ksatmode;
+  cs_float *kdrive;
+  cs_float *kfn;
+  int32_t satmode;
+  cs_float drive;
+  FUNC *ftp;
+  int32_t fn;
+  int32_t fnIsK;
+  int32_t N;
+  int32_t H;
+  int32_t J;
+  int32_t bands;
+  int32_t capacity;
+  int32_t historyCount;
+  uint64_t lastFrame;
+  uint64_t generation;
+  int64_t streamStart;
+} SWTAMP;
+
+typedef struct {
+  OPDS h;
+  SWTDAT *out;
+  cs_float *kgain;
+  SWTDAT *in;
+  int32_t satmode;
+  cs_float drive;
+  FUNC *ftp;
+  int32_t fn;
+  int32_t N;
+  int32_t H;
+  int32_t J;
+  int32_t bands;
+  int32_t capacity;
+  int32_t historyCount;
+  uint64_t lastFrame;
+  uint64_t generation;
+  int64_t streamStart;
+} SWTAMP_KSWT;
+
+typedef struct {
+  OPDS h;
+  SWTDAT *out;
+  SWTDAT *in;
+  cs_float *kgain;
+  int32_t satmode;
+  cs_float drive;
+  FUNC *ftp;
+  int32_t fn;
+  int32_t N;
+  int32_t H;
+  int32_t J;
+  int32_t bands;
+  int32_t capacity;
+  int32_t historyCount;
+  uint64_t lastFrame;
+  uint64_t generation;
+  int64_t streamStart;
+} SWTAMP_SWTK;
+
 int32_t swt_alloc_aux(CSOUND *csound, size_t nbytes, SWT_AUXCH *aux);
 void swt_free_aux(CSOUND *csound, SWT_AUXCH *aux);
 void swt_free_var_mem(void *csound, void *varMem);
@@ -212,6 +276,12 @@ int32_t swtfilterset(CSOUND *csound, SWTFILTER *p);
 int32_t swtfilter(CSOUND *csound, SWTFILTER *p);
 int32_t swtvocset(CSOUND *csound, SWTVOC *p);
 int32_t swtvoc(CSOUND *csound, SWTVOC *p);
+int32_t swtampset(CSOUND *csound, SWTAMP *p);
+int32_t swtamp(CSOUND *csound, SWTAMP *p);
+int32_t swtamp_mul_kswt_init(CSOUND *csound, SWTAMP_KSWT *p);
+int32_t swtamp_mul_kswt_perf(CSOUND *csound, SWTAMP_KSWT *p);
+int32_t swtamp_mul_swtk_init(CSOUND *csound, SWTAMP_SWTK *p);
+int32_t swtamp_mul_swtk_perf(CSOUND *csound, SWTAMP_SWTK *p);
 
 typedef struct {
   OPDS h;
