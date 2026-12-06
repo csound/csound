@@ -48,7 +48,7 @@ instr 1
   elseif kCycle >= 50 && kCycle <= 98 then
     kIndex = 0
     while kIndex < lenarray(kIn) do
-      if abs(kOut[kIndex] - kIn[kIndex]) < -0.02 then
+      if abs(kOut[kIndex] + kIn[kIndex]) > 0.02 then 
         printks "swtamp table 2 lookup failed: idx=%d got=%g expected~%g\n", 0, kIndex, kOut[kIndex], kIn[kIndex]
         exitnowk(-1)
       endif
