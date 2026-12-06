@@ -1822,21 +1822,19 @@ int32_t swtamp(CSOUND *csound, SWTAMP *p) {
     int32_t fn = p->fn;
     if (GetInputArgCnt((OPDS *) p) > 4 && p->kfn != NULL) {
       fn = swt_int_arg(*p->kfn);
-      if (p->fnIsK == 0) {
-        if (fn != p->fn || ftp == NULL) {
-          cs_float fnarg = (cs_float) fn;
-          if (fn <= 0) {
-            return csound->PerfError(csound, &p->h,
-                                     Str("swtamp: mode 5 requires a valid function table\n"));
-          }
-          ftp = csound->FTFind(csound, &fnarg);
-          if (ftp == NULL || ftp->ftable == NULL || ftp->flen <= 0) {
-            return csound->PerfError(csound, &p->h,
-                                     Str("swtamp: invalid function table for mode 5\n"));
-          }
-          p->ftp = ftp;
-          p->fn = fn;
+      if (fn != p->fn || ftp == NULL) {
+        cs_float fnarg = (cs_float) fn;
+        if (fn <= 0) {
+          return csound->PerfError(csound, &p->h,
+                                   Str("swtamp: mode 5 requires a valid function table\n"));
         }
+        ftp = csound->FTFind(csound, &fnarg);
+        if (ftp == NULL || ftp->ftable == NULL || ftp->flen <= 0) {
+          return csound->PerfError(csound, &p->h,
+                                   Str("swtamp: invalid function table for mode 5\n"));
+        }
+        p->ftp = ftp;
+        p->fn = fn;
       }
     }
   }
