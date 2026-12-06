@@ -1537,7 +1537,7 @@ const OENTRY opcodlst_1[] = {
   { "tablecopy", S(TGP),TB,   "", "kk", NULL, (SUBR)table_copy, NULL},
   { "tablera", S(TABLRA),TR,    "a",  "kkk",
     (SUBR)table_ra_set, (SUBR)table_ra},
-  { "tablewa", S(TABLWA),TW,    "k",  "kakp",
+  { "tablewa", S(TABLWA),TW,    "k",  "kako",
     (SUBR)table_wa_set, (SUBR)table_wa},
   { "tablekt",  S(TABL),TR,    "k",  "xkooo",  (SUBR)tablkt_setup,
     (SUBR)tablerkt_kontrol,
