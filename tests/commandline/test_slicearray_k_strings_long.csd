@@ -1,12 +1,15 @@
 <CsTest>
-description = "k-rate slicearray rejects a long string before allocating at performance"
+description = "the second k-rate slicearray call rejects a long string"
 [expect]
 exit = "nonzero"
 stderr = ["slicearray: destination string buffer too small"]
-output = ["Output unchanged"]
-output_excludes = ["realloc", "Could not resize array"]
+output = ["first slice ok"]
+output_excludes = ["second slice ok", "realloc", "Could not resize array"]
 </CsTest>
 <CsoundSynthesizer>
+<CsOptions>
+--nosound
+</CsOptions>
 <CsInstruments>
 sr = 44100
 ksmps = 16
@@ -14,20 +17,28 @@ nchnls = 1
 
 instr 1
   SSource[] fillarray "a", "a"
-  SSlice[] init 2
-  prints "Output unchanged\n"
+  SSlice[]  fillarray "b", "b"
   kStart init 0
   kEnd init 1
-  kCycle timeinstk
 
+  println("First slicearray works")
+
+  ; This should work.
   SSlice slicearray SSource, kStart, kEnd
+  println("first slice ok")
 
-  ; The source becomes longer only during performance. The destination still
-  ; has the short default string buffer, so the copy must be rejected before
-  ; string_copy_value can resize it.
-  if kCycle == 1 then
-    SSource[0] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  ; The source becomes longer during performance. The destination still
+  ; has the short default string buffer, so this second copy must be rejected
+  ; before string_copy_value can resize it.
+  if eventcycles() == 0 then
+    SSource[k(0)] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
   endif
+
+  ; This should fail, so "second slice ok" must not appear in the output.
+  SSlice slicearray SSource, kStart, kEnd
+  println("second slice ok")
+  printarray(SSlice)
+
 endin
 </CsInstruments>
 <CsScore>
