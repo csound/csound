@@ -193,6 +193,7 @@ typedef struct {
   cs_float drive;
   FUNC *ftp;
   int32_t fn;
+  int32_t fnIsK;
   int32_t N;
   int32_t H;
   int32_t J;

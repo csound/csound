@@ -1712,7 +1712,7 @@ static int32_t swtamp_init_common(CSOUND *csound, SWTAMP *p, SWTDAT *in,
   if (p->drive < (cs_float) 0.0) p->drive = (cs_float) 0.0;
   p->fn = haveFn ? swt_int_arg(fn) : 0;
   p->ftp = NULL;
-  if (p->satmode == 5) {
+  if (p->satmode == 5 && p->fnIsK == 0) {
     if (p->fn <= 0) {
       csound->InitError(csound,
                         Str("swtamp: mode 5 requires a valid function table\n"));
@@ -1761,6 +1761,7 @@ int32_t swtampset(CSOUND *csound, SWTAMP *p) {
   fn = (argc > 4 && p->kfn != NULL) ? *p->kfn : (cs_float) 0.0;
   p->in = p->in;
   p->out = p->out;
+  p->fnIsK = IS_KSIG_ARG(p->kfn);
   return swtamp_init_common(csound, p, p->in, p->out, gain, satmode, drive, fn,
                             argc > 2, argc > 3, argc > 4);
 }
@@ -1819,20 +1820,24 @@ int32_t swtamp(CSOUND *csound, SWTAMP *p) {
   ftp = p->ftp;
   if (mode == 5) {
     int32_t fn = p->fn;
-    if (GetInputArgCnt((OPDS *) p) > 4 && p->kfn != NULL) fn = swt_int_arg(*p->kfn);
-    if (fn != p->fn || ftp == NULL) {
-      cs_float fnarg = (cs_float) fn;
-      if (fn <= 0) {
-        return csound->PerfError(csound, &p->h,
-                                 Str("swtamp: mode 5 requires a valid function table\n"));
+    if (GetInputArgCnt((OPDS *) p) > 4 && p->kfn != NULL) {
+      fn = swt_int_arg(*p->kfn);
+      if (p->fnIsK == 0) {
+        if (fn != p->fn || ftp == NULL) {
+          cs_float fnarg = (cs_float) fn;
+          if (fn <= 0) {
+            return csound->PerfError(csound, &p->h,
+                                     Str("swtamp: mode 5 requires a valid function table\n"));
+          }
+          ftp = csound->FTFind(csound, &fnarg);
+          if (ftp == NULL || ftp->ftable == NULL || ftp->flen <= 0) {
+            return csound->PerfError(csound, &p->h,
+                                     Str("swtamp: invalid function table for mode 5\n"));
+          }
+          p->ftp = ftp;
+          p->fn = fn;
+        }
       }
-      ftp = csound->FTFind(csound, &fnarg);
-      if (ftp == NULL || ftp->ftable == NULL || ftp->flen <= 0) {
-        return csound->PerfError(csound, &p->h,
-                                 Str("swtamp: invalid function table for mode 5\n"));
-      }
-      p->ftp = ftp;
-      p->fn = fn;
     }
   }
   p->satmode = mode;
