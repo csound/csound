@@ -10,32 +10,32 @@
 
 namespace {
 
-SWTDAT makeFrame() {
+SWTDAT makeFrame(int32_t levels = 3) {
   SWTDAT frame;
   std::memset(&frame, 0, sizeof(frame));
   frame.framesize = 64;
   frame.hopsize = 32;
-  frame.levels = 3;
+  frame.levels = levels;
   frame.waveletFamily = SWT_FAMILY_COIFLET;
   frame.waveletOrder = 6;
   frame.boundaryMode = SWT_BOUNDARY_PERIODIC;
   frame.windowPair = SWT_WINDOW_SQRT_HANN;
   frame.olaMode = SWT_OLA_OVERLAP_ADD;
   frame.latency = 64;
-  frame.capacity = 256;
+  frame.capacity = (levels + 1) * frame.framesize;
   frame.historyCount = 5;
   frame.framecount = 7;
   frame.revision = 9;
   frame.generation = 11;
   frame.startSample = 1234;
   frame.sampleRate = 44100.0;
-  frame.frame.size = 256 * sizeof(cs_float);
+  frame.frame.size = frame.capacity * sizeof(cs_float);
   frame.frame.auxp = std::malloc(frame.frame.size);
-  frame.history.size = 1280 * sizeof(cs_float);
+  frame.history.size = frame.historyCount * frame.capacity * sizeof(cs_float);
   frame.history.auxp = std::malloc(frame.history.size);
-  for (int32_t i = 0; i < 256; ++i)
+  for (int32_t i = 0; i < frame.capacity; ++i)
     static_cast<cs_float *>(frame.frame.auxp)[i] = 0.25 * i;
-  for (int32_t i = 0; i < 1280; ++i)
+  for (int32_t i = 0; i < frame.historyCount * frame.capacity; ++i)
     static_cast<cs_float *>(frame.history.auxp)[i] = -0.5 * i;
   return frame;
 }
@@ -1166,6 +1166,139 @@ TEST(SwtSeamixProcess, AppliesBiasAndHysteresis) {
     ASSERT_EQ(swtseamix(csound, &mix), OK);
   }
   EXPECT_NEAR(mixed[offset], 0.5f, 1e-4f);
+
+  csound->Free(csound, mix.prevWin.auxp);
+  csound->Free(csound, mix.prevG1.auxp);
+  csound->Free(csound, mix.prevG2.auxp);
+  mix.prevWin.auxp = nullptr;
+  mix.prevG1.auxp = nullptr;
+  mix.prevG2.auxp = nullptr;
+  CS_VAR_TYPE_SWT.freeVariableMemory(csound, &output);
+  freeFrame(in1);
+  freeFrame(in2);
+  csoundDestroy(csound);
+}
+
+TEST(SwtMixProcess, PairsFramesAcrossSubHopStartOffset) {
+  CSOUND *csound = csoundCreate(nullptr, nullptr);
+  ASSERT_NE(csound, nullptr);
+  ASSERT_EQ(csoundSetOption(csound, "-n -d -m0"), CSOUND_SUCCESS);
+  ASSERT_EQ(csoundCompileOrc(csound,
+                             "sr = 44100\nksmps = 32\nnchnls = 1\n0dbfs = 1\n",
+                             0), CSOUND_SUCCESS);
+  ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+
+  SWTDAT in1 = makeFrame();
+  SWTDAT in2 = makeFrame();
+  SWTDAT output;
+  SWTMIX mix;
+  INSDS insds;
+  std::memset(&output, 0, sizeof(output));
+  std::memset(&mix, 0, sizeof(mix));
+  std::memset(&insds, 0, sizeof(insds));
+  insds.ksmps = 32;
+  CS_VAR_MEM balance = makeKSlot(csound, 0.0);
+  mix.in1 = &in1;
+  mix.in2 = &in2;
+  mix.out = &output;
+  mix.kbal = &balance.value;
+  mix.h.insdshead = &insds;
+
+  /* Two sample-accurate producers start one sample apart.  Frame 0 of in1
+     must be paired with frame 0 of in2; rounding to the nearest frame keeps
+     it, whereas the previous ceiling skipped it in favour of frame 1. */
+  in1.startSample = 0;
+  in2.startSample = 1;
+  in1.framecount = 1;
+  in2.framecount = 1;
+  in1.generation = 11;
+  in2.generation = 11;
+  fillSwt(in1, 0.0f);
+  fillSwt(in2, 0.0f);
+  fillSwtHistorySlot(in1, 0, 0.1f);
+  fillSwtHistorySlot(in1, 1, 0.9f);
+  fillSwtHistorySlot(in2, 0, 0.1f);
+  fillSwtHistorySlot(in2, 1, 0.9f);
+
+  ASSERT_EQ(swtmixset(csound, &mix), OK);
+  ASSERT_EQ(swtmix(csound, &mix), OK);
+  EXPECT_EQ(mix.cursor1, 1u);
+  EXPECT_EQ(mix.cursor2, 1u);
+  EXPECT_EQ(output.startSample, 1);
+  EXPECT_EQ(output.framecount, 1u);
+  expectAllBands(output, 0.1f);
+
+  CS_VAR_TYPE_SWT.freeVariableMemory(csound, &output);
+  freeFrame(in1);
+  freeFrame(in2);
+  csoundDestroy(csound);
+}
+
+TEST(SwtSeamixProcess, GrowsPerBandStateOnLayoutChange) {
+  CSOUND *csound = csoundCreate(nullptr, nullptr);
+  ASSERT_NE(csound, nullptr);
+  ASSERT_EQ(csoundSetOption(csound, "-n -d -m0"), CSOUND_SUCCESS);
+  ASSERT_EQ(csoundCompileOrc(csound,
+                             "sr = 44100\nksmps = 32\nnchnls = 1\n0dbfs = 1\n",
+                             0), CSOUND_SUCCESS);
+  ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+
+  SWTDAT in1 = makeFrame(1);
+  SWTDAT in2 = makeFrame(1);
+  SWTDAT output;
+  SWTSEAMIX mix;
+  INSDS insds;
+  std::memset(&output, 0, sizeof(output));
+  std::memset(&mix, 0, sizeof(mix));
+  std::memset(&insds, 0, sizeof(insds));
+  insds.ksmps = 32;
+  CS_VAR_MEM mode = makeKSlot(csound, 0.0);
+  CS_VAR_MEM param = makeKSlot(csound, 0.0);
+  mix.in1 = &in1;
+  mix.in2 = &in2;
+  mix.out = &output;
+  mix.kmode = &mode.value;
+  mix.kparam = &param.value;
+  mix.h.insdshead = &insds;
+
+  in1.framecount = 1;
+  in2.framecount = 1;
+  in1.generation = 11;
+  in2.generation = 11;
+  fillSwt(in1, 0.5f);
+  fillSwt(in2, 0.25f);
+
+  ASSERT_EQ(swtseamixset(csound, &mix), OK);
+  EXPECT_EQ(mix.bands, 2);
+  EXPECT_EQ(mix.prevWin.size, static_cast<int32_t>(2 * sizeof(int32_t)));
+  EXPECT_EQ(mix.prevG1.size, static_cast<int32_t>(2 * sizeof(cs_float)));
+  EXPECT_EQ(mix.prevG2.size, static_cast<int32_t>(2 * sizeof(cs_float)));
+
+  /* Simulate a reinit that raises the analysis level count, as when an
+     orchestra re-runs swtanal/swtseamix with a larger i(gkLev) after
+     reinit UPDATE.  The inputs and output are rebuilt for the new layout. */
+  freeFrame(in1);
+  freeFrame(in2);
+  in1 = makeFrame(3);
+  in2 = makeFrame(3);
+  in1.framecount = 1;
+  in2.framecount = 1;
+  in1.generation = 11;
+  in2.generation = 11;
+  fillSwt(in1, 0.5f);
+  fillSwt(in2, 0.25f);
+  CS_VAR_TYPE_SWT.freeVariableMemory(csound, &output);
+  std::memset(&output, 0, sizeof(output));
+
+  ASSERT_EQ(swtseamixset(csound, &mix), OK);
+  EXPECT_EQ(mix.bands, 4);
+  EXPECT_EQ(mix.prevWin.size, static_cast<int32_t>(4 * sizeof(int32_t)));
+  EXPECT_EQ(mix.prevG1.size, static_cast<int32_t>(4 * sizeof(cs_float)));
+  EXPECT_EQ(mix.prevG2.size, static_cast<int32_t>(4 * sizeof(cs_float)));
+
+  /* The first performance call resets all four bands; with the old two-band
+     buffers this wrote past the end of prevWin/prevG1/prevG2. */
+  ASSERT_EQ(swtseamix(csound, &mix), OK);
 
   csound->Free(csound, mix.prevWin.auxp);
   csound->Free(csound, mix.prevG1.auxp);

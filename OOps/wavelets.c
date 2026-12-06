@@ -2034,8 +2034,11 @@ static void swt_mix_sync_cursors(const SWTDAT *in1, const SWTDAT *in2,
   int64_t offset1 = start - in1->startSample;
   int64_t offset2 = start - in2->startSample;
   int64_t frame1, frame2;
-  *cursor1 = offset1 > 0 ? (uint64_t) ((offset1 + hop - 1) / hop) : 0;
-  *cursor2 = offset2 > 0 ? (uint64_t) ((offset2 + hop - 1) / hop) : 0;
+  /* Pair each input with the frame nearest in sample time.  Rounding rather
+     than a ceiling keeps the first frames of streams whose starts differ by
+     less than one hop instead of skipping them. */
+  *cursor1 = offset1 > 0 ? (uint64_t) ((offset1 + hop / 2) / hop) : 0;
+  *cursor2 = offset2 > 0 ? (uint64_t) ((offset2 + hop / 2) / hop) : 0;
   frame1 = in1->startSample + (int64_t) *cursor1 * hop;
   frame2 = in2->startSample + (int64_t) *cursor2 * hop;
   *startSample = frame1 > frame2 ? frame1 : frame2;
@@ -2320,15 +2323,19 @@ int32_t swtseamixset(CSOUND *csound, SWTSEAMIX *p) {
   p->streamStart2 = p->in2->startSample;
   p->activeMode = -1;
   p->activeMetric = -1;
-  /* Initialize per-band state */
-  if (p->prevWin.auxp == NULL) {
-    csound->AuxAlloc(csound, p->bands * sizeof(int32_t), &p->prevWin);
-  }
-  if (p->prevG1.auxp == NULL) {
-    csound->AuxAlloc(csound, p->bands * sizeof(cs_float), &p->prevG1);
-  }
-  if (p->prevG2.auxp == NULL) {
-    csound->AuxAlloc(csound, p->bands * sizeof(cs_float), &p->prevG2);
+  /* Initialize per-band state, resizing if the layout grew on reinit */
+  {
+    size_t winSize = (size_t) p->bands * sizeof(int32_t);
+    size_t gainSize = (size_t) p->bands * sizeof(cs_float);
+    if (p->prevWin.auxp == NULL || (size_t) p->prevWin.size != winSize) {
+      csound->AuxAlloc(csound, winSize, &p->prevWin);
+    }
+    if (p->prevG1.auxp == NULL || (size_t) p->prevG1.size != gainSize) {
+      csound->AuxAlloc(csound, gainSize, &p->prevG1);
+    }
+    if (p->prevG2.auxp == NULL || (size_t) p->prevG2.size != gainSize) {
+      csound->AuxAlloc(csound, gainSize, &p->prevG2);
+    }
   }
   if (p->prevWin.auxp == NULL || p->prevG1.auxp == NULL || p->prevG2.auxp == NULL) {
     return csound->InitError(csound, Str("swtseamix: state memory allocation failed\n"));
