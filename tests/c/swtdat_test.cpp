@@ -880,11 +880,11 @@ TEST(SwtSeamixProcess, SelectsStrongerStreamWithoutRmsOverflow) {
   in2.framecount = 1;
   /* On double-precision builds use amplitudes whose squares overflow a naive
      double sum-of-squares; single-precision builds cannot represent 1e200, so
-     use the largest amplitudes that stay finite there. */
-  const bool wide = sizeof(cs_float) == sizeof(double);
-  const cs_float amp1 = (cs_float) (wide ? 1.0e200 : 1.0e18);
-  const cs_float amp2 = (cs_float) (wide ? 2.0e200 : 2.0e18);
-  const cs_float floorValue = (cs_float) (wide ? 1.5e200 : 1.5e18);
+     use large finite amplitudes whose squares overflow binary32. */
+  const bool wide = sizeof(cs_float) == sizeof(cs_float64);
+  const cs_float amp1 = (cs_float) (wide ? 1.0e200 : 1.0e38);
+  const cs_float amp2 = (cs_float) (wide ? 2.0e200 : 2.0e38);
+  const cs_float floorValue = (cs_float) (wide ? 1.5e200 : 1.5e38);
   fillSwt(in1, amp1);
   fillSwt(in2, amp2);
 

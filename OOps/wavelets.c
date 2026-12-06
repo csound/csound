@@ -2378,10 +2378,10 @@ int32_t swtmix(CSOUND *csound, SWTMIX *p) {
   /* Cursor sync and state reset deferred to first performance call */
 
   bal = (cs_double) *p->kbal;
-  if (!(bal == bal)) bal = 0.5;
-  if (bal < 0.0) bal = 0.0;
-  if (bal > 1.0) bal = 1.0;
-  g1 = 1.0 - bal; g2 = bal;
+  if (!(bal == bal)) bal = SWT_REAL(0.5);
+  if (bal < 0) bal = 0;
+  if (bal > 1) bal = 1;
+  g1 = 1 - bal; g2 = bal;
 
   while (p->cursor1 < p->in1->framecount && p->cursor2 < p->in2->framecount) {
     const cs_float *f1 = swt_frame_at(p->in1, p->cursor1);
@@ -2431,7 +2431,7 @@ int32_t swtmixadd(CSOUND *csound, SWTMIXADD *p) {
     if (f1 == NULL || f2 == NULL || fo == NULL)
       return csound->PerfError(csound, &p->h, Str("swtmix: missing SWT frame data\n"));
     for (i = 0; i < p->capacity; i++)
-      fo[i] = (cs_float) (0.5 * ((cs_double) f1[i] + (cs_double) f2[i]));
+      fo[i] = (cs_float) (SWT_REAL(0.5) * ((cs_double) f1[i] + (cs_double) f2[i]));
     p->cursor1++;
     p->cursor2++;
     p->lastFrame++;
@@ -2441,34 +2441,43 @@ int32_t swtmixadd(CSOUND *csound, SWTMIXADD *p) {
   return OK;
 }
 
-static double swt_seamix_strength(const cs_float *frame, int32_t offset, int32_t count, int32_t metric) {
-  double scale = 0.0;
-  double sum = 0.0;
-  double peak = 0.0;
+static cs_double swt_seamix_strength(const cs_float *frame, int32_t offset,
+                                     int32_t count, int32_t metric) {
+  cs_double scale = 0;
+  cs_double sum = 0;
+  cs_double peak = 0;
   int32_t i;
-  if (frame == NULL || offset < 0 || count <= 0) return 0.0;
+  if (frame == NULL || offset < 0 || count <= 0) return 0;
   for (i = 0; i < count; i++) {
-    double x = (double) frame[offset + i];
-    if (!(x == x) || x < -1e300 || x > 1e300) x = 0.0;
+    cs_double x = (cs_double) frame[offset + i];
+#ifdef USE_FLOAT
+    if (!isfinite(x)) x = 0;
+#else
+    if (!(x == x) || x < -1e300 || x > 1e300) x = 0;
+#endif
     if (metric == 1) {
-      double ax = x < 0.0 ? -x : x;
+      cs_double ax = x < 0 ? -x : x;
       if (ax > peak) peak = ax;
     } else {
-      double ax = x < 0.0 ? -x : x;
+      cs_double ax = x < 0 ? -x : x;
       if (ax > scale) {
-        double ratio = ax > 0.0 ? scale / ax : 0.0;
-        sum = 1.0 + sum * ratio * ratio;
+        cs_double ratio = ax > 0 ? scale / ax : 0;
+        sum = 1 + sum * ratio * ratio;
         scale = ax;
-      } else if (ax > 0.0) {
-        double ratio = ax / scale;
+      } else if (ax > 0) {
+        cs_double ratio = ax / scale;
         sum += ratio * ratio;
       }
     }
   }
   if (metric == 1) return peak;
-  if (scale <= 0.0) return 1e-12;
-  sum = scale * sqrt(sum / (double) count);
-  return sum < 1e-12 ? 1e-12 : sum;
+  if (scale <= 0) return SWT_REAL(1e-12);
+#ifdef USE_FLOAT
+  sum = scale * sqrtf(sum / (cs_double) count);
+#else
+  sum = scale * sqrt(sum / (cs_double) count);
+#endif
+  return sum < SWT_REAL(1e-12) ? SWT_REAL(1e-12) : sum;
 }
 
 static void swt_seamix_reset_state(SWTSEAMIX *p) {
@@ -2580,24 +2589,24 @@ int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p) {
     return NOTOK;
   firstFrame = p->lastFrame;
   {
-    MYFLT modeValue = *p->kmode;
+    cs_float modeValue = *p->kmode;
     if (!(modeValue == modeValue)) modeValue = 0;
     if (modeValue < 0) modeValue = 0;
     if (modeValue > 2) modeValue = 2;
-    mode = (int32_t) MYFLT2LRND(modeValue);
+    mode = (int32_t) CS_FLOAT2LRND(modeValue);
   }
   param = (cs_double) *p->kparam;
-  if (!(param == param)) param = 0.0;
+  if (!(param == param)) param = 0;
   if (mode == 0) { /* bias: -1..1, positive favors in2 */
-    if (param < -1.0) param = -1.0;
-    if (param > 1.0) param = 1.0;
+    if (param < -1) param = -1;
+    if (param > 1) param = 1;
   } else if (mode == 1) { /* hysteresis margin >=0 */
-    if (param < 0.0) param = 0.0;
-    if (param > 1e6) param = 1e6;
+    if (param < 0) param = 0;
+    if (param > 1000000) param = 1000000;
   } else { /* metric: 0=rms,1=peak */
-    if (param < 0.0) param = 0.0;
-    if (param > 1.0) param = 1.0;
-    metric = (int32_t) MYFLT2LRND((MYFLT) param);
+    if (param < 0) param = 0;
+    if (param > 1) param = 1;
+    metric = (int32_t) CS_FLOAT2LRND((cs_float) param);
   }
   if (p->activeMode != mode || (mode == 2 && p->activeMetric != metric)) {
     /* mode/metric switch: keep gains but allow fresh decisions; not a full reset */
@@ -2620,7 +2629,7 @@ int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p) {
     for (b = 0; b < p->bands; b++) {
       int32_t offset = swt_band_offset(p->out, b);
       int32_t count = swt_band_size(p->out, b);
-      double s1, s2;
+      cs_double s1, s2;
       int32_t winner;
       cs_double tg1, tg2, pg1, pg2;
       int32_t i;
@@ -2629,32 +2638,41 @@ int32_t swtseamix(CSOUND *csound, SWTSEAMIX *p) {
       s1 = swt_seamix_strength(f1, offset, count, metric);
       s2 = swt_seamix_strength(f2, offset, count, metric);
 
+#ifdef USE_FLOAT
+      /* Headroom for weights up to 1 + 1e6. Scaling both strengths
+         preserves the decision; at these magnitudes the absolute
+         hysteresis epsilon cannot affect the comparison. */
+      if (s1 > 0x1p106f || s2 > 0x1p106f) {
+        s1 *= 0x1p-22f;
+        s2 *= 0x1p-22f;
+      }
+#endif
       if (mode == 0) {
         /* bias: param in [-1,1], >0 favors in2 */
-        double b1 = param <= 0.0 ? (1.0 - param) : 1.0;
-        double b2 = param >= 0.0 ? (1.0 + param) : 1.0;
+        cs_double b1 = param <= 0 ? (1 - param) : 1;
+        cs_double b2 = param >= 0 ? (1 + param) : 1;
         s1 *= b1; s2 *= b2;
         winner = (s2 > s1) ? 1 : 0;
       } else if (mode == 1) {
         int32_t prev = prevWin[b] ? 1 : 0;
         if (prev == 0) {
-          winner = (s2 > s1 * (1.0 + param) + 1e-24) ? 1 : 0;
+          winner = (s2 > s1 * (1 + param) + SWT_REAL(1e-24)) ? 1 : 0;
         } else {
-          winner = (s1 > s2 * (1.0 + param) + 1e-24) ? 0 : 1;
+          winner = (s1 > s2 * (1 + param) + SWT_REAL(1e-24)) ? 0 : 1;
         }
       } else {
         winner = (s2 > s1) ? 1 : 0;
       }
 
-      tg1 = winner == 0 ? 1.0 : 0.0;
-      tg2 = winner == 1 ? 1.0 : 0.0;
+      tg1 = winner == 0 ? 1 : 0;
+      tg2 = winner == 1 ? 1 : 0;
       pg1 = (cs_double) prevG1[b];
       pg2 = (cs_double) prevG2[b];
 
       for (i = 0; i < count; i++) {
         cs_double alpha = (cs_double) (i + 1) / (cs_double) count;
-        cs_double w1 = (1.0 - alpha) * pg1 + alpha * tg1;
-        cs_double w2 = (1.0 - alpha) * pg2 + alpha * tg2;
+        cs_double w1 = (1 - alpha) * pg1 + alpha * tg1;
+        cs_double w2 = (1 - alpha) * pg2 + alpha * tg2;
         int32_t idx = offset + i;
         fo[idx] = (cs_float) (w1 * (cs_double) f1[idx] + w2 * (cs_double) f2[idx]);
       }
