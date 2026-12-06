@@ -20,8 +20,18 @@ instr 1
 
   SSlice slicearray SSource, kStart, kEnd
 
+  if kCycle == 1 then
+    ; Change the source after the first performance copy. The next control
+    ; block must show the new values, proving the copy runs at performance and
+    ; is not just the initialization result.
+    SSource[0] = "ghi"
+    SSource[1] = "jkl"
+  endif
+
   if kCycle == 2 then
-    if SSlice[0] == "abc" && SSlice[1] == "def" then
+    kEqual0 strcmpk SSlice[0], "ghi"
+    kEqual1 strcmpk SSlice[1], "jkl"
+    if kEqual0 == 0 && kEqual1 == 0 then
       println("short string slice ok")
     else
       println("short string slice FAILED %s %s", SSlice[0], SSlice[1])
