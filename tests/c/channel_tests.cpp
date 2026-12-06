@@ -425,7 +425,7 @@ TEST_F (ChannelTests, HostPvsAllocationSurvivesRecompileAndReset)
 {
     constexpr int32_t fftSize = 64;
     constexpr int32_t overlap = 16;
-    std::array<float, fftSize + 2> frame{};
+    std::array<cs_float32, fftSize + 2> frame{};
     frame[1] = 0.125f;
     ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "instr 1\nendin\n"));
     ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
