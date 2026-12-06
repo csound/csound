@@ -692,7 +692,11 @@ int32_t copy_var_generic_init(CSOUND *csound, void *p)
             return OK;
         }
         // If the destination really is an array, make it like the source.
-        if (csoundGetTypeForArg(dstArr) == &CS_VAR_TYPE_ARRAY) {
+        // A view destination is rebound by the assignment itself, so leave its
+        // extent alone here: it may be shorter than the new source.
+        if ((dstArr->storage == NULL ||
+             !csound_array_is_view(csound, dstArr)) &&
+            csoundGetTypeForArg(dstArr) == &CS_VAR_TYPE_ARRAY) {
             if (UNLIKELY(tabinit_like(csound, dstArr, srcArr) != OK)) {
                 return csound->InitError(
                   csound, "%s\n",

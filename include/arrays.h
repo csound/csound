@@ -83,6 +83,18 @@ static inline int32_t csound_array_has_managed_elements(
        array->arrayType->freeVariableMemory != NULL);
 }
 
+/* True for a non-structured array that owns its buffer but currently has live
+   shared views. Call this after csound_array_prepare_write(): a NULL storage
+   then means the array is exclusively owned, and a view keeps allocated == 0.
+   Such an owner must not replace or rewrite its size metadata while slices
+   depend on the sidecar's copy of it. Shared element writes stay permitted. */
+static inline int32_t csound_array_layout_is_shared(const ARRAYDAT *array)
+{
+    return array != NULL && array->arrayType != NULL &&
+      !array->arrayType->userDefinedType && array->storage != NULL &&
+      array->allocated > 0;
+}
+
 typedef struct {
     OPDS    h;
     cs_float   *r, *a;
@@ -285,6 +297,15 @@ static inline int32_t tabinit_like_context(CSOUND *csound, ARRAYDAT *p,
         p->arrayType = targetArrayType;
         csound->Free(csound, newSizes);
         return OK;
+    }
+    /* Replacing (rather than rewriting in place) an owner's sizes while slices
+       are live would detach the sidecar's metadata from the owner's and break
+       view cleanup. Rebinding a view itself is still allowed: its next copy
+       detaches it. */
+    if (UNLIKELY(csound_array_layout_is_shared(p) &&
+                 (tp->dimensions == 0 || newSizes != NULL))) {
+        csound->Free(csound, newSizes);
+        return NOTOK;
     }
 
     capacity = elementCount > 0 ? elementCount : 1;

@@ -169,6 +169,49 @@ TEST_F(SliceViewTests, RefusesWholeArrayReplacementOfSource)
   EXPECT_EQ(20, view.data[0]);
 }
 
+TEST_F(SliceViewTests, RefusesToReplaceSourceWithLiveViews)
+{
+  makeArray(source, 4);
+  makeArray(other, 4);
+  ASSERT_EQ(OK, csound_array_view_create(csound, &view, &source, 1, 2,
+                                         nullptr));
+  /* Using a source that still has live slices as another view's destination
+     must be refused rather than orphaning the earlier slice. */
+  EXPECT_EQ(NOTOK, csound_array_view_create(csound, &source, &other, 0, 2,
+                                            nullptr));
+  EXPECT_TRUE(csound_array_has_views(csound, &source));
+  EXPECT_TRUE(csound_array_is_view(csound, &view));
+  EXPECT_EQ(20, view.data[0]);
+  EXPECT_EQ(10, source.data[0]);
+}
+
+TEST_F(SliceViewTests, EmptyViewStaysEmpty)
+{
+  makeArray(source, 3);
+  ASSERT_EQ(OK, csound_array_view_create(csound, &view, &source, 3, 0,
+                                         nullptr));
+  EXPECT_TRUE(csound_array_is_view(csound, &view));
+  EXPECT_EQ(0, view.sizes[0]);
+  EXPECT_EQ(0u, csound_array_allocated_bytes(csound, &view));
+}
+
+TEST_F(SliceViewTests, SharedAssignmentRebindsViewToSource)
+{
+  makeArray(source, 4);
+  makeArray(other, 3);
+  ASSERT_EQ(OK, csound_array_view_create(csound, &view, &source, 1, 2,
+                                         nullptr));
+  ASSERT_EQ(OK, csound_array_copy_shared(csound, &view, &other, nullptr));
+  EXPECT_TRUE(csound_array_is_view(csound, &view));
+  EXPECT_EQ(other.data, view.data);
+  EXPECT_EQ(3, view.sizes[0]);
+  EXPECT_FALSE(csound_array_has_views(csound, &source));
+  EXPECT_TRUE(csound_array_has_views(csound, &other));
+  view.data[0] = 77;
+  EXPECT_EQ(77, other.data[0]);
+  EXPECT_EQ(20, source.data[1]);
+}
+
 TEST_F(SliceViewTests, AssignmentDetachesViewDestination)
 {
   makeArray(source, 4);

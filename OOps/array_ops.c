@@ -35,8 +35,12 @@ static int32_t is_intentionally_empty_array(CSOUND *csound,
   return dat != NULL && dat->data != NULL && dat->dimensions == 1 &&
          dat->sizes != NULL && dat->sizes[0] == 0 &&
          dat->arrayMemberSize > 0 &&
-         csound_array_allocated_bytes(csound, dat) ==
-           (size_t)dat->arrayMemberSize;
+         (csound_array_allocated_bytes(csound, dat) ==
+            (size_t)dat->arrayMemberSize ||
+          /* A zero-length view has no owned capacity, but it is still
+             intentionally empty: keep its extent at zero instead of inferring
+             one element from the (absent) allocation. */
+          (dat->storage != NULL && csound_array_is_view(csound, dat)));
 }
 
 int32_t array_init(CSOUND *csound, ARRAYINIT *p)
@@ -3678,6 +3682,24 @@ static int32_t tabcopy_audio(CSOUND *csound, TABCPY *p, int32_t initializing)
   if (UNLIKELY(csound_array_member_count(p->src, &count) != OK))
     return csound->InitError(csound, "%s\n",
                              Str("array-variable dimensions overflow"));
+  /* Whole-array assignment to a view variable rebinds it: the variable becomes
+     a shared view of the source instead of writing through the old slice. Only
+     non-view destinations, or sources a view cannot represent, take the copy
+     path below, which preserves the block-boundary rules. */
+  if (UNLIKELY(csound_array_is_view(csound, p->dst))) {
+    if (p->src->dimensions == 1 && p->src->sizes != NULL &&
+        p->src->data != NULL && count <= (size_t)INT32_MAX) {
+      if (p->dst->dimensions == 1 && p->dst->data == p->src->data &&
+          p->dst->arrayMemberSize == p->src->arrayMemberSize &&
+          p->dst->sizes != NULL && p->dst->sizes[0] == (int32_t)count &&
+          p->dst->storage == p->src->storage)
+        return OK;
+      if (csound_array_view_create(csound, p->dst, p->src, 0,
+                                   (int32_t)count, p->h.insdshead) == OK)
+        return OK;
+    }
+    csound_free_array_storage(csound, p->dst);
+  }
   if (UNLIKELY(tabinit_local(csound, p->dst, p->src,
                              p->h.insdshead) != OK))
     return csound_array_init_resize_error(csound);
@@ -4024,25 +4046,46 @@ int32_t sliceview(CSOUND *csound, SLICEVIEW *p)
 {
   int32_t start, size;
   const char *error = sliceview_bounds(p, &start, &size);
+  p->bound = 0;
   if (UNLIKELY(error != NULL))
     return csound->InitError(csound, "%s\n", error);
   if (UNLIKELY(csound_array_view_create(csound, p->tab, p->tabin, start,
                                         size, p->h.insdshead) != OK))
     return csound->InitError(csound, "%s\n",
                              Str("sliceview: could not create shared slice"));
+  p->bound = 1;
+  p->boundData = p->tab->data;
+  p->boundLength = p->tab->sizes[0];
+  p->boundStorage = p->tab->storage;
   return OK;
 }
 
 int32_t sliceview_perf(CSOUND *csound, SLICEVIEW *p)
 {
   int32_t start, size;
-  const char *error = sliceview_bounds(p, &start, &size);
+  const char *error;
+  /* A whole-array assignment rebinds the view variable. Once the descriptor no
+     longer matches what this opcode installed, stop owning it and let the
+     reassigned variable keep working. The update below only edits the
+     descriptor in place, so compare the recorded target and extent. */
+  if (UNLIKELY(!p->bound))
+    return OK;
+  if (p->tab->data != p->boundData || p->tab->sizes == NULL ||
+      p->tab->sizes[0] != p->boundLength ||
+      p->tab->storage != p->boundStorage) {
+    p->bound = 0;
+    return OK;
+  }
+  error = sliceview_bounds(p, &start, &size);
   if (UNLIKELY(error != NULL))
     return csound->PerfError(csound, &p->h, "%s\n", error);
   if (UNLIKELY(csound_array_view_update(csound, p->tab, p->tabin, start,
                                         size) != OK))
     return csound->PerfError(csound, &p->h, "%s\n",
                              Str("sliceview: could not update shared slice"));
+  p->boundData = p->tab->data;
+  p->boundLength = p->tab->sizes[0];
+  p->boundStorage = p->tab->storage;
   return OK;
 }
 

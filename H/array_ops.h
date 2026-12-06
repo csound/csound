@@ -162,6 +162,13 @@ typedef struct {
   OPDS h;
   ARRAYDAT *tab, *tabin;
   cs_float    *start, *end;
+  /* Cleared once a whole-array assignment rebinds the output, so the perf
+     callback stops re-establishing the view over the reassigned variable.
+     These record the descriptor fields this opcode last installed. */
+  int32_t     bound;
+  cs_float    *boundData;
+  int32_t     boundLength;
+  void        *boundStorage;
 } SLICEVIEW;
 
 typedef struct {

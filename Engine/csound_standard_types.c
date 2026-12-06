@@ -776,12 +776,34 @@ static int32_t csound_array_copy(CSOUND *csound, ARRAYDAT *destination,
     if (csound_array_has_views(csound, destination)) {
         return NOTOK;
     }
-    /* Rebinding an array variable that currently holds a view replaces the
-       view; it must not write the new value through to the source. Release
-       the view now so the normal allocation path can take over. A perf-time
-       copy cannot allocate, so leave the view untouched and let the capacity
-       check below report the failure. */
-    if (allowAllocation && csound_array_is_view(csound, destination)) {
+    /* Whole-array assignment to a view variable rebinds it: the variable
+       becomes a shared view of the source rather than taking an independent
+       copy, so later element writes reach the new source. Sources that cannot
+       be viewed (structured, multidimensional, or unallocated) fall back to
+       the ordinary independent copy. */
+    if (shareStructured && allowAllocation &&
+        csound_array_is_view(csound, destination)) {
+        if (source->arrayType != NULL && !source->arrayType->userDefinedType &&
+            source->dimensions == 1 && source->sizes != NULL &&
+            source->data != NULL && memberCount <= (size_t)INT32_MAX) {
+            /* Already bound to this source: avoid churning the sidecar. */
+            if (destination->dimensions == 1 &&
+                destination->data == source->data &&
+                destination->arrayMemberSize == source->arrayMemberSize &&
+                destination->sizes != NULL &&
+                destination->sizes[0] == (int32_t)memberCount &&
+                destination->storage == source->storage) {
+                return OK;
+            }
+            if (csound_array_view_create(csound, destination,
+                                         (ARRAYDAT *)source, 0,
+                                         (int32_t)memberCount, ctx) == OK) {
+                return OK;
+            }
+        }
+        csound_free_array_storage(csound, destination);
+    }
+    else if (allowAllocation && csound_array_is_view(csound, destination)) {
         csound_free_array_storage(csound, destination);
     }
     /* Two different descriptors backed by the same sidecar may overlap. */
@@ -1667,6 +1689,7 @@ int32_t csound_array_view_create(CSOUND *csound, ARRAYDAT *view,
     if (csound == NULL || view == NULL || source == NULL || view == source ||
         source->arrayType == NULL ||
         source->arrayType->userDefinedType ||
+        csound_array_has_views(csound, view) ||
         cs_array_view_range_valid(csound, source, start, length,
                                    &offsetBytes) != OK) {
         return NOTOK;
@@ -1679,6 +1702,10 @@ int32_t csound_array_view_create(CSOUND *csound, ARRAYDAT *view,
         return NOTOK;
     }
     viewSizes[0] = length;
+
+    /* Release the old destination outside the lock; it may itself need the
+       lock. The variable is briefly empty, which is safe. */
+    csound_free_array_storage(csound, view);
 
     if (UNLIKELY(cs_array_storage_protocol_lock(csound) != OK)) {
         csound->Free(csound, viewSizes);
@@ -1697,10 +1724,9 @@ int32_t csound_array_view_create(CSOUND *csound, ARRAYDAT *view,
     arrayType = source->arrayType;
     storage->refs++;
     storage->views++;
-    cs_array_storage_protocol_unlock(csound);
-
-    /* Retain the source before releasing whatever the destination held. */
-    csound_free_array_storage(csound, view);
+    /* Publish the completed descriptor under the same storage protocol lock
+       that dependency analysis takes, so the storage key and shape are never
+       observed half-written. */
     view->dimensions = 1;
     view->sizes = viewSizes;
     view->arrayMemberSize = memberSize;
@@ -1708,6 +1734,7 @@ int32_t csound_array_view_create(CSOUND *csound, ARRAYDAT *view,
     view->data = viewData;
     ATOMIC_SET_SIZE(view->allocated, 0);
     view->storage = storage;
+    cs_array_storage_protocol_unlock(csound);
     return OK;
 }
 
