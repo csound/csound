@@ -534,6 +534,7 @@ static bool pchip_wlinear(const PCHIP_SEGMENT *s, REMAP_WIDE delta)
 
 static void pchip_wsegment(PCHIP_SEGMENT *s)
 {
+    s->midpoint = FL(0.5) * s->x0 + FL(0.5) * s->x1;
     s->width = pchip_wdiff(s->x1, s->x0);
     const REMAP_WIDE delta = pchip_wdiff(s->y1, s->y0);
     s->wide_ready = true;
@@ -665,6 +666,13 @@ static cs_float pchip_native_eval(const PCHIP_SEGMENT *s, cs_float t)
     return s->descending ? PCHIP_MAX(s->far_y, out) : PCHIP_MIN(s->far_y, out);
 }
 
+static bool pchip_native_secant(cs_float width, cs_float delta)
+{
+    const cs_float magnitude = FABS(delta);
+    return width >= 0x1p-16f && width <= 0x1p16f && magnitude <= 0x1p16f &&
+           (magnitude == FL(0.0) || magnitude >= 0x1p-16f);
+}
+
 static void pchip_segment(PCHIP_SEGMENT *s, const cs_float *xdata,
                           const cs_float *ydata, int32_t n, int32_t i)
 {
@@ -672,40 +680,40 @@ static void pchip_segment(PCHIP_SEGMENT *s, const cs_float *xdata,
     s->x1 = xdata[i + 1];
     s->y0 = ydata[i];
     s->y1 = ydata[i + 1];
-    s->midpoint = FL(0.5) * s->x0 + FL(0.5) * s->x1;
     s->xdata = xdata;
     s->ydata = ydata;
     s->count = n;
     s->index = i;
     s->wide_ready = false;
     s->mode = PCHIP_NATIVE;
-    const int32_t first = i == 0 ? 0 : i - 1;
-    const int32_t last = i == n - 2 ? i : i + 1;
-    cs_float widths[3], secants[3];
-    for (int32_t j = first; j <= last; ++j) {
-        const cs_float h = xdata[j + 1] - xdata[j];
-        const cs_float dy = ydata[j + 1] - ydata[j], magnitude = FABS(dy);
-        /* Bound all native secants and coefficients through the setup.
-           The scaled path also preserves intervals whose subtraction overflows. */
-        if (h >= 0x1p-16f && h <= 0x1p16f && magnitude <= 0x1p16f &&
-            (magnitude == FL(0.0) || magnitude >= 0x1p-16f)) {
-            widths[j - first] = h;
-            secants[j - first] = dy / h;
-            continue;
-        }
-        if (!isfinite(xdata[j]) || !isfinite(xdata[j + 1]) ||
-            !isfinite(ydata[j]) || !isfinite(ydata[j + 1]) || h <= FL(0.0)) {
-            s->mode = PCHIP_IEEE;
-            break;
-        }
+    const bool left = i != 0, right = i != n - 2;
+    const cs_float h = s->x1 - s->x0, d = s->y1 - s->y0;
+    const cs_float prev_h = left ? s->x0 - xdata[i - 1] : h;
+    const cs_float prev_d = left ? s->y0 - ydata[i - 1] : d;
+    const cs_float next_h = right ? xdata[i + 2] - s->x1 : h;
+    const cs_float next_d = right ? ydata[i + 2] - s->y1 : d;
+    /* Check the range before dividing the three ordinary secants. */
+    if (UNLIKELY(!pchip_native_secant(h, d) ||
+                 (left && !pchip_native_secant(prev_h, prev_d)) ||
+                 (right && !pchip_native_secant(next_h, next_d)))) {
         s->mode = PCHIP_SCALED;
+        const int32_t first = left ? i - 1 : i;
+        const int32_t last = right ? i + 1 : i;
+        for (int32_t j = first; j <= last; j++) {
+            if (!isfinite(xdata[j]) || !isfinite(xdata[j + 1]) ||
+                !isfinite(ydata[j]) || !isfinite(ydata[j + 1]) ||
+                xdata[j + 1] - xdata[j] <= FL(0.0)) {
+                s->mode = PCHIP_IEEE;
+                break;
+            }
+        }
     }
     if (s->mode != PCHIP_IEEE && n == 2) {
         if (s->mode == PCHIP_NATIVE) {
             const bool reverse = FABS(s->y1) < FABS(s->y0);
             s->native_x = reverse ? s->x1 : s->x0;
             s->native_y = reverse ? s->y1 : s->y0;
-            s->inverse_width = (reverse ? -FL(1.0) : FL(1.0)) / (s->x1 - s->x0);
+            s->inverse_width = (reverse ? -FL(1.0) : FL(1.0)) / h;
             s->b0 = (reverse ? s->y0 : s->y1) - s->native_y;
             s->mode = PCHIP_LINE;
         } else {
@@ -715,13 +723,11 @@ static void pchip_segment(PCHIP_SEGMENT *s, const cs_float *xdata,
     }
     if (s->mode == PCHIP_SCALED) return;
 
-    const cs_float h = s->x1 - s->x0;
     if (h <= FL(0.0)) {
         s->b0 = s->c0 = s->d = FL(0.0);
         return;
     }
 
-    const cs_float d = s->y1 - s->y0;
     if (s->mode == PCHIP_IEEE) {
         /* Preserve the direct IEEE polynomial for nonfinite input tables. */
         const cs_float m0 = pchip_slope(xdata, ydata, n, i);
@@ -733,14 +739,15 @@ static void pchip_segment(PCHIP_SEGMENT *s, const cs_float *xdata,
         return;
     }
 
-    const int32_t center = i - first;
-    const cs_float secant = secants[center];
-    const cs_float m0 = i == 0
-        ? pchip_endpoint(h, widths[1], secant, secants[1])
-        : pchip_interior(widths[center - 1], h, secants[center - 1], secant);
-    const cs_float m1 = i == n - 2
-        ? pchip_endpoint(h, widths[center - 1], secant, secants[center - 1])
-        : pchip_interior(h, widths[center + 1], secant, secants[center + 1]);
+    const cs_float secant = d / h;
+    const cs_float prev_secant = left ? prev_d / prev_h : secant;
+    const cs_float next_secant = right ? next_d / next_h : secant;
+    const cs_float m0 = left
+        ? pchip_interior(prev_h, h, prev_secant, secant)
+        : pchip_endpoint(h, next_h, secant, next_secant);
+    const cs_float m1 = right
+        ? pchip_interior(h, next_h, secant, next_secant)
+        : pchip_endpoint(h, prev_h, secant, prev_secant);
 
     const cs_float b0 = m0 * h, b1 = m1 * h;
     const cs_float cubic = b0 + b1 - FL(2.0) * d;
@@ -1035,6 +1042,16 @@ int32_t remap_value_perf(CSOUND *csound, REMAP_VALUE *p) {
     const cs_float x = *p->x;
     int32_t size = p->ydata->sizes[0];
 
+#ifdef USE_FLOAT
+    if (p->imode == REMAP_CUBIC) {
+        const bool left = x < xdata[0], right = x > xdata[size - 1];
+        if (!(left || right) || p->ibounds == REMAP_EXTRAPOLATE) {
+            const int32_t index = left ? 0 : right ? size - 2 : find_interval(x, xdata, size);
+            *p->y = pchip_eval(x, xdata, ydata, size, index);
+            return OK;
+        }
+    }
+#endif
     LERP_INTERVAL l_interval = {0};
     find_lerp_interval(&l_interval, x, xdata, ydata, size, (INTERP_BOUNDS) p->ibounds);
     switch (l_interval.bmode) {
@@ -1118,6 +1135,63 @@ int32_t remap_vec_init(CSOUND *csound, REMAP_VEC *p) {
     return OK;
 }
 
+#ifdef USE_FLOAT
+static int32_t remap_cubic_samples(CSOUND *csound, OPDS *op,
+                                   cs_float *out, const cs_float *in,
+                                   uint32_t count, const cs_float *xdata,
+                                   const cs_float *ydata, int32_t size,
+                                   INTERP_BOUNDS bounds, cs_float fill)
+{
+    const int32_t last = size - 2;
+    const cs_float first_x = xdata[0], last_x = xdata[size - 1];
+    PCHIP_SEGMENT segment;
+    int32_t cached = -1;
+    for (uint32_t k = 0; k < count; k++) {
+        const cs_float x = in[k];
+        /* A shared knot belongs to the segment on its right. */
+        if (cached >= 0 && x >= segment.x0 &&
+            (x < segment.x1 || (cached == last && x == segment.x1))) {
+            out[k] = pchip_segment_eval(&segment, x);
+            continue;
+        }
+
+        int32_t index;
+        const bool left = x < first_x;
+        if (UNLIKELY(left || x > last_x)) {
+            if (bounds == REMAP_ERROR)
+                return csound->PerfError(csound, op, "[remap] x value out of bounds\n");
+            if (bounds == REMAP_CLAMP) {
+                out[k] = ydata[left ? 0 : size - 1];
+                continue;
+            }
+            if (bounds == REMAP_FILL) {
+                out[k] = fill;
+                continue;
+            }
+            index = left ? 0 : last;
+        } else {
+            index = find_interval(x, xdata, size);
+        }
+        if (index != cached) {
+            pchip_segment(&segment, xdata, ydata, size, index);
+            cached = index;
+        }
+        out[k] = pchip_segment_eval(&segment, x);
+    }
+    return OK;
+}
+#endif
+
+static void remap_vec_copy_aliased(CSOUND *csound, REMAP_VEC *p, const cs_float *y,
+                                   int32_t out_size)
+{
+    if (p->aliased) {
+        if (p->y->sizes[0] != out_size)
+            tabinit(csound, p->y, out_size, p->h.insdshead);
+        memcpy(p->y->data, y, sizeof(cs_float) * (size_t) out_size);
+    }
+}
+
 int32_t remap_vec_perf(CSOUND *csound, REMAP_VEC *p) {
     if (p->x == NULL || p->x->sizes == NULL || p->x->sizes[0] < 1) {
         return csound->PerfError(csound, &(p->h), "[remap] Invalid x array\n");
@@ -1148,11 +1222,17 @@ int32_t remap_vec_perf(CSOUND *csound, REMAP_VEC *p) {
         y = p->y->data;
     }
 
-    /* The PCHIP coefficients are rebuilt only when the segment changes, so at
-       most min(out_size, size - 1) times: never more work than tabulating the
-       whole curve, and much less whenever consecutive inputs are close. */
+#ifdef USE_FLOAT
+    if (p->imode == REMAP_CUBIC) {
+        const int32_t result = remap_cubic_samples(csound, &p->h, y, x, (uint32_t) out_size,
+                                                   xdata, ydata, size, p->ibounds, p->fill_value);
+        if (result == OK) remap_vec_copy_aliased(csound, p, y, out_size);
+        return result;
+    }
+#else
     PCHIP_SEGMENT segment;
     int32_t cached = -1;
+#endif
 
     for (int32_t k = 0; k < out_size; ++k) {
         const cs_float xv = x[k];
@@ -1187,6 +1267,7 @@ int32_t remap_vec_perf(CSOUND *csound, REMAP_VEC *p) {
                     case REMAP_NEXT:
                         y[k] = (cs_float) l_interval.y1;
                         break;
+#ifndef USE_FLOAT
                     case REMAP_CUBIC:
                         if (l_interval.index != cached) {
                             pchip_segment(&segment, xdata, ydata, size, l_interval.index);
@@ -1194,20 +1275,14 @@ int32_t remap_vec_perf(CSOUND *csound, REMAP_VEC *p) {
                         }
                         y[k] = (cs_float) pchip_segment_eval(&segment, xv);
                         break;
+#endif
                 }
                 break;
         }
     }
 
-    if (p->aliased) {
-        if (p->y->sizes[0] != out_size) {
-            tabinit(csound, p->y, out_size, p->h.insdshead);
-        }
-        memcpy(p->y->data, y, sizeof(cs_float) * (size_t) out_size);
-    }
-
+    remap_vec_copy_aliased(csound, p, y, out_size);
     return OK;
-
 }
 
 int32_t remap_audio_perf(CSOUND *csound, REMAP_VALUE *p) {
@@ -1219,9 +1294,6 @@ int32_t remap_audio_perf(CSOUND *csound, REMAP_VALUE *p) {
     const cs_float *xdata = p->xdata->data;
     const cs_float *ydata = p->ydata->data;
     int32_t size = p->ydata->sizes[0];
-
-    PCHIP_SEGMENT segment;
-    int32_t cached = -1;
 
     uint32_t offset = p->h.insdshead->ksmps_offset;
     uint32_t early = p->h.insdshead->ksmps_no_end;
@@ -1238,6 +1310,16 @@ int32_t remap_audio_perf(CSOUND *csound, REMAP_VALUE *p) {
         memset(y + nsamples, 0, sizeof(cs_float) * early);
     }
 
+#ifdef USE_FLOAT
+    if (p->imode == REMAP_CUBIC) {
+        if (nsamples <= offset) return OK;
+        return remap_cubic_samples(csound, &p->h, y + offset, p->x + offset, nsamples - offset,
+                                   xdata, ydata, size, p->ibounds, p->fill_value);
+    }
+#else
+    PCHIP_SEGMENT segment;
+    int32_t cached = -1;
+#endif
     for (uint32_t k = offset; k < nsamples; ++k) {
         const cs_float xv = p->x[k];
         LERP_INTERVAL l_interval = {0};
@@ -1271,6 +1353,7 @@ int32_t remap_audio_perf(CSOUND *csound, REMAP_VALUE *p) {
                     case REMAP_NEXT:
                         y[k] = (cs_float) l_interval.y1;
                         break;
+#ifndef USE_FLOAT
                     case REMAP_CUBIC:
                         if (l_interval.index != cached) {
                             pchip_segment(&segment, xdata, ydata, size, l_interval.index);
@@ -1278,6 +1361,7 @@ int32_t remap_audio_perf(CSOUND *csound, REMAP_VALUE *p) {
                         }
                         y[k] = (cs_float) pchip_segment_eval(&segment, xv);
                         break;
+#endif
                 }
                 break;
         }
