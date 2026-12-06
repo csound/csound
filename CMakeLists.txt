@@ -130,7 +130,8 @@ endif()
 message(STATUS "VCPKG_TARGET_TRIPLET: ${VCPKG_TARGET_TRIPLET}")
 message(STATUS "CMAKE_TOOLCHAIN_FILE: ${CMAKE_TOOLCHAIN_FILE}")
 
-project(Csound)
+include(cmake/CsoundVersion.cmake)
+project(Csound VERSION ${CS_RELEASE_VERSION})
 
 enable_testing()
 
@@ -151,18 +152,12 @@ endif()
 message(STATUS "Csound directory: ${CMAKE_HOME_DIRECTORY}")
 
 
-# Project definitions
-set(CS_VERSION "7")
-set(CS_SUBVER "1")
-set(CS_PATCHLEVEL "0")
-set(APIVERSION "${CS_VERSION}.${CS_SUBVER}")
-
-message(STATUS "Csound version: ${CS_VERSION}.${CS_SUBVER}.${CS_PATCHLEVEL}")
+message(STATUS "Csound version: ${CS_RELEASE_VERSION}")
 
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/README.md.in ${CMAKE_CURRENT_SOURCE_DIR}/README.md)
 
-set(MACOSX_FRAMEWORK_BUNDLE_VERSION "${CS_VERSION}.${CS_SUBVER}.${CS_PATCHLEVEL}")
-set(MACOSX_FRAMEWORK_SHORT_VERSION_STRING "${CS_VERSION}.${CS_SUBVER}.${CS_PATCHLEVEL}")
+set(MACOSX_FRAMEWORK_BUNDLE_VERSION "${CS_RELEASE_VERSION}")
+set(MACOSX_FRAMEWORK_SHORT_VERSION_STRING "${CS_RELEASE_VERSION}")
 set(MACOSX_FRAMEWORK_IDENTIFIER "CSND")
 
 # Relative install paths
@@ -568,10 +563,10 @@ endif()
 
 if(USE_DOUBLE)
     message(STATUS "Building with 64-bit floats")
-    set(PLUGIN_INSTALL_DIR "${LIBRARY_INSTALL_DIR}/csound/plugins64-${APIVERSION}")
+    set(PLUGIN_INSTALL_DIR "${LIBRARY_INSTALL_DIR}/csound/plugins64-${CS_ABI_VERSION}")
 else()
     message(STATUS "Building with 32-bit floats")
-    set(PLUGIN_INSTALL_DIR "${LIBRARY_INSTALL_DIR}/csound/plugins-${APIVERSION}")
+    set(PLUGIN_INSTALL_DIR "${LIBRARY_INSTALL_DIR}/csound/plugins-${CS_ABI_VERSION}")
 endif()
 
 if(WIN32 AND NOT MSVC)
@@ -717,7 +712,7 @@ endif()
 if(USE_DOUBLE)
     if(APPLE)
         set(CSOUNDLIB "CsoundLib64")
-        set(PLUGIN_INSTALL_DIR "${CS_FRAMEWORK_DEST}/${CSOUNDLIB}.framework/Versions/${APIVERSION}/Resources/Opcodes64")
+        set(PLUGIN_INSTALL_DIR "${CS_FRAMEWORK_DEST}/${CSOUNDLIB}.framework/Versions/${CS_ABI_VERSION}/Resources/Opcodes64")
     elseif(WIN32)
         set(CSOUNDLIB "csound${CS_VERSION}_64")
     else()
@@ -726,7 +721,7 @@ if(USE_DOUBLE)
 else()
     if(APPLE)
         set(CSOUNDLIB "CsoundLib")
-        set(PLUGIN_INSTALL_DIR "${CS_FRAMEWORK_DEST}/${CSOUNDLIB}.framework/Versions/${APIVERSION}/Resources/Opcodes")
+        set(PLUGIN_INSTALL_DIR "${CS_FRAMEWORK_DEST}/${CSOUNDLIB}.framework/Versions/${CS_ABI_VERSION}/Resources/Opcodes")
     elseif(WIN32)
         set(CSOUNDLIB "csound${CS_VERSION}")
     else()
@@ -734,16 +729,13 @@ else()
     endif()
 endif()
 
-# Keep user plugins in an API-versioned directory so separate Csound versions
-# do not load two installed copies of the same plugin. See the 7.01 release
-# notes for the upgrade path from 7.0.
-# This directory is independent of CS_OPCODE_DIR.
+# User plugin discovery follows the released ABI independently of CS_OPCODE_DIR.
 if(APPLE)
     # dir relative to $HOME
     if(USE_DOUBLE)
-      set(DEFAULT_USER_PLUGINDIR "Library/csound/${APIVERSION}/plugins64")
+      set(DEFAULT_USER_PLUGINDIR "Library/csound/${CS_ABI_VERSION}/plugins64")
    else()
-      set(DEFAULT_USER_PLUGINDIR "Library/csound/${APIVERSION}/plugins")
+      set(DEFAULT_USER_PLUGINDIR "Library/csound/${CS_ABI_VERSION}/plugins")
     endif()
 
     add_definitions("-DCS_DEFAULT_USER_PLUGINDIR=\"${DEFAULT_USER_PLUGINDIR}\"")
@@ -751,7 +743,8 @@ endif()
 
 if(APPLE)
     if(BUILD_INSTALLER)
-       	set(CS_FRAMEWORK_FULL_PATH "/Library/Frameworks/${CSOUNDLIB}.framework/Versions/${APIVERSION}/Resources/Opcodes64")
+        get_filename_component(opcode_directory "${PLUGIN_INSTALL_DIR}" NAME)
+        set(CS_FRAMEWORK_FULL_PATH "/Library/Frameworks/${CSOUNDLIB}.framework/Versions/${CS_ABI_VERSION}/Resources/${opcode_directory}")
     else()
         get_filename_component(CS_FRAMEWORK_FULL_PATH ${PLUGIN_INSTALL_DIR} ABSOLUTE)
     endif()
@@ -772,9 +765,9 @@ if(LINUX)
     set(DEFAULT_OPCODEDIR "${PLUGIN_INSTALL_DIR}")
     # dir relative to $HOME
     if(USE_DOUBLE)
-        set(DEFAULT_USER_PLUGINDIR ".local/lib/csound/${APIVERSION}/plugins64")
+        set(DEFAULT_USER_PLUGINDIR ".local/lib/csound/${CS_ABI_VERSION}/plugins64")
     else()
-        set(DEFAULT_USER_PLUGINDIR ".local/lib/csound/${APIVERSION}/plugins")
+        set(DEFAULT_USER_PLUGINDIR ".local/lib/csound/${CS_ABI_VERSION}/plugins")
     endif()
     add_definitions("-DCS_DEFAULT_USER_PLUGINDIR=\"${DEFAULT_USER_PLUGINDIR}\"")
 endif()
@@ -782,9 +775,9 @@ endif()
 if(WIN32)
     # dir relaive to %LOCALAPPDATA%
     if(USE_DOUBLE)
-        set(DEFAULT_USER_PLUGINDIR "csound/${APIVERSION}/plugins64")
+        set(DEFAULT_USER_PLUGINDIR "csound/${CS_ABI_VERSION}/plugins64")
     else()
-        set(DEFAULT_USER_PLUGINDIR "csound/${APIVERSION}/plugin")
+        set(DEFAULT_USER_PLUGINDIR "csound/${CS_ABI_VERSION}/plugin")
     endif()
     add_definitions("-DCS_DEFAULT_USER_PLUGINDIR=\"${DEFAULT_USER_PLUGINDIR}\"")
 endif()
@@ -1724,7 +1717,15 @@ if(NOT IOS OR OSXCROSS_TARGET)
     endif()
     target_include_directories(${CSOUNDLIB} PRIVATE ${libcsound_private_include_dirs})
     target_include_directories(${CSOUNDLIB} PUBLIC ${libcsound_public_include_dirs})
-    set_target_properties(${CSOUNDLIB} PROPERTIES SOVERSION ${APIVERSION})
+    if(NOT BARE_METAL AND _csound_library_type STREQUAL "SHARED" AND NOT ANDROID)
+        set_target_properties(${CSOUNDLIB} PROPERTIES
+            VERSION "${CS_RELEASE_VERSION}" SOVERSION "${CS_ABI_VERSION}")
+        if(WIN32)
+            enable_language(RC)
+            configure_file(installer/windows/csound-version.rc.in csound-version.rc @ONLY)
+            target_sources(${CSOUNDLIB} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/csound-version.rc")
+        endif()
+    endif()
 endif()
 
 
@@ -1733,8 +1734,10 @@ endif()
 if(APPLE)
     if(NOT IOS OR OSXCROSS_TARGET)
         target_link_options(${CSOUNDLIB} PRIVATE LINKER:-adhoc_codesign)
-        set_target_properties(${CSOUNDLIB} PROPERTIES FRAMEWORK YES)
-        set_target_properties(${CSOUNDLIB} PROPERTIES FRAMEWORK_VERSION "${APIVERSION}")
+        set_target_properties(${CSOUNDLIB} PROPERTIES FRAMEWORK YES
+            FRAMEWORK_VERSION "${CS_ABI_VERSION}"
+            MACHO_CURRENT_VERSION "${CS_RELEASE_VERSION}"
+            MACHO_COMPATIBILITY_VERSION "${CS_MACHO_COMPATIBILITY_VERSION}")
         set_target_properties(${CSOUNDLIB} PROPERTIES PUBLIC_HEADER
             "${csheaders};${CMAKE_CURRENT_BINARY_DIR}/include/float-version.h;${CMAKE_CURRENT_BINARY_DIR}/include/version.h"
         )
@@ -2080,10 +2083,10 @@ endif()
 
 set (CPACK_PACKAGE_NAME "csound")
 set (CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/COPYING")
-set (CPACK_PACKAGE_VERSION "7.0.0")
-set (CPACK_PACKAGE_VERSION_MAJOR "7")
-set (CPACK_PACKAGE_VERSION_MINOR "0")
-set (CPACK_PACKAGE_VERSION_PATCH "0")
+set(CPACK_PACKAGE_VERSION "${CS_RELEASE_VERSION}")
+set(CPACK_PACKAGE_VERSION_MAJOR "${CS_VERSION}")
+set(CPACK_PACKAGE_VERSION_MINOR "${CS_SUBVER}")
+set(CPACK_PACKAGE_VERSION_PATCH "${CS_PATCHLEVEL}")
 include (CPack)
 
 # Documentation
@@ -2149,8 +2152,8 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/CsoundConfig.cmake"
 # generate and install CsoundConfigVersion.cmake
 write_basic_package_version_file(
     "${CMAKE_CURRENT_BINARY_DIR}/CsoundConfigVersion.cmake"
-    VERSION "${CS_VERSION}.${CS_SUBVER}.${CS_PATCHLEVEL}"
-    COMPATIBILITY AnyNewerVersion
+    VERSION "${CS_RELEASE_VERSION}"
+    COMPATIBILITY SameMajorVersion
 )
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/CsoundConfigVersion.cmake"
     DESTINATION "${CSOUND_CMAKE_INSTALL_DIR}"
@@ -2193,7 +2196,7 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/csound.pc"
 # install samples
 if(APPLE)
     install(DIRECTORY ${CMAKE_SOURCE_DIR}/samples
-            DESTINATION  ${CS_FRAMEWORK_DEST}/${CSOUNDLIB}.framework/Versions/${APIVERSION})
+            DESTINATION  ${CS_FRAMEWORK_DEST}/${CSOUNDLIB}.framework/Versions/${CS_ABI_VERSION})
 else()
     install(DIRECTORY ${CMAKE_SOURCE_DIR}/samples
             DESTINATION ${CMAKE_INSTALL_PREFIX}/share)

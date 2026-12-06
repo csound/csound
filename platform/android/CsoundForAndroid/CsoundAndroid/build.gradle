@@ -1,13 +1,19 @@
 apply plugin: 'com.android.library'
 
+// The release ZIP carries the Gradle project version for standalone use.
+def sourceVersion = rootProject.file('../../../cmake/CsoundVersion.cmake')
+if (sourceVersion.isFile()) {
+    version = providers.exec {
+        commandLine 'cmake', '-P', sourceVersion
+    }.standardOutput.asText.get().trim()
+}
+
 android {
     namespace "com.csounds.lib"
     compileSdkVersion 29
     defaultConfig {
         minSdkVersion 29
         targetSdkVersion 29
-        versionCode 2
-        versionName "6.16.0"
     }
     buildTypes {
         release {

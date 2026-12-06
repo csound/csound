@@ -1,20 +1,28 @@
-# Csound 7.01 beta release notes
+# Csound 7.1.0 beta release notes
 
-## User opcode plugins
+## Upgrading hosts and opcode plugins from 7.0
 
-Csound 7.1 uses a new user plugin directory. It does not scan the 7.0 user
-directory by default. For example, a double-precision macOS build searches
-`~/Library/csound/7.1/plugins64` rather than
-`~/Library/csound/7.0/plugins64`. On Linux, the matching paths are
-`~/.local/lib/csound/7.1/plugins64` and
-`~/.local/lib/csound/7.0/plugins64`.
+Leave compatible plugins in their existing 7.0 directories. Csound 7.1
+searches the same system and user paths, including
+`~/.local/lib/csound/7.0/plugins64` on Linux,
+`~/Library/csound/7.0/plugins64` on macOS and
+`%LOCALAPPDATA%\csound\7.0\plugins64` on Windows for double-precision builds.
+If you installed plugins in a `7.1` directory while testing an earlier beta,
+move them back to the corresponding `7.0` directory. An explicit
+`CS_USER_PLUGINDIR` still overrides the default user path.
 
-Rebuild or install your plugins into the 7.1 directory. To keep using plugins
-from the 7.0 directory, set `CS_USER_PLUGINDIR` to its absolute path before
-starting Csound. This replaces the default 7.1 user directory for that run.
-The loader checks each plugin's version and sample precision.
-A compatible 7.0 plugin can load in 7.1, though its other linked libraries
-must also be available.
+On Linux, hosts linked to `libcsound64.so.7.0` or `libcsound.so.7.0`
+continue to load the 7.1 engine. On macOS, the framework keeps its
+`Versions/7.0` directory. On both platforms existing 7.0 hosts and plugins
+can use the upgrade without rebuilding when architecture, precision and
+dependencies match.
 
-The framework's `Versions/Current` link selects bundled plugins inside the
-framework. It does not redirect these separate user plugin directories.
+On Windows, 7.0.0 hosts and plugins that import `csound64.dll` or `csound.dll`
+must relink against `csound7_64.lib` or `csound7.lib`, respectively. Runtime
+loaders must request the corresponding new DLL name. Plugins using only the
+Csound function table can continue to load. Keep Csound 6 and 7 in separate
+installation directories. [Windows upgrade instructions](../BUILD.md#windows-library-names)
+
+Plugins built with 7.1 headers require a 7.1 or later 7.x engine. The
+[compatibility policy](../docs/ABI_API_COMPATIBILITY.md#installed-libraries-and-plugin-directories)
+lists the paths for both sample precisions and the version fields for each platform.

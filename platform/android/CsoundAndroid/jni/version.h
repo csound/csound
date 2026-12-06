@@ -24,21 +24,21 @@
 #define CSOUND_VERSION_H
 
 /* Version string generated from CMake variables */
-#define VERSION "7.0"
+#define VERSION "7.1"
 
 /* Define to the full name of this package. */
 #define CS_PACKAGE_NAME     "Csound"
 
 /* Define to the full name and version of this package. */
-#define CS_PACKAGE_STRING   "Csound " VERSION
+#define CS_PACKAGE_STRING   "Csound " CS_PACKAGE_VERSION
 
 /* Define to the one symbol short name of this package. */
 #define CS_PACKAGE_TARNAME  "csound"
 
 /* Define to the version of this package. Generated from CMake variables */
-#define CS_PACKAGE_VERSION  VERSION
+#define CS_PACKAGE_VERSION  "7.1.0"
 #define CS_VERSION          (7)
-#define CS_SUBVER           (0)
+#define CS_SUBVER           (1)
 #define CS_PATCHLEVEL       (0)
   
 #ifndef CS_PACKAGE_DATE
