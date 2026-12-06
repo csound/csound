@@ -74,6 +74,38 @@ instr 2
     exitnowk -1
   endif
 
+  iSteepX[] fillarray -.01, 0, 1, 1.01
+  iSteepY[] fillarray -1, 0, 1, 2
+  iFallingY[] fillarray 1, 0, -1, -2
+  kNearQuarter[] fillarray .25000035762786865, .25000038743019104
+  kRising[] remap kNearQuarter, iSteepX, iSteepY, 4, 3
+  kFalling[] remap kNearQuarter, iSteepX, iFallingY, 4, 3
+  if !(kRising[0] <= kRising[1] && kFalling[0] >= kFalling[1]) then
+    printks "Cubic remap reversed direction on adjacent steep inputs\n", 0
+    exitnowk -1
+  endif
+
+  iLineX[] fillarray 0, .25
+  iLineY[] fillarray .25, .26
+  kNearLine[] fillarray .015625007450580597, .015625009313225746
+  kLine[] remap kNearLine, iLineX, iLineY, 4, 3
+  if !(kLine[0] <= kLine[1]) then
+    printks "Two-point cubic remap reversed direction on adjacent inputs\n", 0
+    exitnowk -1
+  endif
+
+  iWideX[] fillarray -2.1365689151553981e33, -2.1365686056703883e33, \
+    2.1365686056703883e33, 2.1365689151553981e33
+  iWideY[] fillarray -5.9354488623547257e31, -3.611096632291751e28, \
+    3.611096632291751e28, 5.9354488623547257e31
+  kAboutZero[] fillarray -1, 0, 1
+  kWide[] remap kAboutZero, iWideX, iWideY, 4, 3
+  if !(kWide[0] <= kWide[1] && kWide[1] <= kWide[2]) then
+    printks "Wide cubic remap reversed direction at its center: %g %g %g\n", 0, \
+      kWide[0], kWide[1], kWide[2]
+    exitnowk -1
+  endif
+
   if timeinstk() == 1 then
     gkChecks += 1
   endif

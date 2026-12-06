@@ -95,11 +95,15 @@ typedef struct {
 #ifdef USE_FLOAT
     cs_float x0, x1, y0, y1, midpoint;
     cs_float native_x, native_y, inverse_width, b0, c0, d;
+    cs_float far_y, span, join, left, right, center;
     const cs_float *xdata, *ydata;
     int32_t count, index;
     REMAP_WIDE width, wide_b0, wide_b1, wide_c0, wide_c1, wide_d;
-    enum { PCHIP_NATIVE, PCHIP_SCALED, PCHIP_IEEE, PCHIP_LINE } mode;
-    bool wide_ready, wide_linear;
+    REMAP_WIDE wide_xmid, wide_ymid, wide_bmid, wide_cmid;
+    cs_float left_join, right_join;
+    enum { PCHIP_NATIVE, PCHIP_SCALED, PCHIP_IEEE, PCHIP_LINE, PCHIP_LINE_SCALED } mode;
+    enum { PCHIP_HORNER, PCHIP_SHALLOW, PCHIP_STEEP } shape;
+    bool wide_ready, wide_linear, descending;
 #else
     cs_float64 x0;
     cs_float64 a;

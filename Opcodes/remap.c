@@ -377,6 +377,35 @@ static cs_float nearest(cs_float x, cs_float x0, cs_float x1, cs_float y0, cs_fl
  * CUBIC PCHIP
  */
 #ifdef USE_FLOAT
+/* These comparisons are only used after choosing a finite data path. */
+#define PCHIP_MIN(a, b) ((a) < (b) ? (a) : (b))
+#define PCHIP_MAX(a, b) ((a) > (b) ? (a) : (b))
+
+#if defined(FP_FAST_FMAF) || defined(__FP_FAST_FMAF) || defined(__FMA__) || \
+    defined(__ARM_FEATURE_FMA) || defined(_M_ARM64) || \
+    (defined(__riscv_flen) && __riscv_flen >= 32)
+#define PCHIP_MADD(a, b, c) fmaf((a), (b), (c))
+#define PCHIP_BUMP(u) fmaf(-(u), (u), (u))
+#else
+/* The surrounding interpolation uses monotone products and sums. Only
+   u*(1-u) needs a different form when fused arithmetic is slow. */
+#define PCHIP_MADD(a, b, c) (((a) * (b)) + (c))
+static cs_float pchip_bump(cs_float u)
+{
+    CS_SMOOTH_ORDER
+    /* Below a quarter, the rounded square grows by at most one step in
+       u. Above it, the squared distance to one half only decreases. */
+    if (u <= FL(0.25)) {
+        CS_SMOOTH_ROUND(square, u * u);
+        return u - square;
+    }
+    const cs_float complement = FL(0.5) - u;
+    CS_SMOOTH_ROUND(square, complement * complement);
+    return FL(0.25) - square;
+}
+#define PCHIP_BUMP(u) pchip_bump(u)
+#endif
+
 static cs_float pchip_endpoint(cs_float h0, cs_float h1, cs_float d0, cs_float d1)
 {
     const cs_float m = ((FL(2.0) * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
@@ -416,6 +445,39 @@ static REMAP_WIDE pchip_wneg(REMAP_WIDE a)
     a.hi = -a.hi;
     a.lo = -a.lo;
     return a;
+}
+
+static REMAP_WIDE pchip_wscale(REMAP_WIDE a, int power)
+{
+    if (a.hi != FL(0.0)) a.exponent += power;
+    return a;
+}
+
+static cs_float pchip_wpoly(REMAP_WIDE y, REMAP_WIDE b, REMAP_WIDE c,
+                            REMAP_WIDE d, REMAP_WIDE t)
+{
+    const REMAP_WIDE inner = remap_wadd(remap_wmul(d, t), c);
+    const REMAP_WIDE slope = remap_wadd(remap_wmul(inner, t), b);
+    return remap_woutput(remap_wadd(remap_wmul(slope, t), y));
+}
+
+static cs_float pchip_between(cs_float a, cs_float b, cs_float out)
+{
+    const cs_float low = PCHIP_MIN(a, b), high = PCHIP_MAX(a, b);
+    const cs_float above_low = PCHIP_MAX(low, out);
+    return PCHIP_MIN(high, above_low);
+}
+
+static cs_float pchip_limit(const PCHIP_SEGMENT *s, cs_float out)
+{
+    return pchip_between(s->y0, s->y1, out);
+}
+
+static cs_float pchip_wlinear_eval(const PCHIP_SEGMENT *s, cs_float x)
+{
+    if (!isfinite(x)) return FL(0.0) * x;
+    if (x < s->x0 || x > s->x1) return lerp(x, s->x0, s->x1, s->y0, s->y1);
+    return pchip_limit(s, remap_wide_lerp(x, s->x0, s->x1, s->y0, s->y1));
 }
 
 static REMAP_WIDE pchip_wendpoint(REMAP_WIDE h0, REMAP_WIDE h1,
@@ -487,25 +549,120 @@ static void pchip_wsegment(PCHIP_SEGMENT *s)
        c1 = b1 - delta + d, the latter measured from the right. */
     s->wide_c0 = remap_wsub(remap_wsub(delta, s->wide_b0), s->wide_d);
     s->wide_c1 = remap_wadd(remap_wsub(s->wide_b1, delta), s->wide_d);
+
+    /* Translate the middle of the segment to zero in both coordinates.
+       This retains motion through a small output between large endpoints. */
+    const REMAP_WIDE slope_difference = remap_wsub(s->wide_b0, s->wide_b1);
+    const REMAP_WIDE ysum = remap_wadd(remap_wide(s->y0), remap_wide(s->y1));
+    const REMAP_WIDE xsum = remap_wadd(remap_wide(s->x0), remap_wide(s->x1));
+    s->wide_xmid = pchip_wscale(xsum, -1);
+    s->wide_ymid = remap_wadd(pchip_wscale(ysum, -1), pchip_wscale(slope_difference, -3));
+    s->wide_bmid = remap_wsub(delta, pchip_wscale(s->wide_d, -2));
+    if ((s->wide_bmid.hi > FL(0.0)) != (delta.hi > FL(0.0)))
+        s->wide_bmid = remap_wide(FL(0.0));
+    s->wide_cmid = pchip_wscale(pchip_wneg(slope_difference), -1);
+    s->left_join = pchip_limit(s, pchip_wpoly(s->wide_ymid, s->wide_bmid, s->wide_cmid,
+                                           s->wide_d, remap_wide(FL(-0.25))));
+    s->right_join = pchip_limit(s, pchip_wpoly(s->wide_ymid, s->wide_bmid, s->wide_cmid,
+                                            s->wide_d, remap_wide(FL(0.25))));
 }
 
 static CS_NOINLINE cs_float pchip_wsegment_eval(PCHIP_SEGMENT *s, cs_float x)
 {
     if (!s->wide_ready) pchip_wsegment(s);
-    if (s->wide_linear)
-        return isfinite(x) ? lerp(x, s->x0, s->x1, s->y0, s->y1) : FL(0.0) * x;
+    if (s->wide_linear) return pchip_wlinear_eval(s, x);
     if (!isfinite(x)) return s->wide_d.hi * x;
 
-    const bool right = x > s->midpoint;
+    const bool inside = x > s->x0 && x < s->x1;
+    bool right = x > s->midpoint;
+    if (inside) {
+        const REMAP_WIDE distance = remap_wsub(remap_wide(x), s->wide_xmid);
+        const REMAP_WIDE centered = remap_wdiv(distance, s->width);
+        const cs_float at = remap_woutput(centered);
+        right = at > FL(0.0);
+        if (FABS(at) <= FL(0.25)) {
+            const cs_float out = pchip_wpoly(s->wide_ymid, s->wide_bmid, s->wide_cmid,
+                                             s->wide_d, centered);
+            return pchip_between(s->left_join, s->right_join, out);
+        }
+    }
+
     const REMAP_WIDE t = remap_wdiv(right ? pchip_wdiff(s->x1, x)
                                          : pchip_wdiff(x, s->x0), s->width);
     const REMAP_WIDE b = right ? pchip_wneg(s->wide_b1) : s->wide_b0;
     const REMAP_WIDE c = right ? s->wide_c1 : s->wide_c0;
     const REMAP_WIDE d = right ? pchip_wneg(s->wide_d) : s->wide_d;
     const REMAP_WIDE y = remap_wide(right ? s->y1 : s->y0);
-    const REMAP_WIDE inner = remap_wadd(remap_wmul(d, t), c);
-    const REMAP_WIDE slope = remap_wadd(remap_wmul(inner, t), b);
-    return remap_woutput(remap_wadd(remap_wmul(slope, t), y));
+    const cs_float out = pchip_wpoly(y, b, c, d, t);
+    if (!inside) return out;
+    return right ? pchip_between(s->right_join, s->y1, out)
+                 : pchip_between(s->y0, s->left_join, out);
+}
+
+static cs_float pchip_cube(cs_float x)
+{
+    const cs_float square = x * x;
+    return square * x;
+}
+
+/* Steep cubics are a nonnegative blend of three cubics whose endpoint
+   slopes are 0 or 3 on the unit interval. */
+static CS_NOINLINE cs_float pchip_steep_progress(const PCHIP_SEGMENT *s, cs_float t)
+{
+    CS_SMOOTH_ORDER
+    const bool upper = t > FL(0.5);
+    CS_SMOOTH_ROUND(u, upper ? FL(1.0) - t : t);
+    CS_SMOOTH_ROUND(bump, PCHIP_BUMP(u));
+    CS_SMOOTH_ROUND(cube, pchip_cube(u));
+    CS_SMOOTH_ROUND(left, upper ? FL(1.0) - cube : PCHIP_MADD(FL(3.0), bump, cube));
+    CS_SMOOTH_ROUND(right, upper ? pchip_cube(t) : cube);
+    cs_float middle;
+    if (t <= FL(0.25)) {
+        const cs_float twice = FL(2.0) * t;
+        CS_SMOOTH_ROUND(inner_bump, PCHIP_BUMP(twice));
+        middle = FL(0.5) * PCHIP_MADD(FL(3.0), inner_bump, pchip_cube(twice));
+    } else {
+        CS_SMOOTH_ROUND(center, FL(2.0) * t - FL(1.0));
+        middle = FL(0.5) + FL(0.5) * pchip_cube(center);
+    }
+    return PCHIP_MADD(s->center, middle, PCHIP_MADD(s->left, left, s->right * right));
+}
+
+static cs_float pchip_native_eval(const PCHIP_SEGMENT *s, cs_float t)
+{
+    CS_SMOOTH_ORDER
+    cs_float out;
+    if (s->shape == PCHIP_HORNER) {
+        /* Coefficients with one sign give monotone Horner operations. */
+        out = PCHIP_MADD(PCHIP_MADD(PCHIP_MADD(s->d, t, s->c0), t, s->b0), t, s->native_y);
+    } else {
+        cs_float progress;
+        if (LIKELY(s->shape == PCHIP_SHALLOW)) {
+            const bool upper = t > FL(0.5);
+            CS_SMOOTH_ROUND(u, upper ? FL(1.0) - t : t);
+            const cs_float slope = upper ? s->right : s->left;
+            /* On [0, 0.5], both u^2 and u*(1-u) are nondecreasing.
+               Choose a factorization with only nonnegative terms there. */
+            CS_SMOOTH_ROUND(square, u * u);
+            CS_SMOOTH_ROUND(bump, PCHIP_BUMP(u));
+            const cs_float cubic = s->center;
+            if (cubic <= FL(0.0))
+                progress = PCHIP_MADD(bump, PCHIP_MADD(-cubic, u, slope), s->span * square);
+            else
+                progress = PCHIP_MADD(square, PCHIP_MADD(cubic, u, s->span - cubic), slope * bump);
+
+            if (upper) {
+                const cs_float reflected = s->span - progress;
+                progress = PCHIP_MAX(s->join, reflected);
+            } else {
+                progress = PCHIP_MIN(s->join, progress);
+            }
+        } else {
+            progress = pchip_steep_progress(s, t);
+        }
+        out = s->descending ? s->native_y - progress : s->native_y + progress;
+    }
+    return s->descending ? PCHIP_MAX(s->far_y, out) : PCHIP_MIN(s->far_y, out);
 }
 
 static void pchip_segment(PCHIP_SEGMENT *s, const cs_float *xdata,
@@ -544,7 +701,16 @@ static void pchip_segment(PCHIP_SEGMENT *s, const cs_float *xdata,
         s->mode = PCHIP_SCALED;
     }
     if (s->mode != PCHIP_IEEE && n == 2) {
-        s->mode = PCHIP_LINE;
+        if (s->mode == PCHIP_NATIVE) {
+            const bool reverse = FABS(s->y1) < FABS(s->y0);
+            s->native_x = reverse ? s->x1 : s->x0;
+            s->native_y = reverse ? s->y1 : s->y0;
+            s->inverse_width = (reverse ? -FL(1.0) : FL(1.0)) / (s->x1 - s->x0);
+            s->b0 = (reverse ? s->y0 : s->y1) - s->native_y;
+            s->mode = PCHIP_LINE;
+        } else {
+            s->mode = PCHIP_LINE_SCALED;
+        }
         return;
     }
     if (s->mode == PCHIP_SCALED) return;
@@ -578,12 +744,13 @@ static void pchip_segment(PCHIP_SEGMENT *s, const cs_float *xdata,
 
     const cs_float b0 = m0 * h, b1 = m1 * h;
     const cs_float cubic = b0 + b1 - FL(2.0) * d;
-    /* Use the same polynomial across the segment so rounding cannot cause
-       a discontinuity at its midpoint. Anchor it at the smaller endpoint
-       to retain small values near that end. */
-    if (FABS(s->y1) < FABS(s->y0)) {
+    /* Anchor the cubic at the smaller-magnitude output to preserve its
+       small values. Keep the Horner coefficients for extrapolation. */
+    const bool reverse = FABS(s->y1) < FABS(s->y0);
+    if (reverse) {
         s->native_x = s->x1;
         s->native_y = s->y1;
+        s->far_y = s->y0;
         s->inverse_width = -FL(1.0) / h;
         s->b0 = -b1;
         s->c0 = b1 - d + cubic;
@@ -591,10 +758,38 @@ static void pchip_segment(PCHIP_SEGMENT *s, const cs_float *xdata,
     } else {
         s->native_x = s->x0;
         s->native_y = s->y0;
+        s->far_y = s->y1;
         s->inverse_width = FL(1.0) / h;
         s->b0 = b0;
         s->c0 = d - b0 - cubic;
         s->d = cubic;
+    }
+
+    s->descending = s->far_y < s->native_y;
+    if (s->descending ? s->b0 <= FL(0.0) && s->c0 <= FL(0.0) && s->d <= FL(0.0)
+                      : s->b0 >= FL(0.0) && s->c0 >= FL(0.0) && s->d >= FL(0.0)) {
+        s->shape = PCHIP_HORNER;
+        return;
+    }
+
+    const cs_float span = FABS(d), limit = FL(3.0) * span;
+    const cs_float start = FABS(reverse ? b1 : b0), end = FABS(reverse ? b0 : b1);
+    const cs_float a = PCHIP_MIN(limit, start), b = PCHIP_MIN(limit, end);
+    const cs_float amplitude = a + b - FL(2.0) * span;
+    if (amplitude <= span) {
+        s->shape = PCHIP_SHALLOW;
+        s->span = span;
+        s->left = a;
+        s->right = b;
+        s->center = amplitude;
+        s->join = PCHIP_MADD(FL(0.125), a - b, FL(0.5) * span);
+    } else {
+        s->shape = PCHIP_STEEP;
+        const cs_float third = FL(1.0) / FL(3.0);
+        const cs_float left = a * third, right = b * third;
+        s->left = span - PCHIP_MIN(span, right);
+        s->right = span - PCHIP_MIN(span, left);
+        s->center = PCHIP_MAX(FL(0.0), left + right - span);
     }
 }
 
@@ -603,15 +798,26 @@ static cs_float pchip_segment_eval(PCHIP_SEGMENT *s, cs_float x)
     if (LIKELY(s->mode == PCHIP_NATIVE)) {
         const cs_float distance = x - s->native_x;
         const cs_float t = distance * s->inverse_width;
+        if (LIKELY(t >= 0x1p-40f && t < 0x1.fffffep-1f))
+            return pchip_native_eval(s, t);
+
+        if (distance == FL(0.0)) return s->native_y;
         if (UNLIKELY(t >= 0x1.fffffep-1f)) {
             if (x == s->x0) return s->y0;
             if (x == s->x1) return s->y1;
+            if (x > s->x0 && x < s->x1)
+                return pchip_native_eval(s, PCHIP_MIN(t, FL(1.0)));
         }
-        if (LIKELY(FABS(t) >= 0x1p-40f && FABS(t) <= 0x1p16f)) {
+        if (FABS(t) >= 0x1p-40f && FABS(t) <= 0x1p16f)
             return ((s->d * t + s->c0) * t + s->b0) * t + s->native_y;
+
+        const cs_float out = pchip_wsegment_eval(s, x);
+        if (x > s->x0 && x < s->x1) {
+            /* Keep the wide calculation on the near side of the join. */
+            const cs_float join = pchip_native_eval(s, 0x1p-40f);
+            return pchip_between(s->native_y, join, out);
         }
-        if (distance == FL(0.0)) return s->native_y;
-        return pchip_wsegment_eval(s, x);
+        return out;
     }
     if (s->mode == PCHIP_IEEE) {
         const cs_float t = x - s->x0;
@@ -619,8 +825,16 @@ static cs_float pchip_segment_eval(PCHIP_SEGMENT *s, cs_float x)
     }
     if (x == s->x0) return s->y0;
     if (x == s->x1) return s->y1;
-    if (s->mode == PCHIP_LINE)
-        return isfinite(x) ? lerp(x, s->x0, s->x1, s->y0, s->y1) : FL(0.0) * x;
+    if (s->mode == PCHIP_LINE && x > s->x0 && x < s->x1) {
+        const cs_float t = (x - s->native_x) * s->inverse_width;
+        if (t >= 0x1p-40f)
+            return pchip_limit(s, PCHIP_MADD(s->b0, t, s->native_y));
+        const cs_float out = pchip_wlinear_eval(s, x);
+        const cs_float join = PCHIP_MADD(s->b0, 0x1p-40f, s->native_y);
+        return s->b0 >= FL(0.0) ? PCHIP_MIN(join, out) : PCHIP_MAX(join, out);
+    }
+    if (s->mode == PCHIP_LINE || s->mode == PCHIP_LINE_SCALED)
+        return pchip_wlinear_eval(s, x);
     return pchip_wsegment_eval(s, x);
 }
 
@@ -631,6 +845,10 @@ static cs_float pchip_eval(cs_float x, const cs_float *xdata,
     pchip_segment(&s, xdata, ydata, n, i);
     return pchip_segment_eval(&s, x);
 }
+#undef PCHIP_MIN
+#undef PCHIP_MAX
+#undef PCHIP_BUMP
+#undef PCHIP_MADD
 #else
 static cs_float64 pchip_endpoint(cs_float64 h0, cs_float64 h1, cs_float64 d0, cs_float64 d1) {
     cs_float64 m = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
