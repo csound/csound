@@ -10,16 +10,7 @@ else
   echo "Using branch: $BRANCH_NAME"
 fi
 
-if [ $# -gt 1 ]; then
-  export CS_VERSION=$2
-else
-  export CS_VERSION="7"
-fi
-echo "Version: $CS_VERSION"
 export MANUAL_DIR=`pwd`/../../../manual
-export PACKAGE_NAME=csound-MacOS-${CS_VERSION}.pkg
-export DMG_DIR="Csound-${CS_VERSION}"
-export DMG_NAME="csound-MacOS-${CS_VERSION}.dmg"
 
 #export SDK=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX10.12.sdk/
 export DEPS_BASE=/usr/local
@@ -58,8 +49,16 @@ make -j6 install
 
 cd ../..
 
+# Read the release and ABI of the branch that was actually built.
+framework=csound/build/dist/CsoundLib64.framework
+release_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$framework/Resources/Info.plist") || exit 1
+CSLIBVERSION=$(readlink "$framework/Versions/Current") || exit 1
+package_version=${2:-$release_version}
+export PACKAGE_NAME="csound-MacOS-${package_version}.pkg"
+export DMG_DIR="Csound-${package_version}"
+export DMG_NAME="csound-MacOS-${package_version}.dmg"
+
 # ASSEMBLE FILES FOR INSTALLER
-export CSLIBVERSION=7.0
 #export APPS32_DIR=$INSTALLER_DIR/CsoundApps/Package_Contents/usr/local/bin
 export APPS64_DIR=$INSTALLER_DIR/CsoundApps64/Package_Contents/usr/local/bin
 #export FRAMEWORK32_DIR=$INSTALLER_DIR/CsoundLib/Package_Contents/Library/Frameworks/CsoundLib.framework
@@ -233,31 +232,31 @@ cat > CsoundLib64.bundle/Contents/Info.plist << EOL
 	<key>CFBundleIdentifier</key>
 	<string>com.csound.CsoundLib64</string>
 	<key>CFBundleInfoDictionaryVersion</key>
-	<string>7.0</string>
+	<string>6.0</string>
 	<key>CFBundleName</key>
 	<string>CsoundLib64</string>
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0</string>
+	<string>$release_version</string>
 	<key>CFBundleSupportedPlatforms</key>
 	<array>
 		<string>MacOSX</string>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>$release_version</string>
 </dict>
 </plist>
 EOL
 
 echo "building packages ..."
 
-pkgbuild --identifier com.csound.csound6Environment.csoundLib64 --root CsoundLib64/Package_Contents/ --version $CS_VERSION --scripts ../../PkgResources/CsoundLib64 CsoundLib64.pkg
-pkgbuild --identifier com.csound.csound6Environment.csoundApps64 --root CsoundApps64/Package_Contents/ --version $CS_VERSION --scripts ../../PkgResources/CsoundApps64 CsoundApps64.pkg
+pkgbuild --identifier com.csound.csound6Environment.csoundLib64 --root CsoundLib64/Package_Contents/ --version "$release_version" --scripts ../../PkgResources/CsoundLib64 CsoundLib64.pkg
+pkgbuild --identifier com.csound.csound6Environment.csoundApps64 --root CsoundApps64/Package_Contents/ --version "$release_version" --scripts ../../PkgResources/CsoundApps64 CsoundApps64.pkg
 
 echo "building product..."
 
-productbuild --distribution ../../Distribution2.dist --resources ../../PkgResources/en.lproj --version $CS_VERSION  $PACKAGE_NAME
+productbuild --distribution ../../Distribution2.dist --resources ../../PkgResources/en.lproj --version "$release_version" "$PACKAGE_NAME"
 
 
 echo "assembling DMG..."

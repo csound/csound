@@ -315,7 +315,7 @@ iscc /o. installer\windows\csound7_x86_github.iss
 
 ### Windows library names
 
-Csound 7 uses `csound7_64.dll` for double-precision samples and `csound7.dll`
+Starting with 7.1, Csound uses `csound7_64.dll` for double-precision samples and `csound7.dll`
 for single-precision samples. The `_64` suffix refers to sample precision,
 not CPU architecture. The x64 and ARM64 installers use double precision;
 the x86 installer uses single precision.

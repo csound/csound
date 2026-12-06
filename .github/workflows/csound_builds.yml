@@ -22,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.package_version.outputs.version }}
+      release_version: ${{ steps.package_version.outputs.release_version }}
       release: ${{ steps.check_pr.outputs.has_label }}
     steps:
       - name: Checkout code
@@ -37,38 +38,38 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DRY_RUN: true
 
-      - name: Select package version
-        id: package_version
-        shell: bash
-        env:
-          PR_BASE_REF: ${{ github.base_ref }}
-          NEXT_VERSION: ${{ steps.tag.outputs.new_tag }}
-        run: |
-          python3 - <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          version = os.environ["NEXT_VERSION"]
-          if os.environ["PR_BASE_REF"] == "main":
-              source = Path("CMakeLists.txt").read_text()
-              parts = []
-              for name in ("CS_VERSION", "CS_SUBVER", "CS_PATCHLEVEL"):
-                  match = re.search(r'set\s*\(\s*' + name + r'\s+"([0-9]+)"\s*\)', source)
-                  if not match:
-                      raise SystemExit(f"Cannot read {name} from CMakeLists.txt")
-                  parts.append(match.group(1))
-              version = ".".join(parts)
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              output.write(f"version={version}\n")
-          PY
-
       - name: Check for release label
         id: check_pr
         uses: ./.github/actions/check-pr-label
         with:
           label: release
-          github_token: ${{ secrets.GITHUB_TOKEN }}          
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Select package version
+        id: package_version
+        shell: bash
+        env:
+          NEXT_VERSION: ${{ steps.tag.outputs.new_tag }}
+          FINAL_RELEASE: ${{ github.ref == 'refs/heads/main' && steps.check_pr.outputs.has_label == 'true' }}
+        run: |
+          release_version=$(cmake -P cmake/CsoundVersion.cmake)
+          version=$release_version
+          if [[ "$FINAL_RELEASE" != true ]]; then
+            case "$NEXT_VERSION" in
+              *-*) version+="-${NEXT_VERSION#*-}" ;;
+              *)   version+="-beta" ;;
+            esac
+          fi
+          echo "release_version=$release_version" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Check the vcpkg manifest and Android NDK header against the release
+        env:
+          RELEASE_VERSION: ${{ steps.package_version.outputs.release_version }}
+        run: |
+          test "$(jq -r '."version-string"' vcpkg.json)" = "$RELEASE_VERSION"
+          cmake -DCSOUND_VERSION_HEADER="$RUNNER_TEMP/csound-version.h" -P cmake/CsoundVersion.cmake
+          diff -u platform/android/CsoundAndroid/jni/version.h "$RUNNER_TEMP/csound-version.h"
 
   linux_ubuntu_build:
     name: Linux/Ubuntu - build
@@ -468,6 +469,7 @@ jobs:
       image: ubuntu:24.04
     env:
       DEBIAN_FRONTEND: noninteractive
+      CSOUND_VERSION: ${{ needs.update_version.outputs.version }}
       DEPS_PREFIX: /opt/static-deps
       LIBOGG_VERSION: "1.3.5"
       LIBVORBIS_VERSION: "1.3.7"
@@ -483,7 +485,7 @@ jobs:
           apt-get update -qq
           apt-get install -y --no-install-recommends \
             build-essential \
-            ca-certificates \
+            ca-certificates python3 zip unzip \
             cmake ninja-build \
             curl \
             flex \
@@ -906,11 +908,22 @@ jobs:
             echo "All expected plugins present."
           fi
 
+      - name: Archive the portable release and smoke-test the extracted 7.x library
+        run: |
+          package="csound-linux-portable-x86_64-${CSOUND_VERSION}"
+          mv dist "$package"
+          zip -qry "$package.zip" "$package"
+          extracted=$(mktemp -d)
+          unzip -q "$package.zip" -d "$extracted"
+          test -x "$extracted/$package/csound"
+          test -L "$extracted/$package/libcsound64.so"
+          python3 tests/upgrade_7_0.py "$extracted/$package"
+
       - name: Upload artefacts
         uses: actions/upload-artifact@v7.0.1
         with:
-          name: csound-linux-portable-x86_64
-          path: dist/
+          path: csound-linux-portable-x86_64-${{ env.CSOUND_VERSION }}.zip
+          archive: false
           if-no-files-found: error
 
   iOS_build:
@@ -1371,11 +1384,7 @@ jobs:
     needs: update_version
     env:
       CSOUND_VERSION: ${{ needs.update_version.outputs.version }}
-      # A release build (a PR carrying the "release" label merged into main)
-      # must not be qualified as beta; every other build keeps the qualifier.
-      # Note: the "&& a || b" idiom needs a *truthy* first operand, hence the
-      # negated condition - an empty string would be falsy and fall back to b.
-      BETA_SUFFIX: ${{ !(github.ref == 'refs/heads/main' && needs.update_version.outputs.release == 'true') && '-beta' || '' }}
+      CSOUND_RELEASE_VERSION: ${{ needs.update_version.outputs.release_version }}
       DEV_ID_APP_CERT: ${{ secrets.DEV_ID_APP_CERT }}
       DEV_ID_APP_PASSWORD: ${{ secrets.DEV_ID_APP_PASSWORD }}
       DEV_ID_INSTALLER_CERT: ${{ secrets.DEV_ID_INSTALLER_CERT }}
@@ -1437,19 +1446,24 @@ jobs:
           cmake --build build --config Release
           cmake --build build --target install
 
-      - name: Adjust ctcsound library load path
-        run: sed -i -e 's$ctypes.util.find_library("CsoundLib64")$"/Applications/Csound/Csound64.framework/CsoundLib64"$g' languages/python/ctcsound.py
-
       - name: Adjust link paths in libraries
         run: |
-          install_name_tool -id /Applications/Csound/CsoundLib64.framework/CsoundLib64 csound_install/CsoundLib64.framework/CsoundLib64
-          install_name_tool -delete_rpath /Users/runner/work/csound/csound/csound_install csound_install/CsoundLib64.framework/CsoundLib64
-          install_name_tool -change @rpath/CsoundLib64.framework/Versions/7.0/CsoundLib64 /Applications/Csound/CsoundLib64.framework/Versions/7.0/CsoundLib64 csound_install/bin/csound
-          install_name_tool -change @rpath/libportmidi.2.dylib @loader_path/../../../../libs/libportmidi.dylib csound_install/CsoundLib64.framework/Versions/7.0/Resources/Opcodes64/libpmidi.dylib
+          framework=CsoundLib64.framework
+          staged_framework="csound_install/$framework"
+          version=$(readlink "$staged_framework/Versions/Current")
+          framework_library="$framework/Versions/$version/CsoundLib64"
+          installed_library="/Applications/Csound/$framework/CsoundLib64"
+          opcodes="$staged_framework/Resources/Opcodes64"
+
+          install_name_tool -id "$installed_library" "$staged_framework/CsoundLib64"
+          install_name_tool -delete_rpath "$PWD/csound_install" "$staged_framework/CsoundLib64"
+          install_name_tool -change "@rpath/$framework_library" "$installed_library" csound_install/bin/csound
+          otool -L csound_install/bin/csound | grep -F "$installed_library"
+          install_name_tool -change @rpath/libportmidi.2.dylib @loader_path/../../../../libs/libportmidi.dylib "$opcodes/libpmidi.dylib"
           install_name_tool -add_rpath /Applications/Csound/CsoundLib64.framework/libs portmidi_install/lib/libportmidi.dylib
-          install_name_tool -change @rpath/libportaudio.2.dylib @loader_path/../../../../libs/libportaudio.dylib csound_install/CsoundLib64.framework/Versions/7.0/Resources/Opcodes64/librtpa.dylib
+          install_name_tool -change @rpath/libportaudio.2.dylib @loader_path/../../../../libs/libportaudio.dylib "$opcodes/librtpa.dylib"
           install_name_tool -add_rpath /Applications/Csound/CsoundLib64.framework/libs portaudio_install/lib/libportaudio.dylib
-          install_name_tool -change @rpath/liblo.7.dylib @loader_path/../../../../libs/liblo.dylib csound_install/CsoundLib64.framework/Versions/7.0/Resources/Opcodes64/libosc.dylib
+          install_name_tool -change @rpath/liblo.7.dylib @loader_path/../../../../libs/liblo.dylib "$opcodes/libosc.dylib"
           install_name_tool -add_rpath /Applications/Csound/CsoundLib64.framework/libs liblo_install/lib/liblo.dylib
 
       - name: Import macOS signing certificates
@@ -1505,18 +1519,18 @@ jobs:
 
       - name: Prepare installer contents
         run: |
-          mkdir csound_install/CsoundLib64.framework/Versions/7.0/Resources/Python
-          cp languages/python/ctcsound.py csound_install/CsoundLib64.framework/Versions/7.0/Resources/Python
+          resources=csound_install/CsoundLib64.framework/Resources
+          mkdir "$resources/Python"
+          sed 's|ctypes.util.find_library("CsoundLib64")|"/Applications/Csound/CsoundLib64.framework/CsoundLib64"|' \
+            languages/python/ctcsound.py > "$resources/Python/ctcsound.py"
 
           mkdir csound_install/CsoundLib64.framework/libs
           cp portmidi_install/lib/*.dylib csound_install/CsoundLib64.framework/libs
           cp portaudio_install/lib/*.dylib csound_install/CsoundLib64.framework/libs
           cp liblo_install/lib/*.dylib csound_install/CsoundLib64.framework/libs
 
-          mkdir -p csound_install/CsoundLib64.framework/Versions/7.0/Resources/cmake
-          cp csound_install/share/csound/CsoundConfig.cmake csound_install/CsoundLib64.framework/Versions/7.0/Resources/cmake/
-          cp csound_install/share/csound/CsoundConfigVersion.cmake csound_install/CsoundLib64.framework/Versions/7.0/Resources/cmake/
-          cp csound_install/share/csound/FindCsound.cmake csound_install/CsoundLib64.framework/Versions/7.0/Resources/cmake/
+          mkdir -p "$resources/cmake"
+          cp csound_install/share/csound/{CsoundConfig,CsoundConfigVersion,FindCsound}.cmake "$resources/cmake/"
 
           mkdir -p csound_install/PkgContents/Applications/Csound
           mv csound_install/bin/csound csound_install/PkgContents/Applications/Csound/.
@@ -1534,7 +1548,7 @@ jobs:
           cp "$FRAMEWORK_DIR/libs/"* "$BUNDLE_DIR/Contents/MacOS"
           install_name_tool -id CsoundLib64 "$BUNDLE_DIR/Contents/MacOS/CsoundLib64"
 
-          cat > "$BUNDLE_DIR/Contents/Info.plist" <<'EOL'
+          cat > "$BUNDLE_DIR/Contents/Info.plist" <<EOL
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -1546,19 +1560,19 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>com.csound.CsoundLib64</string>
             <key>CFBundleInfoDictionaryVersion</key>
-            <string>7.0</string>
+            <string>6.0</string>
             <key>CFBundleName</key>
             <string>CsoundLib64</string>
             <key>CFBundlePackageType</key>
             <string>BNDL</string>
             <key>CFBundleShortVersionString</key>
-            <string>1.0</string>
+            <string>$CSOUND_RELEASE_VERSION</string>
             <key>CFBundleSupportedPlatforms</key>
             <array>
               <string>MacOSX</string>
             </array>
             <key>CFBundleVersion</key>
-            <string>1</string>
+            <string>$CSOUND_RELEASE_VERSION</string>
           </dict>
           </plist>
           EOL
@@ -1619,30 +1633,28 @@ jobs:
         run: |
           set -euo pipefail
 
-          timestamp_args=(--timestamp)
-
-          if [[ "$CODESIGN_TIMESTAMP" == "false" ]]; then
-            timestamp_args=(--timestamp=none)
-          fi
-
+          package="CsoundLib64-${CSOUND_VERSION}-universal.pkg"
+          args=(--identifier com.csound.csound7Environment.csoundLib64
+                --version "$CSOUND_RELEASE_VERSION" --root csound_install/PkgContents)
           if [[ "$SIGN_CERTIFICATES" == "true" ]]; then
-            pkgbuild \
-              --identifier com.csound.csound7Environment.csoundLib64 \
-              --root csound_install/PkgContents \
-              --sign "$DEVELOPER_INSTALLER_ID" \
-              "${timestamp_args[@]}" \
-              "CsoundLib64-${{ env.CSOUND_VERSION }}${{ env.BETA_SUFFIX }}-universal.pkg"
-          else
-            pkgbuild \
-              --identifier com.csound.csound7Environment.csoundLib64 \
-              --root csound_install/PkgContents \
-              "CsoundLib64-${{ env.CSOUND_VERSION }}${{ env.BETA_SUFFIX }}-universal.pkg"
+            args+=(--sign "$DEVELOPER_INSTALLER_ID")
+            if [[ "$CODESIGN_TIMESTAMP" == "false" ]]; then
+              args+=(--timestamp=none)
+            else
+              args+=(--timestamp)
+            fi
+          fi
+          pkgbuild "${args[@]}" "$package"
+          if [[ "$SIGN_CERTIFICATES" == "true" ]]; then
+            pkgutil --check-signature "$package"
           fi
 
-          if [[ "$SIGN_CERTIFICATES" == "true" ]]; then
-            pkgutil --check-signature \
-              "CsoundLib64-${{ env.CSOUND_VERSION }}${{ env.BETA_SUFFIX }}-universal.pkg"
-          fi
+      - name: Smoke-test the 7.0.0 host and plugin against the packaged framework
+        run: |
+          extracted="$RUNNER_TEMP/csound-upgrade-package"
+          pkgutil --expand-full "CsoundLib64-${CSOUND_VERSION}-universal.pkg" "$extracted"
+          test "$(xmllint --xpath 'string(/pkg-info/@version)' "$extracted/PackageInfo")" = "$CSOUND_RELEASE_VERSION"
+          python3 tests/upgrade_7_0.py "$extracted/Payload/Applications/Csound"
 
       - name: Notarize macOS installer
         if: ${{ vars.ENABLE_NOTARIZATION == 'true' && steps.keychain.outcome == 'success' }}
@@ -1653,7 +1665,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          PKG="CsoundLib64-${{ env.CSOUND_VERSION }}${{ env.BETA_SUFFIX }}-universal.pkg"
+          PKG="CsoundLib64-${{ env.CSOUND_VERSION }}-universal.pkg"
 
           [[ -n "$APPLE_ID" && -n "$APPLE_APP_PASSWORD" && -n "$APPLE_TEAM_ID" ]] || {
             echo "::error::Apple notarization credentials are missing"
@@ -1672,8 +1684,8 @@ jobs:
       - name: Upload zip
         uses: actions/upload-artifact@v7.0.1
         with:
-          name: csound-${{env.CSOUND_VERSION}}-${{github.run_number}}-macosx${{env.BETA_SUFFIX}}
-          path: ./CsoundLib64-${{env.CSOUND_VERSION}}${{env.BETA_SUFFIX}}-universal.pkg
+          name: csound-${{env.CSOUND_VERSION}}-${{github.run_number}}-macosx
+          path: ./CsoundLib64-${{env.CSOUND_VERSION}}-universal.pkg
 
       - name: Upload macOS bundle
         uses: actions/upload-artifact@v7.0.1
@@ -1949,6 +1961,19 @@ jobs:
 
       - name: Install Csound (for cmake package files)
         run: cmake --install build --prefix build\install --config Release
+
+      - name: Test the Windows DLL version and the 7.0.0 ARM64 plugin
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.update_version.outputs.release_version }}
+        run: |
+          $bin = 'build/install/bin'
+          $version = (Get-Item "$bin/csound7_64.dll").VersionInfo
+          $expected = "${env:RELEASE_VERSION}.0"
+          if ($version.FileVersion -ne $expected -or $version.ProductVersion -ne $expected) {
+            throw "Expected DLL file and product version $expected, got $version"
+          }
+          python tests/upgrade_7_0.py $bin
 
       - name: Build installer
         shell: powershell
@@ -2382,9 +2407,6 @@ jobs:
       ]
     env:
       CSOUND_VERSION: ${{ needs.update_version.outputs.version }}
-      # Must match the qualifier used by the macos_build_installer job so the
-      # artifact downloaded below has the name it was uploaded with.
-      BETA_SUFFIX: ${{ !(github.ref == 'refs/heads/main' && needs.update_version.outputs.release == 'true') && '-beta' || '' }}
     steps:
       - name: Download Windows installer
         uses: actions/download-artifact@v8.0.1
@@ -2425,7 +2447,7 @@ jobs:
       - name: Download macOS installer
         uses: actions/download-artifact@v8.0.1
         with:
-          name: csound-${{env.CSOUND_VERSION}}-${{github.run_number}}-macosx${{env.BETA_SUFFIX}}
+          name: csound-${{env.CSOUND_VERSION}}-${{github.run_number}}-macosx
           path: csound-macos-${{env.CSOUND_VERSION}}
 
       - name: Download macOS bundle
@@ -2467,8 +2489,8 @@ jobs:
       - name: Download Linux portable artifacts
         uses: actions/download-artifact@v8.0.1
         with:
-          name: csound-linux-portable-x86_64
-          path: csound-linux-portable-x86_64-${{env.CSOUND_VERSION}}
+          name: csound-linux-portable-x86_64-${{env.CSOUND_VERSION}}.zip
+          skip-decompress: true
 
       - name: Zip release directories
         run: |
@@ -2482,7 +2504,6 @@ jobs:
           zip -r csound-arm-cortex-m7-${{env.CSOUND_VERSION}}.zip csound-arm-cortex-m7-${{env.CSOUND_VERSION}}
           zip -r csound-esp32p4-${{env.CSOUND_VERSION}}.zip csound-esp32p4-${{env.CSOUND_VERSION}}
           zip -r csound-esp32s3-${{env.CSOUND_VERSION}}.zip csound-esp32s3-${{env.CSOUND_VERSION}}
-          zip -r csound-linux-portable-x86_64-${{env.CSOUND_VERSION}}.zip csound-linux-portable-x86_64-${{env.CSOUND_VERSION}}
 
       - name: List release artifacts
         run: ls -l
