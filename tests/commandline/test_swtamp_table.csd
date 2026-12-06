@@ -20,7 +20,7 @@ instr 1
   aInput diskin "fox.wav"
   wIn:swt swtanal aInput, 32, 32, 1, 2, 4, 0, 0, 1
   mode:k = 5
-  wOut:swt swtamp wIn, 1.0, mode, 1.0
+  wOut:swt swtamp wIn, 1.0, mode, 1.0, 1;giShape
   aout swtsynth wOut
   out aout
 endin

@@ -1835,8 +1835,12 @@ int32_t swtamp(CSOUND *csound, SWTAMP *p) {
         }
         p->ftp = ftp;
         p->fn = fn;
-      }
+      }      
     }
+    if (ftp == NULL) {
+      return csound->PerfError(csound, &p->h,
+                               Str("swtamp: mode 5 requires a valid function table\n"));
+    }   
   }
   p->satmode = mode;
   p->drive = drive;
