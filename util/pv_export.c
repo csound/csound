@@ -83,8 +83,8 @@ static int32_t pv_export(CSOUND *csound, int32_t argc, char **argv)
             data.fWindowParam);
 /*     if (data.wWordFormat==PVOC_IEEE_FLOAT)  */
     {
-      float *frame =
-        (float*) csound->Malloc(csound, data.nAnalysisBins * 2 * sizeof(float));
+      cs_float32 *frame =
+        (cs_float32*) csound->Malloc(csound, data.nAnalysisBins * 2 * sizeof(cs_float32));
 
       for (i=1;;i++) {
         uint32_t j;

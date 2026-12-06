@@ -131,7 +131,7 @@ class RcFileTests : public ::testing::Test {
     ASSERT_EQ(csoundCompile(csound, 3, argv), CSOUND_SUCCESS);
   }
 
-  static double childTook(CSOUND *csound)
+  static cs_float childTook(CSOUND *csound)
   {
     EXPECT_EQ(csoundSetOption(csound, "-n"), CSOUND_SUCCESS);
     EXPECT_EQ(csoundCompileOrc(csound, parent, 0), CSOUND_SUCCESS);

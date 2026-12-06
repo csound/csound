@@ -146,7 +146,7 @@ TEST_F (EngineTests, testComplexFftMatchesDirectDft)
        FL(0.5), FL(1.75), FL(-1.0), FL(-0.25)}
     };
     const cs_double tolerance =
-      sizeof(cs_float) == sizeof(float) ? 0.0001 : 1.0e-10;
+      sizeof(cs_float) == sizeof(cs_float32) ? 0.0001 : 1.0e-10;
 
     for (const auto& input : inputs) {
         const int32_t size = static_cast<int32_t>(input.size() / 2);

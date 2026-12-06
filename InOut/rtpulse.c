@@ -28,7 +28,7 @@
 typedef struct _pulse_params {
   pa_simple *ps;
   pa_sample_spec spec;
-  float *buf;
+  cs_float32 *buf;
 } pulse_params;
 
 typedef struct _pulse_globals {
@@ -105,8 +105,8 @@ static int32_t pulse_playopen(CSOUND *csound, const csRtAudioParams *parm)
     pulse->spec.channels = csound->GetNchnls(csound);
     pulse->spec.format = PA_SAMPLE_FLOAT32;
     pulse->buf =
-      (float *) csound->Malloc(csound,
-                               sizeof(float)*parm->bufSamp_SW*pulse->spec.channels);
+      (cs_float32 *) csound->Malloc(csound,
+                               sizeof(cs_float32)*parm->bufSamp_SW*pulse->spec.channels);
 
     if(!pa_sample_spec_valid(&(pulse->spec))) {
         csound->ErrorMsg(csound,Str("Pulse audio module error: invalid sample spec, "
@@ -160,14 +160,14 @@ static int32_t pulse_playopen(CSOUND *csound, const csRtAudioParams *parm)
 static void pulse_play(CSOUND *csound, const cs_float *outbuf, int32_t nbytes){
 
   int32_t i, bufsiz, pulserror;
-  float *buf;
+  cs_float32 *buf;
   pulse_params *pulse = (pulse_params*) *(csound->GetRtPlayUserData(csound));
   //cs_float norm = csound->e0dbfs;
   bufsiz = nbytes/sizeof(cs_float);
   buf = pulse->buf;
   for (i=0;i<bufsiz;i++) buf[i] = outbuf[i];
   if (UNLIKELY(pa_simple_write(pulse->ps, buf,
-                               bufsiz*sizeof(float), &pulserror) < 0))
+                               bufsiz*sizeof(cs_float32), &pulserror) < 0))
     csound->ErrorMsg(csound,Str("Pulse audio module error: %s\n"),
                      pa_strerror(pulserror));
 
@@ -207,8 +207,8 @@ static int32_t pulse_recopen(CSOUND *csound, const csRtAudioParams *parm)
     pulse->spec.channels = csound->GetNchnls_i(csound);
     pulse->spec.format = PA_SAMPLE_FLOAT32;
     pulse->buf =
-      (float *) csound->Malloc(csound,
-                               sizeof(float)*parm->bufSamp_SW*pulse->spec.channels);
+      (cs_float32 *) csound->Malloc(csound,
+                               sizeof(cs_float32)*parm->bufSamp_SW*pulse->spec.channels);
     /*
       attr.maxlength = parm->bufSamp_HW;
       attr.prebuf = 0;
@@ -251,14 +251,14 @@ static int32_t pulse_recopen(CSOUND *csound, const csRtAudioParams *parm)
 static int32_t pulse_record(CSOUND *csound, cs_float *inbuf, int32_t nbytes)
 {
     int32_t i, bufsiz,pulserror;
-    float *buf;
+    cs_float32 *buf;
     pulse_params *pulse = (pulse_params*) *(csound->GetRtRecordUserData(csound)) ;
     //cs_float norm = csound->e0dbfs;
     bufsiz = nbytes/sizeof(cs_float);
     buf = pulse->buf;
 
     if (UNLIKELY(pa_simple_read(pulse->ps, buf,
-                                bufsiz*sizeof(float), &pulserror) < 0)) {
+                                bufsiz*sizeof(cs_float32), &pulserror) < 0)) {
       csound->ErrorMsg(csound,Str("Pulse audio module error: %s\n"),
                        pa_strerror(pulserror));
       return -1;

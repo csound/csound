@@ -612,10 +612,10 @@ TEST_F(CsdCompileTests, SecondScoreBeforeTheStartPlays)
     // A cycle is 32 samples at 48 kHz, so the notes at 0.01 s and 0.02 s
     // play at cycles 15 and 30: look before, between and after them.
     int cycles = 0;
-    double before = -1, between = -1, after = -1;
+    cs_float before = -1, between = -1, after = -1;
     while (cycles < 1000 && csoundPerformKsmps(instance) == 0) {
       cycles++;
-      const double played =
+      const cs_float played =
         csoundGetControlChannel(instance, "played", nullptr);
       if (cycles == 10) before = played;
       if (cycles == 20) between = played;
@@ -651,7 +651,7 @@ TEST_F(CsdCompileTests, SecondScoreBeforeTheStartPlaysToItsEnd)
   ASSERT_EQ(0, csoundStart(csound));
   // A cycle is 32 samples at 48 kHz: 0.5 s is cycle 750, 0.55 s 825.
   int cycles = 0;
-  double before = -1;
+  cs_float before = -1;
   while (cycles < 2000 && csoundPerformKsmps(csound) == 0)
     if (++cycles == 700)
       before = csoundGetControlChannel(csound, "played", nullptr);

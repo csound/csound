@@ -819,7 +819,7 @@ TEST_F(RealtimeRewindOpcodeTests, ARewindDuringTheAskingInitServesIt)
   EXPECT_EQ(csoundGetCurrentTimeSamples(csound), periods * 16);
   EXPECT_EQ(scheduled, 1);
   std::lock_guard<std::mutex> lock(mutex);
-  EXPECT_DOUBLE_EQ(scheduledAt, 0.05);
+  EXPECT_DOUBLE_EQ(scheduledAt, FL(0.05));
   EXPECT_GE(scheduledPlays, 0.05);
   EXPECT_LT(scheduledPlays, 0.15);
 }
@@ -880,7 +880,7 @@ TEST_F(RealtimeRewindOpcodeTests, SetscoreposForwardKeepsWhatWasScheduled)
   askAndWait("i15 0 0", 600);
   EXPECT_EQ(scheduled, 1);
   std::lock_guard<std::mutex> lock(mutex);
-  EXPECT_DOUBLE_EQ(scheduledAt, 0.15);
+  EXPECT_DOUBLE_EQ(scheduledAt, FL(0.15));
 }
 
 TEST_F(RealtimeRewindOpcodeTests, ALineSentBetweenTwoAsksPlays)
@@ -913,7 +913,7 @@ TEST_F(RealtimeRewindOpcodeTests, ALineSentBeforeTheAskPlays)
   ASSERT_TRUE(drain());
   EXPECT_EQ(scheduled, 1);
   std::lock_guard<std::mutex> lock(mutex);
-  EXPECT_DOUBLE_EQ(scheduledAt, 0.05);
+  EXPECT_DOUBLE_EQ(scheduledAt, FL(0.05));
   EXPECT_GE(scheduledPlays, 0.05);
   EXPECT_LT(scheduledPlays, 0.15);
 }
@@ -972,7 +972,7 @@ TEST_F(RealtimeRewindOpcodeTests, AnAskAfterAServedOneIsMade)
   ASSERT_TRUE(drain());
   EXPECT_EQ(scheduled, 1);
   std::lock_guard<std::mutex> lock(mutex);
-  EXPECT_DOUBLE_EQ(scheduledAt, 0.07);
+  EXPECT_DOUBLE_EQ(scheduledAt, FL(0.07));
 }
 
 TEST_F(RealtimeRewindOpcodeTests, WhatAnAskingInitSchedulesDuringTheRewindPlays)
@@ -1078,7 +1078,7 @@ TEST_F(RealtimeRewindOpcodeTests, ALineScheduledAfterRewindscorePlays)
   ASSERT_TRUE(drain());
   EXPECT_EQ(scheduled, 1);
   std::lock_guard<std::mutex> lock(mutex);
-  EXPECT_DOUBLE_EQ(scheduledAt, 0.05);
+  EXPECT_DOUBLE_EQ(scheduledAt, FL(0.05));
   EXPECT_GE(scheduledPlays, 0.05);
   EXPECT_LT(scheduledPlays, 0.15);
 }

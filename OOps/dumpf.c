@@ -280,10 +280,10 @@ static void nkdump(CSOUND *csound, cs_float *kp, FILE *ofd, int32_t format,
       break;
     }
     case 6: {
-      float *bp = (float*) outbuf;
-      len = nk * sizeof(float);
+      cs_float32 *bp = (cs_float32*) outbuf;
+      len = nk * sizeof(cs_float32);
       while (nk--)
-        *bp++ = (float) *kp++;
+        *bp++ = (cs_float32) *kp++;
       break;
     }
     case 7:
@@ -621,7 +621,7 @@ static void nkread(CSOUND *csound, cs_float *kp, FILE *ifd, int32_t format, int3
       break;
     }
     case 6: {
-      float inbuf[4];
+      cs_float32 inbuf[4];
       if (fread(inbuf, sizeof(inbuf[0]), nk, ifd) != (size_t)nk)
         return;
       for (i = 0; i < nk; i++)

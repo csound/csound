@@ -79,8 +79,25 @@ instr 3
   endif
 endin
 
+instr 4
+  kCycle timeinstk
+  kInput = (kCycle == 1 ? -2e38 : 2e38)
+  kTrigger = (kCycle == 2 ? 1 : 0)
+  kLine lineto kInput, 4/kr
+  kTriggered tlineto kInput, 4/kr, kTrigger
+  ; Scale the comparison before subtracting opposite endpoints.
+  kExpected = -2 + min(max(kCycle-2, 0), 4)
+  if !(abs(kLine/1e38-kExpected) <= .00001 && +       abs(kTriggered/1e38-kExpected) <= .00001) then
+    printks "lineto/tlineto wide ramp at cycle %d: expected %g, got %g/%g\n", 0, +      kCycle, kExpected*1e38, kLine, kTriggered
+    exitnowk -1
+  endif
+  if kCycle == 6 then
+    gkChecks += 1
+  endif
+endin
+
 instr 99
-  if i(gkChecks) != 8 then
+  if i(gkChecks) != 9 then
     prints "lineto/tlineto checks did not complete\n"
     exitnow(-1)
   endif
@@ -95,6 +112,7 @@ i 1 0 .02 4
 i 1 0 .02 4.5
 i 2 .03 .012
 i 3 .05 .012
-i 99 .07 .001
+i 4 .07 .008
+i 99 .09 .001
 </CsScore>
 </CsoundSynthesizer>

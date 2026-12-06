@@ -197,8 +197,8 @@ static int32_t cfg_alloc_structure(CSOUND* csound,
         break;
       case CSOUNDCFG_FLOAT:                                     /* float */
         (*ptr)->f.flags &= (~(CSOUNDCFG_POWOFTWO));
-        (*ptr)->f.min = (min == NULL ? -1.0e30f : *((float*) min));
-        (*ptr)->f.max = (max == NULL ? 1.0e30f : *((float*) max));
+        (*ptr)->f.min = (min == NULL ? -1.0e30f : *((cs_float32*) min));
+        (*ptr)->f.max = (max == NULL ? 1.0e30f : *((cs_float32*) max));
         break;
       case CSOUNDCFG_DOUBLE:                                    /* double */
         (*ptr)->d.flags &= (~(CSOUNDCFG_POWOFTWO));
@@ -271,7 +271,7 @@ static int32_t set_cfgvariable_value(csCfgVariable_t *pp, void *value)
 {
     cs_double  dVal;
     cs_float   mVal;
-    float   fVal;
+    cs_float32   fVal;
     int32_t     iVal;
     /* set value depending on type */
     if (UNLIKELY(value == NULL))
@@ -292,7 +292,7 @@ static int32_t set_cfgvariable_value(csCfgVariable_t *pp, void *value)
         *(pp->b.p) = iVal;
         break;
       case CSOUNDCFG_FLOAT:
-        fVal = *((float*) value);
+        fVal = *((cs_float32*) value);
         if (UNLIKELY(fVal < pp->f.min)) return CSOUNDCFG_TOO_LOW;
         if (UNLIKELY(fVal > pp->f.max)) return CSOUNDCFG_TOO_HIGH;
         *(pp->f.p) = fVal;
@@ -344,7 +344,7 @@ static int32_t parse_cfg_variable(csCfgVariable_t *pp, const char *value)
 {
     cs_double  dVal;
     cs_float   mVal;
-    float   fVal;
+    cs_float32   fVal;
     int32_t     iVal;
 
     if (UNLIKELY(value == NULL))
@@ -372,7 +372,7 @@ static int32_t parse_cfg_variable(csCfgVariable_t *pp, const char *value)
           return CSOUNDCFG_INVALID_BOOLEAN;
         return CSOUNDCFG_SUCCESS;
       case CSOUNDCFG_FLOAT:
-        fVal = (float) atof(value);
+        fVal = (cs_float32) atof(value);
         return set_cfgvariable_value(pp, (void*) (&fVal));
       case CSOUNDCFG_DOUBLE:
         dVal = (cs_double) atof(value);

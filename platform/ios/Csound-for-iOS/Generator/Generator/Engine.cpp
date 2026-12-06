@@ -22,8 +22,8 @@
 #include "Engine.h"
 
 static iOSCsound *csound = nullptr;
-static float vol = 0.5f;
-static float oct = 4.f;
+static cs_float32 vol = 0.5f;
+static cs_float32 oct = 4.f;
 static const char *code = R"(
 0dbfs = 1
 nchnls = 2
@@ -51,14 +51,14 @@ endin
 schedule(2,0,-1)
         )";
 
-void  set_volume(float val){
+void  set_volume(cs_float32 val){
   vol = val;
   if(csound != nullptr)
     csound->SetControlChannel("volume", val);
 }
 
-void  set_octave(float val) {
-  float octave = powf(2.f, val * 8.f);
+void  set_octave(cs_float32 val) {
+  cs_float32 octave = powf(2.f, val * 8.f);
   oct = octave;
   if(csound != nullptr)
     csound->SetControlChannel("oct", octave);

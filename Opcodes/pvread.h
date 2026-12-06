@@ -31,7 +31,7 @@ typedef struct {
     int32   baseFr, maxFr, frSiz, prFlg;
     /* base Frame (in frameData0) and maximum frame on file, ptr to fr, size */
     cs_float   frPrtim, asr;
-    float   *frPtr;
+    cs_float32   *frPtr;
     int32   mybin;
 } PVREAD;
 

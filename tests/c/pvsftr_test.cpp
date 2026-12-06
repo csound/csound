@@ -79,9 +79,9 @@ protected:
         ASSERT_NO_FATAL_FAILURE(step());
     }
 
-    void checkFrame(float amplitude, bool importedFrequencies = true)
+    void checkFrame(cs_float32 amplitude, bool importedFrequencies = true)
     {
-        const auto *frame = static_cast<const float *>(signal->frame.auxp);
+        const auto *frame = static_cast<const cs_float32 *>(signal->frame.auxp);
         for (int bin = 0; bin < bins; ++bin) {
             EXPECT_EQ(frame[2 * bin], amplitude) << "amplitude bin " << bin;
             EXPECT_EQ(frame[2 * bin + 1], importedFrequencies ? 123.0f : bin * 128.0f)
@@ -171,7 +171,7 @@ TEST_F(PvsftrTests, ChangedFftSizeRequiresReaderReinitialization)
     csoundPerformKsmps(csound);
     EXPECT_EQ(csound->perferrcnt, 1);
     EXPECT_NE(messages().find("pvsftr: signal format changed"), std::string::npos);
-    const auto *frame = static_cast<const float *>(signal->frame.auxp);
+    const auto *frame = static_cast<const cs_float32 *>(signal->frame.auxp);
     for (int bin = 0; bin <= 64; ++bin) {
         EXPECT_EQ(frame[2 * bin], 0.0f) << bin;
         EXPECT_EQ(frame[2 * bin + 1], bin * 64.0f) << bin;
@@ -194,7 +194,7 @@ TEST_F(PvsftrTests, FrequencyTableCanSupplyPhaseValues)
     ASSERT_EQ(signal->format, PVS_AMP_PHASE);
     std::fill(frequencies, frequencies + bins, FL(.25));
     ASSERT_NO_FATAL_FAILURE(start(0, 2));
-    const auto *frame = static_cast<const float *>(signal->frame.auxp);
+    const auto *frame = static_cast<const cs_float32 *>(signal->frame.auxp);
     for (int bin = 0; bin < bins; ++bin) {
         EXPECT_EQ(frame[2 * bin], 0.0f) << bin;
         EXPECT_EQ(frame[2 * bin + 1], .25f) << bin;

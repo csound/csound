@@ -704,7 +704,7 @@ static int32_t osc_send2(CSOUND *csound, OSCSEND2 *p)
       size = ceil((size+1)/4.)*4;
       buffersize += size;
       /* add data to message */
-      float fdata;
+      cs_float32 fdata;
       cs_double ddata; /* OSC type d is always 64 bits. */
       cs_float mdata;
       int32_t data;
@@ -722,7 +722,7 @@ static int32_t osc_send2(CSOUND *csound, OSCSEND2 *p)
             out = (char *) p->aux.auxp;
             bsize = p->aux.size;
           }
-          fdata = (float) *p->arg[iarg];
+          fdata = (cs_float32) *p->arg[iarg];
           byteswap((char *) &fdata, 4);
           memcpy(out+buffersize,&fdata, 4);
           buffersize += 4;
@@ -1031,7 +1031,7 @@ static int32_t oscbundle_perf(CSOUND *csound, OSCBUNDLE *p){
         for (size_t n = 0; n < nargs; ++n) {
           cs_float value = n < (size_t)cols ? p->arg->data[(size_t)i * cols + n] : 0;
           if (types[n] == 'f') {
-            float fdata = (float)value;
+            cs_float32 fdata = (cs_float32)value;
             memcpy(&encoded, &fdata, 4);
           }
           else if (types[n] == 'i')

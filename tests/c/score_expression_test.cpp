@@ -376,7 +376,7 @@ TEST(ScorePipelineTests, CorfileGetFltAtEofAndWithoutTrailingSpace)
     CSOUND* csound = engine.get();
     CORFIL* cf = corfile_create_r(csound, "42.5");
     ASSERT_NE(nullptr, cf);
-    EXPECT_DOUBLE_EQ(42.5, (double)corfile_get_flt(cf));
+    EXPECT_DOUBLE_EQ(42.5, (cs_float64)corfile_get_flt(cf));
     EXPECT_EQ(FL(0.0), corfile_get_flt(cf));
     corfile_rm(csound, &cf);
 }

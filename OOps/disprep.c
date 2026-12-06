@@ -100,7 +100,7 @@ int32_t fdspset(CSOUND *csound, FSIGDISP *p){
 
 int32_t fdsplay(CSOUND *csound, FSIGDISP *p)
 {
-    float *fin   = p->fin->frame.auxp;
+    cs_float32 *fin   = p->fin->frame.auxp;
     cs_float *pdata = p->fdata.auxp;
     int32_t i,k, end = p->size;
 

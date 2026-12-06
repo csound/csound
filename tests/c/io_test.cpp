@@ -140,7 +140,7 @@ TEST_F (IOTests, testRunUtilityLoadsDefaultModules)
     char *argv[] = {utility};
 
     // Set the search path without loading plugins before csoundRunUtility().
-    const std::string option = std::string(sizeof(cs_float) == sizeof(float)
+    const std::string option = std::string(sizeof(cs_float) == sizeof(cs_float32)
         ? "--env:OPCODE7DIR=" : "--env:OPCODE7DIR64=") + CSOUND_TEST_PLUGIN_DIR;
     ASSERT_EQ(csoundSetOption(csound, option.c_str()), 0);
     EXPECT_EQ(csoundRunUtility(csound, "sndinfo", 1, argv), 0);

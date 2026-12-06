@@ -25,7 +25,7 @@ protected:
 
   void setPluginDirectory()
   {
-    const std::string option = std::string(sizeof(cs_float) == sizeof(float)
+    const std::string option = std::string(sizeof(cs_float) == sizeof(cs_float32)
         ? "--env:OPCODE7DIR=" : "--env:OPCODE7DIR64=") +
         CSOUND_TEST_CONFIGURATION_PLUGIN_DIR;
     ASSERT_EQ(csoundSetOption(csound, option.c_str()), CSOUND_SUCCESS);

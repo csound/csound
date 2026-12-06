@@ -277,8 +277,8 @@ int32_t pvsanalset(CSOUND *csound, PVSANAL *p)
 #endif
   halfwinsize = M/2;
   buflen = M*4;
-  p->arate = (float)(CS_ESR / (cs_float) overlap);
-  p->fund = (float)(CS_ESR / (cs_float) N);
+  p->arate = (cs_float32)(CS_ESR / (cs_float) overlap);
+  p->fund = (cs_float32)(CS_ESR / (cs_float) N);
 
   nBins = N/2 + 1;
   /* we can exclude/simplify all sorts of stuff in CARL
@@ -325,9 +325,9 @@ int32_t pvsanalset(CSOUND *csound, PVSANAL *p)
 
 
   /*    p->invR = (float)(FL(1.0) / CS_ESR); */
-  p->RoverTwoPi = (float)(p->arate / TWOPI_F);
-  p->TwoPioverR = (float)(TWOPI_F / p->arate);
-  p->Fexact =  (float)(CS_ESR / (cs_float)N);
+  p->RoverTwoPi = (cs_float32)(p->arate / TWOPI_F);
+  p->TwoPioverR = (cs_float32)(TWOPI_F / p->arate);
+  p->Fexact =  (cs_float32)(CS_ESR / (cs_float)N);
   p->nI = -((int32_t)(halfwinsize/overlap))*overlap; /* input time (in samples) */
   /*Dd = halfwinsize + p->nI + 1;                     */
   /* in streaming mode, Dd = ovelap all the time */
@@ -356,7 +356,7 @@ static void generate_frame(CSOUND *csound, PVSANAL *p) {
   int32_t buflen = p->buflen;
   int32_t analWinLen = p->fsig->winsize/2;
   int32_t synWinLen = analWinLen;
-  float *ofp;                 /* RWD MUST be 32bit */
+  cs_float32 *ofp;                 /* RWD MUST be 32bit */
   cs_float *fp;
   cs_float *anal = (cs_float *) (p->analbuf.auxp);
   cs_float *input = (cs_float *) (p->input.auxp);
@@ -436,12 +436,12 @@ static void generate_frame(CSOUND *csound, PVSANAL *p) {
       anal[ii+1]  = angleDif * p->RoverTwoPi + ((cs_float) i * p->Fexact);
     }
   fp = anal;
-  ofp = (float *) (p->fsig->frame.auxp);      /* RWD MUST be 32bit */
+  ofp = (cs_float32 *) (p->fsig->frame.auxp);      /* RWD MUST be 32bit */
 #ifdef USE_DOUBLE    
   for (i=0;i < N+2;i++)
-    ofp[i] = (float) fp[i];
+    ofp[i] = (cs_float32) fp[i];
 #else 
-  memcpy(ofp, fp, sizeof(float)*(N+2));
+  memcpy(ofp, fp, sizeof(cs_float32)*(N+2));
 #endif    
   p->nI += p->fsig->overlap;                          /* increment time */
   if (p->nI > (synWinLen + p->fsig->overlap))
@@ -842,7 +842,7 @@ int32_t pvsynthset(CSOUND *csound, PVSYNTH *p)
 static void process_frame(CSOUND *csound, PVSYNTH *p)
 {
   int32_t i,j,k,ii,NO,NO2;
-  float *anal;                                        
+    cs_float32 *anal;
   cs_float *syn, *output;
   cs_float *oldOutPhase = (cs_float *) (p->oldOutPhase.auxp);
   cs_float *obufptr,*outbuf,*synWindow;
@@ -863,7 +863,7 @@ static void process_frame(CSOUND *csound, PVSYNTH *p)
   NO = p->fsig->N;        /* always the same  */
   NO2 = NO/2;
   syn = (cs_float *) (p->synbuf.auxp);
-  anal = (float *) (p->fsig->frame.auxp);             /* RWD MUST be 32bit */
+  anal = (cs_float32 *) (p->fsig->frame.auxp);             /* RWD MUST be 32bit */
   output = (cs_float *) (p->output.auxp);
   outbuf = (cs_float *) (p->overlapbuf.auxp);
   synWindow = (cs_float *) (p->synwinbuf.auxp) + synWinLen;

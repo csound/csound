@@ -683,7 +683,7 @@ void csoundDebugFreeUdoFrames(CSOUND *csound, debug_udo_frame_t *frameHead)
 }
 
 int32_t csoundDebugSerializeFsig(CSOUND *csound, void *varData,
-                                 float *outBuf, int32_t bufMax,
+                                 cs_float32 *outBuf, int32_t bufMax,
                                  debug_fsig_info_t *infoOut,
                                  int32_t localKsmps)
 {
@@ -755,11 +755,11 @@ int32_t csoundDebugSerializeFsig(CSOUND *csound, void *varData,
             + (size_t) NB * (activeSubframes - 1);
         for (i = 0; i < n; i++) {
             int32_t bin = i >> 1;
-            outBuf[i] = (i & 1) ? (float) base[bin].im : (float) base[bin].re;
+            outBuf[i] = (i & 1) ? (cs_float32) base[bin].im : (cs_float32) base[bin].re;
         }
     } else {
         /* Normal analysis: frame.auxp is float[2*NB] interleaved amp/freq. */
-        float *frame = (float *) fsig->frame.auxp;
+        cs_float32 *frame = (cs_float32 *) fsig->frame.auxp;
         for (i = 0; i < n; i++) {
             outBuf[i] = frame[i];
         }

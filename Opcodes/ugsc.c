@@ -214,7 +214,7 @@ static int32_t resonzset(CSOUND *csound, RESONZ *p)
     p->scaletype = scaletype = (int32_t)*p->iscl;
     if (UNLIKELY(UNLIKELY(scaletype && scaletype != 1 && scaletype != 2))) {
       return csound->InitError(csound, Str("illegal reson iscl value, %f\n"),
-                               (float)*p->iscl);
+                               (cs_float32)*p->iscl);
     }
     if (!(*p->istor))
       p->xnm1 = p->xnm2 = p->ynm1 = p->ynm2 = 0.0;

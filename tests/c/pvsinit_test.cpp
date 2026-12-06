@@ -53,16 +53,16 @@ protected:
         const size_t samples = sliding ? 16 : 1;
         const size_t values = samples * (size + 2);
         ASSERT_GE(frame->frame.size,
-                  values * (sliding ? sizeof(cs_float) : sizeof(float)));
+                  values * (sliding ? sizeof(cs_float) : sizeof(cs_float32)));
         for (size_t sample = 0; sample < samples; ++sample) {
             for (int bin = 0; bin <= size / 2; ++bin) {
                 const size_t index = sample * (size + 2) + 2 * bin;
                 const cs_double amplitude = sliding
                     ? static_cast<cs_float *>(frame->frame.auxp)[index]
-                    : static_cast<float *>(frame->frame.auxp)[index];
+                    : static_cast<cs_float32 *>(frame->frame.auxp)[index];
                 const cs_double second = sliding
                     ? static_cast<cs_float *>(frame->frame.auxp)[index + 1]
-                    : static_cast<float *>(frame->frame.auxp)[index + 1];
+                    : static_cast<cs_float32 *>(frame->frame.auxp)[index + 1];
                 EXPECT_EQ(amplitude, 0.0) << sample << ":" << bin;
                 EXPECT_EQ(second, format == PVS_AMP_FREQ ? bin * 8192.0 / size : 0.0)
                     << sample << ":" << bin;
@@ -81,7 +81,7 @@ protected:
             std::fill(data, data + 16 * (frame->N + 2), FL(0.5));
         }
         else {
-            auto *data = static_cast<float *>(frame->frame.auxp);
+            auto *data = static_cast<cs_float32 *>(frame->frame.auxp);
             std::fill(data, data + frame->N + 2, 0.5f);
         }
     }

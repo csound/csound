@@ -44,10 +44,10 @@
    is the important part of the spectrum for phase based localisation
    cues. The values below were extracted and are used to scale the
    functional phase spectrum. radius: 8.8 cm see nonlinitd.cpp */
-static const float nonlinitd[5] = {1.570024f, 1.378733f, 1.155164f, 1.101230f,1.0f};
-static const float nonlinitd48k[5] =
+static const cs_float32 nonlinitd[5] = {1.570024f, 1.378733f, 1.155164f, 1.101230f,1.0f};
+static const cs_float32 nonlinitd48k[5] =
   {1.549748f, 1.305457f, 1.124501f, 1.112852f,1.0f};
-static const float nonlinitd96k[5] =
+static const cs_float32 nonlinitd96k[5] =
   {1.550297f, 1.305671f, 1.124456f, 1.112818f,1.0f};
 
 /* number of measurements per elev: mit data const:read only, static:exists
@@ -57,7 +57,7 @@ static const int32_t elevationarray[14] =
 
 /* assumed mit hrtf data will be used here. Otherwise delay data would need
    to be extracted and replaced here... */
-static const float minphasedels[368] =
+static const cs_float32 minphasedels[368] =
 {
   0.000000f, 0.000045f, 0.000091f, 0.000136f, 0.000159f, 0.000204f,
   0.000249f, 0.000272f, 0.000295f, 0.000317f, 0.000363f, 0.000385f,
@@ -163,7 +163,7 @@ typedef struct
         /* check if relative source has changed! */
         cs_float anglev, elevv;
 
-        float *fpbeginl,*fpbeginr;
+        cs_float32 *fpbeginl,*fpbeginr;
 
         /* see definitions in INIT */
         int32_t irlength, irlengthpad, overlapsize;
@@ -310,8 +310,8 @@ static int32_t hrtfmove_init(CSOUND *csound, hrtfmove *p)
     p->fadebuffer = (int32_t)fade*irlength;
 
     /* file handles */
-    p->fpbeginl = (float *) fpl->beginp;
-    p->fpbeginr = (float *) fpr->beginp;
+    p->fpbeginl = (cs_float32 *) fpl->beginp;
+    p->fpbeginr = (cs_float32 *) fpr->beginp;
 
     /* common buffers (used by both min phase and phasetrunc) */
     if (!p->insig.auxp || p->insig.size < irlength * sizeof(cs_float))
@@ -519,8 +519,8 @@ static int32_t hrtfmove_process(CSOUND *csound, hrtfmove *p)
     int32_t counter = p->counter;
 
     /* pointers into HRTF files: floating point data (even in 64 bit csound) */
-    float *fpindexl;
-    float *fpindexr;
+    cs_float32 *fpindexl;
+    cs_float32 *fpindexr;
 
     int32_t i,elevindex, angleindex, skip = 0;
 
@@ -606,8 +606,8 @@ static int32_t hrtfmove_process(CSOUND *csound, hrtfmove *p)
     cs_float outvdl, outvdr, vdtl, vdtr, fracl, fracr, rpl, rpr;
 
     /* start indices at correct value (start of file)/ zero indices. */
-    fpindexl = (float *) p->fpbeginl;
-    fpindexr = (float *) p->fpbeginr;
+    fpindexl = (cs_float32 *) p->fpbeginl;
+    fpindexr = (cs_float32 *) p->fpbeginr;
 
     if (UNLIKELY(offset)) {
       memset(outsigl, '\0', offset*sizeof(cs_float));
@@ -1424,8 +1424,8 @@ static int32_t hrtfstat_init(CSOUND *csound, hrtfstat *p)
     cs_float sr = *p->osr;
 
         /* pointers into HRTF files */
-    float *fpindexl=NULL;
-    float *fpindexr=NULL;
+    cs_float32 *fpindexl=NULL;
+    cs_float32 *fpindexr=NULL;
 
     /* time domain impulse length, padded, overlap add */
     int32_t irlength=0, irlengthpad=0, overlapsize=0;
@@ -1503,8 +1503,8 @@ static int32_t hrtfstat_init(CSOUND *csound, hrtfstat *p)
 
     /* start indices at correct value (start of file)/ zero indices.
        (do not need to store here, as only accessing in INIT) */
-    fpindexl = (float *) fpl->beginp;
-    fpindexr = (float *) fpr->beginp;
+    fpindexl = (cs_float32 *) fpl->beginp;
+    fpindexr = (cs_float32 *) fpr->beginp;
 
     /* buffers */
     if (!p->insig.auxp || p->insig.size < irlength * sizeof(cs_float))
@@ -2037,7 +2037,7 @@ cs_float *ooverlap, *oradius, *osr;
 
         int32_t hopsize;
 
-        float *fpbeginl,*fpbeginr;
+        cs_float32 *fpbeginl,*fpbeginr;
 
         /* to keep track of process */
         int32_t counter, t;
@@ -2128,8 +2128,8 @@ static int32_t hrtfmove2_init(CSOUND *csound, hrtfmove2 *p)
     p->sroverN = sr / irlength;
 
     /* file handles */
-    p->fpbeginl = (float *) fpl->beginp;
-    p->fpbeginr = (float *) fpr->beginp;
+    p->fpbeginl = (cs_float32 *) fpl->beginp;
+    p->fpbeginr = (cs_float32 *) fpr->beginp;
 
     if(overlap != 2 && overlap != 4 && overlap != 8 && overlap != 16)
       overlap = 4;
@@ -2278,8 +2278,8 @@ static int32_t hrtfmove2_process(CSOUND *csound, hrtfmove2 *p)
     int32_t t = p ->t;
 
         /* pointers into HRTF files */
-    float *fpindexl;
-    float *fpindexr;
+    cs_float32 *fpindexl;
+    cs_float32 *fpindexr;
 
     int32_t i, skip = 0;
     uint32_t offset = p->h.insdshead->ksmps_offset;
@@ -2314,8 +2314,8 @@ static int32_t hrtfmove2_process(CSOUND *csound, hrtfmove2 *p)
 
 
     /* start indices at correct value (start of file)/ zero indices. */
-    fpindexl = (float *) p->fpbeginl;
-    fpindexr = (float *) p->fpbeginr;
+    fpindexl = (cs_float32 *) p->fpbeginl;
+    fpindexr = (cs_float32 *) p->fpbeginr;
 
     if (UNLIKELY(offset)) {
       memset(outsigl, '\0', offset*sizeof(cs_float));

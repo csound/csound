@@ -48,7 +48,7 @@ OSStatus audio_callback(void *inRefCon,
   int32_t ret = engine->ret;
   int32_t nchnls = csoundGetChannels(csound,0);
   int32_t inchnls = csoundGetChannels(csound,1);
-  float coef = (float)INT_MAX / csoundGet0dBFS(csound);
+  cs_float32 coef = (cs_float32)INT_MAX / csoundGet0dBFS(csound);
   int32_t k;
   int32_t frame;
   int32_t ksmps = csoundGetKsmps(csound)*nchnls;
@@ -74,7 +74,7 @@ OSStatus audio_callback(void *inRefCon,
       for(k = 0; k < nchnls; k++) {
         buffer = (SInt32 *) ioData->mBuffers[k].mData;
         buffer[frame] =
-          (SInt32) lrintf((float) (spout[nsmps+k] * gain * coef));
+          (SInt32) lrintf((cs_float32) (spout[nsmps+k] * gain * coef));
       }
       nsmps += nchnls;
     }

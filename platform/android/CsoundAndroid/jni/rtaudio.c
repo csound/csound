@@ -54,7 +54,7 @@ static aaudio_data_callback_result_t
                   int32_t numFrames) {
    AAUDIO_PARAMS *cdata = (AAUDIO_PARAMS *) userData;
    CSOUND *csound = cdata->csound;
-   float *samples = (float *) audioData;
+   cs_float32 *samples = (cs_float32 *) audioData;
    int32_t chns = cdata->nchnls;
    if(ATOMIC_GET(cdata->closing))
      return AAUDIO_CALLBACK_RESULT_STOP;
@@ -72,13 +72,13 @@ static aaudio_data_callback_result_t
                     int32_t numFrames) {
 
   AAUDIO_PARAMS *cdata = (AAUDIO_PARAMS *) userData;
-  float *samples = (float *) audioData;
+  cs_float32 *samples = (cs_float32 *) audioData;
   CSOUND *csound = cdata->csound;
   int32_t ksmps = csoundGetKsmps(csound), res;
   int32_t chns = cdata->nchnls, n = cdata->cnt;
   const cs_float *bufo = csoundGetSpout(csound);
   cs_float *bufi = csoundGetSpin(csound);
-  memset(samples, 0, numFrames*chns*sizeof(float));
+  memset(samples, 0, numFrames*chns*sizeof(cs_float32));
   if(ATOMIC_GET(cdata->closing)) {
     RT_AUDIO_FADE fade;
     rt_audio_fade_begin(&fade, numFrames*chns, chns);
@@ -87,7 +87,7 @@ static aaudio_data_callback_result_t
       if(n >= ksmps)
         n = 0;
       for(int32_t channel = 0; channel < chns; channel++)
-        samples[i*chns + channel] = (float) (bufo[n*chns + channel] * gain);
+        samples[i*chns + channel] = (cs_float32) (bufo[n*chns + channel] * gain);
     }
     cdata->cnt = n;
     ATOMIC_SET(cdata->outputDone, 1);
@@ -112,7 +112,7 @@ static aaudio_data_callback_result_t
       n = 0;
     }
     memcpy(samples+i*chns, bufo+n*chns,
-           sizeof(float)*chns);
+           sizeof(cs_float32)*chns);
   }  
   cdata->cnt = n;
   return AAUDIO_CALLBACK_RESULT_CONTINUE;
@@ -205,7 +205,7 @@ static int32_t open_in(CSOUND *csound, const csRtAudioParams *parm) {
          cdata->incb =
            csound->CreateCircularBuffer(csound,
                                     parm->bufSamp_HW*parm->nChannels,
-                                    sizeof(float));
+                                    sizeof(cs_float32));
          AAudioStream_requestStart(cdata->stream);
          csound->Message(csound, Str("AAUDIO input opened\n"));
          return OK;
