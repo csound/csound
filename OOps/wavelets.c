@@ -1574,429 +1574,6 @@ static double swt_voc_finite(double value, double fallback) {
   return value;
 }
 
-static cs_float swtamp_finite(cs_float value, cs_float fallback) {
-  double v = (double) value;
-  if (v != v || isinf(v)) return fallback;
-  return (cs_float) v;
-}
-
-static cs_float swtamp_table_lookup(const FUNC *ftp, cs_float x) {
-  int32_t flen;
-  cs_float pos, frac, v0, v1;
-  int32_t idx;
-  if (ftp == NULL || ftp->ftable == NULL) return x;
-  flen = (int32_t) ftp->flen;
-  if (flen <= 0) return x;
-  x = swtamp_finite(x, (cs_float) 0.0);
-  if (x < (cs_float) -1.0) x = (cs_float) -1.0;
-  else if (x > (cs_float) 1.0) x = (cs_float) 1.0;
-  pos = (x + (cs_float) 1.0) * (cs_float) 0.5 * (cs_float) flen;
-  if (pos <= (cs_float) 0.0) return (cs_float) ftp->ftable[0];
-  if (pos >= (cs_float) flen) return (cs_float) ftp->ftable[flen - 1];
-  idx = (int32_t) pos;
-  if (idx >= flen - 1) {
-    idx = flen - 1;
-    frac = (cs_float) 0.0;
-  } else {
-    frac = pos - (cs_float) idx;
-  }
-  v0 = (cs_float) ftp->ftable[idx];
-  v1 = (cs_float) ftp->ftable[idx + 1 < flen ? idx + 1 : flen - 1];
-  return v0 + frac * (v1 - v0);
-}
-
-static cs_float swtamp_shape(cs_float x, cs_float gain, int32_t mode,
-                             cs_float drive, const FUNC *ftp) {
-  cs_float u, y;
-  double d = (double) swtamp_finite(drive, (cs_float) 1.0);
-  double g = (double) swtamp_finite(gain, (cs_float) 0.0);
-  if (d < 0.0) d = 0.0;
-  x = swtamp_finite(x, (cs_float) 0.0);
-  u = (cs_float) ((double) x * d);
-  switch (mode) {
-  case 1:
-    y = (cs_float) tanh((double) u);
-    break;
-  case 2:
-    if (u <= (cs_float) -1.0) y = (cs_float) (-2.0 / 3.0);
-    else if (u >= (cs_float) 1.0) y = (cs_float) (2.0 / 3.0);
-    else y = u - (u * u * u) * (cs_float) (1.0 / 3.0);
-    break;
-  case 3: {
-    const double beta = 0.3;
-    y = (cs_float) (tanh((double) u + beta) - tanh(beta));
-    break;
-  }
-  case 4: {
-    double v = 4.0 * (double) u;
-    if (v > 1.0) v = 1.0;
-    else if (v < -1.0) v = -1.0;
-    y = (cs_float) v;
-    break;
-  }
-  case 5:
-    y = swtamp_table_lookup(ftp, u);
-    break;
-  case 0:
-  default:
-    y = x;
-    break;
-  }
-  if (mode == 0) return (cs_float) (g * (double) x);
-  return (cs_float) (g * (double) swtamp_finite(y, (cs_float) 0.0));
-}
-
-static void swtamp_apply_frame(cs_float *frame, int32_t capacity,
-                               cs_float gain, int32_t mode,
-                               cs_float drive, const FUNC *ftp) {
-  int32_t i;
-  if (frame == NULL || capacity <= 0) return;
-  for (i = 0; i < capacity; i++) {
-    frame[i] = swtamp_shape(frame[i], gain, mode, drive, ftp);
-  }
-}
-
-static void swtamp_apply_existing(SWTAMP *p, cs_float gain, int32_t mode,
-                                  cs_float drive, const FUNC *ftp) {
-  int32_t slot;
-  if (p == NULL || p->out == NULL) return;
-  for (slot = 0; slot < p->historyCount; slot++) {
-    cs_float *history = (cs_float *) p->out->history.auxp +
-                        (size_t) slot * (size_t) p->capacity;
-    swtamp_apply_frame(history, p->capacity, gain, mode, drive, ftp);
-  }
-  swtamp_apply_frame((cs_float *) p->out->frame.auxp, p->capacity,
-                     gain, mode, drive, ftp);
-}
-
-static int32_t swtamp_check_stream(const SWTDAT *frame) {
-  return frame != NULL && frame->framesize >= 2 && frame->hopsize >= 1 &&
-         frame->hopsize <= frame->framesize && frame->levels >= 0 &&
-         frame->historyCount > 0 && frame->frame.auxp != NULL &&
-         frame->history.auxp != NULL &&
-         frame->capacity == (frame->levels + 1) * frame->framesize;
-}
-
-static int32_t swtamp_mode_from_arg(cs_float value) {
-  int32_t mode = swt_int_arg(value);
-  if (mode < 0) mode = 0;
-  if (mode > 5) mode = 5;
-  return mode;
-}
-
-static int32_t swtamp_init_common(CSOUND *csound, SWTAMP *p, SWTDAT *in,
-                                  SWTDAT *out, cs_float gain, cs_float satmode,
-                                  cs_float drive, cs_float fn, int32_t haveMode,
-                                  int32_t haveDrive, int32_t haveFn) {
-  size_t bytes;
-
-  if (p == NULL || in == NULL || out == NULL) return NOTOK;
-  if (in == out) {
-    csound->InitError(csound,
-                      Str("swtamp: in-place processing is not supported\n"));
-    return NOTOK;
-  }
-  if (!swtamp_check_stream(in)) {
-    csound->InitError(csound, Str("swtamp: uninitialised SWT frame\n"));
-    return NOTOK;
-  }
-  if ((out->frame.auxp != NULL || out->history.auxp != NULL) &&
-      (!swt_layout_equal_core(in, out) || out->historyCount != in->historyCount ||
-       out->capacity != in->capacity)) {
-    csound->InitError(csound, Str("swtamp: output SWT layout mismatch\n"));
-    return NOTOK;
-  }
-
-  p->satmode = haveMode ? swtamp_mode_from_arg(satmode) : 0;
-  p->drive = haveDrive ? swtamp_finite(drive, (cs_float) 1.0) : (cs_float) 1.0;
-  if (p->drive < (cs_float) 0.0) p->drive = (cs_float) 0.0;
-  p->fn = haveFn ? swt_int_arg(fn) : 0;
-  p->ftp = NULL;
-  if (p->satmode == 5 && p->fnIsK == 0) {
-    if (p->fn <= 0) {
-      csound->InitError(csound,
-                        Str("swtamp: mode 5 requires a valid function table\n"));
-      return NOTOK;
-    }
-    p->ftp = csound->FTFind(csound, &fn);
-    if (p->ftp == NULL || p->ftp->ftable == NULL || p->ftp->flen <= 0) {
-      csound->InitError(csound,
-                        Str("swtamp: invalid function table for mode 5\n"));
-      return NOTOK;
-    }
-  }
-
-  p->N = in->framesize;
-  p->H = in->hopsize;
-  p->J = in->levels;
-  p->bands = p->J + 1;
-  p->capacity = in->capacity;
-  p->historyCount = in->historyCount;
-  p->lastFrame = in->framecount;
-  p->generation = in->generation;
-  p->streamStart = in->startSample;
-
-  swt_copy_frame(csound, out, in);
-  if (out->frame.auxp == NULL || out->history.auxp == NULL) {
-    csound->InitError(csound, Str("swtamp: output memory allocation failed\n"));
-    return NOTOK;
-  }
-
-  swtamp_apply_existing(p, swtamp_finite(gain, (cs_float) 0.0), p->satmode,
-                        p->drive, p->ftp);
-  out->revision++;
-  bytes = (size_t) out->capacity * sizeof(cs_float);
-  (void) bytes;
-  return OK;
-}
-
-int32_t swtampset(CSOUND *csound, SWTAMP *p) {
-  int32_t argc;
-  cs_float gain, satmode, drive, fn;
-  if (p == NULL || p->in == NULL || p->out == NULL) return NOTOK;
-  argc = GetInputArgCnt((OPDS *) p);
-  gain = p->kgain != NULL ? *p->kgain : (cs_float) 1.0;
-  satmode = (argc > 2 && p->ksatmode != NULL) ? *p->ksatmode : (cs_float) 0.0;
-  drive = (argc > 3 && p->kdrive != NULL) ? *p->kdrive : (cs_float) 1.0;
-  fn = (argc > 4 && p->kfn != NULL) ? *p->kfn : (cs_float) 0.0;
-  p->in = p->in;
-  p->out = p->out;
-  p->fnIsK = IS_KSIG_ARG(p->kfn);
-  return swtamp_init_common(csound, p, p->in, p->out, gain, satmode, drive, fn,
-                            argc > 2, argc > 3, argc > 4);
-}
-
-int32_t swtamp(CSOUND *csound, SWTAMP *p) {
-  SWTDAT *in, *out;
-  size_t bytes;
-  cs_float gain, drive;
-  int32_t mode;
-  FUNC *ftp;
-
-  if (p == NULL || p->in == NULL || p->out == NULL) return NOTOK;
-  in = p->in;
-  out = p->out;
-  if (!swt_layout_equal_core(in, out) ||
-      in->historyCount != p->historyCount || out->historyCount != p->historyCount ||
-      in->capacity != p->capacity || out->capacity != p->capacity ||
-      out->frame.auxp == NULL || out->history.auxp == NULL) {
-    return csound->PerfError(csound, &p->h,
-                             Str("swtamp: SWT frame layout changed\n"));
-  }
-  if (in->generation != p->generation ||
-      in->startSample != p->streamStart ||
-      in->framecount < p->lastFrame) {
-    p->lastFrame = swt_restart_cursor(in);
-    p->generation = in->generation;
-    p->streamStart = in->startSample;
-    out->framecount = p->lastFrame;
-    out->revision = in->revision;
-    out->generation = in->generation;
-    out->startSample = in->startSample;
-    if (out->frame.auxp != NULL) {
-      memset(out->frame.auxp, 0, (size_t) out->capacity * sizeof(cs_float));
-    }
-    if (out->history.auxp != NULL) {
-      memset(out->history.auxp, 0,
-             (size_t) out->capacity * (size_t) out->historyCount *
-             sizeof(cs_float));
-    }
-  }
-  if (swt_history_overrun(in, p->lastFrame)) {
-    return csound->PerfError(csound, &p->h,
-                             Str("swtamp: SWT history overrun\n"));
-  }
-
-  gain = p->kgain != NULL ? *p->kgain : (cs_float) 1.0;
-  mode = p->satmode;
-  if (GetInputArgCnt((OPDS *) p) > 2 && p->ksatmode != NULL) {
-    mode = swtamp_mode_from_arg(*p->ksatmode);
-  }
-  drive = p->drive;
-  if (GetInputArgCnt((OPDS *) p) > 3 && p->kdrive != NULL) {
-    drive = swtamp_finite(*p->kdrive, p->drive);
-    if (drive < (cs_float) 0.0) drive = (cs_float) 0.0;
-  }
-  ftp = p->ftp;
-  if (mode == 5) {
-    int32_t fn = p->fn;
-    if (GetInputArgCnt((OPDS *) p) > 4 && p->kfn != NULL) {
-      fn = swt_int_arg(*p->kfn);
-      if (fn != p->fn || ftp == NULL) {
-        cs_float fnarg = (cs_float) fn;
-        if (fn <= 0) {
-          return csound->PerfError(csound, &p->h,
-                                   Str("swtamp: mode 5 requires a valid function table\n"));
-        }
-        ftp = csound->FTFind(csound, &fnarg);
-        if (ftp == NULL || ftp->ftable == NULL || ftp->flen <= 0) {
-          return csound->PerfError(csound, &p->h,
-                                   Str("swtamp: invalid function table for mode 5\n"));
-        }
-        p->ftp = ftp;
-        p->fn = fn;
-      }      
-    }
-    if (ftp == NULL) {
-      return csound->PerfError(csound, &p->h,
-                               Str("swtamp: mode 5 requires a valid function table\n"));
-    }   
-  }
-  p->satmode = mode;
-  p->drive = drive;
-
-  bytes = (size_t) p->capacity * sizeof(cs_float);
-  while (p->lastFrame < in->framecount) {
-    uint64_t frameIndex = p->lastFrame;
-    size_t inSlot = (size_t) (frameIndex % (uint64_t) in->historyCount);
-    size_t outSlot = (size_t) (frameIndex % (uint64_t) out->historyCount);
-    cs_float *edited = (cs_float *) out->history.auxp +
-                       outSlot * (size_t) p->capacity;
-    memcpy(edited,
-           (const cs_float *) in->history.auxp + inSlot * (size_t) p->capacity,
-           bytes);
-    swtamp_apply_frame(edited, p->capacity, gain, mode, drive, ftp);
-    p->lastFrame++;
-  }
-  out->framecount = p->lastFrame;
-  memcpy(out->frame.auxp, in->frame.auxp, bytes);
-  swtamp_apply_frame((cs_float *) out->frame.auxp, p->capacity,
-                     gain, mode, drive, ftp);
-  out->revision++;
-  return OK;
-}
-
-static int32_t swtamp_mul_init_state(CSOUND *csound, SWTDAT *in, SWTDAT *out,
-                                      cs_float gain, int32_t *N, int32_t *H,
-                                      int32_t *J, int32_t *bands, int32_t *capacity,
-                                      int32_t *historyCount, uint64_t *lastFrame,
-                                      uint64_t *generation, int64_t *streamStart) {
-  if (in == NULL || out == NULL) return NOTOK;
-  if (in == out) {
-    csound->InitError(csound,
-                      Str("swtamp: in-place processing is not supported\n"));
-    return NOTOK;
-  }
-  if (!swtamp_check_stream(in)) {
-    csound->InitError(csound, Str("swtamp: uninitialised SWT frame\n"));
-    return NOTOK;
-  }
-  if ((out->frame.auxp != NULL || out->history.auxp != NULL) &&
-      (!swt_layout_equal_core(in, out) || out->historyCount != in->historyCount ||
-       out->capacity != in->capacity)) {
-    csound->InitError(csound, Str("swtamp: output SWT layout mismatch\n"));
-    return NOTOK;
-  }
-  *N = in->framesize; *H = in->hopsize; *J = in->levels; *bands = *J + 1;
-  *capacity = in->capacity; *historyCount = in->historyCount;
-  *lastFrame = in->framecount; *generation = in->generation; *streamStart = in->startSample;
-  swt_copy_frame(csound, out, in);
-  if (out->frame.auxp == NULL || out->history.auxp == NULL) {
-    csound->InitError(csound, Str("swtamp: output memory allocation failed\n"));
-    return NOTOK;
-  }
-  {
-    int32_t slot;
-    for (slot = 0; slot < *historyCount; slot++) {
-      cs_float *history = (cs_float *) out->history.auxp + (size_t) slot * (size_t) *capacity;
-      swtamp_apply_frame(history, *capacity, gain, 0, (cs_float)1.0, NULL);
-    }
-    swtamp_apply_frame((cs_float *) out->frame.auxp, *capacity, gain, 0, (cs_float)1.0, NULL);
-  }
-  out->revision++;
-  return OK;
-}
-
-static int32_t swtamp_mul_perf_common(CSOUND *csound, OPDS *h, SWTDAT *in, SWTDAT *out,
-                                      cs_float gain, int32_t N, int32_t H, int32_t J,
-                                      int32_t bands, int32_t capacity, int32_t historyCount,
-                                      uint64_t *lastFrame, uint64_t *generation,
-                                      int64_t *streamStart) {
-  size_t bytes;
-  (void)N; (void)H; (void)J; (void)bands;
-  if (in == NULL || out == NULL) return NOTOK;
-  if (!swt_layout_equal_core(in, out) ||
-      in->historyCount != historyCount || out->historyCount != historyCount ||
-      in->capacity != capacity || out->capacity != capacity ||
-      out->frame.auxp == NULL || out->history.auxp == NULL) {
-    return csound->PerfError(csound, h,
-                             Str("swtamp: SWT frame layout changed\n"));
-  }
-  if (in->generation != *generation || in->startSample != *streamStart ||
-      in->framecount < *lastFrame) {
-    *lastFrame = swt_restart_cursor(in);
-    *generation = in->generation;
-    *streamStart = in->startSample;
-    out->framecount = *lastFrame;
-    out->revision = in->revision;
-    out->generation = in->generation;
-    out->startSample = in->startSample;
-    if (out->frame.auxp != NULL)
-      memset(out->frame.auxp, 0, (size_t) out->capacity * sizeof(cs_float));
-    if (out->history.auxp != NULL)
-      memset(out->history.auxp, 0,
-             (size_t) out->capacity * (size_t) out->historyCount * sizeof(cs_float));
-  }
-  if (swt_history_overrun(in, *lastFrame)) {
-    return csound->PerfError(csound, h, Str("swtamp: SWT history overrun\n"));
-  }
-  bytes = (size_t) capacity * sizeof(cs_float);
-  while (*lastFrame < in->framecount) {
-    uint64_t frameIndex = *lastFrame;
-    size_t inSlot = (size_t) (frameIndex % (uint64_t) in->historyCount);
-    size_t outSlot = (size_t) (frameIndex % (uint64_t) out->historyCount);
-    cs_float *edited = (cs_float *) out->history.auxp + outSlot * (size_t) capacity;
-    memcpy(edited, (const cs_float *) in->history.auxp + inSlot * (size_t) capacity, bytes);
-    swtamp_apply_frame(edited, capacity, gain, 0, (cs_float)1.0, NULL);
-    (*lastFrame)++;
-  }
-  out->framecount = *lastFrame;
-  if (*lastFrame > 0) {
-    size_t slot = (size_t) ((*lastFrame - 1) % (uint64_t) out->historyCount);
-    memcpy(out->frame.auxp,
-           (const cs_float *) out->history.auxp + slot * (size_t) capacity, bytes);
-  } else {
-    memcpy(out->frame.auxp, in->frame.auxp, bytes);
-    swtamp_apply_frame((cs_float *) out->frame.auxp, capacity, gain, 0, (cs_float)1.0, NULL);
-  }
-  out->revision++;
-  return OK;
-}
-
-int32_t swtamp_mul_kswt_init(CSOUND *csound, SWTAMP_KSWT *p) {
-  if (p == NULL || p->in == NULL || p->out == NULL) return NOTOK;
-  p->satmode = 0; p->drive = (cs_float)1.0; p->ftp = NULL; p->fn = 0;
-  return swtamp_mul_init_state(csound, p->in, p->out,
-                               p->kgain != NULL ? *p->kgain : (cs_float)1.0,
-                               &p->N, &p->H, &p->J, &p->bands, &p->capacity,
-                               &p->historyCount, &p->lastFrame, &p->generation, &p->streamStart);
-}
-
-int32_t swtamp_mul_kswt_perf(CSOUND *csound, SWTAMP_KSWT *p) {
-  if (p == NULL) return NOTOK;
-  return swtamp_mul_perf_common(csound, &p->h, p->in, p->out,
-                                p->kgain != NULL ? *p->kgain : (cs_float)1.0,
-                                p->N, p->H, p->J, p->bands, p->capacity, p->historyCount,
-                                &p->lastFrame, &p->generation, &p->streamStart);
-}
-
-int32_t swtamp_mul_swtk_init(CSOUND *csound, SWTAMP_SWTK *p) {
-  if (p == NULL || p->in == NULL || p->out == NULL) return NOTOK;
-  p->satmode = 0; p->drive = (cs_float)1.0; p->ftp = NULL; p->fn = 0;
-  return swtamp_mul_init_state(csound, p->in, p->out,
-                               p->kgain != NULL ? *p->kgain : (cs_float)1.0,
-                               &p->N, &p->H, &p->J, &p->bands, &p->capacity,
-                               &p->historyCount, &p->lastFrame, &p->generation, &p->streamStart);
-}
-
-int32_t swtamp_mul_swtk_perf(CSOUND *csound, SWTAMP_SWTK *p) {
-  if (p == NULL) return NOTOK;
-  return swtamp_mul_perf_common(csound, &p->h, p->in, p->out,
-                                p->kgain != NULL ? *p->kgain : (cs_float)1.0,
-                                p->N, p->H, p->J, p->bands, p->capacity, p->historyCount,
-                                &p->lastFrame, &p->generation, &p->streamStart);
-}
-
 static double swt_voc_clamp_gain(double gain) {
   gain = swt_voc_finite(gain, 0.0);
   if (gain < 0.0) return 0.0;
@@ -2411,6 +1988,433 @@ int32_t swtvoc(CSOUND *csound, SWTVOC *p) {
   if (swt_voc_process_ready(csound, p, 1) != OK) return NOTOK;
   p->out->revision++;
   return OK;
+}
+
+static cs_float swtamp_finite(cs_float value, cs_float fallback) {
+  if (!isfinite(value)) return fallback;
+  return value;
+}
+
+static cs_float swtamp_table_lookup(const FUNC *ftp, cs_float x) {
+  int32_t flen;
+  cs_float pos, frac, v0, v1;
+  int32_t idx;
+  if (ftp == NULL || ftp->ftable == NULL) return x;
+  flen = (int32_t) ftp->flen;
+  if (flen <= 0) return x;
+  x = swtamp_finite(x, (cs_float) 0.0);
+  if (x < (cs_float) -1.0) x = (cs_float) -1.0;
+  else if (x > (cs_float) 1.0) x = (cs_float) 1.0;
+  pos = (x + (cs_float) 1.0) * (cs_float) 0.5 * (cs_float) flen;
+  if (pos <= (cs_float) 0.0) return (cs_float) ftp->ftable[0];
+  if (pos >= (cs_float) flen) return (cs_float) ftp->ftable[flen - 1];
+  idx = (int32_t) pos;
+  if (idx >= flen - 1) {
+    idx = flen - 1;
+    frac = (cs_float) 0.0;
+  } else {
+    frac = pos - (cs_float) idx;
+  }
+  v0 = (cs_float) ftp->ftable[idx];
+  v1 = (cs_float) ftp->ftable[idx + 1 < flen ? idx + 1 : flen - 1];
+  return v0 + frac * (v1 - v0);
+}
+
+static cs_float swtamp_shape(cs_float x, cs_float gain, int32_t mode,
+                             cs_float drive, const FUNC *ftp,
+                             cs_double mode3b) {
+  cs_double u, y;
+  cs_double d = (cs_double) swtamp_finite(drive, (cs_float) 1.0);
+  cs_double g = (cs_double) swtamp_finite(gain, (cs_float) 0.0);
+  if (d < (cs_double) 0.0) d = (cs_double) 0.0;
+  x = swtamp_finite(x, (cs_float) 0.0);
+  u = (cs_double) x * d;
+  switch (mode) {
+  case 1:
+    y = (cs_double) TANH(u);
+    break;
+  case 2:
+    if (u <= (cs_double) -1.0) y = (cs_double) (-2.0 / 3.0);
+    else if (u >= (cs_double) 1.0) y = (cs_double) (2.0 / 3.0);
+    else y = u - (u * u * u) * (cs_double) (1.0 / 3.0);
+    break;
+  case 3: {
+    cs_double t = (cs_double) TANH(u);
+    y = t * ((cs_double) 1.0 - mode3b * mode3b) /
+        ((cs_double) 1.0 + t * mode3b);
+    break;
+  }
+  case 4: {
+    cs_double v = (cs_double) 4.0 * u;
+    if (v > (cs_double) 1.0) v = (cs_double) 1.0;
+    else if (v < (cs_double) -1.0) v = (cs_double) -1.0;
+    y = v;
+    break;
+  }
+  case 5:
+    y = (cs_double) swtamp_table_lookup(ftp, (cs_float) u);
+    break;
+  case 0:
+  default:
+    y = (cs_double) x;
+    break;
+  }
+  if (mode == 0) return (cs_float) (g * (cs_double) x);
+  return (cs_float) (g * (cs_double) swtamp_finite((cs_float) y,
+                                                  (cs_float) 0.0));
+}
+
+static void swtamp_apply_frame(cs_float *frame, int32_t capacity,
+                               cs_float gain, int32_t mode,
+                               cs_float drive, const FUNC *ftp) {
+  int32_t i;
+  cs_double mode3b = (cs_double) 0.0;
+  if (frame == NULL || capacity <= 0) return;
+  if (mode == 3) mode3b = (cs_double) TANH((cs_double) 0.3);
+  for (i = 0; i < capacity; i++) {
+    frame[i] = swtamp_shape(frame[i], gain, mode, drive, ftp, mode3b);
+  }
+}
+
+static void swtamp_apply_existing(SWTAMP *p, cs_float gain, int32_t mode,
+                                  cs_float drive, const FUNC *ftp) {
+  int32_t slot;
+  if (p == NULL || p->out == NULL) return;
+  for (slot = 0; slot < p->historyCount; slot++) {
+    cs_float *history = (cs_float *) p->out->history.auxp +
+                        (size_t) slot * (size_t) p->capacity;
+    swtamp_apply_frame(history, p->capacity, gain, mode, drive, ftp);
+  }
+  swtamp_apply_frame((cs_float *) p->out->frame.auxp, p->capacity,
+                     gain, mode, drive, ftp);
+}
+
+static int32_t swtamp_check_stream(const SWTDAT *frame) {
+  return frame != NULL && frame->framesize >= 2 && frame->hopsize >= 1 &&
+         frame->hopsize <= frame->framesize && frame->levels >= 0 &&
+         frame->historyCount > 0 && frame->frame.auxp != NULL &&
+         frame->history.auxp != NULL &&
+         frame->capacity == (frame->levels + 1) * frame->framesize;
+}
+
+static int32_t swtamp_mode_from_arg(cs_float value) {
+  int32_t mode = swt_int_arg(value);
+  if (mode < 0) mode = 0;
+  if (mode > 5) mode = 5;
+  return mode;
+}
+
+static int32_t swtamp_init_common(CSOUND *csound, SWTAMP *p, SWTDAT *in,
+                                  SWTDAT *out, cs_float gain, cs_float satmode,
+                                  cs_float drive, cs_float fn, int32_t haveMode,
+                                  int32_t haveDrive, int32_t haveFn) {
+  size_t bytes;
+
+  if (p == NULL || in == NULL || out == NULL) return NOTOK;
+  if (in == out) {
+    csound->InitError(csound,
+                      Str("swtamp: in-place processing is not supported\n"));
+    return NOTOK;
+  }
+  if (!swtamp_check_stream(in)) {
+    csound->InitError(csound, Str("swtamp: uninitialised SWT frame\n"));
+    return NOTOK;
+  }
+  if ((out->frame.auxp != NULL || out->history.auxp != NULL) &&
+      (!swt_layout_equal_core(in, out) || out->historyCount != in->historyCount ||
+       out->capacity != in->capacity)) {
+    csound->InitError(csound, Str("swtamp: output SWT layout mismatch\n"));
+    return NOTOK;
+  }
+
+  p->satmode = haveMode ? swtamp_mode_from_arg(satmode) : 0;
+  p->drive = haveDrive ? swtamp_finite(drive, (cs_float) 1.0) : (cs_float) 1.0;
+  if (p->drive < (cs_float) 0.0) p->drive = (cs_float) 0.0;
+  p->fn = haveFn ? swt_int_arg(fn) : 0;
+  p->ftp = NULL;
+  if (p->satmode == 5 && p->fnIsK == 0) {
+    if (p->fn <= 0) {
+      csound->InitError(csound,
+                        Str("swtamp: mode 5 requires a valid function table\n"));
+      return NOTOK;
+    }
+    p->ftp = csound->FTFind(csound, &fn);
+    if (p->ftp == NULL || p->ftp->ftable == NULL || p->ftp->flen <= 0) {
+      csound->InitError(csound,
+                        Str("swtamp: invalid function table for mode 5\n"));
+      return NOTOK;
+    }
+  }
+
+  p->N = in->framesize;
+  p->H = in->hopsize;
+  p->J = in->levels;
+  p->bands = p->J + 1;
+  p->capacity = in->capacity;
+  p->historyCount = in->historyCount;
+  p->lastFrame = in->framecount;
+  p->generation = in->generation;
+  p->streamStart = in->startSample;
+
+  swt_copy_frame(csound, out, in);
+  if (out->frame.auxp == NULL || out->history.auxp == NULL) {
+    csound->InitError(csound, Str("swtamp: output memory allocation failed\n"));
+    return NOTOK;
+  }
+
+  swtamp_apply_existing(p, swtamp_finite(gain, (cs_float) 0.0), p->satmode,
+                        p->drive, p->ftp);
+  out->revision++;
+  bytes = (size_t) out->capacity * sizeof(cs_float);
+  (void) bytes;
+  return OK;
+}
+
+int32_t swtampset(CSOUND *csound, SWTAMP *p) {
+  int32_t argc;
+  cs_float gain, satmode, drive, fn;
+  if (p == NULL || p->in == NULL || p->out == NULL) return NOTOK;
+  argc = GetInputArgCnt((OPDS *) p);
+  gain = p->kgain != NULL ? *p->kgain : (cs_float) 1.0;
+  satmode = (argc > 2 && p->ksatmode != NULL) ? *p->ksatmode : (cs_float) 0.0;
+  drive = (argc > 3 && p->kdrive != NULL) ? *p->kdrive : (cs_float) 1.0;
+  fn = (argc > 4 && p->kfn != NULL) ? *p->kfn : (cs_float) 0.0;
+  p->in = p->in;
+  p->out = p->out;
+  p->fnIsK = IS_KSIG_ARG(p->kfn);
+  return swtamp_init_common(csound, p, p->in, p->out, gain, satmode, drive, fn,
+                            argc > 2, argc > 3, argc > 4);
+}
+
+int32_t swtamp(CSOUND *csound, SWTAMP *p) {
+  SWTDAT *in, *out;
+  size_t bytes;
+  cs_float gain, drive;
+  int32_t mode;
+  FUNC *ftp;
+
+  if (p == NULL || p->in == NULL || p->out == NULL) return NOTOK;
+  in = p->in;
+  out = p->out;
+  if (!swt_layout_equal_core(in, out) ||
+      in->historyCount != p->historyCount || out->historyCount != p->historyCount ||
+      in->capacity != p->capacity || out->capacity != p->capacity ||
+      out->frame.auxp == NULL || out->history.auxp == NULL) {
+    return csound->PerfError(csound, &p->h,
+                             Str("swtamp: SWT frame layout changed\n"));
+  }
+  if (in->generation != p->generation ||
+      in->startSample != p->streamStart ||
+      in->framecount < p->lastFrame) {
+    p->lastFrame = swt_restart_cursor(in);
+    p->generation = in->generation;
+    p->streamStart = in->startSample;
+    out->framecount = p->lastFrame;
+    out->revision = in->revision;
+    out->generation = in->generation;
+    out->startSample = in->startSample;
+    if (out->frame.auxp != NULL) {
+      memset(out->frame.auxp, 0, (size_t) out->capacity * sizeof(cs_float));
+    }
+    if (out->history.auxp != NULL) {
+      memset(out->history.auxp, 0,
+             (size_t) out->capacity * (size_t) out->historyCount *
+             sizeof(cs_float));
+    }
+  }
+  if (swt_history_overrun(in, p->lastFrame)) {
+    return csound->PerfError(csound, &p->h,
+                             Str("swtamp: SWT history overrun\n"));
+  }
+
+  gain = p->kgain != NULL ? *p->kgain : (cs_float) 1.0;
+  mode = p->satmode;
+  if (GetInputArgCnt((OPDS *) p) > 2 && p->ksatmode != NULL) {
+    mode = swtamp_mode_from_arg(*p->ksatmode);
+  }
+  drive = p->drive;
+  if (GetInputArgCnt((OPDS *) p) > 3 && p->kdrive != NULL) {
+    drive = swtamp_finite(*p->kdrive, p->drive);
+    if (drive < (cs_float) 0.0) drive = (cs_float) 0.0;
+  }
+  ftp = p->ftp;
+  if (mode == 5) {
+    int32_t fn = p->fn;
+    if (GetInputArgCnt((OPDS *) p) > 4 && p->kfn != NULL) {
+      fn = swt_int_arg(*p->kfn);
+      if (fn != p->fn || ftp == NULL) {
+        cs_float fnarg = (cs_float) fn;
+        if (fn <= 0) {
+          return csound->PerfError(csound, &p->h,
+                                   Str("swtamp: mode 5 requires a valid function table\n"));
+        }
+        ftp = csound->FTFind(csound, &fnarg);
+        if (ftp == NULL || ftp->ftable == NULL || ftp->flen <= 0) {
+          return csound->PerfError(csound, &p->h,
+                                   Str("swtamp: invalid function table for mode 5\n"));
+        }
+        p->ftp = ftp;
+        p->fn = fn;
+      }      
+    }
+    if (ftp == NULL) {
+      return csound->PerfError(csound, &p->h,
+                               Str("swtamp: mode 5 requires a valid function table\n"));
+    }   
+  }
+  p->satmode = mode;
+  p->drive = drive;
+
+  bytes = (size_t) p->capacity * sizeof(cs_float);
+  while (p->lastFrame < in->framecount) {
+    uint64_t frameIndex = p->lastFrame;
+    size_t inSlot = (size_t) (frameIndex % (uint64_t) in->historyCount);
+    size_t outSlot = (size_t) (frameIndex % (uint64_t) out->historyCount);
+    cs_float *edited = (cs_float *) out->history.auxp +
+                       outSlot * (size_t) p->capacity;
+    memcpy(edited,
+           (const cs_float *) in->history.auxp + inSlot * (size_t) p->capacity,
+           bytes);
+    swtamp_apply_frame(edited, p->capacity, gain, mode, drive, ftp);
+    p->lastFrame++;
+  }
+  out->framecount = p->lastFrame;
+  memcpy(out->frame.auxp, in->frame.auxp, bytes);
+  swtamp_apply_frame((cs_float *) out->frame.auxp, p->capacity,
+                     gain, mode, drive, ftp);
+  out->revision++;
+  return OK;
+}
+
+static int32_t swtamp_mul_init_state(CSOUND *csound, SWTDAT *in, SWTDAT *out,
+                                      cs_float gain, int32_t *N, int32_t *H,
+                                      int32_t *J, int32_t *bands, int32_t *capacity,
+                                      int32_t *historyCount, uint64_t *lastFrame,
+                                      uint64_t *generation, int64_t *streamStart) {
+  if (in == NULL || out == NULL) return NOTOK;
+  if (in == out) {
+    csound->InitError(csound,
+                      Str("swtamp: in-place processing is not supported\n"));
+    return NOTOK;
+  }
+  if (!swtamp_check_stream(in)) {
+    csound->InitError(csound, Str("swtamp: uninitialised SWT frame\n"));
+    return NOTOK;
+  }
+  if ((out->frame.auxp != NULL || out->history.auxp != NULL) &&
+      (!swt_layout_equal_core(in, out) || out->historyCount != in->historyCount ||
+       out->capacity != in->capacity)) {
+    csound->InitError(csound, Str("swtamp: output SWT layout mismatch\n"));
+    return NOTOK;
+  }
+  *N = in->framesize; *H = in->hopsize; *J = in->levels; *bands = *J + 1;
+  *capacity = in->capacity; *historyCount = in->historyCount;
+  *lastFrame = in->framecount; *generation = in->generation; *streamStart = in->startSample;
+  swt_copy_frame(csound, out, in);
+  if (out->frame.auxp == NULL || out->history.auxp == NULL) {
+    csound->InitError(csound, Str("swtamp: output memory allocation failed\n"));
+    return NOTOK;
+  }
+  {
+    int32_t slot;
+    for (slot = 0; slot < *historyCount; slot++) {
+      cs_float *history = (cs_float *) out->history.auxp + (size_t) slot * (size_t) *capacity;
+      swtamp_apply_frame(history, *capacity, gain, 0, (cs_float)1.0, NULL);
+    }
+    swtamp_apply_frame((cs_float *) out->frame.auxp, *capacity, gain, 0, (cs_float)1.0, NULL);
+  }
+  out->revision++;
+  return OK;
+}
+
+static int32_t swtamp_mul_perf_common(CSOUND *csound, OPDS *h, SWTDAT *in, SWTDAT *out,
+                                      cs_float gain, int32_t N, int32_t H, int32_t J,
+                                      int32_t bands, int32_t capacity, int32_t historyCount,
+                                      uint64_t *lastFrame, uint64_t *generation,
+                                      int64_t *streamStart) {
+  size_t bytes;
+  (void)N; (void)H; (void)J; (void)bands;
+  if (in == NULL || out == NULL) return NOTOK;
+  if (!swt_layout_equal_core(in, out) ||
+      in->historyCount != historyCount || out->historyCount != historyCount ||
+      in->capacity != capacity || out->capacity != capacity ||
+      out->frame.auxp == NULL || out->history.auxp == NULL) {
+    return csound->PerfError(csound, h,
+                             Str("swtamp: SWT frame layout changed\n"));
+  }
+  if (in->generation != *generation || in->startSample != *streamStart ||
+      in->framecount < *lastFrame) {
+    *lastFrame = swt_restart_cursor(in);
+    *generation = in->generation;
+    *streamStart = in->startSample;
+    out->framecount = *lastFrame;
+    out->revision = in->revision;
+    out->generation = in->generation;
+    out->startSample = in->startSample;
+    if (out->frame.auxp != NULL)
+      memset(out->frame.auxp, 0, (size_t) out->capacity * sizeof(cs_float));
+    if (out->history.auxp != NULL)
+      memset(out->history.auxp, 0,
+             (size_t) out->capacity * (size_t) out->historyCount * sizeof(cs_float));
+  }
+  if (swt_history_overrun(in, *lastFrame)) {
+    return csound->PerfError(csound, h, Str("swtamp: SWT history overrun\n"));
+  }
+  bytes = (size_t) capacity * sizeof(cs_float);
+  while (*lastFrame < in->framecount) {
+    uint64_t frameIndex = *lastFrame;
+    size_t inSlot = (size_t) (frameIndex % (uint64_t) in->historyCount);
+    size_t outSlot = (size_t) (frameIndex % (uint64_t) out->historyCount);
+    cs_float *edited = (cs_float *) out->history.auxp + outSlot * (size_t) capacity;
+    memcpy(edited, (const cs_float *) in->history.auxp + inSlot * (size_t) capacity, bytes);
+    swtamp_apply_frame(edited, capacity, gain, 0, (cs_float)1.0, NULL);
+    (*lastFrame)++;
+  }
+  out->framecount = *lastFrame;
+  if (*lastFrame > 0) {
+    size_t slot = (size_t) ((*lastFrame - 1) % (uint64_t) out->historyCount);
+    memcpy(out->frame.auxp,
+           (const cs_float *) out->history.auxp + slot * (size_t) capacity, bytes);
+  } else {
+    memcpy(out->frame.auxp, in->frame.auxp, bytes);
+    swtamp_apply_frame((cs_float *) out->frame.auxp, capacity, gain, 0, (cs_float)1.0, NULL);
+  }
+  out->revision++;
+  return OK;
+}
+
+int32_t swtamp_mul_kswt_init(CSOUND *csound, SWTAMP_KSWT *p) {
+  if (p == NULL || p->in == NULL || p->out == NULL) return NOTOK;
+  p->satmode = 0; p->drive = (cs_float)1.0; p->ftp = NULL; p->fn = 0;
+  return swtamp_mul_init_state(csound, p->in, p->out,
+                               p->kgain != NULL ? *p->kgain : (cs_float)1.0,
+                               &p->N, &p->H, &p->J, &p->bands, &p->capacity,
+                               &p->historyCount, &p->lastFrame, &p->generation, &p->streamStart);
+}
+
+int32_t swtamp_mul_kswt_perf(CSOUND *csound, SWTAMP_KSWT *p) {
+  if (p == NULL) return NOTOK;
+  return swtamp_mul_perf_common(csound, &p->h, p->in, p->out,
+                                p->kgain != NULL ? *p->kgain : (cs_float)1.0,
+                                p->N, p->H, p->J, p->bands, p->capacity, p->historyCount,
+                                &p->lastFrame, &p->generation, &p->streamStart);
+}
+
+int32_t swtamp_mul_swtk_init(CSOUND *csound, SWTAMP_SWTK *p) {
+  if (p == NULL || p->in == NULL || p->out == NULL) return NOTOK;
+  p->satmode = 0; p->drive = (cs_float)1.0; p->ftp = NULL; p->fn = 0;
+  return swtamp_mul_init_state(csound, p->in, p->out,
+                               p->kgain != NULL ? *p->kgain : (cs_float)1.0,
+                               &p->N, &p->H, &p->J, &p->bands, &p->capacity,
+                               &p->historyCount, &p->lastFrame, &p->generation, &p->streamStart);
+}
+
+int32_t swtamp_mul_swtk_perf(CSOUND *csound, SWTAMP_SWTK *p) {
+  if (p == NULL) return NOTOK;
+  return swtamp_mul_perf_common(csound, &p->h, p->in, p->out,
+                                p->kgain != NULL ? *p->kgain : (cs_float)1.0,
+                                p->N, p->H, p->J, p->bands, p->capacity, p->historyCount,
+                                &p->lastFrame, &p->generation, &p->streamStart);
 }
 
 /* ------------------------------------------------------------------ */
