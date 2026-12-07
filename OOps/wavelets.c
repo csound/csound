@@ -23,13 +23,7 @@ static int32_t swt_int_arg(cs_float value) {
 #endif
 }
 
-static int32_t swt_mod(int32_t n, int32_t N) {
-  n %= N;
-  if (n < 0) n += N;
-  return n;
-}
-
-static int64_t swt_wrap64(int64_t n, int64_t N) {
+static inline int64_t swt_wrap64(int64_t n, int64_t N) {
   n %= N;
   if (n < 0) n += N;
   return n;
@@ -105,16 +99,6 @@ void swt_free_var_mem(void *csnd, void *varMem) {
   swt_free_aux(csound, &frame->history);
 }
 
-static int64_t swt_step(int32_t level) {
-  int64_t step = 1;
-  int32_t i;
-  for (i = 1; i < level; i++) {
-    if (step > INT64_MAX / 2) return 0;
-    step *= 2;
-  }
-  return step;
-}
-
 static int32_t swt_max_levels(int32_t N, int32_t L) {
   int64_t step = 1;
   int32_t levels = 0;
@@ -156,11 +140,11 @@ static void swt_make_windows(cs_float *windows, int32_t N, int32_t mode) {
   }
 }
 
-int32_t swt_band_offset(const SWTDAT *frame, int32_t band) {
+static inline int32_t swt_band_offset(const SWTDAT *frame, int32_t band) {
   return SwtDataBandOffset(frame, band);
 }
 
-int32_t swt_band_size(const SWTDAT *frame, int32_t band) {
+static inline int32_t swt_band_size(const SWTDAT *frame, int32_t band) {
   return SwtDataBandSize(frame, band);
 }
 
@@ -233,17 +217,16 @@ int32_t swt_forward(const cs_float *low, const cs_float *high, int32_t length,
                     cs_float *frame) {
   const cs_float scale = (cs_float) (1.0 / SWT_SQRT2);
   int32_t j, n, k;
+  int32_t step = 1;
 
   if (low == NULL || high == NULL || work == NULL || tmp == NULL ||
       frame == NULL || length <= 0 || N <= 0 || J <= 0) {
     return NOTOK;
   }
   for (j = 1; j <= J; j++) {
-    int64_t step64 = swt_step(j);
-    int32_t step, band;
+    int32_t band;
     cs_float *detail;
-    if (step64 <= 0 || step64 > INT32_MAX) return NOTOK;
-    step = (int32_t) step64;
+    if (step <= 0 || (step > INT32_MAX / 2 && j < J)) return NOTOK;
     if ((int64_t) step * length > N) return NOTOK;
     band = J - j + 1;
     detail = frame + band * N;
@@ -251,14 +234,22 @@ int32_t swt_forward(const cs_float *low, const cs_float *high, int32_t length,
       cs_float a = 0.0;
       cs_float d = 0.0;
       for (k = 0; k < length; k++) {
-        cs_float v = work[swt_mod(n - k * step, N)];
-        a += low[k] * v;
-        d += high[k] * v;
+        int32_t idx = n - k * step;
+        if (idx < 0) idx += N;
+        {
+          cs_float v = work[idx];
+          a += low[k] * v;
+          d += high[k] * v;
+        }
       }
       tmp[n] = scale * a;
       detail[n] = scale * d;
     }
     memcpy(work, tmp, (size_t) N * sizeof(cs_float));
+    if (j < J) {
+      if (step > INT32_MAX / 2) return NOTOK;
+      step *= 2;
+    }
   }
   memcpy(frame, work, (size_t) N * sizeof(cs_float));
   return OK;
@@ -269,18 +260,24 @@ int32_t swt_inverse(const cs_float *low, const cs_float *high, int32_t length,
                     cs_float *tmp) {
   const cs_float scale = (cs_float) (1.0 / SWT_SQRT2);
   int32_t j, n, k;
+  int32_t step = 1;
 
   if (low == NULL || high == NULL || frame == NULL || work == NULL ||
       tmp == NULL || length <= 0 || N <= 0 || J <= 0) {
     return NOTOK;
   }
+  if (J > 1) {
+    int32_t jj;
+    for (jj = 1; jj < J; jj++) {
+      if (step > INT32_MAX / 2) return NOTOK;
+      step *= 2;
+    }
+  }
   memcpy(work, frame, (size_t) N * sizeof(cs_float));
   for (j = J; j >= 1; j--) {
-    int64_t step64 = swt_step(j);
-    int32_t step, band;
+    int32_t band;
     const cs_float *detail;
-    if (step64 <= 0 || step64 > INT32_MAX) return NOTOK;
-    step = (int32_t) step64;
+    if (step <= 0) return NOTOK;
     if ((int64_t) step * length > N) return NOTOK;
     band = J - j + 1;
     detail = frame + band * N;
@@ -288,13 +285,15 @@ int32_t swt_inverse(const cs_float *low, const cs_float *high, int32_t length,
       cs_float a = 0.0;
       cs_float d = 0.0;
       for (k = 0; k < length; k++) {
-        int32_t idx = swt_mod(n + k * step, N);
+        int32_t idx = n + k * step;
+        if (idx >= N) idx -= N;
         a += low[k] * work[idx];
         d += high[k] * detail[idx];
       }
       tmp[n] = scale * (a + d);
     }
     memcpy(work, tmp, (size_t) N * sizeof(cs_float));
+    step /= 2;
   }
   return OK;
 }
@@ -679,7 +678,7 @@ int32_t swtset(CSOUND *csound, SWTSET *p) {
   return OK;
 }
 
-static cs_double swt_ola_denominator(const cs_float *windows, int32_t N, int32_t H,
+static inline cs_double swt_ola_denominator(const cs_float *windows, int32_t N, int32_t H,
                                   int64_t q, const cs_float *denom) {
   int64_t k;
   cs_double sum = 0;
@@ -695,8 +694,7 @@ static cs_double swt_ola_denominator(const cs_float *windows, int32_t N, int32_t
 }
 
 static int32_t swt_synth_add_frame(CSOUND *csound, SWTSYNTH *p,
-                                   const cs_float *source) {
-  cs_float *recon = (cs_float *) p->recon.auxp;
+                                    const cs_float *source) {
   cs_float *work = (cs_float *) p->scratch.auxp;
   cs_float *tmp = (cs_float *) p->scratch2.auxp;
   cs_float *windows = (cs_float *) p->windows.auxp;
@@ -706,6 +704,8 @@ static int32_t swt_synth_add_frame(CSOUND *csound, SWTSYNTH *p,
   int64_t offsetPlusLatency;
   int64_t start;
   int32_t n;
+  int64_t ringPos;
+  int64_t buflen;
   if (frameOffset > INT64_MAX - (int64_t) p->latency) return NOTOK;
   offsetPlusLatency = frameOffset + (int64_t) p->latency;
   if (p->timeBase > INT64_MAX - offsetPlusLatency ||
@@ -713,7 +713,7 @@ static int32_t swt_synth_add_frame(CSOUND *csound, SWTSYNTH *p,
     return NOTOK;
   start = p->timeBase + offsetPlusLatency;
 
-  if (recon == NULL || work == NULL || tmp == NULL || windows == NULL ||
+  if (work == NULL || tmp == NULL || windows == NULL ||
       denom == NULL || outbuf == NULL) {
     return NOTOK;
   }
@@ -721,18 +721,19 @@ static int32_t swt_synth_add_frame(CSOUND *csound, SWTSYNTH *p,
                   source, work, tmp) != OK) {
     return NOTOK;
   }
-  memcpy(recon, work, (size_t) p->N * sizeof(cs_float));
+  buflen = (int64_t) p->buflen;
+  ringPos = swt_wrap64(start, buflen);
   for (n = 0; n < p->N; n++) {
-    int64_t pos = start + n;
-    int64_t idx = swt_wrap64(pos, (int64_t) p->buflen);
-    cs_float value = recon[n];
+    cs_float value = work[n];
     if (p->olaMode == SWT_OLA_OVERLAP_ADD) {
       int64_t q = (int64_t) (p->nextFrame - p->firstFrame) * (int64_t) p->H +
                   (int64_t) n;
       cs_double weightSum = swt_ola_denominator(windows, p->N, p->H, q, denom);
       value *= windows[n] / (cs_float) weightSum;
     }
-    outbuf[idx] += value;
+    outbuf[ringPos] += value;
+    ringPos++;
+    if (ringPos >= buflen) ringPos -= buflen;
   }
   return OK;
 }
@@ -878,25 +879,28 @@ int32_t swtsynth(CSOUND *csound, SWTSYNTH *p) {
   }
   for (i = 0; i < offset && i < (uint32_t) CS_KSMPS; i++) p->aout[i] = 0;
   for (i = nsmps; i < (uint32_t) CS_KSMPS; i++) p->aout[i] = 0;
-  for (i = offset; i < nsmps; i++) {
-    while (p->nextFrame < p->in->framecount) {
-      uint64_t m = p->nextFrame;
-      const cs_float *source;
-      if (history != NULL && p->in->historyCount > 0) {
-        size_t slot = (size_t) (m % (uint64_t) p->in->historyCount);
-        source = history + slot * (size_t) p->capacity;
-      } else {
-        source = latest;
+  {
+    int64_t ringPos = swt_wrap64(p->outpos, (int64_t) p->buflen);
+    int64_t buflen = (int64_t) p->buflen;
+    for (i = offset; i < nsmps; i++) {
+      while (p->nextFrame < p->in->framecount) {
+        uint64_t m = p->nextFrame;
+        const cs_float *source;
+        if (history != NULL && p->in->historyCount > 0) {
+          size_t slot = (size_t) (m % (uint64_t) p->in->historyCount);
+          source = history + slot * (size_t) p->capacity;
+        } else {
+          source = latest;
+        }
+        if (swt_synth_add_frame(csound, p, source) != OK) break;
+        p->nextFrame++;
       }
-      if (swt_synth_add_frame(csound, p, source) != OK) break;
-      p->nextFrame++;
+      p->aout[i] = (cs_float) outbuf[ringPos];
+      outbuf[ringPos] = 0.0;
+      ringPos++;
+      if (ringPos >= buflen) ringPos = 0;
+      p->outpos++;
     }
-    {
-      int64_t idx = swt_wrap64(p->outpos, (int64_t) p->buflen);
-      p->aout[i] = (cs_float) outbuf[idx];
-      outbuf[idx] = 0.0;
-    }
-    p->outpos++;
   }
   return OK;
 }
@@ -906,7 +910,7 @@ static const cs_double swtaddsyn_poles[12] = {
   1.2524, 5.5671, 22.3423, 89.6271, 364.7914, 2770.1114
 };
 
-static cs_float swtaddsyn_allpass(cs_float input, const cs_float *coef,
+static inline cs_float swtaddsyn_allpass(cs_float input, const cs_float *coef,
                                    cs_float *xnm1, cs_float *ynm1,
                                    int32_t count) {
   cs_float xn = input;
@@ -1147,16 +1151,16 @@ typedef struct {
   cs_float slope;
 } SWTFILTERRAW;
 
-static cs_double swt_filter_finite(cs_double value, cs_double fallback) {
+static inline cs_double swt_filter_finite(cs_double value, cs_double fallback) {
   if (value != value || isinf(value)) return fallback;
   return value;
 }
 
-static cs_float swt_filter_safe(cs_float value, cs_float fallback) {
+static inline cs_float swt_filter_safe(cs_float value, cs_float fallback) {
   return (cs_float) swt_filter_finite(value, fallback);
 }
 
-static cs_float swt_filter_snap_value(cs_float value, cs_float fallback) {
+static inline cs_float swt_filter_snap_value(cs_float value, cs_float fallback) {
   return value == value ? value : fallback;
 }
 
@@ -1167,7 +1171,7 @@ static int64_t swt_filter_floor_div64(int64_t n, int64_t d) {
   return q;
 }
 
-static void swt_filter_params(const SWTFILTER *p, const SWTFILTERRAW *raw,
+static inline void swt_filter_params(const SWTFILTER *p, const SWTFILTERRAW *raw,
                               SWTFILTERPARAMS *out) {
   cs_double mode = swt_filter_finite(raw->mode, 0);
   cs_double centre = swt_filter_finite(raw->band, 0);
@@ -1185,7 +1189,7 @@ static void swt_filter_params(const SWTFILTER *p, const SWTFILTERRAW *raw,
   out->slope = slope;
 }
 
-static cs_double swt_filter_gain(const SWTFILTERPARAMS *params, int32_t band) {
+static inline cs_double swt_filter_gain(const SWTFILTERPARAMS *params, int32_t band) {
   cs_double d = (cs_double) band - params->centre;
   cs_double g;
   if (params->mode == 0 || params->mode == 1) {
@@ -1319,8 +1323,22 @@ static void swt_filter_apply_frame(const SWTFILTER *p, cs_float *frame,
   size_t base = (size_t) slot * (size_t) p->N;
   int32_t valid = useSnapshot && mark != NULL && mark[slot] == frameIndex;
   int32_t b, i;
+  int32_t anyAudio = p->modeAudio || p->bandAudio || p->slopeAudio;
 
   if (frame == NULL || p->N <= 0 || p->bands <= 0) return;
+  if (!anyAudio) {
+    SWTFILTERPARAMS params;
+    SWTFILTERRAW raw = *current;
+    swt_filter_params(p, &raw, &params);
+    for (b = 0; b < p->bands; b++) {
+      int32_t off = b * p->N;
+      cs_double gain = swt_filter_gain(&params, b);
+      for (i = 0; i < p->N; i++) {
+        frame[off + i] = (cs_float) (gain * frame[off + i]);
+      }
+    }
+    return;
+  }
   for (b = 0; b < p->bands; b++) {
     int32_t off = b * p->N;
     for (i = 0; i < p->N; i++) {
@@ -2184,12 +2202,12 @@ int32_t swtvoc(CSOUND *csound, SWTVOC *p) {
   return OK;
 }
 
-static cs_float swtamp_finite(cs_float value, cs_float fallback) {
+static inline cs_float swtamp_finite(cs_float value, cs_float fallback) {
   if (!isfinite(value)) return fallback;
   return value;
 }
 
-static cs_float swtamp_table_lookup(const FUNC *ftp, cs_float x) {
+static inline cs_float swtamp_table_lookup(const FUNC *ftp, cs_float x) {
   int32_t flen;
   cs_float pos, frac, v0, v1;
   int32_t idx;
@@ -2214,7 +2232,7 @@ static cs_float swtamp_table_lookup(const FUNC *ftp, cs_float x) {
   return v0 + frac * (v1 - v0);
 }
 
-static cs_float swtamp_shape(cs_float x, cs_float gain, int32_t mode,
+static inline cs_float swtamp_shape(cs_float x, cs_float gain, int32_t mode,
                              cs_float drive, const FUNC *ftp,
                              cs_double mode3b) {
   cs_double u, y;
@@ -2522,12 +2540,10 @@ static int32_t swtamp_mul_init_state(CSOUND *csound, SWTDAT *in, SWTDAT *out,
 }
 
 static int32_t swtamp_mul_perf_common(CSOUND *csound, OPDS *h, SWTDAT *in, SWTDAT *out,
-                                      cs_float gain, int32_t N, int32_t H, int32_t J,
-                                      int32_t bands, int32_t capacity, int32_t historyCount,
+                                      cs_float gain, int32_t capacity, int32_t historyCount,
                                       uint64_t *lastFrame, uint64_t *generation,
                                       int64_t *streamStart) {
   size_t bytes;
-  (void)N; (void)H; (void)J; (void)bands;
   if (in == NULL || out == NULL) return NOTOK;
   if (!swt_layout_equal_core(in, out) ||
       in->historyCount != historyCount || out->historyCount != historyCount ||
@@ -2590,13 +2606,13 @@ int32_t swtamp_mul_kswt_perf(CSOUND *csound, SWTAMP_KSWT *p) {
   if (p == NULL) return NOTOK;
   return swtamp_mul_perf_common(csound, &p->h, p->in, p->out,
                                 p->kgain != NULL ? *p->kgain : (cs_float)1.0,
-                                p->N, p->H, p->J, p->bands, p->capacity, p->historyCount,
+                                p->capacity, p->historyCount,
                                 &p->lastFrame, &p->generation, &p->streamStart);
 }
 
 int32_t swtamp_mul_swtk_init(CSOUND *csound, SWTAMP_SWTK *p) {
   if (p == NULL || p->in == NULL || p->out == NULL) return NOTOK;
-  p->satmode = 0; p->drive = (cs_float)1.0; p->ftp = NULL; p->fn = 0;
+  p->satmode = 0; p->drive = (cs_float)1.0; p->ftp = NULL; p->fn = 0; p->fnIsK = 0;
   return swtamp_mul_init_state(csound, p->in, p->out,
                                p->kgain != NULL ? *p->kgain : (cs_float)1.0,
                                &p->N, &p->H, &p->J, &p->bands, &p->capacity,
@@ -2607,7 +2623,7 @@ int32_t swtamp_mul_swtk_perf(CSOUND *csound, SWTAMP_SWTK *p) {
   if (p == NULL) return NOTOK;
   return swtamp_mul_perf_common(csound, &p->h, p->in, p->out,
                                 p->kgain != NULL ? *p->kgain : (cs_float)1.0,
-                                p->N, p->H, p->J, p->bands, p->capacity, p->historyCount,
+                                p->capacity, p->historyCount,
                                 &p->lastFrame, &p->generation, &p->streamStart);
 }
 
@@ -2763,29 +2779,14 @@ static int32_t swt_mix_common_check(CSOUND *csound, OPDS *h,
 }
 
 int32_t swtmixset(CSOUND *csound, SWTMIX *p) {
-  if (swt_mix_validate_streams(csound, &p->h, p->in1, p->in2, p->out, "swtmix") != OK)
+  if (p == NULL || p->in1 == NULL || p->in2 == NULL || p->out == NULL) return NOTOK;
+  if (swt_mix_common_init(csound, p->out, p->in1, p->in2, &p->lastFrame,
+                          &p->cursor1, &p->cursor2,
+                          &p->generation1, &p->generation2,
+                          &p->streamStart1, &p->streamStart2, "swtmix") != OK)
     return NOTOK;
   p->N = p->in1->framesize; p->H = p->in1->hopsize; p->J = p->in1->levels;
   p->bands = p->J + 1; p->capacity = p->in1->capacity; p->historyCount = p->in1->historyCount;
-  /* Output frame and history must be allocated before init */
-  swt_copy_frame(csound, p->out, p->in1);
-  if (p->out->frame.auxp == NULL || p->out->history.auxp == NULL) {
-    return csound->InitError(csound, Str("swtmix: output memory allocation failed\n"));
-  }
-  swt_clear_output(p->out);
-  p->out->framecount = 0;
-  p->out->latency = p->in1->latency > p->in2->latency ? p->in1->latency : p->in2->latency;
-  p->out->generation = p->in1->generation;
-  int64_t outputStart;
-  swt_mix_sync_cursors(p->in1, p->in2, &p->cursor1, &p->cursor2, &outputStart);
-  p->out->startSample = outputStart;
-  p->out->revision++;
-  /* Cursor sync deferred to first performance call */
-  p->lastFrame = 0;
-  p->generation1 = UINT64_MAX;
-  p->generation2 = UINT64_MAX;
-  p->streamStart1 = p->in1->startSample;
-  p->streamStart2 = p->in2->startSample;
   return OK;
 }
 
@@ -2830,12 +2831,15 @@ int32_t swtmix(CSOUND *csound, SWTMIX *p) {
 }
 
 int32_t swtmixaddset(CSOUND *csound, SWTMIXADD *p) {
+  if (p == NULL || p->in1 == NULL || p->in2 == NULL || p->out == NULL) return NOTOK;
+  if (swt_mix_common_init(csound, p->out, p->in1, p->in2, &p->lastFrame,
+                          &p->cursor1, &p->cursor2,
+                          &p->generation1, &p->generation2,
+                          &p->streamStart1, &p->streamStart2, "swtmix") != OK)
+    return NOTOK;
   p->N = p->in1->framesize; p->H = p->in1->hopsize; p->J = p->in1->levels;
   p->bands = p->J + 1; p->capacity = p->in1->capacity; p->historyCount = p->in1->historyCount;
-  return swt_mix_common_init(csound, p->out, p->in1, p->in2, &p->lastFrame,
-                             &p->cursor1, &p->cursor2,
-                             &p->generation1, &p->generation2,
-                             &p->streamStart1, &p->streamStart2, "swtmix");
+  return OK;
 }
 
 int32_t swtmixadd(CSOUND *csound, SWTMIXADD *p) {
@@ -2924,36 +2928,20 @@ static void swt_seamix_reset_state(SWTSEAMIX *p) {
 }
 
 int32_t swtseamixset(CSOUND *csound, SWTSEAMIX *p) {
-  if (swt_mix_validate_streams(csound, &p->h, p->in1, p->in2, p->out, "swtseamix") != OK)
-    return NOTOK;
+  if (p == NULL || p->in1 == NULL || p->in2 == NULL || p->out == NULL) return NOTOK;
   p->N = p->in1->framesize;
   p->H = p->in1->hopsize;
   p->J = p->in1->levels;
   p->bands = p->J + 1;
   p->capacity = p->in1->capacity;
   p->historyCount = p->in1->historyCount;
-  /* Output frame and history must be allocated before init */
-  swt_copy_frame(csound, p->out, p->in1);
-  if (p->out->frame.auxp == NULL || p->out->history.auxp == NULL) {
-    return csound->InitError(csound, Str("swtseamix: output memory allocation failed\n"));
-  }
-  swt_clear_output(p->out);
-  p->out->framecount = 0;
-  p->out->latency = p->in1->latency > p->in2->latency ? p->in1->latency : p->in2->latency;
-  p->out->generation = p->in1->generation;
-  int64_t outputStart;
-  swt_mix_sync_cursors(p->in1, p->in2, &p->cursor1, &p->cursor2, &outputStart);
-  p->out->startSample = outputStart;
-  p->out->revision++;
-  /* Cursor sync and state reset deferred to first performance call */
-  p->lastFrame = 0;
-  p->generation1 = UINT64_MAX;
-  p->generation2 = UINT64_MAX;
-  p->streamStart1 = p->in1->startSample;
-  p->streamStart2 = p->in2->startSample;
+  if (swt_mix_common_init(csound, p->out, p->in1, p->in2, &p->lastFrame,
+                          &p->cursor1, &p->cursor2,
+                          &p->generation1, &p->generation2,
+                          &p->streamStart1, &p->streamStart2, "swtseamix") != OK)
+    return NOTOK;
   p->activeMode = -1;
   p->activeMetric = -1;
-  /* Initialize per-band state, resizing if the layout grew on reinit */
   {
     size_t winSize = (size_t) p->bands * sizeof(int32_t);
     size_t gainSize = (size_t) p->bands * sizeof(cs_float);
