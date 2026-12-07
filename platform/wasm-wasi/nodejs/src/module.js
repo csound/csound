@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { createRequire } from "module";
+import { performance } from "perf_hooks";
 import { promisify } from "util";
 import { csoundWasiJsMessageCallback } from "./filesystem.js";
 import { WASI } from "@wasmer/wasi";
@@ -95,6 +96,7 @@ export default async function ({ withPlugins = [] }) {
   options.env.__table_base = tableBase;
   options.env.csoundLoadModules = () => {};
   options.env.csoundLoadExternals = () => -1;
+  options.env.csoundWasiJsMonotonicTime = () => performance.now();
 
   const streamBuffer = [];
   const messagePort = {};

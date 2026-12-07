@@ -18,6 +18,7 @@ import { WASI } from "./filesystem/wasi";
 import { createSystem } from "./filesystem/system.js";
 import { bufferMessageText } from "./utils/message-stream.js";
 import { decoder, uint2String } from "./utils/text-encoders.js";
+import { createMonotonicClock } from "./utils/wasi-threads-imports.js";
 import { getBinaryHeaderData as parseBinaryHeaderData } from "./utils/wasm-dylink.js";
 import { Inflate } from "./zlib/inflate.js";
 import { preparePluginImports } from "./utils/plugin-imports.js";
@@ -108,6 +109,7 @@ const assertPluginExports = (pluginExports) => {
 
 export default async function loadWasm({ wasmDataURI, withPlugins = [], messagePort, monotonicNow }) {
   const wasi = new WASI({ preopens: { "/": "/" }, monotonicNow });
+  const hostMonotonicNow = createMonotonicClock();
   const jumpTable = new Map(); // maps jmpbuf pointers to JS frames
   let tempRet0 = 0; // for 64-bit return value handling
 
@@ -340,6 +342,7 @@ export default async function loadWasm({ wasmDataURI, withPlugins = [], messageP
   options["env"]["__table_base"] = tableBase;
   options["env"]["csoundLoadModules"] = csoundLoadModules;
   options["env"]["csoundLoadExternals"] = csoundLoadExternals;
+  options["env"]["csoundWasiJsMonotonicTime"] = hostMonotonicNow;
   options["env"]["csoundWasiJsSystem"] = createSystem(wasi, (log) =>
     messagePort.post({ log }),
   );
@@ -539,6 +542,7 @@ export default async function loadWasm({ wasmDataURI, withPlugins = [], messageP
 
       pluginOptions["env"] = Object.assign({}, pluginOptions["env"]);
       pluginOptions["env"]["memory"] = memory;
+      pluginOptions["env"]["csoundWasiJsMonotonicTime"] = hostMonotonicNow;
       pluginOptions["env"]["__indirect_function_table"] = pluginTable;
       const pluginMemory = hasDylink
         ? allocatePluginMemory(pluginMemorySize, pluginMemoryAlign)

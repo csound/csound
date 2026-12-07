@@ -494,8 +494,19 @@ endin
         "parent-only option failed",
       );
       check((await csound.isRealtime()) === 0, "unsupported flag enabled realtime");
+      const checkWorkletClock = options.useWorker === false;
       const source =
         orchestra +
+        (checkWorkletClock
+          ? `
+instr 3
+  iStart systime
+  kNow systime
+  chnset iStart, "systime-start"
+  chnset kNow, "systime-now"
+endin
+`
+          : "") +
         (options.withPlugins
           ? '\niresult plugin_runtime_check\nchnset iresult, "plugin-result"\n'
           : "");
@@ -507,13 +518,21 @@ endin
           "parent-only plugin did not run",
         );
       await (await csound.getAudioContext()).resume();
-      await csound.event(0, [2, 0, 1]);
+      await csound.event(0, [checkWorkletClock ? 3 : 2, 0, 1]);
       const before = Number(await csound.getCurrentTimeSamples());
       // MessagePort mode renders larger chunks ahead of the audio device.
       await until(
         async () => Number(await csound.getCurrentTimeSamples()) > before,
         "parent-only engine did not render",
       );
+      if (checkWorkletClock) {
+        await until(async () => {
+          const start = await csound.getControlChannel("systime-start");
+          const now = await csound.getControlChannel("systime-now");
+          return Number.isFinite(start) && start >= 0 && now > start;
+        }, "AudioWorklet systime did not advance");
+        checks.push("AudioWorklet systime advances at i-rate and k-rate");
+      }
       await csound.stop();
       await csound.terminateInstance();
       active.splice(active.indexOf(csound), 1);

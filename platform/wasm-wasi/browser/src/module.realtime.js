@@ -10,8 +10,10 @@ import { createThreadedPluginRegistry } from "./utils/threaded-plugins.js";
 import { isWasmBinary } from "./utils/wasm-dylink.js";
 import { assertBrowserReactor } from "./utils/browser-reactor.js";
 import {
+  createMonotonicClock,
   createWasiClockImports,
   createWasiThreadEnvironment,
+  getPerformanceTimeOrigin,
 } from "./utils/wasi-threads-imports.js";
 
 export default async function loadRealtimeWasm({
@@ -36,6 +38,8 @@ export default async function loadRealtimeWasm({
   });
   const wasi = new WASI({ preopens: { "/": "/" }, monotonicNow });
   wasi.setMemory(memory);
+  const clockOrigin = ports.length > 0 ? getPerformanceTimeOrigin() : undefined;
+  const hostMonotonicNow = createMonotonicClock(clockOrigin);
   let host = null;
   let plugins = null;
   const imports = wasi.getImports(module);
@@ -43,6 +47,7 @@ export default async function loadRealtimeWasm({
     memory,
     postMessage: (data) => messagePort.post(data),
     decodeText: uint2String,
+    hostMonotonicNow,
   });
   // The parent keeps the full host API when --realtime is off. Child imports
   // remain restricted because file handles cannot be copied across threads.
@@ -83,7 +88,7 @@ export default async function loadRealtimeWasm({
     memory,
     control: new Int32Array(clockControl.buffer),
     mayBlock,
-    monotonicNow,
+    monotonicNow: monotonicNow ?? hostMonotonicNow,
   });
   imports["wasi_snapshot_preview1"] ??= {};
   Object.assign(imports["wasi_snapshot_preview1"], clocks);
@@ -160,6 +165,7 @@ export default async function loadRealtimeWasm({
           plugins: plans,
           initializationStackTops,
           poolSize: ports.length,
+          clockOrigin,
           createWorker: (index) => {
             const port = ports[index];
             return {

@@ -11,6 +11,7 @@ import {
 } from "../../src/utils/wasi-threads.js";
 import {
   createWasiClockImports,
+  createWasiThreadEnvironment,
   createWasiThreadImports,
 } from "../../src/utils/wasi-threads-imports.js";
 
@@ -284,11 +285,13 @@ describe("WASI thread imports", () => {
     const shared = memory();
     const view = new DataView(shared.buffer);
     for (const performance of [undefined, { now: () => 10 }, { now: () => 10, timeOrigin: 1000 }]) {
-      withClockGlobals({ performance, currentTime: 1.5 }, () => {
+      withClockGlobals({ performance, currentTime: 1.5, Date: { now: () => 1_700_000_000_000 } }, () => {
         const clocks = createWasiClockImports({
           memory: shared,
           monotonicNow: () => globalThis.currentTime * 1000,
         });
+        const environment = createWasiThreadEnvironment({ memory: shared, postMessage: () => {} });
+        assert.equal(environment.csoundWasiJsMonotonicTime(), performance ? 10 : 0);
         assert.equal(clocks.clock_time_get(1, 0n, 16), 0);
         assert.equal(view.getBigUint64(16, true), 1_500_000_000n);
 
@@ -299,6 +302,23 @@ describe("WASI thread imports", () => {
         assert.equal(view.getUint32(32, true), 1);
       });
     }
+  });
+
+  it("keeps the host clock nondecreasing when Date.now moves backward", () => {
+    let wallTime = 1_700_000_000_000;
+    withClockGlobals({ performance: undefined, Date: { now: () => wallTime } }, () => {
+      const { csoundWasiJsMonotonicTime: read } = createWasiThreadEnvironment({
+        memory: memory(),
+        postMessage: () => {},
+      });
+      assert.equal(read(), 0);
+      wallTime += 15;
+      assert.equal(read(), 15);
+      wallTime -= 10;
+      assert.equal(read(), 15);
+      wallTime += 15;
+      assert.equal(read(), 20);
+    });
   });
 
   it("uses local performance.now when no time origin is available", () => {
@@ -345,6 +365,31 @@ describe("WASI thread imports", () => {
         assert.equal(clocks.clock_time_get(1, 0n, 16), 0);
         assert.equal(view.getBigUint64(16, true), expected);
       }
+    });
+  });
+
+  it("provides a parent-aligned f64 host clock to Wasm workers", () => {
+    const module = new WebAssembly.Module(
+      new Uint8Array([
+        0, 97, 115, 109, 1, 0, 0, 0,
+        ...section(1, [1, 0x60, 0, 1, 0x7c]),
+        ...section(2, [1, ...string("env"), ...string("csoundWasiJsMonotonicTime"), 0, 0]),
+        ...section(7, [1, ...string("read"), 0, 0]),
+      ]),
+    );
+    const timeOrigin = 1_700_000_000_250;
+    const performance = { timeOrigin, now: () => 12.5 };
+    withClockGlobals({ performance }, () => {
+      const imports = createWasiThreadImports({
+        module,
+        memory: memory(),
+        control: new Int32Array(new SharedArrayBuffer(16)),
+        index: 0,
+        clockOrigin: timeOrigin - 250,
+        postMessage: () => {},
+      });
+      const instance = new WebAssembly.Instance(module, imports);
+      assert.equal(instance.exports.read(), 262.5);
     });
   });
 

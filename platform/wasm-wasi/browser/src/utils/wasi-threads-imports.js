@@ -21,17 +21,23 @@ export function getPerformanceTimeOrigin() {
   return Number.isFinite(origin) ? origin : undefined;
 }
 
-const monotonicMilliseconds = (clockOrigin) => {
+export function createMonotonicClock(clockOrigin = undefined) {
   const performance = globalThis.performance;
+  const origin = Number.isFinite(clockOrigin) ? clockOrigin : undefined;
   if (typeof performance?.now === "function") {
     // Both origins must be known to align timestamps across workers.
-    const timeOrigin = performance.timeOrigin;
+    const timeOrigin = origin === undefined ? undefined : performance.timeOrigin;
     const offset =
-      clockOrigin !== undefined && Number.isFinite(timeOrigin) ? timeOrigin - clockOrigin : 0;
-    return performance.now() + offset;
+      origin !== undefined && Number.isFinite(timeOrigin) ? timeOrigin - origin : 0;
+    return () => performance.now() + offset;
   }
-  return Date.now() - (clockOrigin ?? 0);
-};
+  const start = origin ?? Date.now();
+  let elapsed = 0;
+  return () => {
+    elapsed = Math.max(elapsed, Date.now() - start);
+    return elapsed;
+  };
+}
 
 export function createWasiClockImports({
   memory,
@@ -41,8 +47,7 @@ export function createWasiClockImports({
   clockOrigin,
   monotonicNow,
 }) {
-  const origin = Number.isFinite(clockOrigin) ? clockOrigin : undefined;
-  const readMonotonic = monotonicNow ?? (() => monotonicMilliseconds(origin));
+  const readMonotonic = monotonicNow ?? createMonotonicClock(clockOrigin);
   /** @return {bigint} */
   const nowNanoseconds = (id) => BigInt(Math.floor((id === 0 ? Date.now() : readMonotonic()) * 1e6));
   return {
@@ -91,6 +96,7 @@ export function createWasiThreadEnvironment({
   memory,
   postMessage,
   decodeText = (bytes) => new TextDecoder().decode(bytes),
+  hostMonotonicNow = createMonotonicClock(),
 }) {
   const streamBuffer = [];
   const messagePort = { post: postMessage };
@@ -98,6 +104,7 @@ export function createWasiThreadEnvironment({
     decodeText(new Uint8Array(memory.buffer, pointer, Math.min(length, MAX_OUTPUT)).slice());
   return {
     "memory": memory,
+    "csoundWasiJsMonotonicTime": hostMonotonicNow,
     "csoundWasiJsSupportsThreads": () => 1,
     "csoundWasiApiComplete": (id, generation, status, number, pointer) => {
       /** @type {number|string} */
@@ -142,13 +149,14 @@ export function createWasiThreadImports({
   index,
   clockOrigin,
   postMessage,
+  hostMonotonicNow = createMonotonicClock(clockOrigin),
 }) {
   const clocks = createWasiClockImports({
     memory,
     control,
     mayBlock: true,
     waitIndex: 1 + index * 3,
-    clockOrigin,
+    monotonicNow: hostMonotonicNow,
   });
   const emptySizes = (count, size) => {
     const view = new DataView(memory.buffer);
@@ -212,7 +220,7 @@ export function createWasiThreadImports({
     return undefined;
   };
   return {
-    "env": createWasiThreadEnvironment({ memory, postMessage }),
+    "env": createWasiThreadEnvironment({ memory, postMessage, hostMonotonicNow }),
     "wasi_snapshot_preview1": wasi,
     "wasi": { "thread-spawn": nestedSpawn },
   };
