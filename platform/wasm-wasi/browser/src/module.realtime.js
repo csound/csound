@@ -20,6 +20,7 @@ export default async function loadRealtimeWasm({
   mayBlock = false,
   withPlugins = [],
   messagePort,
+  monotonicNow,
 }) {
   const input = new Uint8Array(wasmBytes);
   const binary =
@@ -33,7 +34,7 @@ export default async function loadRealtimeWasm({
     maximum: sharedMemoryPages,
     shared: true,
   });
-  const wasi = new WASI({ preopens: { "/": "/" } });
+  const wasi = new WASI({ preopens: { "/": "/" }, monotonicNow });
   wasi.setMemory(memory);
   let host = null;
   let plugins = null;
@@ -82,6 +83,7 @@ export default async function loadRealtimeWasm({
     memory,
     control: new Int32Array(clockControl.buffer),
     mayBlock,
+    monotonicNow,
   });
   imports["wasi_snapshot_preview1"] ??= {};
   Object.assign(imports["wasi_snapshot_preview1"], clocks);

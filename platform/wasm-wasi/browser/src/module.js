@@ -106,8 +106,8 @@ const assertPluginExports = (pluginExports) => {
   }
 };
 
-export default async function loadWasm({ wasmDataURI, withPlugins = [], messagePort }) {
-  const wasi = new WASI({ preopens: { "/": "/" } });
+export default async function loadWasm({ wasmDataURI, withPlugins = [], messagePort, monotonicNow }) {
+  const wasi = new WASI({ preopens: { "/": "/" }, monotonicNow });
   const jumpTable = new Map(); // maps jmpbuf pointers to JS frames
   let tempRet0 = 0; // for 64-bit return value handling
 

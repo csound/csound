@@ -280,18 +280,28 @@ describe("WASI thread imports", () => {
     assert.equal(clocks.poll_oneoff(64, 128, 0, 32), 28);
   });
 
-  it("uses the AudioWorklet sample clock when performance.now is unavailable", () => {
+  it("uses the supplied audio clock for reads and absolute polls", () => {
     const shared = memory();
-    for (const performance of [undefined, { timeOrigin: 1000 }]) {
+    const view = new DataView(shared.buffer);
+    for (const performance of [undefined, { now: () => 10 }, { now: () => 10, timeOrigin: 1000 }]) {
       withClockGlobals({ performance, currentTime: 1.5 }, () => {
-        const clocks = createWasiClockImports({ memory: shared });
+        const clocks = createWasiClockImports({
+          memory: shared,
+          monotonicNow: () => globalThis.currentTime * 1000,
+        });
         assert.equal(clocks.clock_time_get(1, 0n, 16), 0);
-        assert.equal(new DataView(shared.buffer).getBigUint64(16, true), 1_500_000_000n);
+        assert.equal(view.getBigUint64(16, true), 1_500_000_000n);
+
+        view.setUint32(80, 1, true);
+        view.setBigUint64(88, 1_499_000_000n, true);
+        view.setUint16(104, 1, true);
+        assert.equal(clocks.poll_oneoff(64, 128, 1, 32), 0);
+        assert.equal(view.getUint32(32, true), 1);
       });
     }
   });
 
-  it("uses performance.now alone for worklet clock reads and absolute polls", () => {
+  it("uses local performance.now when no time origin is available", () => {
     const shared = memory();
     const view = new DataView(shared.buffer);
     let milliseconds = 12.5;

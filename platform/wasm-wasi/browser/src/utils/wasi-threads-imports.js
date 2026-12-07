@@ -24,31 +24,31 @@ export function getPerformanceTimeOrigin() {
 const monotonicMilliseconds = (clockOrigin) => {
   const performance = globalThis.performance;
   if (typeof performance?.now === "function") {
-    // AudioWorklets can expose now() alone. Rebase only when both origins are known.
+    // Both origins must be known to align timestamps across workers.
     const timeOrigin = performance.timeOrigin;
     const offset =
       clockOrigin !== undefined && Number.isFinite(timeOrigin) ? timeOrigin - clockOrigin : 0;
     return performance.now() + offset;
   }
-  const currentTime = globalThis["currentTime"];
-  return Number.isFinite(currentTime) ? currentTime * 1000 : Date.now() - (clockOrigin ?? 0);
+  return Date.now() - (clockOrigin ?? 0);
 };
-/** @return {bigint} */
-const nowNanoseconds = (id, clockOrigin) =>
-  BigInt(Math.floor((id === 0 ? Date.now() : monotonicMilliseconds(clockOrigin)) * 1e6));
 
 export function createWasiClockImports({
   memory,
   control,
   mayBlock = false,
   waitIndex = 0,
-  clockOrigin = getPerformanceTimeOrigin(),
+  clockOrigin,
+  monotonicNow,
 }) {
   const origin = Number.isFinite(clockOrigin) ? clockOrigin : undefined;
+  const readMonotonic = monotonicNow ?? (() => monotonicMilliseconds(origin));
+  /** @return {bigint} */
+  const nowNanoseconds = (id) => BigInt(Math.floor((id === 0 ? Date.now() : readMonotonic()) * 1e6));
   return {
     "clock_time_get": (id, precision, pointer) => {
       if (id !== 0 && id !== 1) return EINVAL;
-      new DataView(memory.buffer).setBigUint64(pointer, nowNanoseconds(id, origin), true);
+      new DataView(memory.buffer).setBigUint64(pointer, nowNanoseconds(id), true);
       return 0;
     },
     "clock_res_get": (id, pointer) => {
@@ -67,7 +67,7 @@ export function createWasiClockImports({
       const flags = view.getUint16(input + 40, true);
       if ((clock !== 0 && clock !== 1) || flags > 1) return EINVAL;
       let delay = view.getBigUint64(input + 24, true);
-      if (flags === 1) delay -= nowNanoseconds(clock, origin);
+      if (flags === 1) delay -= nowNanoseconds(clock);
       if (mayBlock && control) {
         const expected = Atomics.load(control, waitIndex);
         if (Atomics.load(control, 0) !== 0) throw new Error("WASI thread host stopped");
