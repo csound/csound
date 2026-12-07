@@ -18,14 +18,16 @@
 // Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
 
 #pragma once
+#include "csound_types.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 void start_csound(void);
 void stop_csound(void);
-void set_volume(float value);
-void set_octave(float value);
+void set_volume(cs_float32 value);
+void set_octave(cs_float32 value);
 
 #ifdef __cplusplus
 }

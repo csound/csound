@@ -117,8 +117,8 @@ typedef struct {
         cs_float   *init;                  /* not yet implemented */
         /* internal */
         int32    buflen;
-        float   fund,arate;
-        float   RoverTwoPi,TwoPioverR,Fexact;
+        cs_float32   fund,arate;
+        cs_float32   RoverTwoPi,TwoPioverR,Fexact;
         cs_float   *nextIn;
         int32    nI,Ii,IOi;              /* need all these ?; double as N and NB */
         int32    inptr;
@@ -179,8 +179,8 @@ typedef struct {
         /* check these against fsig vals */
         int32    overlap,winsize,fftsize,wintype,format,startbin;
         int32    binincr,lastbin;
-        float   one_over_overlap,pi_over_sr, one_over_sr;
-        float   fmod;
+        cs_float32   one_over_overlap,pi_over_sr, one_over_sr;
+        cs_float32   fmod;
         AUXCH   a;
         AUXCH   x;
         AUXCH   y;
@@ -257,7 +257,7 @@ typedef struct {
         int32   overlap,winsize,fftsize,wintype,format;
         uint32  chans, nframes,lastframe,chanoffset,blockalign;
         cs_float   arate;
-        float   *membase;        /* RWD MUST be 32bit: reads file */
+        cs_float32   *membase;        /* RWD MUST be 32bit: reads file */
 } PVSFREAD;
 
 /* for pvsinfo */

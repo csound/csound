@@ -755,7 +755,7 @@ typedef struct {
 typedef struct pvx_memfile_ {
   char *filename;
   struct pvx_memfile_ *nxt;
-  float *data;
+  cs_float32 *data;
   uint32 nframes;
   int32_t format;
   int32_t fftsize;
@@ -878,7 +878,7 @@ static inline int32_t byte_order(void) {
     return ((z.i[sel]&0x7ff80000)==0x7ff80000); // was 0x7ff00000 - failing on clang 17!
 #else
   union {
-    float f;
+    cs_float32 f;
     int32_t j;
   } z;
   z.f = xx;
@@ -1210,7 +1210,7 @@ static inline int32_t SwtDataCapacity(const SWTDAT *swtdat) {
  *  @param swtdat frame to inspect, may be NULL
  *  @return sample rate, or 0.0 if swtdat is NULL
  */
-static inline double SwtDataSampleRate(const SWTDAT *swtdat) {
+static inline cs_float64 SwtDataSampleRate(const SWTDAT *swtdat) {
   return swtdat != NULL ? swtdat->sampleRate : 0.0;
 }
 
@@ -1523,12 +1523,12 @@ struct CSOUND_ {
   /** @name PVOC-EX system */
   /**@{ */
   int32_t (*PVOC_CreateFile)(CSOUND *, const char *, uint32, uint32, uint32,
-                             uint32, int32, int32_t, int32_t, float, float *,
+                             uint32, int32, int32_t, int32_t, cs_float32, cs_float32 *,
                              uint32);
   int32_t (*PVOC_OpenFile)(CSOUND *, const char *, void *, void *);
   int32_t (*PVOC_CloseFile)(CSOUND *, int32_t);
-  int32_t (*PVOC_PutFrames)(CSOUND *, int32_t, const float *, int32);
-  int32_t (*PVOC_GetFrames)(CSOUND *, int32_t, float *, uint32);
+  int32_t (*PVOC_PutFrames)(CSOUND *, int32_t, const cs_float32 *, int32);
+  int32_t (*PVOC_GetFrames)(CSOUND *, int32_t, cs_float32 *, uint32);
   int32_t (*PVOC_FrameCount)(CSOUND *, int32_t);
   int32_t (*PVOC_fseek)(CSOUND *, int32_t, int32_t);
   const char *(*PVOC_ErrorString)(CSOUND *);

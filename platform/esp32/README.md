@@ -69,6 +69,23 @@ precision for both types, add `-DUSE_DOUBLE=ON -DUSE_FLOAT=OFF`.
 `FORCE_SINGLE_PRECISION` does not select a Csound precision mode.
 See [numeric types](../../docs/numeric-types.md) for the precision and ABI rules.
 
+### Why full-float is the default
+
+The ESP32-S3 and ESP32-P4 have hardware support for single-precision
+(binary32) arithmetic, but their toolchains implement double-precision
+(binary64) arithmetic in software. See Espressif's
+[ESP32-S3 speed guide](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-guides/performance/speed.html)
+and [ESP32-P4 floating-point guidance](https://docs.espressif.com/projects/esp-idf/en/stable/esp32p4/api-reference/system/freertos_idf.html#floating-point-usage).
+
+Float sample buffers alone do not avoid this cost: with `USE_FLOAT=OFF`,
+internal DSP can still use binary64. The full-float build uses binary32 for
+both sample buffers and build-selected internal arithmetic, avoiding
+software double arithmetic in DSP paths that use those types. This helps
+keep per-block processing within the real-time audio budget. Fixed-width
+file formats and interfaces still use the types their formats require.
+The Linux-hosted float tests check numerical behavior; timing must be
+measured on the target hardware.
+
 ## Use the library
 
 The default build installs `lib/libcsound.a` and `include/csound` below the

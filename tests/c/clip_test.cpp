@@ -79,18 +79,18 @@ class ClipTests : public ::testing::Test {
 
   // Evaluate the documented curves at unit limit, then scale the answer.
   // This keeps the reference independent of the opcode's coefficients.
-  static double UnitCurve(double input, int method, double shape)
+  static cs_float64 UnitCurve(cs_float64 input, int method, cs_float64 shape)
   {
-    double magnitude = std::fabs(input);
-    double output;
+    cs_float64 magnitude = std::fabs(input);
+    cs_float64 output;
     if (method == 0) {
       if (magnitude <= shape)
         output = magnitude;
       else if (magnitude >= 1)
         output = (1 + shape) / 2;
       else {
-        double distance = magnitude - shape;
-        double fraction = distance / (1 - shape);
+        cs_float64 distance = magnitude - shape;
+        cs_float64 fraction = distance / (1 - shape);
         output = shape + distance / (1 + fraction * fraction);
       }
     }
@@ -106,12 +106,12 @@ class ClipTests : public ::testing::Test {
   void ExpectCurve(int method, cs_float limit, cs_float shape = .5)
   {
     // Cover the straight segment, both knees, the curved segment, and clipping.
-    for (double input : {-1.125, -1.0, -.75, -.5, 0.0, .5, .75, 1.0, 1.125}) {
+    for (cs_float64 input : {-1.125, -1.0, -.75, -.5, 0.0, .5, .75, 1.0, 1.125}) {
       SCOPED_TRACE(input);
       csoundSetControlChannel(csound, "input", (limit == 0 ? 1 : limit) * input);
       ASSERT_EQ(csoundPerformKsmps(csound), 0);
       const cs_float *out = csoundGetSpout(csound);
-      const double expected = limit * UnitCurve(input, method, shape);
+      const cs_float64 expected = limit * UnitCurve(input, method, shape);
       for (int n = 0; n < 16; ++n) {
         for (int channel = 0; channel < 2; ++channel) {
           SCOPED_TRACE(::testing::Message() << "sample " << n
@@ -144,8 +144,8 @@ TEST_P(ClippingCurves, MatchesTheCurveWithSeparateAndInPlaceOutput)
 
 static std::vector<ClipCase> CurveCases()
 {
-  const cs_float small = sizeof(cs_float) == sizeof(float) ? 1e-20 : 1e-200;
-  const cs_float large = sizeof(cs_float) == sizeof(float) ? 1e20 : 1e200;
+  const cs_float small = sizeof(cs_float) == sizeof(cs_float32) ? 1e-20 : 1e-200;
+  const cs_float large = sizeof(cs_float) == sizeof(cs_float32) ? 1e20 : 1e200;
   const cs_float nearMaximum = std::numeric_limits<cs_float>::max() * .875;
   std::vector<ClipCase> cases;
   for (int method : {0, 1, 2})
@@ -179,7 +179,7 @@ TEST_F(ClipTests, KRateInputsUpdateWithoutReinitialization)
   csoundSetControlChannel(csound, "input", .5);
   ASSERT_EQ(csoundPerformKsmps(csound), 0);
   const cs_float *out = csoundGetSpout(csound);
-  const double first = UnitCurve(.5, 2, .5);
+  const cs_float64 first = UnitCurve(.5, 2, .5);
   for (int n = 0; n < 16; ++n)
     for (int channel = 0; channel < 2; ++channel)
       ASSERT_NEAR(out[2 * n + channel], first, 2e-6);
@@ -192,7 +192,7 @@ TEST_F(ClipTests, KRateInputsUpdateWithoutReinitialization)
   csoundSetControlChannel(csound, "input", 1.5);
   ASSERT_EQ(csoundPerformKsmps(csound), 0);
   out = csoundGetSpout(csound);
-  const double second = 2 * UnitCurve(.75, 0, 0);
+  const cs_float64 second = 2 * UnitCurve(.75, 0, 0);
   for (int n = 0; n < 16; ++n)
     for (int channel = 0; channel < 2; ++channel)
       ASSERT_NEAR(out[2 * n + channel], second, 4e-6);
@@ -207,7 +207,7 @@ TEST_F(ClipTests, KRateArgumentsDefaultShape)
   csoundSetControlChannel(csound, "input", .5);
   ASSERT_EQ(csoundPerformKsmps(csound), 0);
   const cs_float *out = csoundGetSpout(csound);
-  const double expected = UnitCurve(.5, 0, .5);
+  const cs_float64 expected = UnitCurve(.5, 0, .5);
   for (int n = 0; n < 16; ++n)
     for (int channel = 0; channel < 2; ++channel)
       ASSERT_NEAR(out[2 * n + channel], expected, 2e-6);

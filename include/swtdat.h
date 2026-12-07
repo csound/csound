@@ -54,7 +54,7 @@ struct swtdat {
   uint64_t revision;
   uint64_t generation;
   int64_t startSample;
-  double sampleRate;
+  cs_float64 sampleRate;
   SWT_AUXCH frame;
   SWT_AUXCH history;
 };
@@ -69,7 +69,7 @@ PUBLIC int32_t csoundSwtDataWindowPair(const SWTDAT *swtdat);
 PUBLIC int32_t csoundSwtDataOlaMode(const SWTDAT *swtdat);
 PUBLIC int32_t csoundSwtDataLatency(const SWTDAT *swtdat);
 PUBLIC int32_t csoundSwtDataCapacity(const SWTDAT *swtdat);
-PUBLIC double csoundSwtDataSampleRate(const SWTDAT *swtdat);
+PUBLIC cs_float64 csoundSwtDataSampleRate(const SWTDAT *swtdat);
 PUBLIC uint64_t csoundSwtDataFramecount(const SWTDAT *swtdat);
 PUBLIC uint64_t csoundSwtDataRevision(const SWTDAT *swtdat);
 PUBLIC int32_t csoundSwtDataBandOffset(const SWTDAT *swtdat, int32_t band);

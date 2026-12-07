@@ -999,7 +999,7 @@ int32_t lpcpvs_init(CSOUND *csound, LPCPVS *p) {
 
   p->fftsetup = csound->RealFFTSetup(csound,p->N,FFT_FWD);
 
-  Nbytes = (N+2)*sizeof(float);
+  Nbytes = (N+2)*sizeof(cs_float32);
   if(p->fout->frame.auxp == NULL || Nbytes > p->fout->frame.size)
     csound->AuxAlloc(csound, Nbytes, &p->fout->frame);
 
@@ -1029,7 +1029,7 @@ int32_t lpcpvs(CSOUND *csound, LPCPVS *p){
     if(--cp == 0) {
       cs_float k, incr = (cs_float)p->wlen/N, g, sr = csoundGetSr(csound);
       cs_float *fftframe =  (cs_float *) p->fftframe.auxp;
-      float *pvframe = (float *)p->fout->frame.auxp;
+      cs_float32 *pvframe = (cs_float32 *)p->fout->frame.auxp;
       int32_t j,i;
       for (j=bp,i=0, k=0; i < N; j++,i++,k+=incr) {
         buf[i] = p->win == NULL ? cbuf[j%N] : p->win[(int)k]*cbuf[j%N];
@@ -1052,9 +1052,9 @@ int32_t lpcpvs(CSOUND *csound, LPCPVS *p){
         if(inv > 0)
           a = g/inv;
         else a = g;
-        pvframe[i] = (float) a;
+        pvframe[i] = (cs_float32) a;
         /* No detected pitch, or a pitch below one bin: keep bin centres. */
-        pvframe[i+1] = (float)(bin * sr / N);
+        pvframe[i+1] = (cs_float32)(bin * sr / N);
         if(cpsbin <= 0) continue;
         if(bin/cpsbin)
           pvframe[i+1] = cps*bin/cpsbin;
@@ -1102,7 +1102,7 @@ int32_t pvscoefs(CSOUND *csound, PVSCFS *p){
     cs_float *buf = (cs_float *) p->buf.auxp;
     int32_t i;
     cs_float pow = 0;
-    float *pvframe = (float *) p->fin->frame.auxp;
+    cs_float32 *pvframe = (cs_float32 *) p->fin->frame.auxp;
     memset(buf,0,sizeof(cs_float)*(p->N+2));
     for(i=2; i < p->N; i+=2) buf[i] = pvframe[i];
     buf[0] = pvframe[0];

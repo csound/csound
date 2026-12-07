@@ -28,6 +28,7 @@
 
 #include "stdopcod.h"
 #include "uggab.h"
+#include "csound_smoothing.h"
 #include <math.h>
 #include <float.h>
 
@@ -836,11 +837,101 @@ static int32_t lpsholdp(CSOUND *csound, LOOPSEGP *p)
 /* by Gab Maldonado. Under GNU license with a special exception
    for Canonical Csound addition */
 
+#ifdef USE_FLOAT
+static void lineto_ramp_start(LINETO_RAMP *ramp, cs_float target,
+                              cs_float periods)
+{
+    const cs_float duration = ceilf(periods);
+    if (!(duration > FL(0.0))) {
+      ramp->remaining = 0;
+      ramp->output = target;
+      return;
+    }
+
+    ramp->start = ramp->output;
+    ramp->elapsed = 0;
+    ramp->inv_duration = FL(1.0) / duration;
+    /* No finite binary32 count equals UINT64_MAX. Use it for an indefinite
+       ramp, including a positive time whose period count overflows. */
+    if (LIKELY(duration < 0x1p32f))
+      ramp->remaining = (uint32_t)duration;
+    else
+      ramp->remaining = duration < 0x1p64f ? (uint64_t)duration : UINT64_MAX;
+}
+
+static void lineto_ramp_advance(LINETO_RAMP *ramp, cs_float target)
+{
+    uint64_t remaining = ramp->remaining;
+    /* Evaluate from the nearer endpoint. Small increments retain their
+       effect, and halving an overflowing span keeps the product finite. */
+    bool from_end;
+    cs_float progress;
+    if (LIKELY(remaining != UINT64_MAX)) {
+      ramp->remaining = --remaining;
+      if (remaining == 0) {
+        ramp->output = target;
+        return;
+      }
+
+      const uint64_t elapsed = ++ramp->elapsed;
+      from_end = elapsed > remaining && isfinite(ramp->start) && isfinite(target);
+      const uint64_t periods = from_end ? remaining : elapsed;
+      /* Most ramps fit a count that the hardware can convert directly. */
+      const cs_float count = periods <= UINT32_MAX
+        ? (cs_float)(uint32_t)periods : (cs_float)periods;
+      progress = count * ramp->inv_duration;
+    }
+    else {
+      ramp->elapsed += ramp->elapsed != UINT64_MAX;
+      progress = (cs_float)ramp->elapsed * ramp->inv_duration;
+      from_end = progress > FL(0.5) && isfinite(ramp->start) && isfinite(target);
+      if (from_end) progress = FL(1.0) - progress;
+    }
+
+    cs_double increment;
+    if (from_end) {
+      CS_SMOOTH_DELTA(increment, ramp->start, target, FL(0.0), progress);
+      ramp->output = target + increment;
+    }
+    else {
+      CS_SMOOTH_DELTA(increment, target, ramp->start, FL(0.0), progress);
+      ramp->output = ramp->start + increment;
+    }
+}
+
+#define LINETO_RESET(p) ((p)->ramp.remaining = 0)
+#define LINETO_OUTPUT(p) ((p)->ramp.output)
+#define LINETO_ACTIVE(p) ((p)->ramp.remaining != 0)
+#define LINETO_IDLE(p) ((p)->ramp.remaining == 0)
+#define LINETO_START(p) \
+    lineto_ramp_start(&(p)->ramp, (p)->current_val, *(p)->ktime * CS_EKR)
+#define LINETO_ADVANCE(p) lineto_ramp_advance(&(p)->ramp, (p)->current_val)
+#else
+#define LINETO_RESET(p) do { \
+    (p)->remaining = 0.0; \
+    (p)->incr = FL(0.0); \
+  } while (0)
+#define LINETO_OUTPUT(p) ((p)->val_incremented)
+#define LINETO_ACTIVE(p) ((p)->remaining > 0.0)
+#define LINETO_IDLE(p) ((p)->remaining <= 0.0)
+#define LINETO_START(p) do { \
+    (p)->remaining = ceil(*(p)->ktime * CS_EKR); \
+    if ((p)->remaining > 0.0) \
+      (p)->incr = ((p)->current_val - (p)->val_incremented) / (p)->remaining; \
+    else \
+      (p)->val_incremented = (p)->current_val; \
+  } while (0)
+#define LINETO_ADVANCE(p) do { \
+    (p)->val_incremented += (p)->incr; \
+    if (--(p)->remaining == 0.0) \
+      (p)->val_incremented = (p)->current_val; \
+  } while (0)
+#endif
+
 static int32_t lineto_set(CSOUND *csound, LINETO *p)
 {
     IGN(csound);
-    p->remaining = 0.0;
-    p->incr = FL(0.0);
+    LINETO_RESET(p);
     p->flag = 1;
     return OK;
 }
@@ -849,32 +940,24 @@ static int32_t lineto(CSOUND *csound, LINETO *p)
 {
     IGN(csound);
     if (UNLIKELY(p->flag)) {
-      p->val_incremented = p->current_val = *p->ksig;
+      LINETO_OUTPUT(p) = p->current_val = *p->ksig;
       p->flag = 0;
     }
-    if (p->remaining > 0.0) {
-      p->val_incremented += p->incr;
-      if (--p->remaining == 0.0)
-        p->val_incremented = p->current_val;
-    }
+    if (LINETO_ACTIVE(p))
+      LINETO_ADVANCE(p);
     /* Accept a new target only after the current ramp has finished. */
-    if (p->remaining <= 0.0 && *p->ksig != p->current_val) {
+    if (LINETO_IDLE(p) && *p->ksig != p->current_val) {
       p->current_val = *p->ksig;
-      p->remaining = ceil(*p->ktime * CS_EKR);
-      if (p->remaining > 0.0)
-        p->incr = (p->current_val - p->val_incremented) / p->remaining;
-      else
-        p->val_incremented = p->current_val;
+      LINETO_START(p);
     }
-    *p->kr = (cs_float)p->val_incremented;
+    *p->kr = (cs_float)LINETO_OUTPUT(p);
     return OK;
 }
 
 static int32_t tlineto_set(CSOUND *csound, LINETO2 *p)
 {
     IGN(csound);
-    p->remaining = 0.0;
-    p->incr = FL(0.0);
+    LINETO_RESET(p);
     p->flag = 1;
     return OK;
 }
@@ -883,26 +966,26 @@ static int32_t tlineto(CSOUND *csound, LINETO2 *p)
 {
     IGN(csound);
     if (UNLIKELY(p->flag)) {
-      p->val_incremented = p->current_val = *p->ksig;
+      LINETO_OUTPUT(p) = p->current_val = *p->ksig;
       p->flag = 0;
     }
     if (*p->ktrig) {
       p->current_val = *p->ksig;
-      p->remaining = ceil(*p->ktime * CS_EKR);
       /* A retrigger starts from the output, not the previous target. */
-      if (p->remaining > 0.0)
-        p->incr = (p->current_val - p->val_incremented) / p->remaining;
-      else
-        p->val_incremented = p->current_val;
+      LINETO_START(p);
     }
-    else if (p->remaining > 0.0) {
-      p->val_incremented += p->incr;
-      if (--p->remaining == 0.0)
-        p->val_incremented = p->current_val;
-    }
-    *p->kr = (cs_float)p->val_incremented;
+    else if (LINETO_ACTIVE(p))
+      LINETO_ADVANCE(p);
+    *p->kr = (cs_float)LINETO_OUTPUT(p);
     return OK;
 }
+
+#undef LINETO_RESET
+#undef LINETO_OUTPUT
+#undef LINETO_ACTIVE
+#undef LINETO_IDLE
+#undef LINETO_START
+#undef LINETO_ADVANCE
 
 /* by Gabriel Maldonado. Under GNU license with a special exception
    for Canonical Csound addition */

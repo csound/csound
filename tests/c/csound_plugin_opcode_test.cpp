@@ -323,7 +323,7 @@ TEST(PluginThatFailsToStart, InThePluginDirectoryFailsCsoundStart) {
   const std::string directory =
       std::filesystem::path(CSOUND_TEST_FAILING_INIT_PLUGIN)
           .parent_path().string();
-  expectStartToFail((sizeof(cs_float) == sizeof(float)
+  expectStartToFail((sizeof(cs_float) == sizeof(cs_float32)
                          ? "--env:OPCODE7DIR=" : "--env:OPCODE7DIR64=") +
                         directory,
                     "Error starting module");
@@ -348,7 +348,7 @@ std::string quoted(const std::string &path) {
 }
 
 std::string searchPathOption(const std::string &path) {
-  return (sizeof(cs_float) == sizeof(float) ? "--env:OPCODE7DIR="
+  return (sizeof(cs_float) == sizeof(cs_float32) ? "--env:OPCODE7DIR="
                                             : "--env:OPCODE7DIR64=") +
          quoted(path);
 }
@@ -609,7 +609,7 @@ namespace {
 void expectLoadPluginsFirstToFail(const char *plugin) {
   const NoUserPluginDirectory noUserPlugins;
   const char *variable =
-      sizeof(cs_float) == sizeof(float) ? "OPCODE7DIR" : "OPCODE7DIR64";
+      sizeof(cs_float) == sizeof(cs_float32) ? "OPCODE7DIR" : "OPCODE7DIR64";
   const std::string directory = directoryOf(plugin);
   EXPECT_EXIT(
       {
@@ -641,7 +641,7 @@ TEST(PluginThatFailsToStart, InThePluginDirectoryFailsLoadPluginsCalledFirst) {
 TEST(PluginThatFailsToStart, ByAJumpFailsEveryLaterLoad) {
   const NoUserPluginDirectory noUserPlugins;
   const char *variable =
-      sizeof(cs_float) == sizeof(float) ? "OPCODE7DIR" : "OPCODE7DIR64";
+      sizeof(cs_float) == sizeof(cs_float32) ? "OPCODE7DIR" : "OPCODE7DIR64";
   const std::string directory = directoryOf(CSOUND_TEST_JUMPING_INIT_PLUGIN);
   const std::string requested =
       directoryOf(CSOUND_TEST_REQUESTED_OPCODE_PLUGIN);
@@ -767,7 +767,7 @@ protected:
   }
 
   static std::string searchPath(const std::string &path) {
-    return (sizeof(cs_float) == sizeof(float)
+    return (sizeof(cs_float) == sizeof(cs_float32)
         ? "--env:OPCODE7DIR=" : "--env:OPCODE7DIR64=") + path;
   }
 };
@@ -816,7 +816,7 @@ CSOUND *createScanningTheDirectoryOf(const char *plugin) {
   const std::string directory =
       std::filesystem::path(plugin).parent_path().string();
   scanNoUserPluginDirectory();
-  csoundSetGlobalEnv(sizeof(cs_float) == sizeof(float) ? "OPCODE7DIR"
+  csoundSetGlobalEnv(sizeof(cs_float) == sizeof(cs_float32) ? "OPCODE7DIR"
                                                        : "OPCODE7DIR64",
                      directory.c_str());
   csoundSetGlobalEnv("CSOUND7RC", "");

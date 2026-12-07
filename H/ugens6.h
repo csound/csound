@@ -39,8 +39,21 @@ typedef struct {
 typedef struct {
         OPDS    h;
         cs_float   *rslt, *xsig, *istor;
-        double  prev;
-} INDIFF;
+#ifdef USE_FLOAT
+        struct {
+          cs_double value, tail;
+          int exponent;
+        } sum;
+#else
+        cs_float64  prev;
+#endif
+} INTEGRATE;
+
+typedef struct {
+        OPDS    h;
+        cs_float   *rslt, *xsig, *istor;
+        cs_double prev;
+} DIFF_STATE;
 
 typedef struct {
   OPDS    h;                                             /* JPff Nov 2015 */
@@ -132,11 +145,12 @@ int32_t upsamp(CSOUND *, UPSAMP *p);
 int32_t a_k_set(CSOUND *, INTERP *p);
 int32_t interpset(CSOUND *, INTERP *p);
 int32_t interp(CSOUND *, INTERP *p);
-int32_t indfset(CSOUND *, INDIFF *p);
-int32_t kntegrate(CSOUND *, INDIFF *p);
-int32_t integrate(CSOUND *, INDIFF *p);
-int32_t kdiff(CSOUND *, INDIFF *p);
-int32_t diff(CSOUND *, INDIFF *p);
+int32_t integset(CSOUND *, INTEGRATE *p);
+int32_t kntegrate(CSOUND *, INTEGRATE *p);
+int32_t integrate(CSOUND *, INTEGRATE *p);
+int32_t diffset(CSOUND *, DIFF_STATE *p);
+int32_t kdiff(CSOUND *, DIFF_STATE *p);
+int32_t diff(CSOUND *, DIFF_STATE *p);
 int32_t samphset(CSOUND *, SAMPHOLD *p);
 int32_t ksmphold(CSOUND *, SAMPHOLD *p);
 int32_t samphold(CSOUND *, SAMPHOLD *p);

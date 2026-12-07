@@ -28,16 +28,18 @@
 #ifndef _HAIKU_AUDIO
 #define _HAIKU_AUDIO
 
+#include "csound_types.h"
+
 
 class Generator {
  public:
-        Generator(float sampleRate, int32_t nchans, size_t bufferSize,
+        Generator(cs_float32 sampleRate, int32_t nchans, size_t bufferSize,
                   int32 sampleSize);
 ;       ~Generator();
         int32_t RunAudio();
 
         size_t mBufSize;      // in bytes (= samples * chans * floatsize)
-        float mFrameRate;
+        cs_float32 mFrameRate;
         int32_t mChans;
         int32 mSampleSize;
         cs_double *mDataBuf;     // filled by rtplay_, cleared afer copy

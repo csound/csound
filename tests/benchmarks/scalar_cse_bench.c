@@ -36,13 +36,13 @@ static void report_library(void)
   fprintf(stderr, "CSOUND_BENCH_LIBRARY %s\n", path);
 }
 
-static double wall_time(void)
+static cs_float64 wall_time(void)
 {
 #ifdef _WIN32
   LARGE_INTEGER ticks, frequency;
   if (!QueryPerformanceCounter(&ticks) || !QueryPerformanceFrequency(&frequency))
     exit(1);
-  return (double)ticks.QuadPart / frequency.QuadPart;
+  return (cs_float64)ticks.QuadPart / frequency.QuadPart;
 #else
   struct timespec ticks;
   if (clock_gettime(CLOCK_MONOTONIC, &ticks)) exit(1);
@@ -50,7 +50,7 @@ static double wall_time(void)
 #endif
 }
 
-static double cpu_time(void)
+static cs_float64 cpu_time(void)
 {
 #ifdef _WIN32
   FILETIME created, exited, kernel, user;
@@ -61,11 +61,11 @@ static double cpu_time(void)
   k.HighPart = kernel.dwHighDateTime;
   u.LowPart = user.dwLowDateTime;
   u.HighPart = user.dwHighDateTime;
-  return (double)(k.QuadPart + u.QuadPart) * 1e-7;
+  return (cs_float64)(k.QuadPart + u.QuadPart) * 1e-7;
 #else
   clock_t ticks = clock();
   if (ticks == (clock_t)-1) exit(1);
-  return (double)ticks / CLOCKS_PER_SEC;
+  return (cs_float64)ticks / CLOCKS_PER_SEC;
 #endif
 }
 
@@ -129,9 +129,9 @@ int main(int argc, char **argv)
     check(csound, csoundSetOption(csound, "--optimize-common-subexpression-elimination"));
   int32_t *selection = csoundQueryGlobalVariable(csound, "__orc_optimizer");
   if (!selection || *selection != mask) return 1;
-  double start = wall_time();
+  cs_float64 start = wall_time();
   check(csound, csoundCompileOrc(csound, source, 0));
-  double compile_ms = (wall_time() - start) * 1000;
+  cs_float64 compile_ms = (wall_time() - start) * 1000;
   free(source);
   check(csound, csoundStart(csound));
   for (int voice = 0; voice < voices; voice++) {
@@ -140,13 +140,13 @@ int main(int argc, char **argv)
   }
   start = wall_time();
   check(csound, csoundPerformKsmps(csound));
-  double activation_ms = (wall_time() - start) * 1000;
+  cs_float64 activation_ms = (wall_time() - start) * 1000;
   if (capture && fwrite(csoundGetSpout(csound), sizeof(cs_float), 64, capture) != 64)
     return 1;
   printf("{\"sample_bytes\":%zu,\"compile_ms\":%.9g,\"activation_ms\":%.9g,\"windows\":[",
          sizeof(cs_float), compile_ms, activation_ms);
   for (int window = -3; window < windows; window++) {
-    double cpu_start = cpu_time();
+    cs_float64 cpu_start = cpu_time();
     start = wall_time();
     /* 128 blocks at ksmps=64 and 48 kHz per window. */
     for (int block = 0; block < 128; block++) {
@@ -155,8 +155,8 @@ int main(int argc, char **argv)
       if (capture && fwrite(csoundGetSpout(csound), sizeof(cs_float), 64, capture) != 64)
         return 1;
     }
-    double wall_ms = (wall_time() - start) * 1000;
-    double cpu_ms = (cpu_time() - cpu_start) * 1000;
+    cs_float64 wall_ms = (wall_time() - start) * 1000;
+    cs_float64 cpu_ms = (cpu_time() - cpu_start) * 1000;
     if (window >= 0)
       printf("%s{\"score_seconds\":%.6f,\"cpu_ms\":%.9g,\"wall_ms\":%.9g}",
              window ? "," : "", (window + 1) * (128.0 * 64 / 48000),

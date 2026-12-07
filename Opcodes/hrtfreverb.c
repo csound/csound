@@ -233,7 +233,7 @@ static int32_t hrtfreverb_init(CSOUND *csound, hrtfreverb *p)
   MEMFIL *fpl = NULL, *fpr = NULL;
   const char *filel, *filer;
   /* files contain floats */
-  float *fpindexl, *fpindexr;
+  cs_float32 *fpindexl, *fpindexr;
 
   /* processing sizes */
   int32_t irlength=0, irlengthpad=0, overlapsize=0;
@@ -335,8 +335,8 @@ static int32_t hrtfreverb_init(CSOUND *csound, hrtfreverb *p)
                         Str("\n\n\nCannot load right data file, exiting\n\n"));
 
   /* do not need to be in p, as only used in init */
-  fpindexl = (float *)fpl->beginp;
-  fpindexr = (float *)fpr->beginp;
+  fpindexl = (cs_float32 *)fpl->beginp;
+  fpindexr = (cs_float32 *)fpr->beginp;
 
   /* setup structure values */
   p->irlength = irlength;
@@ -700,8 +700,8 @@ static int32_t hrtfreverb_init(CSOUND *csound, hrtfreverb *p)
   for(i = 0; i < irlength; i++)
     HRTFavep[i] = SQRT(powerp[i] / FL(710.0));
 
-  fpindexl = (float *)fpl->beginp;
-  fpindexr = (float *)fpr->beginp;
+  fpindexl = (cs_float32 *)fpl->beginp;
+  fpindexr = (cs_float32 *)fpr->beginp;
   skip = 0;
 
   /* coherence values */

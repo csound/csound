@@ -28,8 +28,8 @@
 
 @interface ControlKnob ()
 {
-    float channelValue;
-    float *channelPtr;
+    cs_float32 channelValue;
+    cs_float *channelPtr;
 
 	CGFloat angle;
     CGPoint lastTouchPoint;

@@ -169,7 +169,7 @@ static void csoundClearOSCMessage(OSC_MESS *mess){
     returns pointer to next datum
 */
 static const char *csoundOSCMessageGetFloat(const char *buf, cs_float *mf) {
-  float f;
+  cs_float32 f;
   memcpy(&f, buf, sizeof(f));
   byteswap((char*)&f,4);
   *mf = (cs_float) f;
@@ -177,7 +177,7 @@ static const char *csoundOSCMessageGetFloat(const char *buf, cs_float *mf) {
 }
 
 static const char *csoundOSCMessageGetDouble(const char *buf, cs_float *mf) {
-  double f; /* OSC type d is always 64 bits. */
+  cs_float64 f; /* OSC type d is always 64 bits. */
   memcpy(&f, buf, sizeof(f));
   byteswap((char*)&f,8);
   *mf = (cs_float) f;

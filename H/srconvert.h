@@ -28,13 +28,13 @@
 #include "csound_standard_types.h"
 
 typedef struct {
-  float *bufferin, *bufferout; // buffers
+  cs_float32 *bufferin, *bufferout; // buffers
   void   *data;  // converter state
   int32_t cnt;   // rw count
 } CVTDAT;
   
 typedef struct _SR_CONVERTER {
-  float   ratio;  // src ratio
+  cs_float32   ratio;  // src ratio
   int32_t insize, outsize; // input and output block sizes
   int32_t blocks;  // whole chunks staged when insize == outsize
   int32_t mode;   // conversion mode
@@ -61,7 +61,7 @@ typedef struct _SR_CONVERTER {
     ip - calling insds (context)
 */
 SR_CONVERTER *src_init(CSOUND *csound, int32_t mode,
-                       float ratio, CS_VARIABLE *var, const void *value,
+                       cs_float32 ratio, CS_VARIABLE *var, const void *value,
                        INSDS *ip, int32_t in_ksmps, int32_t out_ksmps);
 
 /** conversion de-initialisation

@@ -27,8 +27,8 @@
 #import "CsoundBindingDispatch.h"
 
 @interface CsoundButtonBinding () {
-    float channelValue;
-    float *channelPtr;
+    cs_float32 channelValue;
+    cs_float *channelPtr;
 }
 
 @property (nonatomic, strong) NSString *channelName;

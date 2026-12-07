@@ -58,11 +58,11 @@ protected:
         return result;
     }
 
-    static double Value(PVSDAT *signal, size_t index)
+    static cs_float64 Value(PVSDAT *signal, size_t index)
     {
         return signal->sliding
             ? static_cast<cs_float *>(signal->frame.auxp)[index]
-            : static_cast<float *>(signal->frame.auxp)[index];
+            : static_cast<cs_float32 *>(signal->frame.auxp)[index];
     }
 
     void PrepareInput(int size, int hop, int format = PVS_AMP_FREQ)
@@ -86,7 +86,7 @@ protected:
                     frame[index + 1] = frequency;
                 }
                 else {
-                    auto *frame = static_cast<float *>(input->frame.auxp);
+                    auto *frame = static_cast<cs_float32 *>(input->frame.auxp);
                     frame[index] = amplitude;
                     frame[index + 1] = frequency;
                 }
@@ -108,11 +108,11 @@ protected:
         ASSERT_EQ(result->wintype, input->wintype);
         const int samples = input->sliding ? 16 : 1;
         ASSERT_GE(result->frame.size, samples * (input->N + 2) *
-                  (input->sliding ? sizeof(cs_float) : sizeof(float)));
+                  (input->sliding ? sizeof(cs_float) : sizeof(cs_float32)));
         for (int sample = 0; sample < samples; ++sample) {
             for (int slot = 0; slot < input->N + 2; ++slot) {
                 const size_t index = sample * (input->N + 2) + slot;
-                const double expected = sample < activeStart || sample >= activeEnd
+                const cs_float64 expected = sample < activeStart || sample >= activeEnd
                     ? 0 : Value(input, index);
                 ASSERT_EQ(Value(result, index), expected)
                     << "sample " << sample << ", bin " << slot / 2
@@ -121,10 +121,10 @@ protected:
         }
     }
 
-    std::vector<double> Snapshot()
+    std::vector<cs_float64> Snapshot()
     {
         auto *result = Signal("gfResult");
-        std::vector<double> values;
+        std::vector<cs_float64> values;
         const int slots = (result->sliding ? 16 : 1) * (result->N + 2);
         for (int index = 0; index < slots; ++index)
             values.push_back(Value(result, index));
@@ -167,9 +167,9 @@ TEST_P(PvsgendyModes, RandomOffsetsRespectTheDocumentedRanges)
     for (int sample = 0; sample < samples; ++sample) {
         for (int bin = 0; bin <= input->N / 2; ++bin) {
             const int index = sample * (input->N + 2) + 2 * bin;
-            const double amplitude = Value(result, index) - Value(input, index);
-            const double frequency = Value(result, index + 1) - Value(input, index + 1);
-            const double frequencyBound = 50.0 / (input->sliding ? bin + 1 : 2*bin + 1);
+            const cs_float64 amplitude = Value(result, index) - Value(input, index);
+            const cs_float64 frequency = Value(result, index + 1) - Value(input, index + 1);
+            const cs_float64 frequencyBound = 50.0 / (input->sliding ? bin + 1 : 2*bin + 1);
             EXPECT_LE(std::abs(amplitude), input->sliding ? .125 : 0);
             EXPECT_LE(std::abs(frequency), frequencyBound + 1e-5);
             changedAmplitude |= amplitude != 0;
@@ -182,14 +182,14 @@ TEST_P(PvsgendyModes, RandomOffsetsRespectTheDocumentedRanges)
 
 TEST_P(PvsgendyModes, SeedRepeatsTheSequenceWithoutSharingPerformanceState)
 {
-    std::vector<std::vector<double>> runs;
+    std::vector<std::vector<cs_float64>> runs;
     for (int run = 0; run < 4; ++run) {
         ASSERT_NO_FATAL_FAILURE(Start(run == 3 ? 54321 : 12345));
         ASSERT_NO_FATAL_FAILURE(PrepareInput(64, GetParam()));
         csoundSetControlChannel(csound, "amplitude", .25);
         csoundSetControlChannel(csound, "frequency", 100);
         csoundEventString(csound, "i1 0 1", 0);
-        std::vector<double> sequence;
+        std::vector<cs_float64> sequence;
         for (int block = 0; block < 3; ++block) {
             // Other random opcodes may consume the engine's seed after init.
             // This must not change this instance's ongoing random sequence.
@@ -273,7 +273,7 @@ TEST_F(PvsgendyTests, ClearsReusedOutputUntilTheFirstOrdinaryFrame)
     Signal("gfInput")->framecount = 0;
     csoundSetControlChannel(csound, "reset", 1);
     ASSERT_EQ(csoundPerformKsmps(csound), 0);
-    for (double value : Snapshot()) EXPECT_EQ(value, 0);
+    for (cs_float64 value : Snapshot()) EXPECT_EQ(value, 0);
 }
 
 TEST_F(PvsgendyTests, RequiresReinitializationWhenAnalysisSettingsChange)

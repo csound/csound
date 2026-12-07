@@ -29,7 +29,7 @@ void probeFFT(CSOUND *csound, void *setup, cs_float *buffer)
         EXPECT_EQ(buffer[0], FL(0.0));
         EXPECT_GT(std::abs(buffer[1]), FL(0.0));
         EXPECT_LE(std::abs(buffer[1]), FL(8.0));
-        const cs_double tolerance = sizeof(cs_float) == sizeof(float) ? 1e-5 : 1e-12;
+        const cs_double tolerance = sizeof(cs_float) == sizeof(cs_float32) ? 1e-5 : 1e-12;
         EXPECT_NEAR(std::hypot(buffer[2], buffer[3]), 5.0, tolerance);
         std::fill(buffer, buffer + fft->N, FL(0.0));
     }

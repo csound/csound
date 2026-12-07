@@ -26,8 +26,8 @@
 #import "CsoundBindingDispatch.h"
 
 @interface CsoundSwitchBinding() {
-    float channelValue;
-    float *channelPtr;
+    cs_float32 channelValue;
+    cs_float *channelPtr;
 }
 @property (unsafe_unretained) NSString *channelName;
 @property (unsafe_unretained) UISwitch *switcher;

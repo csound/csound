@@ -54,13 +54,38 @@ ABI, so `USE_FLOAT` engines reject it. Rebuild plugins with the new headers
 and matching options.
 Older native loaders also reject plugins that carry the new `USE_FLOAT` flag.
 
-The aliases control Csound storage and interfaces. They do not change C's
-promotion rules, floating-point literals, or external library interfaces.
-Fixed-width formats such as ATS, SDIF, and OSC still use 64-bit `double`
-where their formats require it. External libraries such as yyjson also keep
-their required types. A few envelopes and accumulators keep `double` where
-single precision loses small updates. Bundled third-party code keeps its own
+## Fixed-width floating-point types
+
+Reserve `cs_float32` (binary32) and `cs_float64` (binary64) for data whose
+layout or interface requires the same width in every build. Non-sliding PVS
+frames and PVOC files use `cs_float32`. ATS files use `cs_float64`.
+Use the type required by an external library at its interface and convert
+to Csound's build-selected types there. Bundled libraries keep their own
 types.
+
+Use `cs_float` and `cs_double` for DSP calculations and state. In full-float
+builds such as ESP32, both use binary32. Use compensation to retain small
+updates and scale intermediate values to keep them in range. For
+fixed-point arithmetic, use an integer type and an explicit scale, for
+example for phase or fractional sample positions.
+
+C's usual promotion and floating-point literal rules still apply.
+
+## Precision lint
+
+The `Precision types` job in the `Lint` workflow reports explicit `float`
+and `double` keywords in tracked C-family sources and headers, including
+macros and inactive platform branches. It runs without a Csound build.
+Each finding gives the file, line, and column. The scan omits bundled
+third-party code and the declarations that define `cs_float32` and
+`cs_float64`.
+Review findings at fixed-width interfaces before changing their types.
+
+With `python3-clang-19` installed on Ubuntu 24.04, run the same check locally.
+
+```sh
+/usr/bin/python3 scripts/check_precision_types.py
+```
 
 ## Helper names and bindings
 

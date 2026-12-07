@@ -47,7 +47,7 @@ extern "C" {
     /** sample format (AE_SHORT etc.) */
     int32_t     sampleFormat;
     /** sample rate in Hz */
-    float   sampleRate;
+    cs_float32   sampleRate;
     /** ksmps */
     int32_t ksmps;
   } csRtAudioParams;

@@ -620,7 +620,7 @@ static int32_t schedule_grains(CSOUND *csound, PARTIKKEL *p)
                 uint32_t rnd = csound->RandMT(&p->randstate);
                 if (floatph)
                   offset = p->disttab->ftable[
-                    (int32_t)((float)flen * rnd / (float)UINT32_MAX)];
+                    (int32_t)((cs_float32)flen * rnd / (cs_float32)UINT32_MAX)];
                 else offset = p->disttab->ftable[rnd >> p->disttabshift];
                 offset *= *p->distribution;
             } else {

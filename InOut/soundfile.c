@@ -78,19 +78,19 @@ static inline long sflib_seek(void *handle, long frames, int32_t whence) {
 }
 
 #ifndef USE_DOUBLE
-static inline long sflib_read_cs_float(void *handle, float *ptr, long items) {
+static inline long sflib_read_cs_float(void *handle, cs_float *ptr, long items) {
     return sf_read_float((SNDFILE *) handle, ptr, items);
 }
 
-static inline long sflib_write_cs_float(void *handle, float *ptr, long items) {
+static inline long sflib_write_cs_float(void *handle, cs_float *ptr, long items) {
     return sf_write_float((SNDFILE *) handle, ptr, items);
 }
 
-static inline long sflib_readf_cs_float(void *handle, float *ptr, long items) {
+static inline long sflib_readf_cs_float(void *handle, cs_float *ptr, long items) {
     return sf_readf_float((SNDFILE *) handle, ptr, items);
 }
 
-static inline long sflib_writef_cs_float(void *handle, float *ptr, long items) {
+static inline long sflib_writef_cs_float(void *handle, cs_float *ptr, long items) {
     return sf_writef_float((SNDFILE *) handle, ptr, items);
 }
 

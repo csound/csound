@@ -786,7 +786,7 @@ static int32_t decode_long(CSOUND *csound, char *s, int32_t argc, char **argv) {
     s += 13;
     if (UNLIKELY(*s == '\0'))
       dieu(csound, Str("no control rate\n"));
-    O->kr_override = (float)atof(s);
+    O->kr_override = (cs_float32)atof(s);
     return 1;
   } else if (!(strncmp(s, "ksmps=", 6))) {
     s += 6;
@@ -975,7 +975,7 @@ static int32_t decode_long(CSOUND *csound, char *s, int32_t argc, char **argv) {
     s += 12;
     if (*s == 3)
       s++; /* skip ETX */
-    O->sr_override = (float)atof(s);
+    O->sr_override = (cs_float32)atof(s);
     return 1;
   }
   /* R */
@@ -1631,12 +1631,12 @@ int32_t argdecode(CSOUND *csound, int32_t argc, const char **argv_) {
           break;
         case 'r':
           FIND(Str("no sample rate\n"));
-          O->sr_override = (float)atof(s);
+          O->sr_override = (cs_float32)atof(s);
           s += strlen(s); /* the value may be empty: -r "" */
           break;
         case 'k':
           FIND(Str("no control rate\n"));
-          O->kr_override = (float)atof(s);
+          O->kr_override = (cs_float32)atof(s);
           s += strlen(s); /* the value may be empty: -k "" */
           break;
         case 'v':

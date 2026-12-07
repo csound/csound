@@ -3,7 +3,7 @@
 #include "csound/AndroidCsound.hpp"
 static AndroidCsound *csound = nullptr;
 static int vol = 100;
-static float oct = 4.f;
+static cs_float32 oct = 4.f;
 static const char *code = R"(
 0dbfs = 1
 nchnls = 2
@@ -42,7 +42,7 @@ Java_com_example_csoundapp_MainActivity_setVolume(JNIEnv* env,jobject MainActivi
 extern "C" JNIEXPORT void JNICALL
 Java_com_example_csoundapp_MainActivity_setOctave(JNIEnv* env,jobject MainActivity,
                                                   jfloat val){
-    float octave = powf(2.f, val);
+    cs_float32 octave = powf(2.f, val);
     oct = octave;
     if(csound != nullptr)
         csound->SetControlChannel("oct", octave);

@@ -35,7 +35,7 @@
 // The control rate stays unchanged in that case.
 // Basic linear converter
 static SR_CONVERTER *src_linear_init(CSOUND *csound, int32_t mode,
-                                     float ratio, CS_VARIABLE *var,
+                                     cs_float32 ratio, CS_VARIABLE *var,
                                      const void *value, INSDS *ip,
                                      int32_t in_ksmps, int32_t out_ksmps) {
   int32_t n = 1,  i, size;
@@ -212,7 +212,7 @@ int32_t src_linear_convert(CSOUND *csound, SR_CONVERTER *pp,
 #ifndef USE_SRC
 // fallback to linear conversion
 SR_CONVERTER *src_init(CSOUND *csound, int32_t mode,
-                       float ratio, CS_VARIABLE *var, const void *value,
+                       cs_float32 ratio, CS_VARIABLE *var, const void *value,
                        INSDS *ip, int32_t in_ksmps, int32_t out_ksmps) {
   return src_linear_init(csound, mode, ratio, var, value, ip,
                          in_ksmps, out_ksmps);
@@ -245,7 +245,7 @@ typedef struct {
     (SRC linear converter has a bug for single-sample conversion)
 */
 SR_CONVERTER *src_init(CSOUND *csound, int32_t mode,
-                       float ratio, CS_VARIABLE *var, const void *value,
+                       cs_float32 ratio, CS_VARIABLE *var, const void *value,
                        INSDS *ip, int32_t in_ksmps, int32_t out_ksmps) {
   int32_t cvt = mode < SRC_HELD_K ? mode : mode - SRC_HELD_K;
   if(cvt < 4) {
@@ -295,12 +295,12 @@ SR_CONVERTER *src_init(CSOUND *csound, int32_t mode,
             p->cvt.input_frames = size/ratio;
             p->cvt.output_frames = size;
           }
-          pp->dat[i].bufferin = (float *)
-            csound->Calloc(csound, sizeof(float)*p->cvt.input_frames *
+          pp->dat[i].bufferin = (cs_float32 *)
+            csound->Calloc(csound, sizeof(cs_float32)*p->cvt.input_frames *
                            (pp->insize != pp->outsize ? 2 : 1));
           p->cvt.data_in = pp->dat[i].bufferin;
-          pp->dat[i].bufferout = (float *)
-            csound->Calloc(csound, sizeof(float)*p->cvt.output_frames);
+          pp->dat[i].bufferout = (cs_float32 *)
+            csound->Calloc(csound, sizeof(cs_float32)*p->cvt.output_frames);
           p->cvt.data_out = pp->dat[i].bufferout;
           p->cvt.end_of_input = 0;
           pp->dat[i].data = (void *)  p;
@@ -338,7 +338,7 @@ int32_t src_convert(CSOUND *csound, SR_CONVERTER *pp, cs_float *argin, cs_float 
     if(pp->mode < 4){
       for(int n = 0; n < k; n++) {
         int32_t i, cnt = pp->dat[n].cnt, size = pp->insize;
-        float ratio = pp->ratio;
+        cs_float32 ratio = pp->ratio;
         cs_float *in = argin != NULL ? argin : pp->silence, *out = argout;
         SRC *p = (SRC *) pp->dat[n].data;
         const CS_TYPE *typ = pp->var->varType;
@@ -361,7 +361,7 @@ int32_t src_convert(CSOUND *csound, SR_CONVERTER *pp, cs_float *argin, cs_float 
           p->pending = p->cvt.input_frames - p->cvt.input_frames_used;
           memmove(pp->dat[n].bufferin,
                   pp->dat[n].bufferin + p->cvt.input_frames_used,
-                  p->pending * sizeof(float));
+                  p->pending * sizeof(cs_float32));
           /* Put startup silence before the first filtered samples. */
           long silence = pp->outsize - p->cvt.output_frames_gen;
           for (i = 0; i < silence; i++)

@@ -40,7 +40,7 @@ static void pv_import_usage(CSOUND *csound)
     csound->Message(csound, "%s", Str("Usage: pv_import cstext_file pv_file\n"));
 }
 
-static float getnum(FILE* inf, int32_t *term)
+static cs_float32 getnum(FILE* inf, int32_t *term)
 {
     char buff[100];
     int32_t  cc;
@@ -48,7 +48,7 @@ static float getnum(FILE* inf, int32_t *term)
     while ((cc=getc(inf))!=',' && cc!='\n' && cc!=EOF && p<99) buff[p++] = cc;
     buff[p]='\0';
     *term = cc;
-    return (float)atof(buff);
+    return (cs_float32)atof(buff);
 }
 
 static int32_t pv_import(CSOUND *csound, int32_t argc, char **argv)
@@ -129,8 +129,8 @@ static int32_t pv_import(CSOUND *csound, int32_t argc, char **argv)
     }
 
     {
-      float *frame =
-        (float*) csound->Malloc(csound, data.nAnalysisBins*2*sizeof(float));
+      cs_float32 *frame =
+        (cs_float32*) csound->Malloc(csound, data.nAnalysisBins*2*sizeof(cs_float32));
       int32_t i;
       if (UNLIKELY(frame==NULL)) {
         csound->Message(csound, "%s", Str("Memory failure\n"));

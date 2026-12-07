@@ -1277,12 +1277,12 @@ extern "C" {
   /**
    * Get the analysis data frame from the PVSDAT pvsdat
    */
-  PUBLIC const float *csoundGetPvsData(const PVSDAT *pvsdat);
+  PUBLIC const cs_float32 *csoundGetPvsData(const PVSDAT *pvsdat);
 
   /**
    * Set the analysis data frame in the PVSDAT pvsdat
    */
-  PUBLIC void csoundSetPvsData(PVSDAT *pvsdat, const float *frame);
+  PUBLIC void csoundSetPvsData(PVSDAT *pvsdat, const cs_float32 *frame);
 
   /**
    * Copy pvsdat into a named PVS input channel.

@@ -2681,7 +2681,7 @@ static int32_t gen43(FGDATA *ff, FUNC *ftp)
     uint32          framesize, bins;
     size_t          blockalign;
     uint32          frames, i, j;
-    const float     *startp;
+    const cs_float32     *startp;
     cs_double          accum = 0.0;
 
     if (UNLIKELY(nvals != 2)) {
