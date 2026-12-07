@@ -3938,6 +3938,38 @@ static const char *tabslice_bounds(TABSLICE *p, int32_t *start,
   return NULL;
 }
 
+/* Performance-time string copies call string_copy_value, which resizes the
+   destination STRINGDAT when the new text does not fit. Check every selected
+   element before copying anything, so the k-rate paths can reject a long
+   string without allocating. */
+static const char *tabslice_string_capacity(TABSLICE *p, int32_t start,
+                                            int32_t inc, int32_t size)
+{
+  char *src, *dst;
+  size_t srcStride, dstStride;
+
+  if (p->tab->arrayType != &CS_VAR_TYPE_S || size <= 0)
+    return NULL;
+  src = (char *)p->tabin->data;
+  dst = (char *)p->tab->data;
+  srcStride = (size_t)p->tabin->arrayMemberSize;
+  dstStride = (size_t)p->tab->arrayMemberSize;
+  for (int32_t i = 0; i < size; i++) {
+    size_t index = (size_t)start + (size_t)i * inc;
+    const STRINGDAT *from = (const STRINGDAT *)(src + index * srcStride);
+    STRINGDAT *to = (STRINGDAT *)(dst + (size_t)i * dstStride);
+    size_t bytes;
+
+    if ((const void *)from == (const void *)to || from->data == NULL)
+      continue;
+    bytes = strlen(from->data) + 1;
+    /* refcount -1 marks borrowed storage, which also has to be replaced. */
+    if (to->data == NULL || to->refcount == -1 || bytes > to->size)
+      return Str("slicearray: destination string buffer too small");
+  }
+  return NULL;
+}
+
 static void tabslice_copy(CSOUND *csound, TABSLICE *p, int32_t start,
                           int32_t inc, int32_t size)
 {
@@ -4009,6 +4041,12 @@ int32_t tabslice_perf(CSOUND *csound, TABSLICE *p)
     }
   }
   p->tab->sizes[0] = size;
+  /* Outside realtime, preserve the historical behaviour where string_copy_value
+     may grow a destination string buffer. Under --realtime there must be no
+     allocation, so reject before copying. */
+  if (csound->oparms->realtime &&
+      UNLIKELY((error = tabslice_string_capacity(p, start, inc, size)) != NULL))
+    return csound->PerfError(csound, &p->h, "%s\n", error);
   tabslice_copy(csound, p, start, inc, size);
   return OK;
 }
@@ -4086,6 +4124,23 @@ int32_t sliceview_perf(CSOUND *csound, SLICEVIEW *p)
   p->boundData = p->tab->data;
   p->boundLength = p->tab->sizes[0];
   p->boundStorage = p->tab->storage;
+  return OK;
+}
+
+int32_t tabslice_kperf(CSOUND *csound, TABSLICE *p)
+{
+  int32_t start, inc, size;
+  const char *error = tabslice_bounds(p, &start, &inc, &size);
+  if (UNLIKELY(error != NULL))
+    return csound->PerfError(csound, &p->h, "%s\n", error);
+  /* The bounds are k-rate, so the requested length can grow on any control
+     block. tabcheck only claims write access and checks capacity; it never
+     allocates. A slice larger than the preallocated output fails here. */
+  if (UNLIKELY(tabcheck(csound, p->tab, size, &p->h) != OK))
+    return NOTOK;
+  if (UNLIKELY((error = tabslice_string_capacity(p, start, inc, size)) != NULL))
+    return csound->PerfError(csound, &p->h, "%s\n", error);
+  tabslice_copy(csound, p, start, inc, size);
   return OK;
 }
 
