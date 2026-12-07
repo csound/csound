@@ -8,6 +8,8 @@
 
 /* eslint-disable object-shorthand -- Wire keys cross separately compiled worker bundles. */
 
+import { getPerformanceTimeOrigin } from "./wasi-threads-imports.js";
+
 export const WASI_THREAD_IDLE = 1;
 export const WASI_THREAD_RESERVED = 2;
 export const WASI_THREAD_RUNNING = 3;
@@ -39,7 +41,7 @@ export function createWasiThreadHost({
   createWorker,
   onError = () => {},
   poolSize = 4,
-  clockOrigin = performance.timeOrigin,
+  clockOrigin = getPerformanceTimeOrigin(),
   readyTimeout = 30000,
 }) {
   if (!(memory.buffer instanceof SharedArrayBuffer))
