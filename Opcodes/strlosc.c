@@ -76,7 +76,7 @@
    where f_j is the single-oscillator equation above with the parameters of
    oscillator j. re[j] and im[j] are the outputs of oscillator j.
 
-   N is taken from W, which must be N x N. amp, freq, lambda, beta, amp0 and
+   N is taken from amp0. W must be N x N; amp, freq, lambda, beta, amp0 and
    phs must be 1-D arrays of length N; they have the same meaning as in the
    single oscillator, per oscillator. amp0 and phs are required (Csound has
    no optional array arguments). Oscillators that start identical stay
@@ -84,8 +84,10 @@
 
    W:k[][]  coupling weights. W[j][k] is how strongly oscillator j receives
             from oscillator k (row = receiver), so W need not be symmetric.
-            The diagonal is ignored. Values can change at k-rate; the size is
-            fixed at init.
+            The diagonal is ignored. Values can change at k-rate. W may
+            still be empty at init (a k-rate producer that fills it only at
+            perf): while it is empty there is no coupling. Negative weights
+            make the coupling repulsive and push the radius above A.
    K:k      global coupling strength (1/s). The sum is not normalised: for
             all-to-all coupling divide K (or W) by N if the synchronisation
             threshold should not depend on N. K = 0, or W = 0, gives N
@@ -105,8 +107,10 @@
    Strong coupling between very detuned oscillators can drive them all to 0
    (amplitude death), a known property of the model.
 
-   The amp, freq, lambda and beta arrays are checked at every k-cycle:
-   shortening one of them during performance is a performance error.
+   The amp, freq, lambda and beta arrays, and W and G once filled, are
+   checked at every k-cycle: changing the size of one of them during
+   performance is a performance error. Any of them may be empty at init;
+   amp, freq, lambda and beta must be filled by the first k-cycle.
 
    FORCED OSCILLATORS
 
@@ -131,8 +135,9 @@
             receives source m (row = receiver, as in W). A column of G sends
             one source to several oscillators; a row with several non-zero
             values mixes several sources into one oscillator. With G = 0 the
-            output is exactly that of strlosc. Values can change at k-rate;
-            the size is fixed at init. The single variant is the 1 x 1 case.
+            output is exactly that of strlosc. Values can change at k-rate.
+            G may still be empty at init, as W: while it is empty there is
+            no forcing. The single variant is the 1 x 1 case.
 
    The forcing is ignored while enable = 0 and by oscillators with amp = 0.
    It does not enter the coupling directly: a forced oscillator passes its
@@ -852,21 +857,48 @@ static bool strlosc_params_ok(size_t n, const ARRAYDAT *amp, const ARRAYDAT *fre
     return strlosc_vector_ok(amp, n) && strlosc_vector_ok(freq, n) && strlosc_vector_ok(lambda, n) && strlosc_vector_ok(beta, n);
 }
 
+/* true if arr holds no elements yet. A k-array whose producer fills it only
+   at perf (e.g. csntoarray of a triggered csnrand) is still empty at init:
+   1-D with size 0, room possibly reserved. */
+static bool strlosc_array_empty(const ARRAYDAT *arr) {
+    if (arr == NULL || arr->data == NULL || arr->sizes == NULL || arr->dimensions <= 0) return true;
+    for (int32_t d = 0; d < arr->dimensions; d++) {
+        if (arr->sizes[d] <= 0) return true;
+    }
+    return false;
+}
+
+/* true if arr is a 2-D array of exactly rows x cols elements */
+static bool strlosc_matrix_ok(const ARRAYDAT *arr, size_t rows, size_t cols) {
+    return arr != NULL && arr->data != NULL && arr->sizes != NULL && arr->dimensions == 2 &&
+        arr->sizes[0] > 0 && arr->sizes[1] > 0 &&
+        (size_t) arr->sizes[0] == rows && (size_t) arr->sizes[1] == cols;
+}
+
+/* at init a k-rate parameter may still be empty (filled at perf); if it is
+   already filled it must have n elements */
+static bool strlosc_vector_ok_or_empty(const ARRAYDAT *arr, size_t n) {
+    return strlosc_array_empty(arr) || strlosc_vector_ok(arr, n);
+}
+
 static int32_t strlosc_arr_init_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, ARRAYDAT *imag, cs_double **buffer_in, const ARRAYDAT *amp, const ARRAYDAT *freq, const ARRAYDAT *beta, const ARRAYDAT *lambda, const ARRAYDAT *forces, const ARRAYDAT *gains, const ARRAYDAT *weights, const ARRAYDAT *amp_init, const ARRAYDAT *phase_init, bool *prev_reset, size_t *n_osc, size_t *n_forces) {
     if (*buffer_in != NULL) {
         csound->Free(csound, *buffer_in);
         *buffer_in = NULL;
     }
 
-    if (weights == NULL || weights->data == NULL || weights->sizes == NULL) {
-        return csound->InitError(csound, "[strlosc] wrong array of weights\n");
+    /* N comes from amp0: an i-array, always filled at init. W, G, amp, freq,
+       lambda and beta are k-arrays and may be filled only at perf. */
+    if (amp_init == NULL || amp_init->data == NULL || amp_init->sizes == NULL ||
+        amp_init->dimensions != 1 || amp_init->sizes[0] <= 0) {
+        return csound->InitError(csound, "[strlosc] initial amps must be a 1-D array of N > 0 elements\n");
     }
 
-    if (weights->dimensions != 2 || weights->sizes[0] <= 0 || weights->sizes[1] <= 0 || weights->sizes[0] != weights->sizes[1]) {
-        return csound->InitError(csound, "[strlosc] array of weights must be 2-D of size NxN with N > 0\n");
-    }
+    size_t n = (size_t) amp_init->sizes[0];
 
-    size_t n = (size_t) weights->sizes[0];
+    if (!strlosc_array_empty(weights) && !strlosc_matrix_ok(weights, n, n)) {
+        return csound->InitError(csound, "[strlosc] array of weights must be 2-D of size NxN (N = length of initial amps)\n");
+    }
 
     size_t number_of_forces = 0;
     if (forces != NULL && gains != NULL) {
@@ -875,19 +907,14 @@ static int32_t strlosc_arr_init_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
         }
 
         number_of_forces = (size_t) forces->sizes[0];
-        if (gains->data == NULL || gains->sizes == NULL || gains->dimensions != 2 ||
-            gains->sizes[0] <= 0 || gains->sizes[1] <= 0 ||
-            (size_t) gains->sizes[0] != n || (size_t) gains->sizes[1] != number_of_forces) {
+        if (!strlosc_array_empty(gains) && !strlosc_matrix_ok(gains, n, number_of_forces)) {
             return csound->InitError(csound, "[strlosc] gains must be a 2-D array of size N x M (oscillators x forces)\n");
         }
     }
 
-    if (!strlosc_params_ok(n, amp, freq, beta, lambda)) {
+    if (!strlosc_vector_ok_or_empty(amp, n) || !strlosc_vector_ok_or_empty(freq, n) ||
+        !strlosc_vector_ok_or_empty(lambda, n) || !strlosc_vector_ok_or_empty(beta, n)) {
         return csound->InitError(csound, "[strlosc] amp, freq, lambda and beta must be 1-D arrays of length N\n");
-    }
-
-    if (!strlosc_vector_ok(amp_init, n)) {
-        return csound->InitError(csound, "[strlosc] initial amps must be a 1-D array of length N\n");
     }
 
     if (!strlosc_vector_ok(phase_init, n)) {
@@ -1035,6 +1062,19 @@ static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
         return csound->PerfError(csound, h, "[strlosc] amp, freq, lambda and beta must keep length N\n");
     }
 
+    /* W and G may still be empty (a producer that has not filled them yet):
+       then there is no coupling / no forcing. Once filled they are read with
+       stride N and M, so their shape is checked at every k-cycle. */
+    const bool has_weights = !strlosc_array_empty(weights);
+    if (UNLIKELY(has_weights && !strlosc_matrix_ok(weights, n_osc, n_osc))) {
+        return csound->PerfError(csound, h, "[strlosc] array of weights must be 2-D of size NxN\n");
+    }
+
+    const bool has_gains = forces != NULL && !strlosc_array_empty(gains);
+    if (UNLIKELY(has_gains && !strlosc_matrix_ok(gains, n_osc, n_forces))) {
+        return csound->PerfError(csound, h, "[strlosc] gains must be a 2-D array of size N x M (oscillators x forces)\n");
+    }
+
     bool advance = *enable != FL(0.0);
     bool curr_reset = *reset != FL(0.0);
     bool trig = curr_reset && !*prev_reset;
@@ -1087,8 +1127,8 @@ static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
     cs_float *betas = beta->data;
 
 #ifdef USE_FLOAT
-    const bool coupled = advance && k != FL(0.0);
-    const bool forced = gains != NULL && forces != NULL;
+    const bool coupled = advance && k != FL(0.0) && has_weights;
+    const bool forced = has_gains;
     const size_t force_stride = forced ? forces->arrayMemberSize / sizeof(cs_float) : 0;
     const bool large_k = coupled && !strlosc_in_working_range(k);
     const cs_double coupling_step = k * dt;
@@ -1179,11 +1219,11 @@ static int32_t strlosc_arr_perf_helper(CSOUND *csound, OPDS *h, ARRAYDAT *real, 
         buffer[e_offset + n] = exp(-2.0 * (cs_double) lam[n] * dt);
     }
 
-    bool coupled = advance && k != 0.0;
+    bool coupled = advance && k != 0.0 && has_weights;
 
     cs_double *cpl = buffer + n_osc * 6;
 
-    bool forced = gains != NULL && forces != NULL;
+    bool forced = has_gains;
     size_t force_stride = 0;
     if (forced) {
         force_stride = forces->arrayMemberSize / sizeof(cs_float);
