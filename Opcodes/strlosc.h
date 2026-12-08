@@ -76,7 +76,7 @@
    where f_j is the single-oscillator equation above with the parameters of
    oscillator j. re[j] and im[j] are the outputs of oscillator j.
 
-   N is taken from W, which must be N x N. amp, freq, lambda, beta, amp0 and
+   N is taken from amp0. W must be N x N; amp, freq, lambda, beta, amp0 and
    phs must be 1-D arrays of length N; they have the same meaning as in the
    single oscillator, per oscillator. amp0 and phs are required (Csound has
    no optional array arguments). Oscillators that start identical stay
@@ -84,8 +84,10 @@
 
    W:k[][]  coupling weights. W[j][k] is how strongly oscillator j receives
             from oscillator k (row = receiver), so W need not be symmetric.
-            The diagonal is ignored. Values can change at k-rate; the size is
-            fixed at init.
+            The diagonal is ignored. Values can change at k-rate. W may
+            still be empty at init (a k-rate producer that fills it only at
+            perf): while it is empty there is no coupling. Negative weights
+            make the coupling repulsive and push the radius above A.
    K:k      global coupling strength (1/s). The sum is not normalised: for
             all-to-all coupling divide K (or W) by N if the synchronisation
             threshold should not depend on N. K = 0, or W = 0, gives N
@@ -105,8 +107,10 @@
    Strong coupling between very detuned oscillators can drive them all to 0
    (amplitude death), a known property of the model.
 
-   The amp, freq, lambda and beta arrays are checked at every k-cycle:
-   shortening one of them during performance is a performance error.
+   The amp, freq, lambda and beta arrays, and W and G once filled, are
+   checked at every k-cycle: changing the size of one of them during
+   performance is a performance error. Any of them may be empty at init;
+   amp, freq, lambda and beta must be filled by the first k-cycle.
 
    FORCED OSCILLATORS
 
@@ -131,8 +135,9 @@
             receives source m (row = receiver, as in W). A column of G sends
             one source to several oscillators; a row with several non-zero
             values mixes several sources into one oscillator. With G = 0 the
-            output is exactly that of strlosc. Values can change at k-rate;
-            the size is fixed at init. The single variant is the 1 x 1 case.
+            output is exactly that of strlosc. Values can change at k-rate.
+            G may still be empty at init, as W: while it is empty there is
+            no forcing. The single variant is the 1 x 1 case.
 
    The forcing is ignored while enable = 0 and by oscillators with amp = 0.
    It does not enter the coupling directly: a forced oscillator passes its
