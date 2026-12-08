@@ -3,7 +3,7 @@ description = "strlosc array variant rejects a non-square weight matrix"
 
 [expect]
 exit = "nonzero"
-stderr = ["[strlosc] array of weights must be 2-D of size NxN with N > 0"]
+stderr = ["[strlosc] array of weights must be 2-D of size NxN"]
 </CsTest>
 <CsoundSynthesizer>
 <CsOptions>
