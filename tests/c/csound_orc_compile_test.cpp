@@ -1434,6 +1434,263 @@ endop
     }
 }
 
+namespace {
+std::vector<std::string> instrument_opcodes(CSOUND *csound, int32_t instr)
+{
+    std::vector<std::string> names;
+    INSTRTXT *instrument = csound->engineState.instrtxtp[instr];
+    if (instrument == nullptr) return names;
+    for (const OPTXT *opcode = instrument->nxtop; opcode;
+         opcode = opcode->nxtop) {
+        const OENTRY *entry = opcode->t.oentry;
+        if (entry != nullptr && entry->opname != nullptr)
+            names.emplace_back(entry->opname);
+    }
+    return names;
+}
+
+int32_t count_opcode(const std::vector<std::string> &names,
+                     const char *prefix, size_t prefixLength)
+{
+    int32_t found = 0;
+    for (const std::string &name : names)
+        found += name.compare(0, prefixLength, prefix, prefixLength) == 0;
+    return found;
+}
+} // namespace
+
+TEST_F (OrcCompileTests, RangeForLoopLowersToCounterWithoutArray)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -d -m0"));
+    const char *orchestra = R"(
+instr 1
+  for i in [0 ... 5] do
+    prints "%d\n", i
+  od
+endin
+instr 2
+  for i in [0 ... 5, 2] do
+    prints "%d\n", i
+  od
+endin
+instr 3
+  for i in [5 ... 0, -1] do
+    prints "%d\n", i
+  od
+endin
+instr 4
+  for idx, v in [0 ... 5] do
+    prints "%d %d\n", idx, v
+  od
+endin
+instr 5
+  for k:k in [0 ... 5] do
+  od
+endin
+instr 6
+  for v in genarray(1, 3) do
+    prints "%d\n", v
+  od
+endin
+instr 7
+  for v in [1, 2, 3] do
+    prints "%d\n", v
+  od
+endin
+instr 8
+  for kidx in [0 ... 5] do
+  od
+endin
+instr 9
+  for iidx in [0 ... 5] do
+  od
+endin
+)";
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, orchestra));
+
+    struct Case { int32_t instr; const char *loopOp; };
+    /* instr 8 takes control rate from its name prefix, though the range holds
+       i values; instr 9 takes init rate from its prefix. */
+    const Case counterCases[] = {{1, "loople.i"}, {2, "loople.i"},
+                                 {3, "loopge.i"}, {4, "loople.i"},
+                                 {5, "loople.k"}, {8, "loople.k"},
+                                 {9, "loople.i"}};
+    for (const Case &c : counterCases) {
+        SCOPED_TRACE(c.instr);
+        const auto names = instrument_opcodes(csound, c.instr);
+        ASSERT_FALSE(names.empty());
+        EXPECT_EQ(0, count_opcode(names, "genarray", 8));
+        EXPECT_EQ(0, count_opcode(names, "lenarray", 8));
+        EXPECT_EQ(0, count_opcode(names, "##array_get", 11));
+        EXPECT_EQ(1, count_opcode(names, c.loopOp, std::strlen(c.loopOp)));
+    }
+
+    /* An explicit genarray call and a static array keep the array path. */
+    for (int32_t instr : {6, 7}) {
+        SCOPED_TRACE(instr);
+        const auto names = instrument_opcodes(csound, instr);
+        EXPECT_EQ(1, count_opcode(names, instr == 6 ? "genarray" : "##array_get",
+                                  instr == 6 ? 8 : 11));
+        EXPECT_EQ(0, count_opcode(names, "loople", 6));
+        EXPECT_EQ(0, count_opcode(names, "loopge", 6));
+    }
+}
+
+TEST_F (OrcCompileTests, RangeForLoopMatchesWhileLoopAtControlRate)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -d -m0"));
+    const char *orchestra = R"(
+sr = 44100
+ksmps = 1
+nchnls = 1
+0dbfs = 1
+instr 1
+  kUp:k = 0
+  for k:k in [0 ... 4] do
+    kUp += k
+  od
+  kPrefix:k = 0
+  for kidx in [0 ... 4] do
+    kPrefix += kidx
+  od
+  kStep:k = 0
+  for k:k in [0 ... 6, 2] do
+    kStep += k
+  od
+  kDown:k = 0
+  for k:k in [3 ... 0, -1] do
+    kDown += k
+  od
+  kEmpty:k = -1
+  for k:k in [3 ... 2] do
+    kEmpty += k
+  od
+  kPair:k = 0
+  for v:k, idx:k in [10 ... 20, 5] do
+    kPair += v + idx
+  od
+  kWhile:k = 0
+  kk:k = 0
+  while kk <= 4 do
+    kWhile += kk
+    kk += 1
+  od
+  chnset kUp, "up"
+  chnset kPrefix, "prefix"
+  chnset kStep, "step"
+  chnset kDown, "down"
+  chnset kEmpty, "empty"
+  chnset kPair, "pair"
+  chnset kWhile, "while"
+  turnoff
+endin
+)";
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, orchestra));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    csoundEventString(csound, "i1 0 0.05", 0);
+    ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+
+    EXPECT_EQ(10, csoundGetControlChannel(csound, "up", nullptr));
+    /* an unannotated k-prefixed loop variable runs at control rate */
+    EXPECT_EQ(10, csoundGetControlChannel(csound, "prefix", nullptr));
+    EXPECT_EQ(12, csoundGetControlChannel(csound, "step", nullptr));
+    EXPECT_EQ(6, csoundGetControlChannel(csound, "down", nullptr));
+    EXPECT_EQ(-1, csoundGetControlChannel(csound, "empty", nullptr));
+    EXPECT_EQ(48, csoundGetControlChannel(csound, "pair", nullptr));
+    EXPECT_EQ(csoundGetControlChannel(csound, "while", nullptr),
+              csoundGetControlChannel(csound, "up", nullptr));
+}
+
+TEST_F (OrcCompileTests, RangeForLoopBoundsAndStepFallbacks)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -d -m0"));
+    const char *orchestra = R"(
+instr 1
+  foo:i = 5
+  for i in [0 ... foo - 1] do
+  od
+endin
+instr 2
+  a:i[] fillarray 1, 2, 3
+  for i in [0 ... lenarray(a) - 1] do
+  od
+endin
+instr 3
+  for i in [0 ... 4, (2)] do
+  od
+endin
+instr 4
+  for i in [0 ... 4, +2] do
+  od
+endin
+instr 5
+  step:i = 2
+  for i in [0 ... 4, step] do
+  od
+endin
+instr 6
+  for i in [0 ... 4, p4] do
+  od
+endin
+instr 7
+  for i in [0 ... 4, 2*1] do
+  od
+endin
+instr 8
+  for iv:i, kidx in [0 ... 2] do
+  od
+endin
+instr 9
+  for iv:i, idx in [0 ... 2] do
+  od
+endin
+)";
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, orchestra));
+
+    /* Bounds may be expressions: the range still needs no array. The end
+       expression is evaluated once, so lenarray appears but genarray does
+       not. */
+    for (int32_t instr : {1, 2}) {
+        SCOPED_TRACE(instr);
+        const auto names = instrument_opcodes(csound, instr);
+        EXPECT_EQ(0, count_opcode(names, "genarray", 8));
+        EXPECT_EQ(0, count_opcode(names, "##array_get", 11));
+        EXPECT_EQ(1, count_opcode(names, "loople.i", 8));
+    }
+
+    /* Parenthesised and explicitly signed literal steps are literals. */
+    for (int32_t instr : {3, 4}) {
+        SCOPED_TRACE(instr);
+        const auto names = instrument_opcodes(csound, instr);
+        EXPECT_EQ(0, count_opcode(names, "genarray", 8));
+        EXPECT_EQ(1, count_opcode(names, "loople.i", 8));
+    }
+
+    /* Anything else in the step keeps the array lowering, which owns the rate
+       handling and the diagnostics. */
+    for (int32_t instr : {5, 6, 7}) {
+        SCOPED_TRACE(instr);
+        const auto names = instrument_opcodes(csound, instr);
+        EXPECT_EQ(1, count_opcode(names, "genarray", 8));
+        EXPECT_EQ(0, count_opcode(names, "loople", 6));
+        EXPECT_EQ(0, count_opcode(names, "loopge", 6));
+    }
+
+    /* A k-prefixed index name asks for control rate even when the value
+       variable is i-rate, so the mixed loop keeps the array lowering. */
+    {
+        const auto names = instrument_opcodes(csound, 8);
+        EXPECT_EQ(1, count_opcode(names, "genarray", 8));
+        EXPECT_EQ(0, count_opcode(names, "loople", 6));
+        EXPECT_EQ(1, count_opcode(names, "looplt.k", 8));
+    }
+    {
+        const auto names = instrument_opcodes(csound, 9);
+        EXPECT_EQ(0, count_opcode(names, "genarray", 8));
+        EXPECT_EQ(1, count_opcode(names, "loople.i", 8));
+    }
+}
+
 TEST_F (OrcCompileTests, testInitOnlyGeneratedGetterConsumers)
 {
     const char* orchestra = R"(

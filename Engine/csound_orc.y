@@ -710,6 +710,9 @@ expr    : function_call
 
 gen_array : '[' expr S_ELIPSIS2 expr_list  ']' {
             $$ = make_leaf(csound, LINE,LOCN, T_FUNCTION, make_token(csound, "genarray", NULL));
+            /* marks [a ... b] syntax, which for-in can lower to a counter
+               loop; the token's value field is unused for function nodes */
+            $$->value->value = 1;
             $$->right = $2;
             parser_append(csound, $$->right, $4);
              }

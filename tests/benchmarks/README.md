@@ -30,6 +30,15 @@ Record the compiler, CPU, precision and flags. Useful cases include block sizes
 positive and negative frequencies. Large frequencies also exercise multiple
 table wraps per sample. Do not use emulated x86 timings to justify an AVX2 path.
 
+## Range for-in loops
+
+[`range_loop/`](range_loop/README.md) compares a for-in loop over a literal
+range against the equivalent while loop, at init time and at control rate. On
+builds that lower `[a ... b]` to `genarray`, the loop allocates and fills an
+N-element array; on builds that lower it to a counter, it allocates nothing.
+It is a wall-clock microbenchmark, not a pass/fail CI check. Run it with the
+built `csound` executable; see the linked README for the workload and method.
+
 ## Array slice views
 
 [`sliceview/`](sliceview/README.md) compares windowed access through a shared
