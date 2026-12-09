@@ -16,29 +16,44 @@ const ENOTSUP = 58;
 const EAGAIN = 6;
 const MAX_OUTPUT = 16000;
 
-const clockOriginNow = () => globalThis.performance?.timeOrigin ?? 0;
-const monotonicMilliseconds = (clockOrigin) => {
-  if (globalThis.performance) return performance.timeOrigin + performance.now() - clockOrigin;
-  // AudioWorklet exposes its sample clock, but has no performance object.
-  return typeof globalThis["currentTime"] === "number"
-    ? globalThis["currentTime"] * 1000
-    : Date.now() - clockOrigin;
-};
-/** @return {bigint} */
-const nowNanoseconds = (id, clockOrigin) =>
-  BigInt(Math.floor((id === 0 ? Date.now() : monotonicMilliseconds(clockOrigin)) * 1e6));
+export function getPerformanceTimeOrigin() {
+  const origin = globalThis.performance?.timeOrigin;
+  return Number.isFinite(origin) ? origin : undefined;
+}
+
+export function createMonotonicClock(clockOrigin = undefined) {
+  const performance = globalThis.performance;
+  const origin = Number.isFinite(clockOrigin) ? clockOrigin : undefined;
+  if (typeof performance?.now === "function") {
+    // Both origins must be known to align timestamps across workers.
+    const timeOrigin = origin === undefined ? undefined : performance.timeOrigin;
+    const offset =
+      origin !== undefined && Number.isFinite(timeOrigin) ? timeOrigin - origin : 0;
+    return () => performance.now() + offset;
+  }
+  const start = origin ?? Date.now();
+  let elapsed = 0;
+  return () => {
+    elapsed = Math.max(elapsed, Date.now() - start);
+    return elapsed;
+  };
+}
 
 export function createWasiClockImports({
   memory,
   control,
   mayBlock = false,
   waitIndex = 0,
-  clockOrigin = clockOriginNow(),
+  clockOrigin,
+  monotonicNow,
 }) {
+  const readMonotonic = monotonicNow ?? createMonotonicClock(clockOrigin);
+  /** @return {bigint} */
+  const nowNanoseconds = (id) => BigInt(Math.floor((id === 0 ? Date.now() : readMonotonic()) * 1e6));
   return {
     "clock_time_get": (id, precision, pointer) => {
       if (id !== 0 && id !== 1) return EINVAL;
-      new DataView(memory.buffer).setBigUint64(pointer, nowNanoseconds(id, clockOrigin), true);
+      new DataView(memory.buffer).setBigUint64(pointer, nowNanoseconds(id), true);
       return 0;
     },
     "clock_res_get": (id, pointer) => {
@@ -57,7 +72,7 @@ export function createWasiClockImports({
       const flags = view.getUint16(input + 40, true);
       if ((clock !== 0 && clock !== 1) || flags > 1) return EINVAL;
       let delay = view.getBigUint64(input + 24, true);
-      if (flags === 1) delay -= nowNanoseconds(clock, clockOrigin);
+      if (flags === 1) delay -= nowNanoseconds(clock);
       if (mayBlock && control) {
         const expected = Atomics.load(control, waitIndex);
         if (Atomics.load(control, 0) !== 0) throw new Error("WASI thread host stopped");
@@ -81,6 +96,7 @@ export function createWasiThreadEnvironment({
   memory,
   postMessage,
   decodeText = (bytes) => new TextDecoder().decode(bytes),
+  hostMonotonicNow = createMonotonicClock(),
 }) {
   const streamBuffer = [];
   const messagePort = { post: postMessage };
@@ -88,6 +104,7 @@ export function createWasiThreadEnvironment({
     decodeText(new Uint8Array(memory.buffer, pointer, Math.min(length, MAX_OUTPUT)).slice());
   return {
     "memory": memory,
+    "csoundWasiJsMonotonicTime": hostMonotonicNow,
     "csoundWasiJsSupportsThreads": () => 1,
     "csoundWasiApiComplete": (id, generation, status, number, pointer) => {
       /** @type {number|string} */
@@ -132,13 +149,14 @@ export function createWasiThreadImports({
   index,
   clockOrigin,
   postMessage,
+  hostMonotonicNow = createMonotonicClock(clockOrigin),
 }) {
   const clocks = createWasiClockImports({
     memory,
     control,
     mayBlock: true,
     waitIndex: 1 + index * 3,
-    clockOrigin,
+    monotonicNow: hostMonotonicNow,
   });
   const emptySizes = (count, size) => {
     const view = new DataView(memory.buffer);
@@ -202,7 +220,7 @@ export function createWasiThreadImports({
     return undefined;
   };
   return {
-    "env": createWasiThreadEnvironment({ memory, postMessage }),
+    "env": createWasiThreadEnvironment({ memory, postMessage, hostMonotonicNow }),
     "wasi_snapshot_preview1": wasi,
     "wasi": { "thread-spawn": nestedSpawn },
   };

@@ -16,6 +16,7 @@ const wasi = new WASI();
 wasi.setMemory(memory);
 let hostSupportsThreads = true;
 let threadSpawns = 0;
+let elapsedMilliseconds = 1234.25;
 const imports = wasi.getImports(module);
 imports.wasi = {
   "thread-spawn": () => {
@@ -29,6 +30,7 @@ imports.env = {
   csoundLoadModules: () => 0,
   csoundLoadExternals: () => 0,
   csoundWasiJsMessageCallback() {},
+  csoundWasiJsMonotonicTime: () => elapsedMilliseconds,
   csoundWasiApiComplete() {},
   csoundWasiJsSystem: () => -1,
   csoundWasiJsReadlineCallback() {},
@@ -54,6 +56,12 @@ function stringCall(name, source, ...arguments_) {
 }
 
 const compile = (source) => stringCall("csoundCompileOrc", source, 0);
+const readSystemTime = () => stringCall("csoundEvalCode", "iNow systime\nreturn iNow\n");
+assert.equal(readSystemTime(), 1234);
+elapsedMilliseconds = 1250.75;
+assert.equal(readSystemTime(), 1251);
+api.csoundResetWasi(csound);
+
 hostSupportsThreads = false;
 assert.equal(api.csoundSupportsRealtime(), 0);
 assert.equal(stringCall("csoundSetOption", "--realtime"), 0);

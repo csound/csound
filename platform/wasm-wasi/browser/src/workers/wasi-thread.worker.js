@@ -63,8 +63,8 @@ globalThis.addEventListener("message", ({ data }) => {
               memory: data["memory"],
               control,
               index: data["index"],
-              clockOrigin: data["clockOrigin"],
               postMessage,
+              hostMonotonicNow: imports["env"]["csoundWasiJsMonotonicTime"],
             }),
         }),
       );

@@ -1656,7 +1656,7 @@ CS_NOINLINE int32_t csoundInitStaticModules(CSOUND *csound)
   int32_t length;
   OENTRY  *opcodlst_n;
   const INITFN staticmodules[] = {
-#if defined(LINUX) || defined(__MACH__)
+#if defined(LINUX) || defined(__MACH__) || defined(CSOUND_WASI_BROWSER)
     cpumeter_localops_init,
 #endif
     counter_localops_init,

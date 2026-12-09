@@ -135,13 +135,14 @@ class WasiExit extends Error {
 // WASI imports select syscall methods by name.
 /** @unrestricted */
 export class WASI {
-  constructor({ filesystem, root = "/", args, preopens } = {}) {
+  constructor({ filesystem, root = "/", args, preopens, monotonicNow } = {}) {
     this.filesystem = filesystem || { nodes: new Map(), nextInode: 1 };
     this.root = root;
     this.cwd = "/";
     this.command = args !== undefined;
     this.args = (args || []).map((arg) => encoder.encode(arg));
     this.preopens = preopens || {};
+    this.monotonicNow = monotonicNow;
     this.CPUTIME_START = Date.now();
     /** @type {WebAssembly.Memory|undefined} */
     this.memory = undefined;
@@ -166,7 +167,12 @@ export class WASI {
   }
 
   createCommand(args) {
-    return new WASI({ filesystem: this.filesystem, root: this.storagePath(this.cwd), args });
+    return new WASI({
+      filesystem: this.filesystem,
+      root: this.storagePath(this.cwd),
+      args,
+      monotonicNow: this.monotonicNow,
+    });
   }
 
   start(instance) {
@@ -387,7 +393,7 @@ export class WASI {
         break;
       }
       case constants.WASI_CLOCK_MONOTONIC: {
-        ms = getGlobalScope().performance?.now() ?? Date.now();
+        ms = this.monotonicNow?.() ?? getGlobalScope().performance?.now() ?? Date.now();
         break;
       }
       case constants.WASI_CLOCK_PROCESS_CPUTIME_ID:
