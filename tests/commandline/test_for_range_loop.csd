@@ -307,6 +307,18 @@ instr 8
   // visits 0, 2 and 4
   assertEquals(icount, 3)
   assertEquals(i, 5)
+
+  // the indexed form uses the value variable as the counter as well, while the
+  // index keeps counting completed iterations
+  icount = 0
+  for v, idx in [0 ... 5] do
+    icount += 1
+    v = v + 1
+  od
+  // visits 0, 2 and 4
+  assertEquals(icount, 3)
+  assertEquals(v, 5)
+  assertEquals(idx, 2)
 endin
 
 // nested loops

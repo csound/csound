@@ -2881,7 +2881,7 @@ static TREE *expand_range_for_statement(CSOUND *csound, TREE *current,
     ? copy_range_arg(csound, range->right->next->next) : NULL;
   int32_t hasIndex = current->left->next != NULL;
   char *sName = NULL, *eName = NULL, *dName = NULL;
-  char *vName = NULL, *aName = NULL;
+  char *aName = NULL;
   TREE *sIdent = range_synth_var(csound, typeTable, isPerfRate, &sName);
   TREE *eIdent = range_synth_var(csound, typeTable, isPerfRate, &eName);
   TREE *dIdent = range_synth_var(csound, typeTable, isPerfRate, &dName);
@@ -2932,12 +2932,12 @@ static TREE *expand_range_for_statement(CSOUND *csound, TREE *current,
   last->next = emptyGoto;
   last = emptyGoto;
 
-  TREE *valueIdent = NULL;
+  /* The user's value variable is the iteration counter in both forms, so a
+     body assignment to it changes the remaining iterations, as it would in
+     the equivalent while loop. The optional index keeps its own counter. */
+  TREE *valueIdent = current->left;
   TREE *indexIdent = NULL;
-  if (!hasIndex) {
-    valueIdent = current->left;
-  } else {
-    valueIdent = range_synth_var(csound, typeTable, isPerfRate, &vName);
+  if (hasIndex) {
     CS_VARIABLE *old = find_var_from_pools(
       csound, current->left->next->value->lexeme,
       current->left->next->value->lexeme, typeTable);
@@ -2965,11 +2965,6 @@ static TREE *expand_range_for_statement(CSOUND *csound, TREE *current,
   last->next = loopLabel;
   last = loopLabel;
 
-  if (hasIndex) {
-    last->next = range_assign(csound, copy_node(csound, current->left),
-                              copy_node(csound, valueIdent));
-    last = last->next;
-  }
   if (current->right->right != NULL) {
     last->next = current->right->right;
     last = tree_tail(last);
@@ -3005,30 +3000,34 @@ static TREE *expand_range_for_statement(CSOUND *csound, TREE *current,
      iterations, so undo that final step here. A break jumps to the end label
      and keeps the value of the iteration it left from. */
   TREE *fixup = create_empty_token(csound);
-  if (hasIndex) {
-    fixup->value = make_token(csound, "##subin", NULL);
-    fixup->type = S_SUBIN;
-    fixup->value->type = S_SUBIN;
-    fixup->left = copy_node(csound, indexIdent);
-    fixup->right = range_one(csound);
-  } else {
-    fixup->value = make_token(csound, stepSign > 0 ? "##subin" : "##addin",
-                              NULL);
-    fixup->type = stepSign > 0 ? S_SUBIN : S_ADDIN;
-    fixup->value->type = fixup->type;
-    fixup->left = copy_node(csound, valueIdent);
-    fixup->right = stepSign > 0 ? copy_node(csound, dIdent)
-                                : copy_node(csound, aIdent);
-  }
+  fixup->value = make_token(csound, stepSign > 0 ? "##subin" : "##addin", NULL);
+  fixup->type = stepSign > 0 ? S_SUBIN : S_ADDIN;
+  fixup->value->type = fixup->type;
+  fixup->left = copy_node(csound, valueIdent);
+  fixup->right = stepSign > 0 ? copy_node(csound, dIdent)
+                              : copy_node(csound, aIdent);
   loopOp->next = fixup;
-  fixup->next = breakLabel;
+  last = fixup;
+
+  /* The index counter is restored with its own statement, separate from the
+     value counter's. */
+  if (hasIndex) {
+    TREE *indexFixup = create_empty_token(csound);
+    indexFixup->value = make_token(csound, "##subin", NULL);
+    indexFixup->type = S_SUBIN;
+    indexFixup->value->type = S_SUBIN;
+    indexFixup->left = copy_node(csound, indexIdent);
+    indexFixup->right = range_one(csound);
+    last->next = indexFixup;
+    last = indexFixup;
+  }
+  last->next = breakLabel;
   breakLabel->next = current->next;
 
   csound->Free(csound, sName);
   csound->Free(csound, eName);
   csound->Free(csound, dName);
   if (aName != NULL) csound->Free(csound, aName);
-  if (vName != NULL) csound->Free(csound, vName);
 
   targets->continueTargetIdent = contIdent;
   targets->breakTargetIdent = breakIdent;
