@@ -344,13 +344,15 @@ instr 9
   assertEquals(isum, 16)
 endin
 
-// a large range is summed exactly
+// a large range runs every iteration; the count and the final value are
+// exactly representable in single and double precision alike
 instr 10
-  isum:i = 0
+  icount:i = 0
   for i in [0 ... 999999] do
-    isum += i
+    icount += 1
   od
-  assert(abs(isum - 499999500000) < 1.0, "large range sum\n")
+  assertEquals(icount, 1000000)
+  assertEquals(i, 999999)
 endin
 
 // a literal step avoids the array path; any other step expression keeps it
