@@ -225,25 +225,7 @@ typedef struct {
   int64_t streamStart;
 } SWTAMP_KSWT;
 
-typedef struct {
-  OPDS h;
-  SWTDAT *out;
-  SWTDAT *in;
-  cs_float *kgain;
-  int32_t satmode;
-  cs_float drive;
-  FUNC *ftp;
-  int32_t fn;
-  int32_t N;
-  int32_t H;
-  int32_t J;
-  int32_t bands;
-  int32_t capacity;
-  int32_t historyCount;
-  uint64_t lastFrame;
-  uint64_t generation;
-  int64_t streamStart;
-} SWTAMP_SWTK;
+typedef SWTAMP SWTAMP_SWTK;
 
 int32_t swt_alloc_aux(CSOUND *csound, size_t nbytes, SWT_AUXCH *aux);
 void swt_free_aux(CSOUND *csound, SWT_AUXCH *aux);
@@ -253,8 +235,6 @@ int32_t swt_history_overrun(const SWTDAT *frame, uint64_t cursor);
 
 const cs_float *swt_get_coefficients(int32_t family, int32_t order,
                                   int32_t *length);
-int32_t swt_band_offset(const SWTDAT *frame, int32_t band);
-int32_t swt_band_size(const SWTDAT *frame, int32_t band);
 int32_t swt_forward(const cs_float *low, const cs_float *high, int32_t length,
                     int32_t N, int32_t J, cs_float *work, cs_float *tmp,
                     cs_float *frame);
@@ -304,25 +284,7 @@ typedef struct {
   int64_t streamStart2;
 } SWTMIX;
 
-typedef struct {
-  OPDS h;
-  SWTDAT *out;
-  SWTDAT *in1;
-  SWTDAT *in2;
-  int32_t N;
-  int32_t H;
-  int32_t J;
-  int32_t bands;
-  int32_t capacity;
-  int32_t historyCount;
-  uint64_t lastFrame;
-  uint64_t cursor1;
-  uint64_t cursor2;
-  uint64_t generation1;
-  uint64_t generation2;
-  int64_t streamStart1;
-  int64_t streamStart2;
-} SWTMIXADD;
+typedef SWTMIX SWTMIXADD;
 
 typedef struct {
   OPDS h;
