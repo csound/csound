@@ -2929,17 +2929,17 @@ static void swt_seamix_reset_state(SWTSEAMIX *p) {
 
 int32_t swtseamixset(CSOUND *csound, SWTSEAMIX *p) {
   if (p == NULL || p->in1 == NULL || p->in2 == NULL || p->out == NULL) return NOTOK;
+  if (swt_mix_common_init(csound, p->out, p->in1, p->in2, &p->lastFrame,
+                          &p->cursor1, &p->cursor2,
+                          &p->generation1, &p->generation2,
+                          &p->streamStart1, &p->streamStart2, "swtseamix") != OK)
+    return NOTOK;
   p->N = p->in1->framesize;
   p->H = p->in1->hopsize;
   p->J = p->in1->levels;
   p->bands = p->J + 1;
   p->capacity = p->in1->capacity;
   p->historyCount = p->in1->historyCount;
-  if (swt_mix_common_init(csound, p->out, p->in1, p->in2, &p->lastFrame,
-                          &p->cursor1, &p->cursor2,
-                          &p->generation1, &p->generation2,
-                          &p->streamStart1, &p->streamStart2, "swtseamix") != OK)
-    return NOTOK;
   p->activeMode = -1;
   p->activeMetric = -1;
   {
