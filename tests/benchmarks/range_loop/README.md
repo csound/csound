@@ -46,15 +46,19 @@ run-to-run variation):
 
 ```text
 i-time N=1000000 reps=5
-for   best=0.072055 s  (72.1 ns/iteration)
-while best=0.150528 s  (150.5 ns/iteration)
-for/while time ratio=0.479  (1.0 means the loop costs nothing extra)
-checksum=4999995000000.0
+for   best=0.078167 s  (78.2 ns/iteration)
+while best=0.203361 s  (203.4 ns/iteration)
+for/while time ratio=0.384  (1.0 means the loop costs nothing extra)
+range checksum=2499997500000.0
+while checksum=2499997500000.0
+checksums match=1
 k-time N=100000 reps=5
-for   best=0.001880 s  (18.8 ns/iteration)
-while best=0.005051 s  (50.5 ns/iteration)
-for/while time ratio=0.372  (1.0 means the loop costs nothing extra)
-checksum=49999500000.0
+for   best=0.004323 s  (43.2 ns/iteration)
+while best=0.012660 s  (126.6 ns/iteration)
+for/while time ratio=0.341  (1.0 means the loop costs nothing extra)
+range checksum=24999750000.0
+while checksum=24999750000.0
+checksums match=1
 ```
 
 Baseline build (genarray lowering) for the same file, median of seven
@@ -68,8 +72,10 @@ candidate  i-for  86.5 ns   i-while 226.1 ns   k-for  66.0 ns   k-while 159.4 ns
 The while loop is the control: it is unchanged between the two builds. The
 for-in form is about 1.8x faster at init time and 1.6x faster at control rate.
 The ratio is `for time / while time`, so a value below 1 means the for-in form
-is faster than the explicit loop. Both paths print the same checksum, so the
-timings compare identical work.
+is faster than the explicit loop. Each path accumulates its own checksum, and
+the benchmark prints both plus a `checksums match=1` line, so the two timings
+can be seen to cover the same values. A `match=0` would mean the paths did
+different work and the comparison is meaningless.
 
 ## Method
 
@@ -78,8 +84,8 @@ timings compare identical work.
 - The k-time workload repeats its loops inside one control period so the
   measurement is not dominated by note and control-cycle overhead.
 - Absolute times and the ratio vary with host, cache state, and system load.
-- Both loops accumulate into a variable that is printed at the end, so the
-  body cannot be optimized away.
+- Each loop accumulates into its own checksum, printed at the end, so the body
+  cannot be optimized away and the two paths are compared against each other.
 
 For A/B comparisons, build the baseline and candidate with identical flags in
 separate worktrees, alternate their runs, repeat each at least five times, and

@@ -28,7 +28,8 @@ instr 1
   iN init 1000000
   iReps init 5
 
-  iChecksum init 0
+  iRangeChecksum init 0
+  iWhileChecksum init 0
 
   ; --- counter-backed range loop ---
   iBestRange init 1e9
@@ -41,7 +42,7 @@ instr 1
     od
     iT1 rtclock
     iBestRange = (iT1 - iT0 < iBestRange) ? iT1 - iT0 : iBestRange
-    iChecksum += iSum
+    iRangeChecksum += iSum
     iRep += 1
   od
 
@@ -58,7 +59,7 @@ instr 1
     od
     iT1 rtclock
     iBestWhile = (iT1 - iT0 < iBestWhile) ? iT1 - iT0 : iBestWhile
-    iChecksum += iSum
+    iWhileChecksum += iSum
     iRep += 1
   od
 
@@ -69,14 +70,18 @@ instr 1
          iBestWhile, 1e9 * iBestWhile / iN)
   printf("for/while time ratio=%.3f  (1.0 means the loop costs nothing extra)\n", 1, \
          iBestRange / iBestWhile)
-  printf("checksum=%.1f\n", 1, iChecksum)
+  iMatch:i = (iRangeChecksum == iWhileChecksum) ? 1 : 0
+  printf("range checksum=%.1f\n", 1, iRangeChecksum)
+  printf("while checksum=%.1f\n", 1, iWhileChecksum)
+  printf("checksums match=%d\n", 1, iMatch)
 endin
 
 instr 2
   kN init 100000
   kReps init 5
 
-  kChecksum:k = 0
+  kRangeChecksum:k = 0
+  kWhileChecksum:k = 0
 
   ; --- counter-backed range loop ---
   kBestRange:k = 1e9
@@ -89,7 +94,7 @@ instr 2
     od
     kT1:k rtclock
     kBestRange = (kT1 - kT0 < kBestRange) ? kT1 - kT0 : kBestRange
-    kChecksum += kSum
+    kRangeChecksum += kSum
     kRep += 1
   od
 
@@ -106,7 +111,7 @@ instr 2
     od
     kT1 rtclock
     kBestWhile = (kT1 - kT0 < kBestWhile) ? kT1 - kT0 : kBestWhile
-    kChecksum += kSum
+    kWhileChecksum += kSum
     kRep += 1
   od
 
@@ -117,7 +122,10 @@ instr 2
          kBestWhile, 1e9 * kBestWhile / kN)
   printf("for/while time ratio=%.3f  (1.0 means the loop costs nothing extra)\n", 1, \
          kBestRange / kBestWhile)
-  printf("checksum=%.1f\n", 1, kChecksum)
+  kMatch:k = (kRangeChecksum == kWhileChecksum) ? 1 : 0
+  printf("range checksum=%.1f\n", 1, kRangeChecksum)
+  printf("while checksum=%.1f\n", 1, kWhileChecksum)
+  printf("checksums match=%d\n", 1, kMatch)
   turnoff
 endin
 
