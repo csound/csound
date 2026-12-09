@@ -2880,11 +2880,12 @@ static TREE *expand_range_for_statement(CSOUND *csound, TREE *current,
   TREE *stepExpr = range->right->next->next != NULL
     ? copy_range_arg(csound, range->right->next->next) : NULL;
   int32_t hasIndex = current->left->next != NULL;
-  char *sName = NULL, *eName = NULL, *dName = NULL;
+  char *sName = NULL, *eName = NULL, *dName = NULL, *prevName = NULL;
   char *aName = NULL;
   TREE *sIdent = range_synth_var(csound, typeTable, isPerfRate, &sName);
   TREE *eIdent = range_synth_var(csound, typeTable, isPerfRate, &eName);
   TREE *dIdent = range_synth_var(csound, typeTable, isPerfRate, &dName);
+  TREE *prevIdent = range_synth_var(csound, typeTable, isPerfRate, &prevName);
   TREE *aIdent = NULL;
 
   /* Hoist the bounds and step out of the loop: expression expansion must not
@@ -2938,17 +2939,21 @@ static TREE *expand_range_for_statement(CSOUND *csound, TREE *current,
   TREE *valueIdent = current->left;
   TREE *indexIdent = NULL;
   if (hasIndex) {
-    CS_VARIABLE *old = find_var_from_pools(
-      csound, current->left->next->value->lexeme,
-      current->left->next->value->lexeme, typeTable);
+    char *indexName = current->left->next->value->lexeme;
+    indexIdent = range_ident(csound, indexName);
+    CS_VARIABLE *old = find_var_from_pools(csound, indexName, indexName,
+                                           typeTable);
     if (old != NULL)
       csound->Warning(csound, Str("redefining variable %s in loop (type: %s)\n"
                                   "\t - now using %s type, line %d\n"),
                       old->varName, old->varType->varTypeName,
                       isPerfRate ? "k" : "i", current->line);
-    add_arg(csound, current->left->next->value->lexeme,
-            isPerfRate ? "k" : "i", typeTable, NULL);
-    indexIdent = range_ident(csound, current->left->next->value->lexeme);
+    add_arg(csound, indexName, isPerfRate ? "k" : "i", typeTable, NULL);
+    /* Detach the index from the value identifier before it is copied: a copy
+       would carry it as a second output, turning the single value assignment
+       into a multi-output assignment (minit at control rate). The index is
+       initialised by its own assignment below. */
+    current->left->next = NULL;
   }
 
   last->next = range_assign(csound, copy_node(csound, valueIdent),
@@ -2957,10 +2962,8 @@ static TREE *expand_range_for_statement(CSOUND *csound, TREE *current,
   if (hasIndex) {
     /* The optional index counts completed iterations, as the array index
        did. */
-    last->next = range_assign(csound, copy_node(csound, indexIdent),
-                              range_int(csound, 0));
+    last->next = range_assign(csound, indexIdent, range_int(csound, 0));
     last = last->next;
-    current->left->next = NULL;
   }
   last->next = loopLabel;
   last = loopLabel;
@@ -2983,6 +2986,15 @@ static TREE *expand_range_for_statement(CSOUND *csound, TREE *current,
     last = increment;
   }
 
+  /* Remember the value the iteration works with before the loop opcode steps
+     it. On a normal exit the counter is either one step past the last value or,
+     when the step could not move it, still equal to the pre-step value; the
+     saved value restores the last iteration's value in both cases without
+     reconstructing it by inverse arithmetic. */
+  last->next = range_assign(csound, copy_node(csound, prevIdent),
+                            copy_node(csound, valueIdent));
+  last = last->next;
+
   TREE *loopOp = create_opcode_token(
     csound, stepSign > 0 ? (isPerfRate ? "loople.k" : "loople.i")
                          : (isPerfRate ? "loopge.k" : "loopge.i"));
@@ -2994,18 +3006,12 @@ static TREE *expand_range_for_statement(CSOUND *csound, TREE *current,
     range_ident(csound, loopLabel->value->lexeme);
   last->next = loopOp;
 
-  /* The loop opcode steps before it tests, so on a normal exit the counters
-     are one step past the last iteration. The array lowering left the loop
-     variable holding the last value it read and the index counting completed
-     iterations, so undo that final step here. A break jumps to the end label
-     and keeps the value of the iteration it left from. */
-  TREE *fixup = create_empty_token(csound);
-  fixup->value = make_token(csound, stepSign > 0 ? "##subin" : "##addin", NULL);
-  fixup->type = stepSign > 0 ? S_SUBIN : S_ADDIN;
-  fixup->value->type = fixup->type;
-  fixup->left = copy_node(csound, valueIdent);
-  fixup->right = stepSign > 0 ? copy_node(csound, dIdent)
-                              : copy_node(csound, aIdent);
+  /* The array lowering left the loop variable holding the last value it read
+     and the index counting completed iterations. A break jumps to the end
+     label and keeps the value of the iteration it left from, so both restores
+     run only on a normal exit. */
+  TREE *fixup = range_assign(csound, copy_node(csound, valueIdent),
+                            copy_node(csound, prevIdent));
   loopOp->next = fixup;
   last = fixup;
 
@@ -3027,6 +3033,7 @@ static TREE *expand_range_for_statement(CSOUND *csound, TREE *current,
   csound->Free(csound, sName);
   csound->Free(csound, eName);
   csound->Free(csound, dName);
+  csound->Free(csound, prevName);
   if (aName != NULL) csound->Free(csound, aName);
 
   targets->continueTargetIdent = contIdent;

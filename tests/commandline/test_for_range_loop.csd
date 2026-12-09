@@ -137,6 +137,14 @@ instr 3
     icount += 1
   od
   assertEquals(icount, 4)
+
+  // after a normal exit the loop variable is exactly the value the last
+  // iteration saw, not that value reconstructed from the stepped counter
+  lastSeen:i = -1
+  for x in [0 ... 0.3, 0.1] do
+    lastSeen = x
+  od
+  assertEquals(x, lastSeen)
 endin
 
 // bounds may be variables, array elements or expressions
@@ -293,6 +301,21 @@ instr 7
   assertEquals(icount, 3)
   assertEquals(v, 3)
   assertEquals(idx, 3)
+endin
+
+// when the step cannot move the counter the loop exits and keeps the value it
+// last iterated, without reconstructing it by inverse arithmetic
+instr 16
+  ibig:i = 10000000000000000.0
+  for v in [ibig ... ibig, 1] do
+  od
+  assertEquals(v, ibig)
+
+  // the indexed form restores the value and the index separately
+  for iv, ij in [ibig ... ibig, 1] do
+  od
+  assertEquals(iv, ibig)
+  assertEquals(ij, 0)
 endin
 
 // the loop variable is the control variable, as in the equivalent while loop:
@@ -517,6 +540,7 @@ i12 0.011 0.001
 i13 0.012 0.001
 i14 0.013 0.001
 i15 0.014 0.001
+i16 0.015 0.001
 i20 0.020 0.003
 i22 0.020 0.003
 i21 0.030 0.001
