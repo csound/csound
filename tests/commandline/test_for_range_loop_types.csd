@@ -14,6 +14,9 @@ ksmps = 1
 nchnls = 1
 #include "libassert.orc"
 
+// a named element type whose name starts with i
+struct item x:i, y:i
+
 // an undeclared, unannotated k-prefixed name takes the rate of its prefix,
 // even when the range holds i values
 instr 1
@@ -135,6 +138,24 @@ instr 8
   chnset sumIt(2), "udoarg"
 endin
 
+// named element types keep their declared type, even when the name of the
+// type starts with the letter of an i-rate scalar; only a plain i element
+// takes control rate from a k-prefixed variable name
+instr 10
+  pairs:item[] init 2
+  pairs[0].x = 3
+  pairs[0].y = 4
+  pairs[1].x = 5
+  pairs[1].y = 6
+  isum:i = 0
+  for kpair in pairs do
+    assert(strcmp(typeof(kpair), "item") == 0, "struct elements keep their type\n")
+    isum += kpair.x + kpair.y
+  od
+  assertEquals(isum, 18)
+  assert(strcmp(typeof(kpair), "item") == 0, "struct type after loop\n")
+endin
+
 // printtype reports the type of a loop variable without asserting on its text
 instr 9
   for kidx in [0 ... 0] do
@@ -190,6 +211,7 @@ i6 0.005 0.001
 i7 0.006 0.001
 i8 0.007 0.001
 i9 0.008 0.001
+i10 0.009 0.001
 i20 0.020 0.003
 i21 0.030 0.001
 e

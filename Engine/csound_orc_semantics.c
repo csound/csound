@@ -4359,13 +4359,16 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
         if(current->left->value->optype != NULL) {
           csoundFree(csound, typ);
           typ = csoundStrdup(csound, current->left->value->optype);
-        } else if(*typ == 'i' &&
+        } else if(!strcmp(typ, "i") &&
                   current->left->value->lexeme != NULL &&
                   current->left->value->lexeme[0] == 'k') {
           // A new loop variable takes the rate its legacy name prefix asks
           // for: a k-prefixed name over an i-rate range runs at control rate
           // rather than following the element type. An i-prefixed name over a
           // k-rate range keeps the k-rate of the range, which it can hold.
+          // Only the plain i-rate scalar element changes rate; named element
+          // types such as a struct "item" or an array type "i[]" keep their
+          // declared type, or member and index access would fail.
           csoundFree(csound, typ);
           typ = csoundStrdup(csound, "k");
         }
