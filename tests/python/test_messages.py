@@ -14,7 +14,6 @@ import ctcsound
 # From msg_attr.h
 TYPE_MASK = 0x7000
 ERROR = 0x1000
-INFO = 0x6000
 
 ORCHESTRA = """sr = 48000
 ksmps = 64
@@ -100,7 +99,7 @@ class TestMessages(unittest.TestCase):
     def test_a_run_reports_itself_as_information(self):
         said = self.performed('i 1 0 0.01\ns\ni 1 0 0.01\ne\n')
         errors = ''.join(text for kind, text in said if kind == ERROR)
-        information = ''.join(text for kind, text in said if kind == INFO)
+        information = ''.join(text for kind, text in said if kind == ctcsound.CSOUNDMSG_INFO)
         for line in REPORT:
             self.assertNotIn(line, errors)
             self.assertIn(line, information)
