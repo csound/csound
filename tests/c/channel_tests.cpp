@@ -156,6 +156,40 @@ void outputCallback(CSOUND *csound,
 
 }
 
+static int stringOutvalueCallbackCalls;
+
+void stringOutvalueCallback(CSOUND *csound,
+                            const char *channelName,
+                            void *channelValuePtr,
+                            void *channelType)
+{
+    (void) csound;
+    (void) channelType;
+    if (strcmp(channelName, "stringouttest") == 0) {
+        ASSERT_STREQ((char *) channelValuePtr, "hello");
+        stringOutvalueCallbackCalls++;
+    }
+}
+
+TEST_F (ChannelTests, StringOutvalueOnlyCallsBackAtPerformance)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"ORC(
+        instr 1
+          outvalue "stringouttest", "hello"
+        endin
+        schedule(1, 0, 1)
+    )ORC"));
+    stringOutvalueCallbackCalls = 0;
+    csoundSetOutputChannelCallback(csound,
+                                   (channelCallback_t) stringOutvalueCallback);
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    EXPECT_EQ(0, stringOutvalueCallbackCalls);
+    ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+    EXPECT_EQ(1, stringOutvalueCallbackCalls);
+    ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+    EXPECT_EQ(2, stringOutvalueCallbackCalls);
+}
+
 TEST_F (ChannelTests, ChannelCallbacks)
 {
     csoundCompileOrc(csound, orc3);

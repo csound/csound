@@ -2648,8 +2648,8 @@ int32_t outvalset_string_S(CSOUND *csound, OUTVAL *p)
   if (UNLIKELY(err))
     return print_chn_err(p, err);
 
-  /* send output now for use during i-pass */
-  koutvalS(csound, p);
+  /* The callback is only triggered at performance time, so that an
+     outvalue cannot fire at init unless the user gates it explicitly. */
   if (!csound->OutputChannelCallback_) {
     csound->Warning(csound,Str("OutputChannelCallback not set.\n"));
   }
