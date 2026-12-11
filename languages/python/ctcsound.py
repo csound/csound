@@ -85,6 +85,9 @@ CSOUND_SIGNAL = -5          # Termination requested by SIGINT or SIGTERM.
 #
 CSOUND_EXITJMP_SUCCESS = 256
 
+# Informational messages in the message buffer and message callbacks (msg_attr.h).
+CSOUNDMSG_INFO = 0x6000
+
 #
 # Flags for csoundInitialize().
 #
