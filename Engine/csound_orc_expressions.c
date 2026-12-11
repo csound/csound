@@ -2776,6 +2776,284 @@ TREE* expand_until_statement(CSOUND* csound, TREE* current,
   return anchor;
 }
 
+/* ---- for-in over a literal range: lower to a counter loop ---- */
+
+/* Copy an expression subtree and detach it from the argument chain it came
+   from, so it cannot capture the statements that follow the loop. */
+static TREE *copy_range_arg(CSOUND *csound, TREE *node) {
+  TREE *copy = copy_node(csound, node);
+  if (copy != NULL) copy->next = NULL;
+  return copy;
+}
+
+static TREE *range_assign(CSOUND *csound, TREE *left, TREE *right) {
+  TREE *assign = create_empty_token(csound);
+  assign->value = make_token(csound, "=", NULL);
+  assign->type = T_ASSIGNMENT;
+  assign->value->type = T_ASSIGNMENT;
+  assign->left = left;
+  assign->right = right;
+  return assign;
+}
+
+static TREE *range_ident(CSOUND *csound, const char *name) {
+  TREE *ident = create_empty_token(csound);
+  ident->value = make_token(csound, (char *)name, NULL);
+  ident->type = T_IDENT;
+  ident->value->type = T_IDENT;
+  return ident;
+}
+
+static TREE *range_synth_var(CSOUND *csound, TYPE_TABLE *typeTable,
+                             int32_t isPerfRate, char **nameOut) {
+  char *name = create_synthetic_var_name(csound, csound->genlabs++,
+                                         isPerfRate ? 'k' : 'i');
+  add_arg(csound, name, isPerfRate ? "k" : "i", typeTable, NULL);
+  *nameOut = name;
+  return range_ident(csound, name);
+}
+
+static TREE *range_label(CSOUND *csound, TYPE_TABLE *typeTable,
+                         int32_t counter, int32_t isPerfRate, int32_t declare) {
+  TREE *label = create_synthetic_label(csound, counter);
+  label->type = LABEL_TOKEN;
+  label->value->type = LABEL_TOKEN;
+  if (declare) {
+    CS_VARIABLE *var = csoundCreateVariable(
+      csound, csound->typePool, isPerfRate ? &CS_VAR_TYPE_K : &CS_VAR_TYPE_I,
+      label->value->lexeme, NULL);
+    csoundAddVariable(csound, typeTable->localPool, var);
+  }
+  typeTable->labelList =
+    csoundParserCons(csound, csoundParserStrdup(csound, label->value->lexeme),
+                     typeTable->labelList);
+  return label;
+}
+
+static TREE *range_int(CSOUND *csound, int32_t value) {
+  char lexeme[16];
+  TREE *node = create_empty_token(csound);
+  snprintf(lexeme, sizeof(lexeme), "%" PRIi32, value);
+  node->value = make_token(csound, lexeme, NULL);
+  node->value->value = value;
+  node->type = INTEGER_TOKEN;
+  node->value->type = INTEGER_TOKEN;
+  return node;
+}
+
+static TREE *range_one(CSOUND *csound) {
+  return range_int(csound, 1);
+}
+
+/* Sign of a compile-time constant step, with the default step of 1. */
+static int32_t range_step_sign(TREE *node, cs_double *value) {
+  if (node == NULL) {
+    *value = 1.0;
+    return 1;
+  }
+  if ((node->type == INTEGER_TOKEN || node->type == NUMBER_TOKEN) &&
+      node->value != NULL) {
+    /* Read the literal's spelling, as the constant pool does. The lexer's
+       32-bit integer cache overflows for a step such as 2147483648 and would
+       otherwise turn its positive sign negative. */
+    if (node->value->lexeme != NULL)
+      *value = csoundStrtod(node->value->lexeme, NULL);
+    else if (node->type == NUMBER_TOKEN)
+      *value = node->value->fvalue;
+    else
+      *value = (cs_double)node->value->value;
+    return 1;
+  }
+  if (node->type == S_UPLUS && node->right != NULL)
+    return range_step_sign(node->right, value);
+  if (node->type == S_UMINUS && node->right != NULL &&
+      range_step_sign(node->right, value)) {
+    *value = -*value;
+    return 1;
+  }
+  return 0;
+}
+
+static TREE *expand_range_for_statement(CSOUND *csound, TREE *current,
+                                        TYPE_TABLE *typeTable,
+                                        int32_t isPerfRate,
+                                        LOOP_JUMP_TARGETS *targets,
+                                        int32_t stepSign) {
+  TREE *range = current->right->left;
+  TREE *startExpr = copy_range_arg(csound, range->right);
+  TREE *endExpr = copy_range_arg(csound, range->right->next);
+  TREE *stepExpr = range->right->next->next != NULL
+    ? copy_range_arg(csound, range->right->next->next) : NULL;
+  int32_t hasIndex = current->left->next != NULL;
+  char *sName = NULL, *eName = NULL, *dName = NULL, *prevName = NULL;
+  char *aName = NULL;
+  TREE *sIdent = range_synth_var(csound, typeTable, isPerfRate, &sName);
+  TREE *eIdent = range_synth_var(csound, typeTable, isPerfRate, &eName);
+  TREE *dIdent = range_synth_var(csound, typeTable, isPerfRate, &dName);
+  TREE *prevIdent = range_synth_var(csound, typeTable, isPerfRate, &prevName);
+  TREE *aIdent = NULL;
+
+  /* Hoist the bounds and step out of the loop: expression expansion must not
+     re-evaluate them once per iteration. */
+  TREE *anchor = range_assign(csound, copy_node(csound, sIdent), startExpr);
+  TREE *last = anchor;
+  last->next = range_assign(csound, copy_node(csound, eIdent), endExpr);
+  last = last->next;
+  last->next = range_assign(csound, copy_node(csound, dIdent),
+                            stepExpr != NULL ? stepExpr : range_one(csound));
+  last = last->next;
+  if (stepSign < 0) {
+    aIdent = range_synth_var(csound, typeTable, isPerfRate, &aName);
+    TREE *negated = make_node(csound, current->line, current->locn,
+                              S_UMINUS, NULL, copy_node(csound, dIdent));
+    last->next = range_assign(csound, copy_node(csound, aIdent), negated);
+    last = last->next;
+  }
+
+  int32_t loopCount = csound->genlabs++;
+  int32_t contCount = csound->genlabs++;
+  int32_t breakCount = csound->genlabs++;
+  TREE *loopLabel = range_label(csound, typeTable, loopCount, isPerfRate, 1);
+  TREE *contLabel = range_label(csound, typeTable, contCount, isPerfRate, 0);
+  TREE *breakLabel = range_label(csound, typeTable, breakCount, isPerfRate, 0);
+  TREE *contIdent = create_synthetic_ident(csound, contCount);
+  TREE *breakIdent = create_synthetic_ident(csound, breakCount);
+
+  /* A range whose direction cannot reach the end executes zero times. Enter an
+     ascending range only when start <= end, and a descending one only when
+     start >= end. Negating the comparison also skips a range with a NaN bound,
+     which no comparison against it can satisfy. */
+  TREE *reachesEnd = make_node(csound, current->line, current->locn,
+                               stepSign > 0 ? S_LE : S_GE,
+                               copy_node(csound, sIdent),
+                               copy_node(csound, eIdent));
+  TREE *emptyExpr = make_node(csound, current->line, current->locn,
+                              S_UNOT, reachesEnd, NULL);
+  TREE *emptyNodes = create_boolean_expression(
+    csound, emptyExpr, current->line, current->locn, typeTable,
+    boolean_expression_is_init_rate(csound, emptyExpr, typeTable));
+  if (emptyNodes == NULL) return NULL;
+  TREE *cond = append_condition(&anchor, emptyNodes);
+  last = tree_tail(anchor);
+  TREE *emptyGoto = create_goto_token(
+    csound, cond->value->lexeme, breakIdent,
+    condition_is_perf_rate(csound, emptyNodes, cond, typeTable) ? 1 : 0,
+    typeTable->localPool == typeTable->instr0LocalPool);
+  emptyGoto->right->next = copy_node(csound, breakIdent);
+  last->next = emptyGoto;
+  last = emptyGoto;
+
+  /* The user's value variable is the iteration counter in both forms, so a
+     body assignment to it changes the remaining iterations, as it would in
+     the equivalent while loop. The optional index keeps its own counter. */
+  TREE *valueIdent = current->left;
+  TREE *indexIdent = NULL;
+  if (hasIndex) {
+    char *indexName = current->left->next->value->lexeme;
+    indexIdent = range_ident(csound, indexName);
+    CS_VARIABLE *old = find_var_from_pools(csound, indexName, indexName,
+                                           typeTable);
+    if (old != NULL)
+      csound->Warning(csound, Str("redefining variable %s in loop (type: %s)\n"
+                                  "\t - now using %s type, line %d\n"),
+                      old->varName, old->varType->varTypeName,
+                      isPerfRate ? "k" : "i", current->line);
+    add_arg(csound, indexName, isPerfRate ? "k" : "i", typeTable, NULL);
+    /* Detach the index from the value identifier before it is copied: a copy
+       would carry it as a second output, turning the single value assignment
+       into a multi-output assignment (minit at control rate). The index is
+       initialised by its own assignment below. */
+    current->left->next = NULL;
+  }
+
+  last->next = range_assign(csound, copy_node(csound, valueIdent),
+                            copy_node(csound, sIdent));
+  last = last->next;
+  if (hasIndex) {
+    /* The optional index counts completed iterations, as the array index
+       did. */
+    last->next = range_assign(csound, indexIdent, range_int(csound, 0));
+    last = last->next;
+  }
+  last->next = loopLabel;
+  last = loopLabel;
+
+  if (current->right->right != NULL) {
+    last->next = current->right->right;
+    last = tree_tail(last);
+  }
+  last->next = contLabel;
+  last = contLabel;
+
+  if (hasIndex) {
+    TREE *increment = create_empty_token(csound);
+    increment->value = make_token(csound, "##addin", NULL);
+    increment->type = S_ADDIN;
+    increment->value->type = S_ADDIN;
+    increment->left = copy_node(csound, indexIdent);
+    increment->right = range_one(csound);
+    last->next = increment;
+    last = increment;
+  }
+
+  /* Remember the value the iteration works with before the loop opcode steps
+     it. On a normal exit the counter is either one step past the last value or,
+     when the step could not move it, still equal to the pre-step value; the
+     saved value restores the last iteration's value in both cases without
+     reconstructing it by inverse arithmetic. */
+  last->next = range_assign(csound, copy_node(csound, prevIdent),
+                            copy_node(csound, valueIdent));
+  last = last->next;
+
+  TREE *loopOp = create_opcode_token(
+    csound, stepSign > 0 ? (isPerfRate ? "loople.k" : "loople.i")
+                         : (isPerfRate ? "loopge.k" : "loopge.i"));
+  loopOp->right = copy_node(csound, valueIdent);
+  loopOp->right->next = stepSign > 0 ? copy_node(csound, dIdent)
+                                     : copy_node(csound, aIdent);
+  loopOp->right->next->next = copy_node(csound, eIdent);
+  loopOp->right->next->next->next =
+    range_ident(csound, loopLabel->value->lexeme);
+  last->next = loopOp;
+
+  /* The array lowering left the loop variable holding the last value it read
+     and the index counting completed iterations. A break jumps to the end
+     label and keeps the value of the iteration it left from, so both restores
+     run only on a normal exit. */
+  TREE *fixup = range_assign(csound, copy_node(csound, valueIdent),
+                            copy_node(csound, prevIdent));
+  loopOp->next = fixup;
+  last = fixup;
+
+  /* The index counter is restored with its own statement, separate from the
+     value counter's. */
+  if (hasIndex) {
+    TREE *indexFixup = create_empty_token(csound);
+    indexFixup->value = make_token(csound, "##subin", NULL);
+    indexFixup->type = S_SUBIN;
+    indexFixup->value->type = S_SUBIN;
+    indexFixup->left = copy_node(csound, indexIdent);
+    indexFixup->right = range_one(csound);
+    last->next = indexFixup;
+    last = indexFixup;
+  }
+  last->next = breakLabel;
+  breakLabel->next = current->next;
+
+  csound->Free(csound, sName);
+  csound->Free(csound, eName);
+  csound->Free(csound, dName);
+  csound->Free(csound, prevName);
+  if (aName != NULL) csound->Free(csound, aName);
+
+  targets->continueTargetIdent = contIdent;
+  targets->breakTargetIdent = breakIdent;
+  targets->breakTargetLabel = breakLabel;
+  targets->gotoType = (isPerfRate == 1 ? 0 : 1);
+
+  return anchor;
+}
+
 TREE* expand_for_statement(CSOUND* csound, TREE* current, TYPE_TABLE* typeTable,
                            char* arrayArgType, LOOP_JUMP_TARGETS* targets) {
 
@@ -2797,9 +3075,16 @@ TREE* expand_for_statement(CSOUND* csound, TREE* current, TYPE_TABLE* typeTable,
   if (current->left->next != NULL) {
     char *vartype;
     int32_t isItime = !isPerfRate;
+    char *indexLexeme = current->left->next->value->lexeme;
     vartype = current->left->next->value->optype;
     if(vartype)
       isPerfRate = strcmp("k",vartype) == 0 ? 1 : 0;
+    // an undeclared, unannotated k-prefixed index name asks for control rate,
+    // the same way the value variable's prefix does
+    else if (indexLexeme != NULL && indexLexeme[0] == 'k' &&
+             find_var_from_pools(csound, indexLexeme, indexLexeme,
+                                 typeTable) == NULL)
+      isPerfRate = 1;
     if(isPerfRate == 0 &&
        isItime == 0) {
       synterr(csound, Str("cannot run a perf-time loop"
@@ -2807,6 +3092,28 @@ TREE* expand_for_statement(CSOUND* csound, TREE* current, TYPE_TABLE* typeTable,
               current->line);
       csoundLongJmp(csound, 0);
     }
+  }
+
+  /* A for-in over a literal range needs no array: lower it to a counter loop.
+     A dynamic step still uses the array path, which handles it at the right
+     rate and keeps genarray's zero-step diagnostic. */
+  TREE *rangeExpr = current->right->left;
+  cs_double stepValue = 1.0;
+  /* A counter can only stand in for the sequence when the value and the loop
+     share a rate: a k index over i values, say, needs the array to read
+     from. */
+  int32_t valueIsPerfRate = (arrayType == kType);
+  int32_t valueRateMatches = (arrayType == iType || arrayType == kType) &&
+                             valueIsPerfRate == isPerfRate;
+  if (valueRateMatches && rangeExpr != NULL &&
+      rangeExpr->type == T_FUNCTION && rangeExpr->value != NULL &&
+      rangeExpr->value->value == 1 && rangeExpr->value->lexeme != NULL &&
+      !strcmp(rangeExpr->value->lexeme, "genarray") &&
+      rangeExpr->right != NULL && rangeExpr->right->next != NULL &&
+      range_step_sign(rangeExpr->right->next->next, &stepValue) &&
+      stepValue != 0.0) {
+    return expand_range_for_statement(csound, current, typeTable, isPerfRate,
+                                      targets, stepValue > 0.0 ? 1 : -1);
   }
 
   char* op = (char *)csound->Malloc(csound, 10);

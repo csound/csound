@@ -21,13 +21,25 @@ seed(0)
 
 /* case 1
    loop var is not declared and type not given
-   loop type follows array type
-   (i-type in this case)
+   a k-prefixed name runs the loop at perf time, as an implicit
+   variable of that name would; a name without a type prefix
+   follows the array type (i-type in this case)
 */
 instr 1
 for j in [1,2,3] do
  print j
 od
+endin
+
+/* case 1b
+   an undeclared, unannotated k-prefixed name takes the rate its
+   prefix asks for even when the array holds i values
+*/
+instr 6
+for kidx in [1,2,3] do
+ printk2 kidx
+od
+turnoff
 endin
 
 /* case 2
@@ -80,5 +92,6 @@ i2 0.001 0.001
 i3 0.002 1
 i4 0.003 .001
 i5 0.004 .001
+i6 0.005 .001
 </CsScore>
 </CsoundSynthesizer>

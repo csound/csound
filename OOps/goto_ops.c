@@ -352,11 +352,19 @@ int32_t turnoff3k(CSOUND *csound, TURNOFF2 *p){
   return turnoff3(csound, p, 0);
 }
 
+/* These loop opcodes take the back edge only when the step moved the
+   counter. A step below the spacing of the counter's magnitude leaves it
+   unchanged, so the limit test can stay true forever; exit in that case
+   instead of looping on the back edge. The exit is a normal end of the loop:
+   no diagnostic is printed from these performance-critical paths. */
+#define LOOP_STEPPED(counter, before) ((counter) != (before))
+
 int32_t loop_l_i(CSOUND *csound, LOOP_OPS *p)
 {
   /* if ((indxvar += iincr) < ilimit) igoto l */
+  cs_float before = *(p->ndxvar);
   *(p->ndxvar) += *(p->incr);
-  if (*(p->ndxvar) < *(p->limit))
+  if (LOOP_STEPPED(*(p->ndxvar), before) && *(p->ndxvar) < *(p->limit))
     CSOUND_INIT_OP(csound) = p->l->prvi;
   return OK;
 }
@@ -364,8 +372,9 @@ int32_t loop_l_i(CSOUND *csound, LOOP_OPS *p)
 int32_t loop_le_i(CSOUND *csound, LOOP_OPS *p)
 {
   /* if ((indxvar += iincr) <= ilimit) igoto l */
+  cs_float before = *(p->ndxvar);
   *(p->ndxvar) += *(p->incr);
-  if (*(p->ndxvar) <= *(p->limit))
+  if (LOOP_STEPPED(*(p->ndxvar), before) && *(p->ndxvar) <= *(p->limit))
     CSOUND_INIT_OP(csound) = p->l->prvi;
   return OK;
 }
@@ -373,8 +382,9 @@ int32_t loop_le_i(CSOUND *csound, LOOP_OPS *p)
 int32_t loop_g_i(CSOUND *csound, LOOP_OPS *p)
 {
   /* if ((indxvar -= idecr) > ilimit) igoto l */
+  cs_float before = *(p->ndxvar);
   *(p->ndxvar) -= *(p->incr);
-  if (*(p->ndxvar) > *(p->limit))
+  if (LOOP_STEPPED(*(p->ndxvar), before) && *(p->ndxvar) > *(p->limit))
     CSOUND_INIT_OP(csound) = p->l->prvi;
   return OK;
 }
@@ -382,8 +392,9 @@ int32_t loop_g_i(CSOUND *csound, LOOP_OPS *p)
 int32_t loop_ge_i(CSOUND *csound, LOOP_OPS *p)
 {
   /* if ((indxvar -= idecr) >= ilimit) igoto l */
+  cs_float before = *(p->ndxvar);
   *(p->ndxvar) -= *(p->incr);
-  if (*(p->ndxvar) >= *(p->limit))
+  if (LOOP_STEPPED(*(p->ndxvar), before) && *(p->ndxvar) >= *(p->limit))
     CSOUND_INIT_OP(csound) = p->l->prvi;
   return OK;
 }
@@ -391,9 +402,10 @@ int32_t loop_ge_i(CSOUND *csound, LOOP_OPS *p)
 int32_t loop_l_p(CSOUND *csound, LOOP_OPS *p)
 {
   /* if ((kndxvar += kincr) < klimit) kgoto l */
+  cs_float before = *(p->ndxvar);
   IGN(csound);
   *(p->ndxvar) += *(p->incr);
-  if (*(p->ndxvar) < *(p->limit))
+  if (LOOP_STEPPED(*(p->ndxvar), before) && *(p->ndxvar) < *(p->limit))
     CS_PDS = p->l->prvp;
   return OK;
 }
@@ -401,9 +413,10 @@ int32_t loop_l_p(CSOUND *csound, LOOP_OPS *p)
 int32_t loop_le_p(CSOUND *csound, LOOP_OPS *p)
 {
   /* if ((kndxvar += kincr) <= klimit) kgoto l */
+  cs_float before = *(p->ndxvar);
   IGN(csound);
   *(p->ndxvar) += *(p->incr);
-  if (*(p->ndxvar) <= *(p->limit))
+  if (LOOP_STEPPED(*(p->ndxvar), before) && *(p->ndxvar) <= *(p->limit))
     CS_PDS = p->l->prvp;
   return OK;
 }
@@ -411,9 +424,10 @@ int32_t loop_le_p(CSOUND *csound, LOOP_OPS *p)
 int32_t loop_g_p(CSOUND *csound, LOOP_OPS *p)
 {
   /* if ((kndxvar -= kdecr) > klimit) kgoto l */
+  cs_float before = *(p->ndxvar);
   IGN(csound);
   *(p->ndxvar) -= *(p->incr);
-  if (*(p->ndxvar) > *(p->limit))
+  if (LOOP_STEPPED(*(p->ndxvar), before) && *(p->ndxvar) > *(p->limit))
     CS_PDS = p->l->prvp;
   return OK;
 }
@@ -421,9 +435,12 @@ int32_t loop_g_p(CSOUND *csound, LOOP_OPS *p)
 int32_t loop_ge_p(CSOUND *csound, LOOP_OPS *p)
 {
   /* if ((kndxvar -= kdecr) >= klimit) kgoto l */
+  cs_float before = *(p->ndxvar);
   IGN(csound);
   *(p->ndxvar) -= *(p->incr);
-  if (*(p->ndxvar) >= *(p->limit))
+  if (LOOP_STEPPED(*(p->ndxvar), before) && *(p->ndxvar) >= *(p->limit))
     CS_PDS = p->l->prvp;
   return OK;
 }
+
+#undef LOOP_STEPPED
