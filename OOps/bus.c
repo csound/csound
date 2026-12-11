@@ -2648,8 +2648,32 @@ int32_t outvalset_string_S(CSOUND *csound, OUTVAL *p)
   if (UNLIKELY(err))
     return print_chn_err(p, err);
 
-  /* The callback is only triggered at performance time, so that an
-     outvalue cannot fire at init unless the user gates it explicitly. */
+  /* This form has no performance function: send the output now, at init. */
+  koutvalS(csound, p);
+  if (!csound->OutputChannelCallback_) {
+    csound->Warning(csound,Str("OutputChannelCallback not set.\n"));
+  }
+
+  return OK;
+}
+
+int32_t outvalsetk_string_S(CSOUND *csound, OUTVAL *p)
+{
+  int32_t type, err;
+  const char  *s = ((STRINGDAT *)p->valID)->data;
+  csound->AuxAlloc(csound, strlen(s) + 1, &p->channelName);
+  strcpy((char*) p->channelName.auxp, s);
+
+  p->channelType = &CS_VAR_TYPE_S;
+  type = CSOUND_STRING_CHANNEL | CSOUND_OUTPUT_CHANNEL;
+
+  err = csoundGetChannelPtr(csound, (void **) &(p->channelptr),
+                            (char*) p->channelName.auxp, type);
+
+  if (UNLIKELY(err))
+    return print_chn_err(p, err);
+
+  /* The callback fires only at performance time (outvaluek). */
   if (!csound->OutputChannelCallback_) {
     csound->Warning(csound,Str("OutputChannelCallback not set.\n"));
   }

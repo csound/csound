@@ -250,6 +250,7 @@ extern "C" {
   int32_t outvalset(CSOUND *csound, OUTVAL *p);
   int32_t outvalset_string(CSOUND *csound, OUTVAL *p);
   int32_t outvalset_string_S(CSOUND *csound, OUTVAL *p);
+  int32_t outvalsetk_string_S(CSOUND *csound, OUTVAL *p);
   int32_t outvalset_S(CSOUND *csound, OUTVAL *p);
   int32_t outvalsetgo(CSOUND *csound, OUTVAL *p);
   int32_t outvalsetSgo(CSOUND *csound, OUTVAL *p);

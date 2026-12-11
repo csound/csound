@@ -171,11 +171,30 @@ void stringOutvalueCallback(CSOUND *csound,
     }
 }
 
-TEST_F (ChannelTests, StringOutvalueOnlyCallsBackAtPerformance)
+TEST_F (ChannelTests, StringOutvalueOnlyCallsBackAtInit)
 {
     ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"ORC(
         instr 1
           outvalue "stringouttest", "hello"
+        endin
+        schedule(1, 0, 1)
+    )ORC"));
+    stringOutvalueCallbackCalls = 0;
+    csoundSetOutputChannelCallback(csound,
+                                   (channelCallback_t) stringOutvalueCallback);
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    EXPECT_EQ(0, stringOutvalueCallbackCalls);
+    ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+    EXPECT_EQ(1, stringOutvalueCallbackCalls);
+    ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+    EXPECT_EQ(1, stringOutvalueCallbackCalls);
+}
+
+TEST_F (ChannelTests, StringOutvaluekOnlyCallsBackAtPerformance)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"ORC(
+        instr 1
+          outvaluek "stringouttest", "hello"
         endin
         schedule(1, 0, 1)
     )ORC"));

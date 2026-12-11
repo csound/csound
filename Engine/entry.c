@@ -1863,7 +1863,9 @@ const OENTRY opcodlst_1[] = {
   { "outvalue.S", S(OUTVAL), _CW,  "", "iS",
     (SUBR) outvalset_string, (SUBR)koutvalS, NULL},
   { "outvalue.SS", S(OUTVAL), _CW,  "", "SS",
-    (SUBR) outvalset_string_S, (SUBR)koutvalS, NULL},
+    (SUBR) outvalset_string_S, NULL, NULL},
+  { "outvaluek.SS", S(OUTVAL), _CW,  "", "SS",
+    (SUBR) outvalsetk_string_S, (SUBR)koutvalS, NULL},
   /* IV - Oct 20 2002 */
   { "subinstr", S(SUBINST),0,  "mmmmmmmm", "SN",  subinstrset_S, subinstr },
   { "subinstrinit", S(SUBINST),0,  "",    "SN",   subinstrset_S, NULL, NULL     },
