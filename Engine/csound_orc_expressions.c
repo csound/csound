@@ -2851,12 +2851,17 @@ static int32_t range_step_sign(TREE *node, cs_double *value) {
     *value = 1.0;
     return 1;
   }
-  if (node->type == INTEGER_TOKEN && node->value != NULL) {
-    *value = (cs_double)node->value->value;
-    return 1;
-  }
-  if (node->type == NUMBER_TOKEN && node->value != NULL) {
-    *value = node->value->fvalue;
+  if ((node->type == INTEGER_TOKEN || node->type == NUMBER_TOKEN) &&
+      node->value != NULL) {
+    /* Read the literal's spelling, as the constant pool does. The lexer's
+       32-bit integer cache overflows for a step such as 2147483648 and would
+       otherwise turn its positive sign negative. */
+    if (node->value->lexeme != NULL)
+      *value = csoundStrtod(node->value->lexeme, NULL);
+    else if (node->type == NUMBER_TOKEN)
+      *value = node->value->fvalue;
+    else
+      *value = (cs_double)node->value->value;
     return 1;
   }
   if (node->type == S_UPLUS && node->right != NULL)
@@ -2914,11 +2919,16 @@ static TREE *expand_range_for_statement(CSOUND *csound, TREE *current,
   TREE *contIdent = create_synthetic_ident(csound, contCount);
   TREE *breakIdent = create_synthetic_ident(csound, breakCount);
 
-  /* A range whose direction cannot reach the end executes zero times. */
+  /* A range whose direction cannot reach the end executes zero times. Enter an
+     ascending range only when start <= end, and a descending one only when
+     start >= end. Negating the comparison also skips a range with a NaN bound,
+     which no comparison against it can satisfy. */
+  TREE *reachesEnd = make_node(csound, current->line, current->locn,
+                               stepSign > 0 ? S_LE : S_GE,
+                               copy_node(csound, sIdent),
+                               copy_node(csound, eIdent));
   TREE *emptyExpr = make_node(csound, current->line, current->locn,
-                              stepSign > 0 ? S_GT : S_LT,
-                              copy_node(csound, sIdent),
-                              copy_node(csound, eIdent));
+                              S_UNOT, reachesEnd, NULL);
   TREE *emptyNodes = create_boolean_expression(
     csound, emptyExpr, current->line, current->locn, typeTable,
     boolean_expression_is_init_rate(csound, emptyExpr, typeTable));

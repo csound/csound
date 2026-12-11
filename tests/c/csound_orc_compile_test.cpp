@@ -1505,16 +1505,21 @@ instr 9
   for iidx in [0 ... 5] do
   od
 endin
+instr 10
+  for i in [0 ... 20, 2147483648] do
+  od
+endin
 )";
     ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, orchestra));
 
     struct Case { int32_t instr; const char *loopOp; };
     /* instr 8 takes control rate from its name prefix, though the range holds
-       i values; instr 9 takes init rate from its prefix. */
+       i values; instr 9 takes init rate from its prefix. Instr 10's large
+       integer step keeps its sign and stays on the ascending counter path. */
     const Case counterCases[] = {{1, "loople.i"}, {2, "loople.i"},
                                  {3, "loopge.i"}, {4, "loople.i"},
                                  {5, "loople.k"}, {8, "loople.k"},
-                                 {9, "loople.i"}};
+                                 {9, "loople.i"}, {10, "loople.i"}};
     for (const Case &c : counterCases) {
         SCOPED_TRACE(c.instr);
         const auto names = instrument_opcodes(csound, c.instr);

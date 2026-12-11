@@ -76,6 +76,15 @@ instr 1
   od
   assertEquals(icount, 1)
   assertEquals(i, 0)
+
+  // a large integer step keeps its positive sign even though the lexer's
+  // 32-bit integer cache overflows at this value
+  icount = 0
+  for i in [0 ... 20, 2147483648] do
+    icount += 1
+  od
+  assertEquals(icount, 1)
+  assertEquals(i, 0)
 endin
 
 // negative bounds
@@ -433,6 +442,21 @@ instr 12
   assertEquals(i, 42)
   for i in [0 ... 0] do
   od
+  assertEquals(i, 0)
+
+  // neither direction of a range with a NaN bound can reach its end
+  inan:i = strtod("nan")
+  icount:i = 0
+  for i in [0 ... inan] do
+    icount += 1
+  od
+  assertEquals(icount, 0)
+  assertEquals(i, 0)
+  icount = 0
+  for i in [inan ... 0, -1] do
+    icount += 1
+  od
+  assertEquals(icount, 0)
   assertEquals(i, 0)
 endin
 
