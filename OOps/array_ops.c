@@ -201,46 +201,38 @@ int32_t tabfill(CSOUND *csound, TABFILL *p)
 }
 
 
-static cs_float nextval(FILE *f)
+/* Return 1 for a value, 0 at EOF, and -1 for an overlong token. */
+static int32_t nextval(FILE *f, cs_float *value)
 {
-  /* Read the next character; suppress multiple space and comments to a
-     single space */
   int32_t c;
- top:
-  c = getc(f);
- top1:
-  if (UNLIKELY(feof(f))) return NAN; /* Return NAN to indicate EOF */
-  if (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.') {
-    cs_double d;                           /* A number starts */
-    char buff[128];
-    int32_t j = 0;
-    do {                                /* Fill buffer */
-      if (UNLIKELY(j >= (int32_t)sizeof(buff) - 1)) {
-        /* number longer than the buffer: stop storing, keep consuming */
-        c = getc(f);
-        continue;
-      }
-      buff[j++] = c;
-      c = getc(f);
-    } while (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.');
-    buff[j]='\0';
-    d = atof(buff);
-    if (c==';' || c=='#') {             /* If extended with comment clear it now */
-      while ((c = getc(f)) != '\n' && c != EOF);
+  while ((c = getc(f)) != EOF) {
+    if (c == ';' || c == '#' || c == '<') {
+      while ((c = getc(f)) != '\n' && c != EOF)
+        ;
     }
-    return (cs_float)d;
+    else if (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.') {
+      char buff[128];
+      int32_t j = 0;
+      do {
+        if (UNLIKELY(j >= (int32_t)sizeof(buff) - 1))
+          return -1;
+        buff[j++] = (char)c;
+        c = getc(f);
+      } while (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.');
+      buff[j] = '\0';
+      if (c != EOF)
+        ungetc(c, f);
+      *value = (cs_float)atof(buff);
+      return 1;
+    }
+    /* else whitespace/comma/other separator: continue */
   }
-  while (isspace(c) || c == ',') c = getc(f);       /* Whitespace */
-  if (c==';' || c=='#' || c=='<') {     /* Comment and tag*/
-    while ((c = getc(f)) != '\n' && c != EOF);
-  }
-  if (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.') goto top1;
-  goto top;
+  return 0;
 }
 
 int32_t tabfillf(CSOUND* csound, TABFILLF* p)
 {
-  int32_t i = 0, flen = 0, size;
+  int32_t i = 0, flen = 0, size, status;
   char *fname = p->fname->data;
   FILE    *infile;
   void    *fd = csound->FileOpen(csound, &infile, CSFILE_STD, fname, "r",
@@ -248,13 +240,19 @@ int32_t tabfillf(CSOUND* csound, TABFILLF* p)
   if (UNLIKELY(fd == NULL)) {
     return csound->InitError(csound, Str("error opening ASCII file %s\n"), fname);
   }
-  while (!feof(infile)) {
-    cs_float v = nextval(infile);
-    if (isnan(v)) break;
-    flen++;
+  {
+    cs_float tmp;
+    while ((status = nextval(infile, &tmp)) > 0)
+      flen++;
   }
-  if (UNLIKELY(tabinit(csound, p->ans, flen, p->h.insdshead) != OK))
+  if (UNLIKELY(status < 0 || ferror(infile))) {
+    csound->FileClose(csound, fd, CSFILE_CLOSE_SYNC);
+    return csound->InitError(csound, Str("fillarray: error reading numeric data from %s\n"), fname);
+  }
+  if (UNLIKELY(tabinit(csound, p->ans, flen, p->h.insdshead) != OK)) {
+    csound->FileClose(csound, fd, CSFILE_CLOSE_SYNC);
     return csound_array_init_resize_error(csound);
+  }
   size = p->ans->sizes[0];
   for (i=1; i<p->ans->dimensions; i++) size *= p->ans->sizes[i];
   if (size<flen) flen = size;
@@ -264,58 +262,55 @@ int32_t tabfillf(CSOUND* csound, TABFILLF* p)
     flen = p->ans->sizes[0]*p->ans->sizes[1];
   rewind(infile);
   i = 0;
-  while (!feof(infile) && i < flen) {
-    cs_float v = nextval(infile);
-    if (isnan(v)) break;
+  while (i < flen) {
+    cs_float v;
+    status = nextval(infile, &v);
+    if (UNLIKELY(status <= 0))
+      break;
     ((cs_float*)p->ans->data)[i++] = v;
   }
   return OK;
 }
 
-static cs_float nextsval(char **ff)
+/* Return 1 for a value, 0 at end, and -1 for an overlong token. */
+static int32_t nextsval(char **ff, cs_float *value)
 {
-  /* Read the next character; suppress multiple space
-   * should use stdtod */
   int32_t c;
   char *f = *ff;
- top:
-  c = *f++;
- top1:
-  if (UNLIKELY(c=='\0')) { *ff = f; return SSTRCOD; }
-  if (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.') {
-    cs_double d;                           /* A number starts */
-    char buff[128];
-    int32_t j = 0;
-    do {                                /* Fill buffer */
-      if (UNLIKELY(j >= (int32_t)sizeof(buff) - 1)) {
+  while ((c = *f++) != '\0') {
+    if (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.') {
+      char buff[128];
+      int32_t j = 0;
+      do {
+        if (UNLIKELY(j >= (int32_t)sizeof(buff) - 1)) {
+          *ff = f;
+          return -1;
+        }
+        buff[j++] = (char)c;
         c = *f++;
-        continue;
-      }
-      buff[j++] = c;
-      c = *f++;
-    } while (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.');
-    buff[j]='\0';
-    d = atof(buff);
-    while (isspace(c) || c == ',') c = *f++;       /* Whitespace */
-    *ff = --f;
-    //printf(">> %f\n", d);
-    return (cs_float)d;
+      } while (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.');
+      buff[j] = '\0';
+      *value = (cs_float)atof(buff);
+      while (isspace(c) || c == ',') c = *f++;
+      *ff = --f;
+      return 1;
+    }
+    /* else whitespace/comma/other separator: continue */
   }
-  while (isspace(c) || c == ',') c = *f++;       /* Whitespace */
-  if (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.') goto top1;
-  goto top;
+  *ff = f;
+  return 0;
 }
 
 int32_t tabsfill(CSOUND *csound, TABFILLF *p)
 {
-  int32_t i = 0, flen = 0, size;
+  int32_t i = 0, flen = 0, size, status;
   char *string = p->fname->data;
   cs_float x;
-  do {
-    x = nextsval(&string);
-    if (isnan(x)) break;
+  while ((status = nextsval(&string, &x)) > 0)
     flen++;
-  } while (*string!='\0');
+  if (UNLIKELY(status < 0))
+    return csound->InitError(csound, "%s\n",
+                             Str("string2array: error reading numeric data"));
   if (UNLIKELY(tabinit(csound, p->ans, flen, p->h.insdshead) != OK))
     return csound_array_init_resize_error(csound);
   size = p->ans->sizes[0];
@@ -327,8 +322,8 @@ int32_t tabsfill(CSOUND *csound, TABFILLF *p)
     flen = p->ans->sizes[0]*p->ans->sizes[1];
   string = p->fname->data;
   i = 0;
-  while ((*string!='\0') && i < flen)
-    ((cs_float*)p->ans->data)[i++] = nextsval(&string);
+  while (i < flen && (status = nextsval(&string, &x)) > 0)
+    ((cs_float*)p->ans->data)[i++] = x;
   return OK;
 }
 

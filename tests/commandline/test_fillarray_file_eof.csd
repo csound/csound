@@ -1,5 +1,5 @@
 <CsTest>
-description = "fillarray/string2array handle long tokens and EOF comments (issue 3797)"
+description = "fillarray reads EOF-comment file and long numeric tokens (issue 3797)"
 
 [expect]
 exit = 0
@@ -31,12 +31,10 @@ instr 1
     exitnow(-1)
   endif
 
-  ; long numeric token must not overflow buffer
-  SLong sprintf "%s 2", strsub("11111111111111111111111111111111111111111111111111", 0, 0)
-  ; build 200-char token
+  ; long numeric token (within buffer) must keep full value
   SToken = "1"
   iCount = 0
-  while iCount < 199 do
+  while iCount < 99 do
     SToken strcat SToken, "1"
     iCount += 1
   od
@@ -45,6 +43,10 @@ instr 1
   iLong[] fillarray "fillarray_3797_long.txt"
   if lenarray(iLong) != 3 then
     prints "fillarray long-token length failed: %d\n", lenarray(iLong)
+    exitnow(-1)
+  endif
+  if !(iLong[0] > 1e98 && iLong[0] < 1e100) then
+    prints "fillarray long-token value failed: %g\n", iLong[0]
     exitnow(-1)
   endif
   if !(abs(iLong[1]-2) < .00001 && abs(iLong[2]-3) < .00001) then
@@ -57,6 +59,10 @@ instr 1
   iSArr[] string2array SNums
   if lenarray(iSArr) != 3 then
     prints "string2array long-token length failed: %d\n", lenarray(iSArr)
+    exitnow(-1)
+  endif
+  if !(iSArr[0] > 1e98 && iSArr[0] < 1e100) then
+    prints "string2array long-token value failed: %g\n", iSArr[0]
     exitnow(-1)
   endif
   if !(abs(iSArr[1]-4) < .00001 && abs(iSArr[2]-5) < .00001) then
