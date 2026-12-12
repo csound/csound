@@ -215,19 +215,24 @@ static cs_float nextval(FILE *f)
     char buff[128];
     int32_t j = 0;
     do {                                /* Fill buffer */
+      if (UNLIKELY(j >= (int32_t)sizeof(buff) - 1)) {
+        /* number longer than the buffer: stop storing, keep consuming */
+        c = getc(f);
+        continue;
+      }
       buff[j++] = c;
       c = getc(f);
     } while (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.');
     buff[j]='\0';
     d = atof(buff);
     if (c==';' || c=='#') {             /* If extended with comment clear it now */
-      while ((c = getc(f)) != '\n');
+      while ((c = getc(f)) != '\n' && c != EOF);
     }
     return (cs_float)d;
   }
   while (isspace(c) || c == ',') c = getc(f);       /* Whitespace */
   if (c==';' || c=='#' || c=='<') {     /* Comment and tag*/
-    while ((c = getc(f)) != '\n');
+    while ((c = getc(f)) != '\n' && c != EOF);
   }
   if (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.') goto top1;
   goto top;
@@ -243,11 +248,11 @@ int32_t tabfillf(CSOUND* csound, TABFILLF* p)
   if (UNLIKELY(fd == NULL)) {
     return csound->InitError(csound, Str("error opening ASCII file %s\n"), fname);
   }
-  do {
+  while (!feof(infile)) {
+    cs_float v = nextval(infile);
+    if (isnan(v)) break;
     flen++;
-    nextval(infile);
-  } while (!feof(infile));
-  flen--; // overshoots by 1
+  }
   if (UNLIKELY(tabinit(csound, p->ans, flen, p->h.insdshead) != OK))
     return csound_array_init_resize_error(csound);
   size = p->ans->sizes[0];
@@ -259,8 +264,11 @@ int32_t tabfillf(CSOUND* csound, TABFILLF* p)
     flen = p->ans->sizes[0]*p->ans->sizes[1];
   rewind(infile);
   i = 0;
-  while (!feof(infile) && i < flen)
-    ((cs_float*)p->ans->data)[i++] = nextval(infile);
+  while (!feof(infile) && i < flen) {
+    cs_float v = nextval(infile);
+    if (isnan(v)) break;
+    ((cs_float*)p->ans->data)[i++] = v;
+  }
   return OK;
 }
 
@@ -279,6 +287,10 @@ static cs_float nextsval(char **ff)
     char buff[128];
     int32_t j = 0;
     do {                                /* Fill buffer */
+      if (UNLIKELY(j >= (int32_t)sizeof(buff) - 1)) {
+        c = *f++;
+        continue;
+      }
       buff[j++] = c;
       c = *f++;
     } while (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.');
