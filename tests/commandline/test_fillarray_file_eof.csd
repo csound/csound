@@ -15,6 +15,12 @@ nchnls = 1
 0dbfs = 1
 
 instr 1
+
+itest floatsize
+if itest == 8 then // only doubles tested
+icomp = compilestr({{
+
+instr 2
   ; comment at EOF with no trailing newline
   fprints "fillarray_3797.txt", "1 2 3 ;x"
   ficlose "fillarray_3797.txt"
@@ -70,6 +76,12 @@ instr 1
     exitnow(-1)
   endif
 endin
+
+}})
+
+schedule(2, 0, p3)
+endif
+endin 
 </CsInstruments>
 <CsScore>
 i 1 0 .01
