@@ -342,6 +342,97 @@ TEST(ScorePipelineTests, ExtractPreservesOnbeatOffbeatAndRejectsOutOfRangeInsno)
     csound->frstbp = nullptr;
 }
 
+TEST(ScorePipelineTests, ScorePerformanceReusesPFields)
+{
+    std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
+      csoundCreate(nullptr, nullptr), csoundDestroy);
+    CSOUND* csound = engine.get();
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -d -m0");
+    std::string csd =
+      "<CsoundSynthesizer>\n<CsInstruments>\n"
+      "sr=48000\nksmps=32\nnchnls=1\n"
+      "gkCount init 0\n"
+      "prealloc 1, 2\n"
+      "instr 1\n"
+      "gkCount = i(gkCount) + 1\n"
+      "chnset gkCount, \"count\"\n"
+      "endin\n"
+      "</CsInstruments>\n<CsScore>\n";
+    constexpr int notes = 64;
+    for (int i = 0; i < notes; ++i)
+        csd += "i 1 " + std::to_string(i * 0.01) + " 0.005\n";
+    csd += "e\n</CsScore>\n</CsoundSynthesizer>\n";
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileCSD(csound, csd.c_str(), 1, 0));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+    const cs_float* buffer = csound->evt.p;
+    ASSERT_NE(nullptr, buffer);
+    const size_t blocks = csound_tracked_block_count(csound);
+    for (int cycle = 0; cycle < 200; ++cycle)
+        ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+    EXPECT_EQ(buffer, csound->evt.p);
+    EXPECT_EQ(blocks, csound_tracked_block_count(csound));
+    int err = 0;
+    const cs_float before_rewind = csoundGetControlChannel(csound, "count", &err);
+    EXPECT_EQ(0, err);
+    EXPECT_GT(before_rewind, FL(1.0));
+    EXPECT_LT(before_rewind, cs_float(notes));
+    csoundRewindScore(csound);
+    int status = 0;
+    for (int cycle = 0; cycle < 1100 && status == 0; ++cycle)
+        status = csoundPerformKsmps(csound);
+    EXPECT_GT(status, 0);
+    EXPECT_EQ(before_rewind + notes,
+              csoundGetControlChannel(csound, "count", &err));
+    EXPECT_EQ(0, err);
+    EXPECT_EQ(buffer, csound->evt.p);
+    EXPECT_LE(csound_tracked_block_count(csound), blocks);
+}
+
+TEST(ScorePipelineTests, RdscorReusesWidePFieldsAndClearsMissingFields)
+{
+    for (const bool warped : {false, true}) {
+        SCOPED_TRACE(warped);
+        std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
+          csoundCreate(nullptr, nullptr), csoundDestroy);
+        CSOUND* csound = engine.get();
+        csoundCreateMessageBuffer(csound, 0);
+        csound->warped = warped;
+        std::string score = warped ? "i 1 0 0 1 1" : "i 1 0 1";
+        constexpr int fields = PMAX + 64;
+        for (int i = 4; i <= fields; ++i)
+            score += " " + std::to_string(i);
+        score += warped ? "\nf 0 2 2\ne\n" : "\nf 0 2\ne\n";
+        csound->scstr = corfile_create_r(csound, score.c_str());
+
+        EVTBLK* event = &csound->evt;
+        const size_t blocks = csound_tracked_block_count(csound);
+        ASSERT_EQ(1, rdscor(csound, event));
+        ASSERT_EQ(fields, event->pcnt);
+        EXPECT_EQ(cs_float(fields), event->p[fields]);
+        EXPECT_EQ(blocks + 1, csound_tracked_block_count(csound));
+        const cs_float* buffer = event->p;
+        ASSERT_EQ(1, rdscor(csound, event));
+        EXPECT_EQ('f', event->opcod);
+        EXPECT_EQ(2, event->pcnt);
+        EXPECT_EQ(FL(2.0), event->p[2]);
+        EXPECT_EQ(FL(0.0), event->p[3]);
+        ASSERT_EQ(buffer, event->p);
+        EXPECT_EQ(FL(0.0), event->p[fields]);
+        ASSERT_EQ(1, rdscor(csound, event));
+        EXPECT_EQ('e', event->opcod);
+        EXPECT_EQ(buffer, event->p);
+        EXPECT_EQ(blocks + 1, csound_tracked_block_count(csound));
+
+        corfile_rm(csound, &csound->scstr);
+        ASSERT_EQ(1, rdscor(csound, event));
+        EXPECT_EQ('f', event->opcod);
+        EXPECT_EQ(buffer, event->p);
+        EXPECT_EQ(FL(INF), event->p[2]);
+    }
+}
+
 TEST(ScorePipelineTests, RdscorUnterminatedStringDoesNotHang)
 {
     std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
