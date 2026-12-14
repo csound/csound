@@ -199,7 +199,7 @@ static size_t prepare_pfields(CSOUND *csound, EVTBLK *e, int32_t has_score)
   return capacity;
 }
 
-static cs_float *grow_pfields(CSOUND *csound, EVTBLK *e, cs_float *field,
+static cs_float *grow_pfields(CSOUND *csound, EVTBLK *e, const cs_float *field,
                               size_t *capacity)
 {
   const size_t offset = (size_t)(field - e->p);
