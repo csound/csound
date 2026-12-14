@@ -1730,6 +1730,10 @@ struct opcode_dataspace_header {
   OPCODE_RETIRED retire;
   OPCODE_SETP_ENTRY *setp;
   OPCODE_SETP_SLOT *setp_stale;
+  /* Auxiliary storage and files embedded in a native opcode dataspace must
+     be owned here, not by the note that happened to initialise the object. */
+  AUXCH *auxchp;
+  FDCH *fdchp;
   void *allocation;
 };
 
@@ -1742,6 +1746,25 @@ struct opcode_dataspace_header {
 static OPCODE_DATASPACE_HEADER *opcode_dataspace_header(OPDS *dataspace) {
   return (OPCODE_DATASPACE_HEADER *)
     ((char *) dataspace - OPCODE_DATASPACE_PREFIX);
+}
+
+/* Invoke a callback on an opcode dataspace. Native opcode dataspace memory
+   holds embedded AUXCH/FDCH descriptors, so its allocations and files are
+   linked into the dataspace and released with it rather than into the note
+   that happens to be calling the object. */
+static int32_t opcode_dataspace_invoke(CSOUND *csound, INSDS *instrument,
+                                       OPDS *dataspace, SUBR callback,
+                                       OPCODE_PHASE phase) {
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  OPCODE_EXECUTION execution;
+  opcode_execution_enter(csound, &execution, phase, instrument, dataspace);
+  if(!header->isUdo) {
+    execution.auxiliary = &header->auxchp;
+    execution.files = &header->fdchp;
+  }
+  int32_t result = callback(csound, dataspace);
+  opcode_execution_leave(&execution);
+  return result;
 }
 
 static int32_t opcode_native_scope_begin(CSOUND *csound, OPDS *dataspace,
@@ -1991,7 +2014,8 @@ static int32_t opcode_dataspace_process_retired(CSOUND *csound,
         if(opcode_dataspace_was_initialized(dataspace) &&
            OPCODE_ATOMIC_CAS_U32(header->deinit_done, 1, expected) &&
            dataspace->deinit != NULL)
-          opcode_execution_invoke(csound, dataspace, dataspace->deinit,
+          opcode_dataspace_invoke(csound, dataspace->insdshead, dataspace,
+                                  dataspace->deinit,
                                   opcode_execution_phase(csound));
         opcode_native_deinit_current = NULL;
         opcode_dataspace_release_binding_owner(dataspace);
@@ -2062,8 +2086,9 @@ static int32_t opcode_dataspace_process_retired(CSOUND *csound,
             ATOMIC_SET(header->pending_deinit, 0);
             if(OPCODE_ATOMIC_CAS_U32(header->deinit_done, 1, expected) &&
                dataspace->deinit != NULL)
-              opcode_execution_invoke(csound, dataspace, dataspace->deinit,
-                                  opcode_execution_phase(csound));
+              opcode_dataspace_invoke(csound, dataspace->insdshead, dataspace,
+                                      dataspace->deinit,
+                                      opcode_execution_phase(csound));
             continue;
           }
           /* A free request added to a retirement already in flight needs
@@ -2899,6 +2924,8 @@ static OPDS *opcode_dataspace_new(CSOUND *csound, OENTRY *entry, OPDS *h) {
     header->allocation = allocation;
     header->setp = NULL;
     header->setp_stale = NULL;
+    header->auxchp = NULL;
+    header->fdchp = NULL;
     memset(&header->retire, 0, sizeof(header->retire));
     header->retired = 0;
     header->isUdo = entry->useropinfo != NULL;
@@ -2937,7 +2964,11 @@ static inline OPCODEOBJ *opcode_array_obj(ARRAYDAT *array, int32_t i) {
 }
 
 static void opcode_dataspace_free_now(CSOUND *csound, OPDS *dataspace) {
+  OPCODE_DATASPACE_HEADER *header;
   if(dataspace == NULL) return;
+  header = opcode_dataspace_header(dataspace);
+  auxchfree_chain(csound, &header->auxchp);
+  fdchclose_chain(csound, &header->fdchp);
   opcode_dataspace_release_binding_owner(dataspace);
   opcode_dataspace_free_setp(csound, dataspace);
   if(dataspace->optext != NULL) {
@@ -3811,13 +3842,9 @@ static cs_float **oprun_args(OPRUN *p) {
 
 static int32_t opcode_object_invoke_init(CSOUND *csound, OPRUN *call,
                                          OPDS *dataspace) {
-  OPCODE_EXECUTION execution;
   /* Dataspace retains the creator's context. Init belongs to its caller. */
-  opcode_execution_enter(csound, &execution, OPCODE_INIT, call->h.insdshead,
-                         dataspace);
-  int32_t result = dataspace->init(csound, dataspace);
-  opcode_execution_leave(&execution);
-  return result;
+  return opcode_dataspace_invoke(csound, call->h.insdshead, dataspace,
+                                 dataspace->init, OPCODE_INIT);
 }
 
 /**
@@ -3961,7 +3988,8 @@ int32_t opcode_object_perf(CSOUND *csound, OPRUN *p) {
     rebound = 1;
   }
   result = snap.dataspace->perf != NULL
-    ? opcode_execution_invoke(csound, snap.dataspace, snap.dataspace->perf,
+    ? opcode_dataspace_invoke(csound, snap.dataspace->insdshead,
+                              snap.dataspace, snap.dataspace->perf,
                               OPCODE_PERF) : OK;
 done:
   if(rebindStarted) {
@@ -4095,7 +4123,8 @@ int32_t opcode_run_perf(CSOUND *csound, OPRUN *p) {
     rebound = 1;
   }
   result = snap.dataspace->perf != NULL
-    ? opcode_execution_invoke(csound, snap.dataspace, snap.dataspace->perf,
+    ? opcode_dataspace_invoke(csound, snap.dataspace->insdshead,
+                              snap.dataspace, snap.dataspace->perf,
                               OPCODE_PERF) : OK;
 done:
   if(rebindStarted) {
@@ -4544,8 +4573,9 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
       rebound = 1;
     }
     result = snap.dataspace->perf != NULL
-      ? opcode_execution_invoke(csound, snap.dataspace, snap.dataspace->perf,
-                              OPCODE_PERF) : OK;
+      ? opcode_dataspace_invoke(csound, snap.dataspace->insdshead,
+                                snap.dataspace, snap.dataspace->perf,
+                                OPCODE_PERF) : OK;
 
 array_perf_done:
     if(rebindStarted) {
