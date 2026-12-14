@@ -28,14 +28,25 @@ static CS_NOINLINE void fdchprint(CSOUND *, INSDS *, FDCH *);
 /* allocate an auxds, or expand an old one */
 /*    call only from init (xxxset) modules */
 
-void csoundAuxAlloc(CSOUND *csound, size_t nbytes, AUXCH *auxchp)
+/* AUXCH is plugin-visible. Keep size and endp equal to the logical extent,
+   even when the backing block has room for a later expansion. */
+static int32_t reuse_aux(CSOUND *csound, AUXCH *aux, size_t nbytes)
 {
-  if (auxchp->auxp != NULL && nbytes == (size_t)auxchp->size) {
-    memset(auxchp->auxp, 0, nbytes);
-    return;
-  }
+  if (aux->auxp == NULL) return 0;
+  if (nbytes > aux->size &&
+      (csound->Free != csoundFree || nbytes > csound_allocated_bytes(aux->auxp)))
+    return 0;
+  memset(aux->auxp, 0, nbytes);
+  aux->size = nbytes;
+  aux->endp = (char *)aux->auxp + nbytes;
+  return 1;
+}
 
-  void *replacement = csound->Calloc(csound, nbytes);
+/* Allocate first so an error leaves the old buffer and its chain intact. */
+static void install_aux(CSOUND *csound, AUXCH *auxchp, size_t nbytes,
+                        void *replacement)
+{
+  if (replacement == NULL) return;
   if (auxchp->auxp != NULL)
     csound->Free(csound, auxchp->auxp);
   else {
@@ -53,41 +64,20 @@ void csoundAuxAlloc(CSOUND *csound, size_t nbytes, AUXCH *auxchp)
   }
 }
 
+void csoundAuxAlloc(CSOUND *csound, size_t nbytes, AUXCH *auxchp)
+{
+  if (reuse_aux(csound, auxchp, nbytes)) return;
+  install_aux(csound, auxchp, nbytes, csound->Calloc(csound, nbytes));
+}
 
 void csoundAuxAllocAligned(CSOUND *csound, size_t nbytes, size_t align,
                            AUXCH *auxchp)
 {
-  void *replacement;
-
-  /* A same-sized buffer can still need a stricter alignment. */
-  if (auxchp->auxp != NULL && nbytes == (size_t)auxchp->size && align != 0 &&
-      (align & (align - 1)) == 0 &&
-      (uintptr_t)auxchp->auxp % align == 0) {
-    memset(auxchp->auxp, 0, nbytes);
-    return;
-  }
-
-  /* Validate and allocate before changing the buffer or its chain. A fatal
-     allocation error must leave the old buffer and its metadata intact. */
-  replacement = csoundCallocAligned(csound, nbytes, align);
-  if (auxchp->auxp != NULL)
-    csound->Free(csound, auxchp->auxp);
-  else {                                  /* else link in new auxch blk */
-    AUXCH **chain = opcode_execution_auxiliary(csound);
-    auxchp->nxtchp = *chain;
-    *chain = auxchp;
-  }
-  /* Install the replacement only after allocation succeeds. */
-  auxchp->size = nbytes;
-  auxchp->auxp = replacement;
-  auxchp->endp = replacement == NULL ? NULL : (char*)replacement + nbytes;
-  if (UNLIKELY(csoundGetDebug(csound) & 0x01)) {
-    INSDS *ip = opcode_execution_instrument(csound);
-    if (ip != NULL)
-      auxchprint(csound, ip, *opcode_execution_auxiliary(csound));
-  }
+  if (align != 0 && (align & (align - 1)) == 0 &&
+      (uintptr_t)auxchp->auxp % align == 0 &&
+      reuse_aux(csound, auxchp, nbytes)) return;
+  install_aux(csound, auxchp, nbytes, csoundCallocAligned(csound, nbytes, align));
 }
-
 
 static uintptr_t alloc_thread(void *p) {
   AUXASYNC *pp = (AUXASYNC *) p;

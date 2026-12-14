@@ -4,6 +4,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#if CSOUND_SPINLOCK_AVAILABLE && (defined(CSOUND_TEST_PTHREADS) || defined(_WIN32))
+#include <thread>
+#endif
 
 namespace {
 class AlignedAllocationTests : public ::testing::Test {
@@ -51,10 +54,12 @@ TEST_F(AlignedAllocationTests, ReallocPreservesAlignmentAndContents)
         memset(data, 0x5a, 80);
         data = static_cast<unsigned char *>(csound->ReAlloc(csound, data, 513));
         EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(data) % alignment);
+        EXPECT_EQ(513u, csound_allocated_bytes(data));
         for (size_t i = 0; i < 80; ++i) EXPECT_EQ(0x5a, data[i]);
         memset(data, 0x3c, 513);
         data = static_cast<unsigned char *>(csound->ReAlloc(csound, data, 3));
         EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(data) % alignment);
+        EXPECT_EQ(3u, csound_allocated_bytes(data));
         for (size_t i = 0; i < 3; ++i) EXPECT_EQ(0x3c, data[i]);
         csound->Free(csound, before);
         csound->Free(csound, after);
@@ -92,6 +97,68 @@ TEST_F(AlignedAllocationTests, AuxiliaryBufferHonoursAChangedAlignment)
     EXPECT_EQ(&aux, instance.auxchp);
     EXPECT_EQ(nullptr, aux.nxtchp);
 }
+
+TEST_F(AlignedAllocationTests, AuxiliaryBuffersReuseCapacityAndClearRegrownBytes)
+{
+    csound->curip = &instance;
+    for (bool aligned : {false, true}) {
+        AUXCH buffer {};
+        auto resize = [&](size_t size) {
+            if (aligned)
+                csound->AuxAllocAligned(csound, size, 64, &buffer);
+            else
+                csound->AuxAlloc(csound, size, &buffer);
+        };
+        resize(513);
+        void *original = buffer.auxp;
+        ASSERT_NE(nullptr, original);
+        memset(original, 0x5a, 513);
+        for (size_t size : {13, 257, 513}) {
+            resize(size);
+            ASSERT_EQ(original, buffer.auxp);
+            EXPECT_EQ(size, buffer.size);
+            EXPECT_EQ(static_cast<char *>(original) + size, buffer.endp);
+            EXPECT_EQ(&buffer, instance.auxchp);
+            EXPECT_EQ(nullptr, buffer.nxtchp);
+            for (size_t i = 0; i < size; ++i)
+                ASSERT_EQ(0, static_cast<unsigned char *>(original)[i]);
+            memset(original, 0x5a, size);
+        }
+        resize(1024);
+        ASSERT_NE(nullptr, buffer.auxp);
+        EXPECT_EQ(1024u, buffer.size);
+        EXPECT_EQ(static_cast<char *>(buffer.auxp) + 1024, buffer.endp);
+        if (aligned)
+            EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(buffer.auxp) % 64);
+        auxchfree(csound, &instance);
+    }
+}
+
+#if CSOUND_SPINLOCK_AVAILABLE && (defined(CSOUND_TEST_PTHREADS) || defined(_WIN32))
+TEST_F(AlignedAllocationTests, ConcurrentResizeAndFreeKeepTheLiveListIntact)
+{
+    const size_t before = csound_tracked_block_count(csound);
+    auto work = [this]() {
+        for (int i = 0; i < 250; ++i) {
+            void *a = csound->Malloc(csound, 13);
+            void *b = csound->CallocAligned(csound, 31, 64);
+            memset(a, 1, 13);
+            memset(b, 2, 31);
+            a = csound->ReAlloc(csound, a, 4097);
+            b = csound->ReAlloc(csound, b, 8193);
+            EXPECT_EQ(1, static_cast<unsigned char *>(a)[12]);
+            EXPECT_EQ(2, static_cast<unsigned char *>(b)[30]);
+            EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(b) % 64);
+            csound->Free(csound, a);
+            csound->Free(csound, b);
+        }
+    };
+    std::thread other(work);
+    work();
+    other.join();
+    EXPECT_EQ(before, csound_tracked_block_count(csound));
+}
+#endif
 
 TEST_F(AlignedAllocationTests, OrdinaryReallocStillPreservesContents)
 {
@@ -188,6 +255,8 @@ TEST_F(AlignedAllocationTests, FailedReallocLeavesTheOldBlockUsable)
             csound->engineStatus &= ~CS_STATE_JMP;
             for (size_t i = 0; i < 80; ++i) EXPECT_EQ(0x5a, data[i]);
         }
+        EXPECT_EQ(80u, csound_allocated_bytes(data));
+        EXPECT_TRUE(csound_is_tracked_block(csound, data));
         // A valid resize must still work after the rejected request.
         data = static_cast<unsigned char *>(csound->ReAlloc(csound, data, 160));
         for (size_t i = 0; i < 80; ++i) EXPECT_EQ(0x5a, data[i]);
