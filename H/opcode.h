@@ -37,6 +37,17 @@ typedef struct _oprun {
   AUXCH slots;  /* Opcode[] run: storage for the split array elements */
 } OPRUN;
 
+/* run(OpcodeDef, n, ...) creates its objects, then reuses the Opcode[] run
+   machinery.  `run` is a scratch OPRUN with a synthetic header, while the
+   actual compiler-provided arguments stay in `args`. */
+typedef struct _opruncreate {
+  OPDS h;
+  cs_float *args[VARGMAX];
+  OPRUN run;
+  OPTXT layout;
+  ARRAYDAT objects;
+} OPRUNCREATE;
+
 typedef struct _oparray {
   OPDS h;
   ARRAYDAT *r;
@@ -134,6 +145,9 @@ void opcode_run_dataspace_release(CSOUND *csound, OPDS *dataspace);
 int32_t opcode_dataspace_callback_depth(void);
 void opcode_dataspace_unwind_to(int32_t depth);
 int32_t opcode_array_init(CSOUND *csound, OPRUN *p);
+int32_t create_run_init(CSOUND *csound, OPRUNCREATE *p);
+int32_t create_run_perf(CSOUND *csound, OPRUNCREATE *p);
+int32_t create_run_deinit(CSOUND *csound, OPRUNCREATE *p);
 int32_t copy_opcode_obj(CSOUND *csound, ASSIGN *p);
 int32_t set_opcode_param(CSOUND *csound, AOP *p);
 int32_t get_opcode_output_init(CSOUND *csound, AOP *p);

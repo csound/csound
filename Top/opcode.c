@@ -31,6 +31,10 @@
 #include "pstream.h"
 #include "udo.h"
 #include <ctype.h>
+/* Defined in Engine/csound_orc_semantics.c; declared locally to avoid
+   widening the shared semantics header for a single Top/ caller. */
+extern OENTRY *resolve_opcode(CSOUND *csound, OENTRIES *entries,
+                              char *outArgTypes, char *inArgTypes);
 #include "interlocks.h"
 #include "find_opcode.h"
 #include "prototyp.h"
@@ -3489,10 +3493,141 @@ done:
 }
 
 
+/* An overload selector can be an integer index or a type signature string. */
+static int32_t overload_arg_is_string(const void *arg) {
+  return arg != NULL && csoundGetTypeForArg(arg) == &CS_VAR_TYPE_S;
+}
+
+/* The integer form accepts the same scalar types as an optional i-rate arg. */
+static int32_t overload_arg_is_index(const void *arg) {
+  const CS_TYPE *type = arg != NULL ? csoundGetTypeForArg(arg) : NULL;
+  return type == &CS_VAR_TYPE_I || type == &CS_VAR_TYPE_K ||
+         type == &CS_VAR_TYPE_C || type == &CS_VAR_TYPE_P;
+}
+
+/* Normalise one side of a type signature: trim whitespace, drop the commas
+   used by UDO-style type lists and remove one pair of enclosing parentheses.
+   "void", "0" and "()" all denote an empty type list. */
+static char *normalize_overload_type_list(CSOUND *csound, const char *start,
+                                         size_t len) {
+  size_t i, n = 0;
+  char *result;
+  while (len > 0 && isspace((unsigned char) *start)) {
+    start++;
+    len--;
+  }
+  while (len > 0 && isspace((unsigned char) start[len - 1]))
+    len--;
+  if (len >= 2 && start[0] == '(' && start[len - 1] == ')') {
+    start++;
+    len -= 2;
+  }
+  result = csound->Malloc(csound, len + 1);
+  for (i = 0; i < len; i++) {
+    char c = start[i];
+    if (!isspace((unsigned char) c) && c != ',')
+      result[n++] = c;
+  }
+  result[n] = '\0';
+  if (strcmp(result, "void") == 0 || strcmp(result, "0") == 0)
+    result[0] = '\0';
+  return result;
+}
+
+/* Split "<in-types>-><out-types>" at the arrow. Unlike ':', the arrow cannot
+   occur inside a ":TypeName;" struct type name. */
+static int32_t split_overload_signature(CSOUND *csound, const char *signature,
+                                       char **intypes, char **outypes) {
+  const char *arrow = strstr(signature, "->");
+  if (arrow == NULL)
+    return NOTOK;
+  *intypes = normalize_overload_type_list(csound, signature,
+                                         (size_t) (arrow - signature));
+  *outypes = normalize_overload_type_list(csound, arrow + 2,
+                                          strlen(arrow + 2));
+  return OK;
+}
+
+/* List every overload of an OpcodeDef, one "<in>-><out>" line each. Used for
+   both the signature no-match error and the index out-of-range error. */
+static void print_overload_list(CSOUND *csound, OPCODEREF *ref) {
+  int32_t i;
+  csound->Message(csound, Str("available overloads:\n"));
+  for (i = 0; i < ref->entries->count; i++) {
+    OENTRY *candidate = ref->entries->entries[i];
+    csound->Message(csound, Str("  %s->%s\n"),
+      candidate->intypes != NULL && candidate->intypes[0] != '\0'
+        ? candidate->intypes : "()",
+      candidate->outypes != NULL && candidate->outypes[0] != '\0'
+        ? candidate->outypes : "()");
+  }
+}
+
+/* Find the OpcodeDef overload whose in- and out-types match a type signature
+   such as "a[]kk->a" or "akk->()". Reports an init error if there is no
+   match. */
+static OENTRY *find_overload_by_signature(CSOUND *csound, OPCODEREF *ref,
+                                         const char *signature) {
+  char *intypes = NULL, *outypes = NULL;
+  OENTRY *entry;
+  if (ref->entries == NULL || ref->entries->count <= 0 ||
+      ref->entries->entries[0] == NULL)
+    return csound->InitError(csound, Str("invalid opcode reference\n")), NULL;
+  if (split_overload_signature(csound, signature, &intypes, &outypes) != OK) {
+    csound->InitError(csound,
+      Str("invalid opcode overload type signature '%s' (expected "
+          "\"<in-types>-><out-types>\")\n"), signature);
+    return NULL;
+  }
+  /* Delegate overload selection to the normal opcode resolver. */
+  entry = resolve_opcode(csound, ref->entries, outypes, intypes);
+  if (entry == NULL) {
+    char *name = get_opcode_short_name(csound, ref->entries->entries[0]->opname);
+    const char *inDisplay = intypes[0] != '\0' ? intypes : "()";
+    const char *outDisplay = outypes[0] != '\0' ? outypes : "()";
+    csound->InitError(csound,
+      Str("no overload of '%s' matches type signature '%s->%s'\n"),
+      name, inDisplay, outDisplay);
+    print_overload_list(csound, ref);
+    if (name != ref->entries->entries[0]->opname)
+      csound->Free(csound, name);
+  }
+  csound->Free(csound, intypes);
+  csound->Free(csound, outypes);
+  return entry;
+}
+
+/* Find the OpcodeDef overload by integer index. A negative index clamps to
+   zero for backwards compatibility; a positive out-of-range index is an init
+   error. The overload list is verbose, so it is only printed with -odebug. */
+static OENTRY *find_overload_by_index(CSOUND *csound, OPCODEREF *ref,
+                                      int32_t ovl) {
+  char *name;
+  if (ref->entries == NULL || ref->entries->count <= 0 ||
+      ref->entries->entries[0] == NULL)
+    return csound->InitError(csound, Str("invalid opcode reference\n")), NULL;
+  if (ovl < 0)
+    ovl = 0;
+  if (ovl >= ref->entries->count) {
+    name = get_opcode_short_name(csound, ref->entries->entries[0]->opname);
+    csound->InitError(csound,
+      Str("overload index %d out of range for '%s' (valid range 0-%d)\n"),
+      ovl, name, ref->entries->count - 1);
+    if (name != ref->entries->entries[0]->opname)
+      csound->Free(csound, name);
+    else
+      name = NULL;
+    if (csound->oparms != NULL && csound->oparms->odebug)
+      print_overload_list(csound, ref);
+    return NULL;
+  }
+  return ref->entries->entries[ovl];
+}
+
 /**
  *  create single OpcodeObj from OpcodeDef
  *
- *  opc:Opcode create ref:OpcodeDef[,overload:i]
+ *  opc:Opcode create ref:OpcodeDef[,overload:i|S]
  */
 static int32_t opcode_create_one(CSOUND *csound, OPCODEOBJ *obj,
                                  OENTRY *entry, OPDS *call) {
@@ -3579,12 +3714,23 @@ static int32_t opcode_create_one(CSOUND *csound, OPCODEOBJ *obj,
 
 int32_t create_opcode_simple(CSOUND *csound, AOP *p) {
   OPCODEREF *ref = (OPCODEREF *) p->a;
-  if(ref->entries != NULL) {
+  if(ref->entries != NULL && ref->entries->count > 0) {
     OPCODEOBJ *obj = (OPCODEOBJ *) p->r;
-    int32_t n = (int32_t) (*p->b >= 0 ? *p->b : 0);
-    OENTRY *entry =
-      ref->entries->entries[n < ref->entries->count ?
-                            n : ref->entries->count-1];
+    OENTRY *entry;
+    if (overload_arg_is_string(p->b)) {
+      entry = find_overload_by_signature(csound, ref,
+                                         ((STRINGDAT *) p->b)->data);
+      if (entry == NULL)
+        return NOTOK;
+    }
+    else if (overload_arg_is_index(p->b)) {
+      entry = find_overload_by_index(csound, ref,
+                                     (int32_t) (*p->b >= 0 ? *p->b : 0));
+      if (entry == NULL)
+        return NOTOK;
+    }
+    else return csound->InitError(csound,
+               Str("overload must be an integer index or a type string\n"));
     return opcode_create_one(csound, obj, entry, &(p->h));
   }
   return csound->InitError(csound, Str("invalid opcode reference\n"));
@@ -3593,15 +3739,28 @@ int32_t create_opcode_simple(CSOUND *csound, AOP *p) {
 /**
  *  create OpcodeObj array from OpcodeDef
  *
- *  opc:Opcode[] create ref:OpcodeDef, n:i,[,overload:i]
+ *  opc:Opcode[] create ref:OpcodeDef, n:i,[,overload:i|S]
  */
 int32_t create_opcode_array(CSOUND *csound, OPARRAY *p) {
   OPCODEREF *ref = p->ref;
-  if(ref->entries != NULL) {
-    int n  =  (int32_t) (*p->ovl >= 0 ? *p->ovl : 0), i;
+  if(ref->entries != NULL && ref->entries->count > 0) {
+    int n, i;
     OPCODEOBJ *obj;
-    OENTRY *entry =
-     ref->entries->entries[n < ref->entries->count ? n : ref->entries->count-1];
+    OENTRY *entry;
+    if (overload_arg_is_string(p->ovl)) {
+      entry = find_overload_by_signature(csound, ref,
+                                         ((STRINGDAT *) p->ovl)->data);
+      if (entry == NULL)
+        return NOTOK;
+    }
+    else if (overload_arg_is_index(p->ovl)) {
+      entry = find_overload_by_index(csound, ref,
+                                     (int32_t) (*p->ovl >= 0 ? *p->ovl : 0));
+      if (entry == NULL)
+        return NOTOK;
+    }
+    else return csound->InitError(csound,
+               Str("overload must be an integer index or a type string\n"));
     n  = *p->n;
     if (UNLIKELY(tabinit(csound, p->r, n, p->h.insdshead) != OK))
       return csound_array_init_resize_error(csound);
@@ -3825,6 +3984,11 @@ int32_t opcode_run_count(OPDS *op)
     const ARRAYDAT *objects = (const ARRAYDAT *) oprun_args(p)[p->OUTOCOUNT];
     return objects->dimensions > 0 ? objects->sizes[0] : 0;
   }
+  if (op->perf == (SUBR) create_run_perf) {
+    const ARRAYDAT *objects = &((const OPRUNCREATE *) op)->objects;
+    return objects->dimensions > 0 && objects->sizes != NULL
+             ? objects->sizes[0] : 0;
+  }
   return 0;
 }
 
@@ -3838,6 +4002,13 @@ OPDS *opcode_run_dataspace_acquire(CSOUND *csound, OPDS *op, int32_t i)
   if(op->perf == (SUBR) opcode_array_perf) {
     ARRAYDAT *objects = (ARRAYDAT *) pargs[p->OUTOCOUNT];
     if(objects == NULL || objects->dimensions <= 0 ||
+       objects->sizes == NULL || objects->data == NULL ||
+       i < 0 || i >= objects->sizes[0]) return NULL;
+    obj = opcode_array_obj(objects, i);
+  }
+  else if(op->perf == (SUBR) create_run_perf) {
+    ARRAYDAT *objects = &((OPRUNCREATE *) op)->objects;
+    if(objects->dimensions <= 0 ||
        objects->sizes == NULL || objects->data == NULL ||
        i < 0 || i >= objects->sizes[0]) return NULL;
     obj = opcode_array_obj(objects, i);
@@ -4398,6 +4569,204 @@ array_perf_done:
       memcpy((char *) array->data + i*size, &argmem->value, size);
     }
   }
+  return OK;
+}
+
+
+/* Element type of one run argument. Arrays are split across instances, so a
+   k[] or a[] argument contributes "k" or "a" to the per-instance signature.
+   Constants, p-fields and reserved symbols all behave as i-rate values, so
+   they contribute "i" to keep inferred signatures readable ("kiii->k" rather
+   than "kccc->k"). This matches the resolver, where an i input accepts c, p
+   or r and a k or x input accepts i. */
+static const char *opruncreate_arg_type_name(const void *arg) {
+  const CS_TYPE *type;
+  if (arg == NULL)
+    return NULL;
+  type = csoundGetTypeForArg(arg);
+  if (type == &CS_VAR_TYPE_ARRAY) {
+    const ARRAYDAT *array = (const ARRAYDAT *) arg;
+    type = array->arrayType;
+  }
+  if (type == &CS_VAR_TYPE_C || type == &CS_VAR_TYPE_P ||
+      type == &CS_VAR_TYPE_R)
+    return CS_VAR_TYPE_I.varTypeName;
+  return type != NULL ? type->varTypeName : NULL;
+}
+
+/* Build the type-list text for one side of the inferred signature. */
+static char *opruncreate_type_list(CSOUND *csound, cs_float **args,
+                                   int32_t start, int32_t count) {
+  size_t length = 1;
+  char *result, *dest;
+  int32_t i;
+  for (i = 0; i < count; i++) {
+    const char *name = opruncreate_arg_type_name(args[start + i]);
+    if (name == NULL)
+      return NULL;
+    length += strlen(name);
+  }
+  result = csound->Malloc(csound, length);
+  dest = result;
+  for (i = 0; i < count; i++) {
+    const char *name = opruncreate_arg_type_name(args[start + i]);
+    size_t len = strlen(name);
+    memcpy(dest, name, len);
+    dest += len;
+  }
+  *dest = '\0';
+  return result;
+}
+
+/* Array arguments are split across the instances, so each needs at least
+   one element per instance; only the first n elements are consumed.
+   Undeclared output arrays may be left at length zero and are allocated
+   by the array-run init. */
+static int32_t opruncreate_check_arrays(CSOUND *csound, cs_float **pargs,
+                                        int32_t no, int32_t ni, int32_t n) {
+  int32_t i;
+  for (i = 0; i < no; i++) {
+    if (csoundGetTypeForArg(pargs[i]) == &CS_VAR_TYPE_ARRAY) {
+      const ARRAYDAT *array = (const ARRAYDAT *) pargs[i];
+      int32_t length = array->dimensions > 0 && array->sizes != NULL
+                         ? array->sizes[0] : 0;
+      if (length > 0 && length < n)
+        return csound->InitError(csound,
+          Str("run output array argument %d has length %d, need at least %d\n"),
+          i + 1, length, n);
+    }
+  }
+  for (i = 0; i < ni - 2; i++) {
+    cs_float *arg = pargs[no + 2 + i];
+    if (csoundGetTypeForArg(arg) == &CS_VAR_TYPE_ARRAY) {
+      const ARRAYDAT *array = (const ARRAYDAT *) arg;
+      int32_t length = array->dimensions > 0 && array->sizes != NULL
+                         ? array->sizes[0] : 0;
+      if (length < n)
+        return csound->InitError(csound,
+          Str("run input array argument %d has length %d, need at least %d\n"),
+          i + 1, length, n);
+    }
+  }
+  return OK;
+}
+
+/* Lay out the scratch Opcode[] run call. The first two run inputs (the
+   OpcodeDef and the instance count) become the internal objects array. */
+static void opruncreate_fill(OPRUNCREATE *p) {
+  cs_float **pargs = oprun_args((OPRUN *) p);
+  int32_t no = (int32_t) p->OUTOCOUNT;
+  int32_t ni = (int32_t) p->INOCOUNT;
+  int32_t base = no == 0 ? 1 : 0;
+  int32_t j;
+  if (no == 0)
+    p->run.args[0] = NULL;
+  else
+    for (j = 0; j < no; j++)
+      p->run.args[j] = pargs[j];
+  p->run.args[base + no] = (cs_float *) &p->objects;
+  for (j = 0; j < ni - 2; j++)
+    p->run.args[base + no + 1 + j] = pargs[no + 2 + j];
+  p->run.h.optext->t.outArgCount = (uint32_t) no;
+  p->run.h.optext->t.inArgCount = (uint32_t) (ni - 1);
+}
+
+/**
+ *  Init function for run on an OpcodeDef
+ *
+ *  outargs run ref:OpcodeDef, n:i, inargs
+ */
+int32_t create_run_init(CSOUND *csound, OPRUNCREATE *p) {
+  cs_float **pargs = oprun_args((OPRUN *) p);
+  int32_t no = (int32_t) p->OUTOCOUNT;
+  int32_t ni = (int32_t) p->INOCOUNT;
+  OPCODEREF *ref;
+  cs_float *countArg;
+  char *intypes, *outypes, *signature;
+  OENTRY *entry;
+  int32_t i, n;
+  size_t siglen;
+
+  if (UNLIKELY(ni < 2))
+    return csound->InitError(csound,
+                             Str("run needs an OpcodeDef and a count\n"));
+  ref = (OPCODEREF *) pargs[no];
+  countArg = pargs[no + 1];
+  if (UNLIKELY(ref == NULL || ref->entries == NULL ||
+               ref->entries->count <= 0))
+    return csound->InitError(csound, Str("invalid opcode reference\n"));
+  if (UNLIKELY(countArg == NULL))
+    return csound->InitError(csound, Str("invalid opcode count\n"));
+  n = (int32_t) (*countArg >= 0 ? *countArg : 0);
+
+  intypes = opruncreate_type_list(csound, pargs, no + 2, ni - 2);
+  outypes = opruncreate_type_list(csound, pargs, 0, no);
+  if (UNLIKELY(intypes == NULL || outypes == NULL)) {
+    if (intypes != NULL) csound->Free(csound, intypes);
+    if (outypes != NULL) csound->Free(csound, outypes);
+    return csound->InitError(csound,
+                             Str("run could not infer the opcode signature\n"));
+  }
+  siglen = strlen(intypes) + strlen(outypes) + 3;
+  signature = csound->Malloc(csound, siglen);
+  snprintf(signature, siglen, "%s->%s", intypes, outypes);
+  entry = find_overload_by_signature(csound, ref, signature);
+  csound->Free(csound, signature);
+  csound->Free(csound, intypes);
+  csound->Free(csound, outypes);
+  if (entry == NULL)
+    return NOTOK;
+  if (opruncreate_check_arrays(csound, pargs, no, ni, n) != OK)
+    return NOTOK;
+
+  /* Reinitialisation replaces the instances rather than reusing stale ones. */
+  csound_free_array_storage(csound, &p->objects);
+  memset(&p->objects, 0, sizeof(ARRAYDAT));
+  p->objects.arrayType = &CS_VAR_TYPE_OPCODEOBJ;
+  if (UNLIKELY(tabinit(csound, &p->objects, n, p->h.insdshead) != OK))
+    return csound_array_init_resize_error(csound);
+  for (i = 0; i < n; i++) {
+    OPCODEOBJ *obj = opcode_array_obj(&p->objects, i);
+    if (UNLIKELY(opcode_create_one(csound, obj, entry, &p->h) != OK)) {
+      csound_free_array_storage(csound, &p->objects);
+      memset(&p->objects, 0, sizeof(ARRAYDAT));
+      return NOTOK;
+    }
+  }
+
+  /* Scratch inner run reuses the Opcode[] helpers. Its header is a copy of
+     the outer op: insdshead/nxtp are never traversed through it, and its
+     optext keeps the outer `run` OENTRY (only per-object oentry selects the
+     overload). Only the arg counts are synthetic, refreshed in
+     opruncreate_fill; mem/slots live in the aux chain like a regular run. */
+  p->run.h = p->h;
+  p->layout = *p->h.optext;
+  p->layout.t.outArgCount = (uint32_t) no;
+  p->layout.t.inArgCount = (uint32_t) (ni - 1);
+  p->run.h.optext = &p->layout;
+  opruncreate_fill(p);
+  if (UNLIKELY(opcode_array_init(csound, &p->run) != OK)) {
+    csound_free_array_storage(csound, &p->objects);
+    memset(&p->objects, 0, sizeof(ARRAYDAT));
+    return NOTOK;
+  }
+  return OK;
+}
+
+/**
+ *  Perf function for run on an OpcodeDef
+ */
+int32_t create_run_perf(CSOUND *csound, OPRUNCREATE *p) {
+  opruncreate_fill(p);
+  return opcode_array_perf(csound, &p->run);
+}
+
+/**
+ *  Release the instances created by run on an OpcodeDef
+ */
+int32_t create_run_deinit(CSOUND *csound, OPRUNCREATE *p) {
+  csound_free_array_storage(csound, &p->objects);
+  memset(&p->objects, 0, sizeof(ARRAYDAT));
   return OK;
 }
 
