@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -21,6 +22,13 @@
 
 extern "C" int32_t csound_cleanup(CSOUND *);
 extern "C" int32_t perform_buffer(CSOUND *);
+
+/* Synthetic AOP arguments must still be laid out like Csound variables:
+   create()'s overload selection calls csoundGetTypeForArg() on the argument,
+   which reads the CS_TYPE pointer stored before the value slot. A bare
+   cs_float on the stack has no such header and is a buffer underflow. */
+static_assert(offsetof(CS_VAR_MEM, value) == CS_VAR_TYPE_OFFSET,
+              "CS_VAR_MEM must match csoundGetTypeForArg's layout");
 
 namespace {
 OPCODEOBJ *capturedObject = nullptr;
@@ -738,13 +746,13 @@ TEST_F(OpcodeRefcountTests, ConcurrentCreateWritersPublishOneDataspace) {
     {reinterpret_cast<OENTRIES *>(&tables[0]), 0},
     {reinterpret_cast<OENTRIES *>(&tables[1]), 0}};
   OPCODEOBJ created{};
-  cs_float overload = 0;
+  CS_VAR_MEM overload{&CS_VAR_TYPE_I, 0};
   AOP calls[2]{};
   for(int i = 0; i < 2; ++i) {
     AOP &call = calls[i];
     call.r = reinterpret_cast<cs_float *>(&created);
     call.a = reinterpret_cast<cs_float *>(&refs[i]);
-    call.b = &overload;
+    call.b = &overload.value;
     call.h.insdshead = capturedObject->dataspace->insdshead;
   }
   {
@@ -808,11 +816,11 @@ TEST_F(OpcodeRefcountTests, DeleteDoesNotWaitForPausedCreatePublication) {
   struct OneEntry { int32_t count; OENTRY *entries[1]; } table{1, {entry}};
   OPCODEREF ref{reinterpret_cast<OENTRIES *>(&table), 0};
   OPCODEOBJ created{};
-  cs_float overload = 0;
+  CS_VAR_MEM overload{&CS_VAR_TYPE_I, 0};
   AOP call{};
   call.r = reinterpret_cast<cs_float *>(&created);
   call.a = reinterpret_cast<cs_float *>(&ref);
-  call.b = &overload;
+  call.b = &overload.value;
   call.h.insdshead = capturedObject->dataspace->insdshead;
   {
     std::lock_guard<std::mutex> lock(createPublishMutex);
@@ -885,11 +893,11 @@ TEST_F(OpcodeRefcountTests, SpareReuseCannotRepublishRawReaderAddress) {
   OENTRY *entry = old->optext->t.oentry;
   struct OneEntry { int32_t count; OENTRY *entries[1]; } table{1, {entry}};
   OPCODEREF ref{reinterpret_cast<OENTRIES *>(&table), 0};
-  cs_float overload = 0;
+  CS_VAR_MEM overload{&CS_VAR_TYPE_I, 0};
   AOP call{};
   call.r = reinterpret_cast<cs_float *>(capturedObject);
   call.a = reinterpret_cast<cs_float *>(&ref);
-  call.b = &overload;
+  call.b = &overload.value;
   call.h.insdshead = ctx;
   {
     std::lock_guard<std::mutex> lock(holderReaderMutex);
@@ -1570,11 +1578,11 @@ TEST_F(OpcodeRefcountTests, MismatchDeinitWaitsForPinnedAcquisition) {
   OENTRY *entry = capturedSecondObject->dataspace->optext->t.oentry;
   struct OneEntry { int32_t count; OENTRY *entries[1]; } table{1, {entry}};
   OPCODEREF ref{reinterpret_cast<OENTRIES *>(&table), 0};
-  cs_float overload = 0;
+  CS_VAR_MEM overload{&CS_VAR_TYPE_I, 0};
   AOP call{};
   call.r = reinterpret_cast<cs_float *>(capturedObject);
   call.a = reinterpret_cast<cs_float *>(&ref);
-  call.b = &overload;
+  call.b = &overload.value;
   call.h.insdshead = ctx;
   ASSERT_EQ(create_opcode_simple(csound, &call), OK) << messages();
   ASSERT_NE(capturedObject->dataspace, old);
@@ -1623,11 +1631,11 @@ TEST_F(OpcodeRefcountTests, SameEntryDiscardRunsDeinitAfterUnrelatedReader) {
   OENTRY *entry = old->optext->t.oentry;
   struct OneEntry { int32_t count; OENTRY *entries[1]; } table{1, {entry}};
   OPCODEREF ref{reinterpret_cast<OENTRIES *>(&table), 0};
-  cs_float overload = 0;
+  CS_VAR_MEM overload{&CS_VAR_TYPE_I, 0};
   AOP call{};
   call.r = reinterpret_cast<cs_float *>(capturedObject);
   call.a = reinterpret_cast<cs_float *>(&ref);
-  call.b = &overload;
+  call.b = &overload.value;
   call.h.insdshead = ctx;
   {
     std::lock_guard<std::mutex> lock(holderReaderMutex);
@@ -2357,11 +2365,11 @@ TEST_F(OpcodeRefcountTests, RepeatedNativeCreateDeleteReclaimsBeforeTurnoff) {
   OENTRY *entry = capturedObject->dataspace->optext->t.oentry;
   struct OneEntry { int32_t count; OENTRY *entries[1]; } table{1, {entry}};
   OPCODEREF ref{reinterpret_cast<OENTRIES *>(&table), 0};
-  cs_float overload = 0;
+  CS_VAR_MEM overload{&CS_VAR_TYPE_I, 0};
   AOP call{};
   call.r = reinterpret_cast<cs_float *>(capturedObject);
   call.a = reinterpret_cast<cs_float *>(&ref);
-  call.b = &overload;
+  call.b = &overload.value;
   call.h.insdshead = capturedCaller;
   AOP deletion{};
   deletion.r = reinterpret_cast<cs_float *>(capturedObject);
