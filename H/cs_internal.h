@@ -163,12 +163,28 @@ extern "C" {
     struct osc_mess *nxt;
   } OSC_MESS;
 
+/* Common numeric events fit here, including the unused p[0] element. */
+#define RT_EVENT_INLINE_PFIELDS 8
+
+  static inline size_t evtblk_strarg_size(const EVTBLK *evt)
+  {
+    const char *end = evt->strarg;
+    if (end == NULL)
+      return 0;
+
+    for (int32_t i = evt->scnt; i > 1; --i)
+      end += strlen(end) + 1;
+    return (size_t)(end - evt->strarg) + strlen(end) + 1;
+  }
+
   typedef struct eventnode {
     struct eventnode  *nxt;
     uint32     start_kcnt;
     EVTBLK            evt;
     uint64_t          turnoff_ticket;  /* a waiting turnoff's, see       */
     int32_t           turnoff_waiting; /*   alloc_queue_turnoff_waits()  */
+    size_t            pfield_capacity;
+    cs_float          pfields[RT_EVENT_INLINE_PFIELDS];
   } EVTNODE;
 
   typedef struct {
@@ -297,6 +313,7 @@ extern "C" {
     struct type_table *type_table;
     long rewinds;               /* score_rewinds when it was queued */
     uint64_t seq;               /* its place among those queued, from 1 */
+    cs_float pfields[RT_EVENT_INLINE_PFIELDS];
   } ALLOC_DATA;
 
 #define MAX_MESSAGE_STR 1024

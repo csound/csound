@@ -970,7 +970,7 @@ TEST_F (EngineTests, testRealtimeInsertEventCopiesQueuedEvtblk)
     ALLOC_DATA *queued = &csound->alloc_queue[0];
     ASSERT_EQ(queued->type, ALLOC_DATA_SCORE_EVENT);
     ASSERT_EQ(queued->insno, 1);
-    ASSERT_NE(queued->blk.p, nullptr);
+    ASSERT_EQ(queued->blk.p, queued->pfields);
     ASSERT_NE(queued->blk.strarg, nullptr);
     ASSERT_NE(queued->blk.p, event.p);
     ASSERT_NE(queued->blk.strarg, event.strarg);
@@ -984,7 +984,6 @@ TEST_F (EngineTests, testRealtimeInsertEventCopiesQueuedEvtblk)
     ASSERT_EQ(queued->blk.p[1], FL(1.0));
     ASSERT_STREQ(queued->blk.strarg, "First");
 
-    csound->Free(csound, queued->blk.p);
     csound->Free(csound, queued->blk.strarg);
     queued->blk.p = nullptr;
     queued->blk.strarg = nullptr;

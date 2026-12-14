@@ -25,6 +25,8 @@ class RealtimeQueueTests : public ::testing::Test {
   bool entered = false, released = false;
   std::atomic<int> midiInits{0}, markers{0};
   std::vector<unsigned char> pending;
+  std::vector<cs_float> capturedPfields;
+  std::vector<std::string> capturedStrings;
   std::filesystem::path midiPath;
 
   static RealtimeQueueTests &host(CSOUND *cs)
@@ -40,6 +42,17 @@ class RealtimeQueueTests : public ::testing::Test {
   }
   static int32_t midiInit(CSOUND *cs, void *) { ++host(cs).midiInits; return 0; }
   static int32_t mark(CSOUND *cs, void *) { ++host(cs).markers; return 0; }
+  static int32_t capture(CSOUND *cs, void *)
+  {
+    const EVTBLK *event = cs->init_event;
+    host(cs).capturedPfields.push_back(event->p[event->pcnt]);
+    const char *arg = event->strarg;
+    for (int32_t i = 0; i < event->scnt; ++i) {
+      host(cs).capturedStrings.emplace_back(arg);
+      arg += host(cs).capturedStrings.back().size() + 1;
+    }
+    return 0;
+  }
   static int32_t open(CSOUND *cs, void **data, const char *)
   { *data = csoundGetHostData(cs); return 0; }
   static int32_t read(CSOUND *, void *data, unsigned char *buffer, int32_t size)
@@ -72,6 +85,8 @@ class RealtimeQueueTests : public ::testing::Test {
                                 "", "", midiInit, nullptr, nullptr), 0);
     ASSERT_EQ(csoundAppendOpcode(csound, "test_queue_mark", sizeof(OPDS), 0,
                                 "", "", mark, nullptr, nullptr), 0);
+    ASSERT_EQ(csoundAppendOpcode(csound, "test_queue_capture", sizeof(OPDS), 0,
+                                "", "", capture, nullptr, nullptr), 0);
     ASSERT_EQ(csoundCompileOrc(csound, R"(
       sr = 48000
       ksmps = 16
@@ -102,6 +117,9 @@ class RealtimeQueueTests : public ::testing::Test {
       endin
       instr 9
         test_queue_wait
+      endin
+      instr 10
+        test_queue_capture
       endin
     )", 0), 0);
     ASSERT_EQ(csoundStart(csound), 0);
@@ -350,6 +368,70 @@ TEST_F(RealtimeQueueTests, SustainMessagesKeepTheirOrderAroundDelayedInit)
   EXPECT_EQ(csoundGetSpout(csound)[0], FL(0.25));
   pending = {0xB0, 64, 0};
   expectNoteOff();
+}
+
+TEST_F(RealtimeQueueTests, SmallAndLargeScorePayloadsSurviveQueueCopies)
+{
+  const size_t before = csound_tracked_block_count(csound);
+  cs_float pfields[RT_EVENT_INLINE_PFIELDS + 2] = {};
+  pfields[1] = FL(10.0);
+  pfields[3] = FL(0.125);
+  EVTBLK event = {};
+  event.opcod = 'i';
+  event.pcnt = RT_EVENT_INLINE_PFIELDS - 1;
+  event.p = pfields;
+  pfields[event.pcnt] = FL(41.0);
+  ASSERT_EQ(insert_event(csound, 10, &event), CSOUND_SUCCESS);
+  EXPECT_EQ(csound_tracked_block_count(csound), before);
+
+  char text[] = "First\0Second";
+  event.scnt = 2;
+  event.strarg = text;
+  event.pcnt = RT_EVENT_INLINE_PFIELDS + 1;
+  pfields[4] = csound_encode_sstrcod(0);
+  pfields[5] = csound_encode_sstrcod(1);
+  pfields[event.pcnt] = FL(42.0);
+  ASSERT_EQ(insert_event(csound, 10, &event), CSOUND_SUCCESS);
+  EXPECT_EQ(csound_tracked_block_count(csound), before + 2);
+
+  // The producer can reuse both inputs while the worker is still held.
+  std::fill_n(pfields, event.pcnt + 1, FL(0.0));
+  text[0] = 'X';
+  release();
+  ASSERT_TRUE(drain());
+  EXPECT_EQ(capturedPfields, (std::vector<cs_float>{FL(41.0), FL(42.0)}));
+  EXPECT_EQ(capturedStrings, (std::vector<std::string>{"First", "Second"}));
+}
+
+TEST_F(RealtimeQueueTests, EventReuseKeepsPfieldCapacityAfterAShorterEvent)
+{
+  cs_float pfields[RT_EVENT_INLINE_PFIELDS + 1] = {};
+  pfields[0] = FL(8.0);
+  pfields[1] = FL(10.0);
+  pfields[2] = FL(0.125);
+  EVTBLK event = {};
+  event.opcod = 'i';
+  event.pcnt = RT_EVENT_INLINE_PFIELDS + 1;
+  ASSERT_EQ(insert_event_at_sample(csound, &event, pfields, 0), CSOUND_SUCCESS);
+  EVTNODE *node = csound->OrcTrigEvts;
+  ASSERT_NE(node, nullptr);
+  cs_float *storage = node->evt.p;
+  ASSERT_NE(storage, node->pfields);
+
+  csoundRewindScore(csound);
+  event.pcnt = 3;
+  ASSERT_EQ(insert_event_at_sample(csound, &event, pfields, 0), CSOUND_SUCCESS);
+  ASSERT_EQ(csound->OrcTrigEvts, node);
+  EXPECT_EQ(node->evt.p, storage);
+  EXPECT_EQ(node->evt.pcnt, 3);
+
+  csoundRewindScore(csound);
+  event.pcnt = RT_EVENT_INLINE_PFIELDS + 1;
+  const size_t before = csound_tracked_block_count(csound);
+  ASSERT_EQ(insert_event_at_sample(csound, &event, pfields, 0), CSOUND_SUCCESS);
+  ASSERT_EQ(csound->OrcTrigEvts, node);
+  EXPECT_EQ(node->evt.p, storage);
+  EXPECT_EQ(csound_tracked_block_count(csound), before);
 }
 
 TEST_F(RealtimeQueueTests, FullAllocationQueueKeepsHostMidiForLater)

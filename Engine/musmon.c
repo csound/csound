@@ -839,9 +839,11 @@ int32_t csound_cleanup(CSOUND *csound)
     csound->rewind_events = NULL;
 
     while (csound->freeEvtNodes != NULL) {
-      p = (void*) csound->freeEvtNodes;
-      csound->freeEvtNodes = ((EVTNODE*) p)->nxt;
-      csound->Free(csound,p);
+      EVTNODE *node = csound->freeEvtNodes;
+      csound->freeEvtNodes = node->nxt;
+      if (node->evt.p != NULL && node->evt.p != node->pfields)
+        csound->Free(csound, node->evt.p);
+      csound->Free(csound, node);
     }
 
     free_inactive_instances(csound);
@@ -1839,57 +1841,61 @@ static inline uint64_t time2kcnt(CSOUND *csound, cs_double tval)
 
 
 
-static EVTNODE  *copy_evtblk(CSOUND *csound, const EVTBLK *ep) {
-  EVTNODE       *e;
-  int32_t       i;
-  /* make a copy of the event... */
+static EVTNODE *copy_evtblk(CSOUND *csound, const EVTBLK *ep)
+{
+  EVTNODE *e;
+  if (UNLIKELY(ep->pcnt < 0))
+    return NULL;
+
+  /* A few short event types still read or write p1 through p3. */
+  size_t needed = (size_t)(ep->pcnt < 3 ? 3 : ep->pcnt) + 1;
+  if (UNLIKELY(needed > SIZE_MAX / sizeof(cs_float)))
+    return NULL;
+
   csound_rt_event_lock(csound);
   e = csound->freeEvtNodes;
   if (e != NULL)
     csound->freeEvtNodes = e->nxt;
   csound_rt_event_unlock(csound);
   if (e == NULL) {
-    e = (EVTNODE*) csound->Calloc(csound, sizeof(EVTNODE)); /* or alloc new one */
+    e = (EVTNODE *) csound->Calloc(csound, sizeof(EVTNODE));
     if (UNLIKELY(e == NULL))
       return NULL;
+    e->evt.p = e->pfields;
+    e->pfield_capacity = RT_EVENT_INLINE_PFIELDS;
   }
+
+  if (needed > e->pfield_capacity) {
+    cs_float *p = (cs_float *) csound->Malloc(csound, needed * sizeof(cs_float));
+    if (UNLIKELY(p == NULL)) {
+      recycle_rt_event(csound, e);
+      return NULL;
+    }
+    if (e->evt.p != e->pfields)
+      csound->Free(csound, e->evt.p);
+    e->evt.p = p;
+    e->pfield_capacity = needed;
+  }
+
   e->nxt = NULL;
-  if (ep->strarg != NULL) {  /* copy string argument if present */
-    /* NEED TO COPY WHOLE STRING STRUCTURE */
-    int32_t n = ep->scnt;
-    char *s = ep->strarg;
-    while (n--) { s += strlen(s)+1; };
-    e->evt.strarg = (char*) csound->Malloc(csound, (size_t) (s-ep->strarg)+1);
+  e->evt.strarg = NULL;
+  e->evt.scnt = 0;
+  if (ep->strarg != NULL) {
+    size_t bytes = evtblk_strarg_size(ep);
+    e->evt.strarg = (char *) csound->Malloc(csound, bytes);
     if (UNLIKELY(e->evt.strarg == NULL)) {
       recycle_rt_event(csound, e);
       return NULL;
     }
-    memcpy(e->evt.strarg, ep->strarg, s-ep->strarg+1 );
+    memcpy(e->evt.strarg, ep->strarg, bytes);
     e->evt.scnt = ep->scnt;
-  } else e->evt.strarg = NULL;
+  }
   e->evt.pinstance = ep->pinstance;
   e->evt.opcod = ep->opcod;
-  if(e->evt.p == NULL ||
-     e->evt.pcnt < ep->pcnt) {
-    // alloc memory
-     e->evt.pcnt = ep->pcnt;
-     if(e->evt.p != NULL) csound->Free(csound, e->evt.p);
-     /* p1 to p3 are read and p2 written whatever the event gave: f -1 gives
-        one, and d or f 0 two. */
-     e->evt.p = csound->Calloc(csound,
-                               sizeof(cs_float)*((ep->pcnt < 3 ? 3 : ep->pcnt)+1));
-     if (UNLIKELY(e->evt.p == NULL)) {
-       e->evt.pcnt = 0;
-       if (e->evt.strarg != NULL) {
-         csound->Free(csound, e->evt.strarg);
-         e->evt.strarg = NULL;
-       }
-       recycle_rt_event(csound, e);
-       return NULL;
-     }
-  } else e->evt.pcnt = ep->pcnt;
-  for (i = ep->pcnt + 1; i <= 3; i++)  /* a recycled block's are its last event's */
-    e->evt.p[i] = FL(0.0);
+  e->evt.pcnt = ep->pcnt;
+  e->evt.p[0] = FL(0.0);
+  for (int32_t i = ep->pcnt; i < 3; ++i)
+    e->evt.p[i + 1] = FL(0.0);
   return e;
 }
 
