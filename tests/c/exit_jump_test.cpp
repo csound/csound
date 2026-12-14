@@ -206,6 +206,56 @@ class RealtimeInitJumpTests : public ::testing::TestWithParam<bool> {
   }
 };
 
+TEST_P(RealtimeInitJumpTests, OutputWaitIsScopedToThePerformingCall)
+{
+  struct State {
+    std::function<bool()> lockFree;
+    bool realtime;
+    int calls;
+  } state{[this] { return apiLockFree(); }, GetParam(), 0};
+  ASSERT_EQ(csoundSetOption(csound, "-odac -+rtaudio=host -b16 -B64"), 0);
+  csoundSetHostData(csound, &state);
+  csoundSetRtcloseCallback(csound, [](CSOUND *) {});
+  csoundSetPlayopenCallback(csound, [](CSOUND *cs, const csRtAudioParams *) {
+    EXPECT_EQ(0, cs->SetOutputWait(cs, 1));
+    return 0;
+  });
+  csoundSetRtplayCallback(csound, [](CSOUND *cs, const cs_float *, int32_t) {
+    if (!(ATOMIC_GET(cs->performance_epoch) & 1)) {
+      EXPECT_EQ(0, cs->SetOutputWait(cs, 1));
+      return;
+    }
+    auto &s = *static_cast<State *>(csoundGetHostData(cs));
+    ++s.calls;
+    if (s.realtime) {
+      EXPECT_EQ(0, cs->SetOutputWait(cs, 1));
+      return;
+    }
+    EXPECT_FALSE(s.lockFree());
+    EXPECT_EQ(0, csoundCatchJump(cs, [](CSOUND *nested) {
+      return nested->SetOutputWait(nested, 1);
+    }));
+    std::thread([cs] { EXPECT_EQ(0, cs->SetOutputWait(cs, 1)); }).join();
+    EXPECT_EQ(1, cs->SetOutputWait(cs, 1));
+    EXPECT_TRUE(s.lockFree());
+    EXPECT_EQ(CSOUND_ERROR, csoundPerformKsmps(cs));
+    if (s.calls == 2)
+      cs->LongJmp(cs, 5);
+    EXPECT_EQ(1, cs->SetOutputWait(cs, 0));
+    EXPECT_EQ(0, cs->SetOutputWait(cs, 0));
+    EXPECT_FALSE(s.lockFree());
+  });
+  start("instr 1\n a1 init 0.25\n out a1\nendin\n", "i1 0 -1");
+  ASSERT_EQ(0, csoundPerformKsmps(csound));
+  ASSERT_EQ(1, state.calls);
+  EXPECT_EQ(0, csound->SetOutputWait(csound, 1));
+  EXPECT_EQ(GetParam() ? 0 : -5, perform_buffer(csound));
+  EXPECT_EQ(2, state.calls);
+  EXPECT_TRUE(apiLockFree());
+  EXPECT_EQ(0, ATOMIC_GET(csound->performance_epoch) & 1);
+  csoundSetHostData(csound, nullptr);
+}
+
 TEST_P(RealtimeInitJumpTests, ALaterCallTakesItsOwnJump)
 {
   start("instr 1\n exitnow 3\nendin\n", nullptr);

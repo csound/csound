@@ -1794,11 +1794,16 @@ struct CSOUND_ {
                                     const CSOUND_STRUCT_MEMBER *, size_t);
   /**@}*/
 
+  /** Output drivers only. Pass 1 immediately before a blocking device wait.
+      A nonzero result requires a matching 0 on the same thread before any
+      other engine access. Never invoke host or opcode code during a wait. */
+  int32_t (*SetOutputWait)(CSOUND *, int32_t);
+
   /** @name Placeholders
       To allow the API to grow while maintaining backward binary compatibility.
    */
   /**@{ */
-  SUBR dummyfn_2[45];
+  SUBR dummyfn_2[44];
   /**@}*/
 #ifdef __BUILDING_LIBCSOUND
   /* ------- private data (not to be used by hosts or externals) ------- */

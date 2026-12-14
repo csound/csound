@@ -37,6 +37,7 @@
 #endif
 
 #include "csdl.h"
+#include "rt_audio_wait.h"
 
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -829,7 +830,8 @@ static void rtplay_(CSOUND *csound, const cs_float *outbuf, int32_t nbytes)
     dev->playconv(n * dev->nchns, (cs_float*) outbuf, dev->buf, &(dev->seed));
 
     while (n) {
-      err = (int32_t) snd_pcm_writei(dev->handle, dev->buf, (snd_pcm_uframes_t) n);
+      CSOUND_OUTPUT_WAIT(csound,
+          err = (int32_t) snd_pcm_writei(dev->handle, dev->buf, (snd_pcm_uframes_t) n));
       if (err >= 0) {
         n -= err; continue;
       }
@@ -842,7 +844,8 @@ static void rtplay_(CSOUND *csound, const cs_float *outbuf, int32_t nbytes)
       else if (err == -ESTRPIPE) {
         /* suspend */
         warning(Str("Real-time audio output suspended\n"));
-        while (snd_pcm_resume(dev->handle) == -EAGAIN) sleep(1);
+        while (snd_pcm_resume(dev->handle) == -EAGAIN)
+          CSOUND_OUTPUT_WAIT(csound, sleep(1));
         if (snd_pcm_prepare(dev->handle) >= 0) continue;
       }
       /* could not recover from error */

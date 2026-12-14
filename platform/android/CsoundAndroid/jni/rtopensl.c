@@ -28,6 +28,7 @@
 #include <stdint.h>
 #include <time.h>
 #include "../../../../InOut/rt_audio_fade.h"
+#include "../../../../InOut/rt_audio_wait.h"
 
 cs_float *get_output_buffer(CSOUND *csound);
 int perform_buffer(CSOUND *csound);
@@ -180,7 +181,7 @@ void androidrtplay_(CSOUND *csound, const cs_float *buffer, int nbytes)
       l = csound->WriteCircularBuffer(csound,p->outcb,&buffer[m],n);
       m += l;
       n -= l;
-      if(n) usleep(MICROS/sr);
+      if (n) CSOUND_OUTPUT_WAIT(csound, usleep(MICROS/sr));
     } while(n);
   }
 

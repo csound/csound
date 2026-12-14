@@ -76,6 +76,7 @@
 int32_t init0(CSOUND *csound);
 int32_t init0_pending(CSOUND *csound);
 int32_t kperf(CSOUND *csound);
+static int32_t set_output_wait(CSOUND *csound, int32_t waiting);
 void csound_close_audio(CSOUND *);
 int32_t csound_cleanup(CSOUND *);
 int32_t get_time_resolution(void);
@@ -628,12 +629,13 @@ static const CSOUND cenviron_ = {
     csound_array_prepare_opcode_write_impl,
     csound_array_ensure_capacity_impl,
     csoundRegisterStruct,
-    /* space for API expansion: 45 slots */
+    set_output_wait,
+    /* space for API expansion: 44 slots */
     {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
      NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
      NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
      NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-     NULL, NULL, NULL, NULL, NULL},
+     NULL, NULL, NULL, NULL},
     /* ------- private data (not to be used by hosts or externals) ------- */
 
     /* -------- Callback pointers preserved by csoundReset() (between the two markers) -------- */
@@ -1143,7 +1145,27 @@ static CS_NORETURN void api_call_jump(API_CALL *call, int32_t n)
   longjmp(call->target, n);
 }
 
+/* The top API frame belongs to this thread and instance. Keep the render
+   epoch active while a device waits, so a second performance is rejected. */
+static int32_t set_output_wait(CSOUND *csound, int32_t waiting)
+{
+  API_CALL *call = api_call_of(csound);
+  if (call == NULL) return 0;
+  if (waiting && call->output == OUTPUT_DELIVERING) {
+    call->output = OUTPUT_WAITING;
+    csoundUnlockMutex(csound->API_lock);
+    return 1;
+  }
+  if (!waiting && call->output == OUTPUT_WAITING) {
+    csoundLockMutex(csound->API_lock);
+    call->output = OUTPUT_DELIVERING;
+    return 1;
+  }
+  return 0;
+}
+
 void csoundLongJmp(CSOUND *csound, int32_t retval) {
+  set_output_wait(csound, 0);
   score_read_unwind(csound);
 #ifdef CSOUND_WASI_REALTIME
   CSOUND_WASI_COMPILE_JUMP *compile = csoundWasiCompileJumpContext(csound);
