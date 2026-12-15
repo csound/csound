@@ -1,5 +1,5 @@
 <CsTest>
-description = "run with a malformed overload type signature raises an init error"
+description = "create with a malformed overload type signature raises an init error"
 [expect]
 exit = "nonzero"
 stderr = ["invalid opcode overload type signature"]
