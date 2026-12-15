@@ -7063,6 +7063,17 @@ TEST(ParcsTests, DagBuildAllocationFailureReleasesAllocSpinlock)
     (!defined(HAVE_ATOMIC_BUILTIN) && !defined(MSVC))
     GTEST_SKIP() << "Realtime publication requires native atomics";
 #else
+    // A queued note can still be publishing under alloc_spinlock when the
+    // render thread returns. Wait for the worker before changing its Calloc
+    // hook or checking whether the render thread left the lock held.
+    auto initFinished = [](CSOUND *csound) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (alloc_queue_has_pending(csound) &&
+               std::chrono::steady_clock::now() < deadline)
+            csoundSleep(1);
+        return !alloc_queue_has_pending(csound);
+    };
+
     // Subcase A: task_deps Calloc failure on rebuild leaves alloc_spinlock unlocked
     // and allows subsequent DAG rebuild + realtime teardown without hanging.
     {
@@ -7135,6 +7146,7 @@ endin
             csoundSleep(1);
         }
         ASSERT_TRUE(instr3Linked);
+        ASSERT_TRUE(initFinished(csound));
 
         DagCallocFailHook &hook = getDagCallocFailHook();
         hook.origCalloc = csound->Calloc;
@@ -7221,11 +7233,13 @@ endin
             ASSERT_EQ(0, perfRes);
             csoundSleep(1);
         }
+        const bool finished = initFinished(csound);
         csound->Calloc = hook.origCalloc;
         hook.armed.store(false, std::memory_order_release);
         hook.target = nullptr;
         hook.minBytes = 0;
 
+        ASSERT_TRUE(finished);
         EXPECT_TRUE(hook.tripped.load(std::memory_order_acquire));
         EXPECT_EQ(CSOUND_MEMORY, perfRes);
         ASSERT_EQ(CSOUND_SUCCESS, csoundSpinTryLock(&csound->alloc_spinlock));

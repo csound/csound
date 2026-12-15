@@ -568,6 +568,14 @@ void alloc_queue_lock_destroy(CSOUND *csound)
   realtime_spin_lock_destroy(&csound->alloc_queue_spinlock);
 }
 
+/* The producer, ring slot, and worker each own their inline storage. */
+static void copy_alloc_data(ALLOC_DATA *dst, const ALLOC_DATA *src)
+{
+  *dst = *src;
+  if (src->type == ALLOC_DATA_SCORE_EVENT && src->blk.p == src->pfields)
+    dst->blk.p = dst->pfields;
+}
+
 /* Reserve, fill, and publish a realtime allocation request. */
 int32_t alloc_queue_enqueue(CSOUND *csound, const ALLOC_DATA *data)
 {
@@ -584,7 +592,7 @@ int32_t alloc_queue_enqueue(CSOUND *csound, const ALLOC_DATA *data)
   }
   else {
     wp = csound->alloc_queue_wp;
-    csound->alloc_queue[wp] = *data;
+    copy_alloc_data(&csound->alloc_queue[wp], data);
     csound->alloc_queue[wp].rewinds = ATOMIC_GET(csound->score_rewinds);
     csound->alloc_queue[wp].seq = ++csound->alloc_queue_queued;
     csound->alloc_queue_wp = wp + 1 < MAX_ALLOC_QUEUE ? wp + 1 : 0;
@@ -628,7 +636,7 @@ static int32_t alloc_queue_dequeue(CSOUND *csound, ALLOC_DATA *data,
 
   alloc_queue_lock(csound);
   if (ATOMIC_GET(csound->alloc_queue_items) > 0) {
-    *data = csound->alloc_queue[*readPosition];
+    copy_alloc_data(data, &csound->alloc_queue[*readPosition]);
     *readPosition = *readPosition + 1 < MAX_ALLOC_QUEUE ?
       *readPosition + 1 : 0;
     ATOMIC_DECR(csound->alloc_queue_items);
@@ -724,49 +732,32 @@ static void alloc_queue_complete(CSOUND *csound, int32_t type)
   alloc_queue_unlock(csound);
 }
 
-static size_t evtblk_strarg_size(const EVTBLK *src)
+static void free_queued_evtblk(CSOUND *csound, ALLOC_DATA *data)
 {
-  char *end = src->strarg;
-  int32_t n = src->scnt;
-
-  if (end == NULL)
-    return 0;
-
-  if (n <= 0)
-    return strlen(end) + 1;
-
-  while (n--)
-    end += strlen(end) + 1;
-  return (size_t)(end - src->strarg);
-}
-
-static void free_queued_evtblk_pfields(CSOUND *csound, EVTBLK *evt)
-{
-  if (evt->p != NULL) {
-    csound->Free(csound, evt->p);
-    evt->p = NULL;
+  if (data->blk.p != NULL && data->blk.p != data->pfields)
+    csound->Free(csound, data->blk.p);
+  data->blk.p = NULL;
+  if (data->blk.strarg != NULL) {
+    csound->Free(csound, data->blk.strarg);
+    data->blk.strarg = NULL;
   }
 }
 
-static void free_queued_evtblk(CSOUND *csound, EVTBLK *evt)
-{
-  free_queued_evtblk_pfields(csound, evt);
-  if (evt->strarg != NULL) {
-    csound->Free(csound, evt->strarg);
-    evt->strarg = NULL;
-  }
-}
-
-static int32_t copy_evtblk_for_queue(CSOUND *csound, EVTBLK *dst,
+static int32_t copy_evtblk_for_queue(CSOUND *csound, ALLOC_DATA *data,
                                      const EVTBLK *src)
 {
+  EVTBLK *dst = &data->blk;
   *dst = *src;
   dst->p = NULL;
   dst->strarg = NULL;
 
   if (src->p != NULL && src->pcnt >= 0) {
-    size_t bytes = sizeof(cs_float) * ((size_t)src->pcnt + 1U);
-    dst->p = (cs_float *) csound->Malloc(csound, bytes);
+    size_t count = (size_t)src->pcnt + 1;
+    if (UNLIKELY(count > SIZE_MAX / sizeof(cs_float)))
+      return CSOUND_MEMORY;
+    size_t bytes = count * sizeof(cs_float);
+    dst->p = count <= RT_EVENT_INLINE_PFIELDS ? data->pfields :
+      (cs_float *) csound->Malloc(csound, bytes);
     if (UNLIKELY(dst->p == NULL))
       return CSOUND_MEMORY;
     memcpy(dst->p, src->p, bytes);
@@ -776,7 +767,7 @@ static int32_t copy_evtblk_for_queue(CSOUND *csound, EVTBLK *dst,
     size_t bytes = evtblk_strarg_size(src);
     dst->strarg = (char *) csound->Malloc(csound, bytes);
     if (UNLIKELY(dst->strarg == NULL)) {
-      free_queued_evtblk(csound, dst);
+      free_queued_evtblk(csound, data);
       return CSOUND_MEMORY;
     }
     memcpy(dst->strarg, src->strarg, bytes);
@@ -1674,14 +1665,10 @@ uintptr_t event_insert_thread(void *p) {
           if (!queued_before_rewind(csound, &data))
             result = insert(csound, data.insno, &data.blk);
           csoundSpinUnLock(&csound->alloc_spinlock);
-          if (result == 0) {
-            /* insert() copies p-fields, but keeps strarg for INSDS::strarg. */
-            free_queued_evtblk_pfields(csound, &data.blk);
+          /* insert() copies p-fields and keeps strarg for INSDS::strarg. */
+          if (result == 0)
             data.blk.strarg = NULL;
-          }
-          else {
-            free_queued_evtblk(csound, &data.blk);
-          }
+          free_queued_evtblk(csound, &data);
           break;
         }
       }
@@ -1998,12 +1985,12 @@ int32_t insert_event(CSOUND *csound, int32_t insno, EVTBLK *newevtp) {
     int32_t result;
     data.insno = insno;
     data.type = ALLOC_DATA_SCORE_EVENT;
-    result = copy_evtblk_for_queue(csound, &data.blk, newevtp);
+    result = copy_evtblk_for_queue(csound, &data, newevtp);
     if (UNLIKELY(result != CSOUND_SUCCESS))
       return result;
     result = alloc_queue_enqueue(csound, &data);
     if (UNLIKELY(result != CSOUND_SUCCESS))
-      free_queued_evtblk(csound, &data.blk);
+      free_queued_evtblk(csound, &data);
     return result;
   }
   else return insert(csound, insno, newevtp);

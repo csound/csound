@@ -458,7 +458,8 @@ sprintf_opcode_(CSOUND *csound, void *p, STRINGDAT *str, const char *fmt,
   size_t len = 0, i = 0, maxChars;
   int32_t j = 0, n;
   const char *segwaiting = NULL, *error = NULL;
-  char *strseg;
+  char localSegment[256];
+  char *strseg = localSegment;
   cs_float *parm;
 
   if (UNLIKELY(((OPDS*)p)->optext->t.inArgCount > 31))
@@ -492,7 +493,12 @@ sprintf_opcode_(CSOUND *csound, void *p, STRINGDAT *str, const char *fmt,
   }
 
   /* A segment is never longer than the original format string. */
-  strseg = csound->Malloc(csound, strlen(fmt) + 1);
+  size_t segmentSize = strlen(fmt) + 1;
+  if (segmentSize > sizeof(localSegment)) {
+    strseg = csound->Malloc(csound, segmentSize);
+    if (UNLIKELY(strseg == NULL))
+      return StrOp_ErrMsg(p, Str("memory allocation failure"));
+  }
   while (1) {
     if (*fmt != '%' && *fmt != '\0') {
       strseg[i++] = *fmt++;
@@ -581,11 +587,13 @@ sprintf_opcode_(CSOUND *csound, void *p, STRINGDAT *str, const char *fmt,
     error = Str("too many arguments for format");
     goto fail;
   }
-  csound->Free(csound, strseg);
+  if (strseg != localSegment)
+    csound->Free(csound, strseg);
   return OK;
 
  fail:
-  csound->Free(csound, strseg);
+  if (strseg != localSegment)
+    csound->Free(csound, strseg);
   return StrOp_ErrMsg(p, error);
 }
 

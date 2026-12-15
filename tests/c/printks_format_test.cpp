@@ -45,6 +45,55 @@ public:
 
     CSOUND *csound;
 };
+
+struct AllocationProbe {
+    explicit AllocationProbe(CSOUND *cs)
+        : csound(cs), hostData(csoundGetHostData(cs)),
+          allocate(cs->Malloc), allocateCleared(cs->Calloc),
+          reallocate(cs->ReAlloc)
+    {
+        csoundSetHostData(cs, this);
+        cs->Malloc = [](CSOUND *engine, size_t bytes) {
+            auto &probe = *static_cast<AllocationProbe *>(csoundGetHostData(engine));
+            ++probe.count;
+            return probe.allocate(engine, bytes);
+        };
+        cs->Calloc = [](CSOUND *engine, size_t bytes) {
+            auto &probe = *static_cast<AllocationProbe *>(csoundGetHostData(engine));
+            ++probe.count;
+            return probe.allocateCleared(engine, bytes);
+        };
+        cs->ReAlloc = [](CSOUND *engine, void *old, size_t bytes) {
+            auto &probe = *static_cast<AllocationProbe *>(csoundGetHostData(engine));
+            ++probe.count;
+            return probe.reallocate(engine, old, bytes);
+        };
+    }
+
+    ~AllocationProbe()
+    {
+        csound->Malloc = allocate;
+        csound->Calloc = allocateCleared;
+        csound->ReAlloc = reallocate;
+        csoundSetHostData(csound, hostData);
+    }
+
+    CSOUND *csound;
+    void *hostData;
+    decltype(CSOUND::Malloc) allocate;
+    decltype(CSOUND::Calloc) allocateCleared;
+    decltype(CSOUND::ReAlloc) reallocate;
+    size_t count = 0;
+};
+
+void expectFormatted(CSOUND *csound, const std::string &expected)
+{
+    const auto capacity = csoundGetChannelDatasize(csound, "formatted");
+    ASSERT_GT(capacity, 0);
+    std::string output(static_cast<size_t>(capacity), '\0');
+    csoundGetStringChannel(csound, "formatted", output.data());
+    EXPECT_EQ(expected, output.c_str());
+}
 }
 
 /* prints copied its format for printks' use at every call, and never freed
@@ -76,4 +125,41 @@ TEST(PrintksFormat, FreesTheCopyAReinitReplaces)
         ASSERT_EQ(0, csoundPerformKsmps(notes.csound));
     EXPECT_EQ(0, (long) csound_tracked_block_count(notes.csound) - (long) before);
     EXPECT_EQ(0, csoundErrCnt(notes.csound));
+}
+
+TEST(SprintfkFormat, CommonFormatsNeedNoAllocationAfterOutputGrowth)
+{
+    Notes notes("SFormat chnget \"format\"\n"
+                "kCycle timeinstk\n"
+                "SResult sprintfk SFormat, kCycle\n"
+                "chnset SResult, \"formatted\"");
+    auto *csound = notes.csound;
+    csoundSetStringChannel(csound, "format", "%0300d/%%/end");
+    csoundEventString(csound, "i 1 0 10", 0);
+    ASSERT_EQ(0, csoundPerformKsmps(csound));
+    expectFormatted(csound, std::string(299, '0') + "1/%/end");
+
+    csoundSetStringChannel(csound, "format", "%03d/%%/short");
+    AllocationProbe allocations(csound);
+    ASSERT_EQ(0, csoundPerformKsmps(csound));
+    expectFormatted(csound, "002/%/short");
+    for (int i = 0; i < 20; ++i)
+        ASSERT_EQ(0, csoundPerformKsmps(csound));
+    EXPECT_EQ(0u, allocations.count);
+    EXPECT_EQ(0, csoundErrCnt(csound));
+}
+
+TEST(SprintfkFormat, FormatsLongLiteralWithHeapScratch)
+{
+    const std::string prefix(1024, 'x');
+    Notes notes("kCycle timeinstk\n"
+                "SResult sprintfk \"" + prefix + "=%03d/%%/end\", kCycle\n"
+                "chnset SResult, \"formatted\"");
+    auto *csound = notes.csound;
+    csoundEventString(csound, "i 1 0 10", 0);
+    ASSERT_EQ(0, csoundPerformKsmps(csound));
+    expectFormatted(csound, prefix + "=001/%/end");
+    ASSERT_EQ(0, csoundPerformKsmps(csound));
+    expectFormatted(csound, prefix + "=002/%/end");
+    EXPECT_EQ(0, csoundErrCnt(csound));
 }

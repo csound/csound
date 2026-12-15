@@ -342,6 +342,247 @@ TEST(ScorePipelineTests, ExtractPreservesOnbeatOffbeatAndRejectsOutOfRangeInsno)
     csound->frstbp = nullptr;
 }
 
+TEST(ScorePipelineTests, ShortScoreEventBoundsPAtInitAndControlRate)
+{
+    std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
+      csoundCreate(nullptr, nullptr), csoundDestroy);
+    CSOUND* csound = engine.get();
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -d -m0");
+    const char* csd = R"(<CsoundSynthesizer>
+<CsInstruments>
+sr = 48000
+ksmps = 32
+instr 1
+  iMissing = p(16)
+  iLast = p(3)
+  iZero = p(0)
+  iNeg = p(-1)
+  iHuge = p(1e20)
+  kIndex init 16
+  kValue = p(kIndex)
+  chnset iMissing, "missing"
+  chnset iLast, "last"
+  chnset iZero, "zero"
+  chnset iNeg, "neg"
+  chnset iHuge, "huge"
+  chnset i(kValue), "initial"
+  chnset kValue, "current"
+  if kIndex == 16 then
+    kIndex = 3
+  elseif kIndex == 3 then
+    kIndex = 4
+  elseif kIndex == 4 then
+    kIndex = 0
+  else
+    kIndex = -1
+  endif
+endin
+</CsInstruments>
+<CsScore>
+i 1 0 1
+</CsScore>
+</CsoundSynthesizer>)";
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileCSD(csound, csd, 1, 0));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    auto read = [csound](const char* name) {
+        int error = 0;
+        cs_float value = csoundGetControlChannel(csound, name, &error);
+        EXPECT_EQ(0, error) << name;
+        return value;
+    };
+    ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+    EXPECT_EQ(FL(0.0), read("missing"));
+    EXPECT_EQ(FL(1.0), read("last"));
+    EXPECT_EQ(FL(0.0), read("zero"));
+    EXPECT_EQ(FL(0.0), read("neg"));
+    EXPECT_EQ(FL(0.0), read("huge"));
+    EXPECT_EQ(FL(0.0), read("initial"));
+    EXPECT_EQ(FL(0.0), read("current"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+    EXPECT_EQ(FL(1.0), read("current"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+    EXPECT_EQ(FL(0.0), read("current"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+    EXPECT_EQ(FL(0.0), read("current"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+    EXPECT_EQ(FL(0.0), read("current"));
+}
+
+TEST(ScorePipelineTests, WideThenShortScoreEventsBoundPAndReuseAux)
+{
+    std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
+      csoundCreate(nullptr, nullptr), csoundDestroy);
+    CSOUND* csound = engine.get();
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -d -m0");
+    constexpr int wideIndex = PMAX + 4;
+    const std::string wideIdxStr = std::to_string(wideIndex);
+    const std::string pastWideIdxStr = std::to_string(wideIndex + 1);
+    std::string csd =
+      "<CsoundSynthesizer>\n<CsInstruments>\n"
+      "sr = 48000\nksmps = 32\n"
+      "gkNote init 0\n"
+      "prealloc 1, 1\n"
+      "instr 1\n"
+      "  gkNote = i(gkNote) + 1\n"
+      "  chnset gkNote, \"note\"\n"
+      "  iP3 = p(3)\n"
+      "  iP4 = p(4)\n"
+      "  iP16 = p(16)\n"
+      "  iWide = p(" + wideIdxStr + ")\n"
+      "  iPastWide = p(" + pastWideIdxStr + ")\n"
+      "  kP3Idx init 3\n"
+      "  kP4Idx init 4\n"
+      "  kP16Idx init 16\n"
+      "  kWideIdx init " + wideIdxStr + "\n"
+      "  kPastWideIdx init " + pastWideIdxStr + "\n"
+      "  kP3 = p(kP3Idx)\n"
+      "  kP4 = p(kP4Idx)\n"
+      "  kP16 = p(kP16Idx)\n"
+      "  kWide = p(kWideIdx)\n"
+      "  kPastWide = p(kPastWideIdx)\n"
+      "  chnset iP3, \"ip3\"\n"
+      "  chnset iP4, \"ip4\"\n"
+      "  chnset iP16, \"ip16\"\n"
+      "  chnset iWide, \"iwide\"\n"
+      "  chnset iPastWide, \"ipast\"\n"
+      "  chnset kP3, \"kp3\"\n"
+      "  chnset kP4, \"kp4\"\n"
+      "  chnset kP16, \"kp16\"\n"
+      "  chnset kWide, \"kwide\"\n"
+      "  chnset kPastWide, \"kpast\"\n"
+      "endin\n"
+      "</CsInstruments>\n<CsScore>\n"
+      "C 0\n"
+      "i 1 0 0.015625";
+    for (int i = 4; i < wideIndex; ++i)
+        csd += " 1";
+    csd += " 42.5\ni 1 0.03125 0.015625\ne\n</CsScore>\n</CsoundSynthesizer>\n";
+
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileCSD(csound, csd.c_str(), 1, 0));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    auto read = [csound](const char* name) {
+        int error = 0;
+        cs_float value = csoundGetControlChannel(csound, name, &error);
+        EXPECT_EQ(0, error) << name;
+        return value;
+    };
+
+    ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+    ASSERT_EQ(FL(1.0), read("note"));
+    EXPECT_EQ(FL(42.5), read("iwide"));
+    EXPECT_EQ(FL(42.5), read("kwide"));
+    EXPECT_EQ(FL(0.0), read("ipast"));
+    EXPECT_EQ(FL(0.0), read("kpast"));
+
+    int status = CSOUND_SUCCESS;
+    for (int cycle = 0; cycle < 100 && read("note") < FL(2.0); ++cycle) {
+        status = csoundPerformKsmps(csound);
+        ASSERT_EQ(CSOUND_SUCCESS, status);
+    }
+    ASSERT_EQ(FL(2.0), read("note"));
+    EXPECT_EQ(FL(0.015625), read("ip3"));
+    EXPECT_EQ(FL(0.015625), read("kp3"));
+    EXPECT_EQ(FL(0.0), read("ip4"));
+    EXPECT_EQ(FL(0.0), read("kp4"));
+    EXPECT_EQ(FL(0.0), read("ip16"));
+    EXPECT_EQ(FL(0.0), read("kp16"));
+    EXPECT_EQ(FL(0.0), read("iwide"));
+    EXPECT_EQ(FL(0.0), read("kwide"));
+}
+
+TEST(ScorePipelineTests, ScorePerformanceReusesPFields)
+{
+    std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
+      csoundCreate(nullptr, nullptr), csoundDestroy);
+    CSOUND* csound = engine.get();
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -d -m0");
+    std::string csd =
+      "<CsoundSynthesizer>\n<CsInstruments>\n"
+      "sr=48000\nksmps=32\nnchnls=1\n"
+      "gkCount init 0\n"
+      "prealloc 1, 2\n"
+      "instr 1\n"
+      "gkCount = i(gkCount) + 1\n"
+      "chnset gkCount, \"count\"\n"
+      "endin\n"
+      "</CsInstruments>\n<CsScore>\n";
+    constexpr int notes = 64;
+    for (int i = 0; i < notes; ++i)
+        csd += "i 1 " + std::to_string(i * 0.01) + " 0.005\n";
+    csd += "e\n</CsScore>\n</CsoundSynthesizer>\n";
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileCSD(csound, csd.c_str(), 1, 0));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+    const cs_float* buffer = csound->evt.p;
+    ASSERT_NE(nullptr, buffer);
+    const size_t blocks = csound_tracked_block_count(csound);
+    for (int cycle = 0; cycle < 200; ++cycle)
+        ASSERT_EQ(CSOUND_SUCCESS, csoundPerformKsmps(csound));
+    EXPECT_EQ(buffer, csound->evt.p);
+    EXPECT_EQ(blocks, csound_tracked_block_count(csound));
+    int err = 0;
+    const cs_float before_rewind = csoundGetControlChannel(csound, "count", &err);
+    EXPECT_EQ(0, err);
+    EXPECT_GT(before_rewind, FL(1.0));
+    EXPECT_LT(before_rewind, cs_float(notes));
+    csoundRewindScore(csound);
+    int status = 0;
+    for (int cycle = 0; cycle < 1100 && status == 0; ++cycle)
+        status = csoundPerformKsmps(csound);
+    EXPECT_GT(status, 0);
+    EXPECT_EQ(before_rewind + notes,
+              csoundGetControlChannel(csound, "count", &err));
+    EXPECT_EQ(0, err);
+    EXPECT_EQ(buffer, csound->evt.p);
+    EXPECT_LE(csound_tracked_block_count(csound), blocks);
+}
+
+TEST(ScorePipelineTests, RdscorReusesWidePFieldsAndClearsMissingFields)
+{
+    for (const bool warped : {false, true}) {
+        SCOPED_TRACE(warped);
+        std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
+          csoundCreate(nullptr, nullptr), csoundDestroy);
+        CSOUND* csound = engine.get();
+        csoundCreateMessageBuffer(csound, 0);
+        csound->warped = warped;
+        std::string score = warped ? "i 1 0 0 1 1" : "i 1 0 1";
+        constexpr int fields = PMAX + 64;
+        for (int i = 4; i <= fields; ++i)
+            score += " " + std::to_string(i);
+        score += warped ? "\nf 0 2 2\ne\n" : "\nf 0 2\ne\n";
+        csound->scstr = corfile_create_r(csound, score.c_str());
+
+        EVTBLK* event = &csound->evt;
+        const size_t blocks = csound_tracked_block_count(csound);
+        ASSERT_EQ(1, rdscor(csound, event));
+        ASSERT_EQ(fields, event->pcnt);
+        EXPECT_EQ(cs_float(fields), event->p[fields]);
+        EXPECT_EQ(blocks + 1, csound_tracked_block_count(csound));
+        const cs_float* buffer = event->p;
+        ASSERT_EQ(1, rdscor(csound, event));
+        EXPECT_EQ('f', event->opcod);
+        EXPECT_EQ(2, event->pcnt);
+        EXPECT_EQ(FL(2.0), event->p[2]);
+        EXPECT_EQ(FL(0.0), event->p[3]);
+        ASSERT_EQ(buffer, event->p);
+        EXPECT_EQ(FL(0.0), event->p[fields]);
+        ASSERT_EQ(1, rdscor(csound, event));
+        EXPECT_EQ('e', event->opcod);
+        EXPECT_EQ(buffer, event->p);
+        EXPECT_EQ(blocks + 1, csound_tracked_block_count(csound));
+
+        corfile_rm(csound, &csound->scstr);
+        ASSERT_EQ(1, rdscor(csound, event));
+        EXPECT_EQ('f', event->opcod);
+        EXPECT_EQ(buffer, event->p);
+        EXPECT_EQ(FL(INF), event->p[2]);
+    }
+}
+
 TEST(ScorePipelineTests, RdscorUnterminatedStringDoesNotHang)
 {
     std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(

@@ -334,6 +334,29 @@ Allocating on another thread needs a separate design for ownership, lifetime,
 and when the new storage becomes available. The performance callback must not
 wait for that allocation.
 
+### Storage reused during performance
+
+The [score reader](../Engine/rdscor.c) uses one p-field buffer per engine
+across events and rewinds. Its first read allocates storage. Wider events can
+grow it, and later reads clear the retained capacity. A note that needs the
+values after dispatch must copy them.
+
+The [init queue](../Engine/insert.c) stores p1 through p7 inline, along with
+the unused p0. Each copy from producer to queue to worker must point into the
+destination's own storage. Wider events and string arguments still need heap
+storage. The [scheduler](../Engine/musmon.c) separately recycles event nodes
+and keeps their p-field capacity across shorter events. Creating a node or
+growing its storage can still allocate.
+
+[Auxiliary buffers](../Engine/auxfd.c) can retain their largest allocation
+until the owning instance releases it. A smaller request updates `size` and
+`endp` to the requested extent. Reuse clears that extent, including any bytes
+exposed by regrowth. A stricter alignment can require a replacement.
+
+For [`sprintfk`](../OOps/str_ops.c), formats up to 255 bytes fit in local
+scratch. Longer formats with arguments use temporary heap storage. The
+formatted result can also grow independently of the format length.
+
 ### Compatibility outside real-time mode
 
 Keep any exception local to the opcode that needs it. `slicearray` preserves

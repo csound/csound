@@ -33,6 +33,8 @@ extern "C" {
   void *csoundCallocAligned(CSOUND *, size_t, size_t);  
   void *csoundRealloc(CSOUND *, void *, size_t);
   void csoundFree(CSOUND *, void *);
+  /* Requested size of a live block owned by Engine/memalloc.c. */
+  size_t csound_allocated_bytes(const void *);
   void *csoundMalloc_debug(CSOUND *, size_t, char*, int32_t);
   void *csoundCalloc_debug(CSOUND *, size_t, char*, int32_t);
   void *csoundRealloc_debug(CSOUND *, void *, size_t, char*, int32_t);

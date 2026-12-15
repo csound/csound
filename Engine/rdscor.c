@@ -181,17 +181,58 @@ static void dumpline(CSOUND *csound)    /* print the line while flushing it */
 }
 
 
+/* Keep one buffer for the engine's working event. Threaded note init
+   copies the p-fields into its own event before this buffer is reused. */
+static size_t prepare_pfields(CSOUND *csound, EVTBLK *e, int32_t has_score)
+{
+  size_t capacity = has_score ? PMAX + 1U : 3U;
+  if (e == &csound->evt) {
+    if (e->p != NULL && csound->Free == csoundFree) {
+      capacity = csound_allocated_bytes(e->p) / sizeof(cs_float);
+      memset(e->p, 0, capacity * sizeof(cs_float));
+      return capacity;
+    }
+    capacity = 16;
+  }
+  /* Other callers own each returned allocation. */
+  e->p = csound->Calloc(csound, capacity * sizeof(cs_float));
+  return capacity;
+}
+
+static cs_float *grow_pfields(CSOUND *csound, EVTBLK *e, const cs_float *field,
+                              size_t *capacity)
+{
+  const size_t offset = (size_t)(field - e->p);
+  size_t max_capacity = (size_t)INT32_MAX + 1;
+  if (max_capacity > SIZE_MAX / sizeof(cs_float))
+    max_capacity = SIZE_MAX / sizeof(cs_float);
+  if (UNLIKELY(*capacity >= max_capacity)) {
+    csound->Die(csound, Str("Out of Memory\n"));
+    return NULL;
+  }
+  size_t next = *capacity <= max_capacity / 2 ? *capacity * 2 : max_capacity;
+  cs_float *fields = csound->ReAlloc(csound, e->p, next * sizeof(cs_float));
+  if (UNLIKELY(fields == NULL)) {
+    csound->Die(csound, Str("Out of Memory\n"));
+    return NULL;
+  }
+  memset(fields + *capacity, 0, (next - *capacity) * sizeof(cs_float));
+  e->p = fields;
+  *capacity = next;
+  return fields + offset;
+}
+
 int32_t rdscor(CSOUND *csound, EVTBLK *e) /* read next score-line from scorefile */
 /*  & maintain section warped status   */
 {                                     /*      presumes good format if warped */
   cs_float   *pp, *plim;
   int32_t c;
-  int msize = PMAX;
+  const int32_t has_score = csound->scstr != NULL &&
+                            csound->scstr->body[0] != '\0';
+  size_t capacity = prepare_pfields(csound, e, has_score);
   e->pinstance = NULL;
-  if (csound->scstr == NULL ||
-      csound->scstr->body[0] == '\0') {   /* if no concurrent scorefile  */
+  if (!has_score) {
     e->opcod = 'f';             /*     return an 'f 0 3600'    */
-    e->p = csound->Calloc(csound, sizeof(cs_float)*3);
     e->p[1] = FL(0.0);
     e->p[2] = FL(INF);
     e->p2orig = FL(INF);
@@ -199,8 +240,6 @@ int32_t rdscor(CSOUND *csound, EVTBLK *e) /* read next score-line from scorefile
 
     return(1);
   }
-    
-  e->p = csound->Calloc(csound, sizeof(cs_float)*(msize+1));
   /* else read the real score */
   while ((c = corfile_getc(csound->scstr)) != '\0') {
     csound->scnt = 0;
@@ -222,7 +261,7 @@ int32_t rdscor(CSOUND *csound, EVTBLK *e) /* read next score-line from scorefile
     unwarped:
       e->opcod = c;         /*  UNWARPED scorefile:         */
       pp = &e->p[0];
-      plim = &e->p[PMAX];             /*    caution, irregular format */  
+      plim = e->p + capacity - 1;
       while (1) {
         while ((c = corfile_getc(csound->scstr))==' ' ||
                c=='\t'); /* eat whitespace */
@@ -231,16 +270,9 @@ int32_t rdscor(CSOUND *csound, EVTBLK *e) /* read next score-line from scorefile
         corfile_ungetc(csound->scstr);          /* pfld:  back up */
         if (!scanflt(csound, ++pp))  break;     /*   & read value */
         if (UNLIKELY(pp >= plim)) {
-          size_t ofs;
-          ofs = pp - e->p;
-          msize += PMAX;
-          e->p =  (cs_float*) csound->ReAlloc(csound, e->p,
-                                           sizeof(cs_float)*(msize+1));
-          if (UNLIKELY(e->p==NULL)) {
-            csound->Die(csound, Str("Out of Memory\n"));
-          }
-          pp = e->p + ofs;
-          plim = e->p + msize;
+          pp = grow_pfields(csound, e, pp, &capacity);
+          if (UNLIKELY(pp == NULL)) return 0;
+          plim = e->p + capacity - 1;
         }
       }
       e->p2orig = e->p[2];                 /* now go count the pfields */
@@ -256,7 +288,7 @@ int32_t rdscor(CSOUND *csound, EVTBLK *e) /* read next score-line from scorefile
       if (!csound->warped) goto unwarped;
       e->opcod = c;                                       /* opcod */
       pp = &e->p[0];
-      plim = &e->p[PMAX];
+      plim = e->p + capacity - 1;
       if ((c = corfile_getc(csound->scstr)) != '\n' && c != EOF &&
           scanflt(csound, ++pp))         /* p1      */
         if ((c = corfile_getc(csound->scstr)) != '\n' && c != EOF &&
@@ -270,16 +302,9 @@ int32_t rdscor(CSOUND *csound, EVTBLK *e) /* read next score-line from scorefile
                 while ((c = corfile_getc(csound->scstr)) != '\n' && c != EOF &&
                        scanflt(csound, ++pp)) { /* p4....  */
                   if(pp >= plim) {
-                    size_t ofs;
-                    ofs = pp - e->p;
-                    msize += PMAX;
-                    e->p = (cs_float*) csound->ReAlloc(csound, e->p,
-                                                     sizeof(cs_float)*(msize+1));
-                    if (UNLIKELY(e->p==NULL)) {
-                      csound->Die(csound, Str("Out of Memory\n"));
-                    }
-                    pp = e->p + ofs;
-                    plim = e->p + msize;
+                    pp = grow_pfields(csound, e, pp, &capacity);
+                    if (UNLIKELY(pp == NULL)) return 0;
+                    plim = e->p + capacity - 1;
                   }
                 }
     setp:
