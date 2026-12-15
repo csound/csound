@@ -467,7 +467,20 @@ int32_t kperf(CSOUND *csound) {
     }
     opcode_execution_leave(&execution);
   }
-  csound->spoutran(csound); /* send to audio_out */
+  /* The serial performer can lend API_lock to the
+     output driver after DSP, never on input, disk output or close. */
+  API_CALL *call = NULL;
+  if (!csound->oparms->realtime && csound->oparms->numThreads == 1 &&
+      csound->libsndStatics.pipdevout == 2 &&
+      csound->audtran == csound->rtplay_callback)
+    call = api_call_of(csound);
+  if (call) call->output = OUTPUT_DELIVERING;
+  csound->spoutran(csound);
+  if (call) {
+    if (call->output == OUTPUT_WAITING)
+      csound->SetOutputWait(csound, 0);
+    call->output = OUTPUT_INACTIVE;
+  }
   return 0;
 }
 

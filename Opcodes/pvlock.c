@@ -2299,7 +2299,7 @@ static int32_t sinit3(CSOUND *csound, DATASPACE *p)
 {
     uint32_t size,i;
     char *name;
-    SFLIB_INFO sfinfo;
+    SFLIB_INFO sfinfo = {0};
     // open file
     void *fd;
     name = ((STRINGDAT *)p->knum)->data;

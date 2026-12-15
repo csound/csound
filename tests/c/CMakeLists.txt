@@ -150,6 +150,7 @@ if(BUILD_TESTS)
         perfthread_test.cpp
         thread_id_test.cpp
         rt_audio_fade_test.cpp
+        rt_audio_wait_test.cpp
         csound_test_sndfile.cpp
         analysis_file_safety_test.cpp
         test_new_type.cpp
@@ -461,6 +462,8 @@ if(BUILD_TESTS)
 
     if(TARGET rtalsa)
         find_package(ALSA MODULE REQUIRED)
+        set_source_files_properties(rt_audio_wait_test.cpp PROPERTIES
+            COMPILE_DEFINITIONS CSOUND_TEST_ALSA)
         target_sources(unittests PRIVATE alsaseq_devices_test.cpp
                                          fixtures/alsaseq_test_module.c)
         target_link_libraries(unittests PRIVATE ALSA::ALSA)

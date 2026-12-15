@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "csdl.h"
+#include "rt_audio_wait.h"
 #include "soundio.h"
 
 /* Older MinGW headers omit these documented Windows audio engine flags. */
@@ -916,7 +917,7 @@ static void rtplay_(CSOUND *csound, const cs_float *outbuff_, int32_t nbytes)
         m += l;
         n -= l;
         if (n)
-            Sleep(1);
+            CSOUND_OUTPUT_WAIT(csound, Sleep(1));
     } while (n);
 }
 

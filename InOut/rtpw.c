@@ -25,6 +25,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include "csdl.h"
+#include "rt_audio_wait.h"
 
 #ifdef USE_DOUBLE
 #define CS_FLOAT_FORMAT SPA_AUDIO_FORMAT_F64
@@ -218,7 +219,8 @@ static void rtpw_play(CSOUND *csound, const cs_float *outbuf, int32_t nbytes){
       spa_assert(n <= rtpw->buframes);
       rem = rtpw->buframes - n;
       if (rem > 0) break;
-      spa_system_eventfd_read(rtpw->cloop->system, rtpw->cbflag, &cnt);
+      CSOUND_OUTPUT_WAIT(csound,
+          spa_system_eventfd_read(rtpw->cloop->system, rtpw->cbflag, &cnt));
     }
     if(rem > nframes) rem = nframes;
     spa_ringbuffer_write_data(&rtpw->ring,rtpw->cbuffer,rtpw->buframes*fbytes,

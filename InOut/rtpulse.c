@@ -21,6 +21,7 @@
 */
 
 #include <csdl.h>
+#include "rt_audio_wait.h"
 #include <pulse/simple.h>
 #include <pulse/error.h>
 #include <string.h>
@@ -166,8 +167,10 @@ static void pulse_play(CSOUND *csound, const cs_float *outbuf, int32_t nbytes){
   bufsiz = nbytes/sizeof(cs_float);
   buf = pulse->buf;
   for (i=0;i<bufsiz;i++) buf[i] = outbuf[i];
-  if (UNLIKELY(pa_simple_write(pulse->ps, buf,
-                               bufsiz*sizeof(cs_float32), &pulserror) < 0))
+  int result;
+  CSOUND_OUTPUT_WAIT(csound,
+      result = pa_simple_write(pulse->ps, buf, bufsiz*sizeof(cs_float32), &pulserror));
+  if (UNLIKELY(result < 0))
     csound->ErrorMsg(csound,Str("Pulse audio module error: %s\n"),
                      pa_strerror(pulserror));
 

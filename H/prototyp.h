@@ -306,6 +306,9 @@ extern "C" {
   void note_init_leave(const CSOUND *outer);
   int32_t note_init_runs(const CSOUND *);
   void note_inits_reset(const CSOUND *);
+  typedef enum {
+    OUTPUT_INACTIVE, OUTPUT_DELIVERING, OUTPUT_WAITING
+  } OUTPUT_STATE;
   /* A call that takes the jumps made inside it, on its own thread, as its
      error: csound_compile_orc, csoundCompileTree, csoundCompileCSD, the
      plugin loaders and csoundCatchJump, csoundRunUtility, argdecode's for an
@@ -328,6 +331,7 @@ extern "C" {
     const CSOUND *noteInitOf;
     int32_t initJumped;
     int32_t jumped;             /* the jump a pass inside the call took */
+    OUTPUT_STATE output;       /* only the current performer can lend API_lock */
     int32_t catching;           /* api_call_catch's */
     int32_t forwardJumpDepth;   /* callback depth for a forwarded jump, or -1 */
     const CSOUND *ownerBefore;  /* api_call_nested's, when it gave exitjmp */

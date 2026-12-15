@@ -22,6 +22,7 @@
 
 #include <windows.h>
 #include "csdl.h"
+#include "rt_audio_wait.h"
 #include "soundio.h"
 
 #ifdef MAXBUFFERS
@@ -429,7 +430,7 @@ static void rtplay_(CSOUND *csound, const cs_float *outBuf, int32_t nbytes)
     int32_t             i, nbufs;
 
     while (!(*dwFlags & WHDR_DONE))
-      Sleep(1);
+      CSOUND_OUTPUT_WAIT(csound, Sleep(1));
     dev->playconv(nbytes / (int32_t) sizeof(cs_float),
                   (cs_float*) outBuf, (void*) buf->lpData, &(dev->seed));
     waveOutWrite(dev->outDev, (LPWAVEHDR) buf, sizeof(WAVEHDR));
@@ -454,7 +455,7 @@ static void rtplay_(CSOUND *csound, const cs_float *outBuf, int32_t nbytes)
     timeWait -= timeDiff;
     i = CS_FLOAT2LRND(timeWait);
     if (i > 0)
-      Sleep((DWORD) i);
+      CSOUND_OUTPUT_WAIT(csound, Sleep((DWORD) i));
 }
 
 static void rtclose_(CSOUND *csound)

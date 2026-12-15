@@ -27,6 +27,7 @@
 #include <windows.h>
 #endif
 #include "csdl.h"
+#include "rt_audio_wait.h"
 #include "rt_audio_fade.h"
 #if !defined(WIN32)
 #include "soundio.h"
@@ -366,12 +367,13 @@ static void rtplay_noblock(CSOUND *csound, const cs_float *outbuff_, int32_t nby
     l = csound->WriteCircularBuffer(csound, pabs->outcb,&outbuff_[m],n);
     m += l;
     n -= l;
-    if(n)
+    if (n) {
 #ifdef WIN32
-    csound->Sleep(1); // ms res
+      CSOUND_OUTPUT_WAIT(csound, csound->Sleep(1));
 #else
-    usleep(100); // more responsive
-#endif  
+      CSOUND_OUTPUT_WAIT(csound, usleep(100));
+#endif
+    }
   } while(n);
 }
 
@@ -773,7 +775,8 @@ static void rtplay_blocking(CSOUND *csound, const cs_float *outbuf, int32_t nbyt
   /* convert samples from cs_float */
   for (i = 0; i < (n * dev->nchns); i++)
     dev->buf[i] = (cs_float32) outbuf[i];
-  err = (int32_t) Pa_WriteStream(dev->handle, dev->buf, (unsigned long) n);
+  CSOUND_OUTPUT_WAIT(csound,
+      err = (int32_t) Pa_WriteStream(dev->handle, dev->buf, (unsigned long) n));
   if (UNLIKELY(err != (int32_t) paNoError &&
                (csound->GetMessageLevel(csound) & 4)))
     csound->Warning(csound, "%s\n",

@@ -36,6 +36,7 @@
 
 #include "csound.h"
 #include "csdl.h"
+#include "rt_audio_wait.h"
 #include "soundio.h"
 
 
@@ -120,7 +121,8 @@ static void rtplay_(CSOUND *csound, const cs_float *outbuf, int nbytes)
         }
         gen->mXferSize = nbytes;
         gen->mDataBuf = (cs_double *)outbuf;
-        status_t res = acquire_sem(gen->cs_sem);
+        status_t res;
+        CSOUND_OUTPUT_WAIT(csound, res = acquire_sem(gen->cs_sem));
         if (res != B_OK) fprintf(stderr, "cs_sem failed\n");
 }
 

@@ -1152,6 +1152,7 @@ void api_call_begin(CSOUND *csound, API_CALL *call)
   call->execution = opcode_execution;
   call->noteInitOf = note_init_of;
   call->initJumped = init_jumped;
+  call->output = OUTPUT_INACTIVE;
   call->jumped = 0;
   call->catching = 0;
   call->forwardJumpDepth = -1;
@@ -1190,6 +1191,7 @@ void api_call_catch(CSOUND *csound, API_CALL *call)
   call->initLanding = init_landing;
   call->execution = opcode_execution;
   call->noteInitOf = note_init_of;
+  call->output = OUTPUT_INACTIVE;
   call->jumped = 0;
   call->catching = 1;
   call->forwardJumpDepth = -1;

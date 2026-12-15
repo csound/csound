@@ -34,6 +34,7 @@
 #include <pthread.h>
 #endif
 #include "csdl.h"
+#include "rt_audio_wait.h"
 #include "soundio.h"
 #ifdef LINUX
 #include <sched.h>
@@ -971,7 +972,8 @@ static void rtplay_(CSOUND *csound, const cs_float *outbuf_, int32_t bytes_)
         /* wait until there is enough free space in ring buffer */
         if (!p->inputEnabled)
           /* **** COVERITY: claims this is a double lock **** */
-          rtJack_Lock(csound, &(p->bufs[p->csndBufCnt]->csndLock));
+          CSOUND_OUTPUT_WAIT(csound,
+              rtJack_Lock(csound, &(p->bufs[p->csndBufCnt]->csndLock)));
       }
       /* copy audio data */
       for (k = 0; k < p->nChannels; k++)

@@ -1,4 +1,4 @@
-/* Exercise the ALSA device-list callback without a sequencer or MIDI hardware. */
+/* Exercise ALSA callbacks without a sequencer or audio hardware. */
 #define snd_seq_open csound_test_alsaseq_open
 #define strNcpy csound_test_alsaseq_strncpy
 #define csoundModuleCreate csound_test_alsaseq_module_create
@@ -20,4 +20,12 @@ int32_t csound_test_alsaseq_device_list(CSOUND *csound, CS_MIDIDEVICE *list,
                                         int32_t isOutput)
 {
     return listAlsaSeq(csound, list, isOutput);
+}
+
+/* Use the real PCM output path with ALSA's software "null" device. */
+void csound_test_alsa_install_output(CSOUND *csound)
+{
+    csound->SetPlayopenCallback(csound, playopen_);
+    csound->SetRtplayCallback(csound, rtplay_);
+    csound->SetRtcloseCallback(csound, rtclose_);
 }
