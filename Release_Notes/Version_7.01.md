@@ -26,3 +26,8 @@ installation directories. [Windows upgrade instructions](../BUILD.md#windows-lib
 Plugins built with 7.1 headers require a 7.1 or later 7.x engine. The
 [compatibility policy](../docs/ABI_API_COMPATIBILITY.md#installed-libraries-and-plugin-directories)
 lists the paths for both sample precisions and the version fields for each platform.
+
+## Python bindings
+
+Use `ctcsound.CSOUNDMSG_INFO` to identify informational messages such as the
+version banner and performance statistics.
