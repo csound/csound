@@ -25,6 +25,10 @@ opcode GainK(x:k, g:k):k
   xout x * g
 endop
 
+opcode Echo(x:i):i
+  xout x
+endop
+
 instr 1
   sig:a[] = [oscili(0.2, 220), oscili(0.1, 330)]
   outs:a[] = run(Gain, lenarray(sig), sig, 0.5)
@@ -47,11 +51,18 @@ instr 3
   prints "vcomb outputs %d\n", lenarray(outsig)
 endin
 
+instr 4
+  ; sr has the reserved type header R but binds as an i-rate numeric input.
+  result:i = run(Echo, 1, sr)
+  assertEquals(result, sr)
+endin
+
 </CsInstruments>
 <CsScore>
 i 1 0 0.2
 i 2 0.2 0.2
 i 3 0.4 0.2
+i 4 0.6 0.2
 e
 </CsScore>
 </CsoundSynthesizer>

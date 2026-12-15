@@ -1078,7 +1078,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
         }
         if(argtype != &CS_VAR_TYPE_A && argtype != &CS_VAR_TYPE_K &&
            argtype != &CS_VAR_TYPE_I && argtype != &CS_VAR_TYPE_C &&
-           argtype != &CS_VAR_TYPE_P){
+           argtype != &CS_VAR_TYPE_P && argtype != &CS_VAR_TYPE_R){
           csound->Message(csound, Str("%s inarg %d, expected types: "
                           "%s, %s, or %s, got: %s\n"),
                           opname, i+1,CS_VAR_TYPE_A.varTypeName,
@@ -1099,7 +1099,8 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
         }
         if(argtype != &CS_VAR_TYPE_A && argtype != &CS_VAR_TYPE_K &&
            argtype != &CS_VAR_TYPE_I && argtype != &CS_VAR_TYPE_S &&
-           argtype != &CS_VAR_TYPE_C && argtype != &CS_VAR_TYPE_P){
+           argtype != &CS_VAR_TYPE_C && argtype != &CS_VAR_TYPE_P &&
+           argtype != &CS_VAR_TYPE_R){
           csound->Message(csound,
                           Str("%s inarg %d, expected types: "
                           "%s, %s, %s, or %s, got: %s\n"),
@@ -1121,7 +1122,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
           return NOTOK;
         }
         if(argtype != &CS_VAR_TYPE_I && argtype != &CS_VAR_TYPE_C &&
-           argtype != &CS_VAR_TYPE_P){
+           argtype != &CS_VAR_TYPE_P && argtype != &CS_VAR_TYPE_R){
           csound->Message(csound, Str("%s inarg %d, expected type: %s, got: %s\n"),
                           opname, i+1,CS_VAR_TYPE_I.varTypeName, argtype->varTypeName);
           return NOTOK;
@@ -1154,7 +1155,8 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
           return NOTOK;
         }
         if(argtype != &CS_VAR_TYPE_K && argtype != &CS_VAR_TYPE_C &&
-           argtype != &CS_VAR_TYPE_P && argtype != &CS_VAR_TYPE_I){
+           argtype != &CS_VAR_TYPE_P && argtype != &CS_VAR_TYPE_I &&
+           argtype != &CS_VAR_TYPE_R){
           csound->Message(csound, Str("%s inarg %d, expected type: %s, got: %s\n"),
                           opname, i+1,CS_VAR_TYPE_K.varTypeName, argtype->varTypeName);
           return NOTOK;
@@ -1196,7 +1198,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
         }
         if(i%2 == 0 && argtype != &CS_VAR_TYPE_K && argtype != &CS_VAR_TYPE_I
            && argtype != &CS_VAR_TYPE_C &&
-           argtype != &CS_VAR_TYPE_P) {
+           argtype != &CS_VAR_TYPE_P && argtype != &CS_VAR_TYPE_R) {
           csound->Message(csound, Str("%s inarg %d, expected type: %s, got: %s\n"),
                           opname, i+1, CS_VAR_TYPE_K.varTypeName, argtype->varTypeName);
 
@@ -1214,7 +1216,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
       }
       if(argtype != &CS_VAR_TYPE_A && argtype != &CS_VAR_TYPE_K &&
          argtype != &CS_VAR_TYPE_I && argtype != &CS_VAR_TYPE_C &&
-         argtype != &CS_VAR_TYPE_P){
+         argtype != &CS_VAR_TYPE_P && argtype != &CS_VAR_TYPE_R){
         csound->Message(csound, Str("%s inarg %d, expected types: "
                         "%s, %s, or %s, got: %s\n"),
                         opname, i+1, CS_VAR_TYPE_A.varTypeName,
@@ -1232,7 +1234,8 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
         return NOTOK;
       }
       if(argtype != &CS_VAR_TYPE_S && argtype != &CS_VAR_TYPE_I
-         && argtype != &CS_VAR_TYPE_C && argtype != &CS_VAR_TYPE_P){
+         && argtype != &CS_VAR_TYPE_C && argtype != &CS_VAR_TYPE_P
+         && argtype != &CS_VAR_TYPE_R){
         csound->Message(csound, Str("%s inarg %d, expected types: "
                         "%s or %s, got: %s\n"),
                         opname, i+1, CS_VAR_TYPE_I.varTypeName,
@@ -1250,7 +1253,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
       }
       if(argtype != &CS_VAR_TYPE_S && argtype != &CS_VAR_TYPE_I &&
          argtype != &CS_VAR_TYPE_K && argtype != &CS_VAR_TYPE_C &&
-         argtype != &CS_VAR_TYPE_P){
+         argtype != &CS_VAR_TYPE_P && argtype != &CS_VAR_TYPE_R){
         csound->Message(csound, Str("%s inarg %d, expected types: "
                         "%s, %s, or %s, got: %s\n"),
                         opname, i+1, CS_VAR_TYPE_K.varTypeName,
@@ -1287,7 +1290,8 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
          return NOTOK;
         }
         if(argtype != &CS_VAR_TYPE_I && argtype != &CS_VAR_TYPE_K &&
-           argtype != &CS_VAR_TYPE_C && argtype != &CS_VAR_TYPE_P) {
+           argtype != &CS_VAR_TYPE_C && argtype != &CS_VAR_TYPE_P &&
+           argtype != &CS_VAR_TYPE_R) {
           csound->Message(csound, Str("%s inarg %d, expected types: "
                           "%s or %s, got: %s\n"),
                           opname, i+1,CS_VAR_TYPE_I.varTypeName,
@@ -1310,7 +1314,8 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
           return NOTOK;
         }
         if(argtype != &CS_VAR_TYPE_I && argtype != &CS_VAR_TYPE_K &&
-           argtype != &CS_VAR_TYPE_C && argtype != &CS_VAR_TYPE_P) {
+           argtype != &CS_VAR_TYPE_C && argtype != &CS_VAR_TYPE_P &&
+           argtype != &CS_VAR_TYPE_R) {
           csound->Message(csound, Str("%s inarg %d, expected types: "
                           "%s or %s, got: %s\n"),
                           opname, i+1,CS_VAR_TYPE_I.varTypeName,
@@ -1333,7 +1338,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
           return NOTOK;
         }
         if(argtype != &CS_VAR_TYPE_I && argtype != &CS_VAR_TYPE_C &&
-           argtype != &CS_VAR_TYPE_P) {
+           argtype != &CS_VAR_TYPE_P && argtype != &CS_VAR_TYPE_R) {
           csound->Message(csound, Str("%s inarg %d, expected types: %s got: %s\n"),
                           opname, i+1,CS_VAR_TYPE_I.varTypeName, argtype->varTypeName);
           return NOTOK;
@@ -1354,7 +1359,8 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
           return NOTOK;
         }
         if(argtype != &CS_VAR_TYPE_I && argtype != &CS_VAR_TYPE_K &&
-           argtype != &CS_VAR_TYPE_C && argtype != &CS_VAR_TYPE_P) {
+           argtype != &CS_VAR_TYPE_C && argtype != &CS_VAR_TYPE_P &&
+           argtype != &CS_VAR_TYPE_R) {
           csound->Message(csound, Str("%s inarg %d, expected types: "
                           "%s or %s, got: %s\n"), opname, i+1,
                           CS_VAR_TYPE_I.varTypeName, CS_VAR_TYPE_K.varTypeName,
@@ -1377,7 +1383,8 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
           return NOTOK;
         }
         if(argtype != &CS_VAR_TYPE_I && argtype != &CS_VAR_TYPE_K &&
-           argtype != &CS_VAR_TYPE_C && argtype != &CS_VAR_TYPE_P) {
+           argtype != &CS_VAR_TYPE_C && argtype != &CS_VAR_TYPE_P &&
+           argtype != &CS_VAR_TYPE_R) {
           csound->Message(csound, Str("%s inarg %d, expected types: "
                           "%s or %s, got: %s\n"),opname, i+1,
                           CS_VAR_TYPE_I.varTypeName, CS_VAR_TYPE_K.varTypeName,
@@ -1400,7 +1407,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
           return NOTOK;
         }
         if(argtype != &CS_VAR_TYPE_I && argtype != &CS_VAR_TYPE_C &&
-           argtype != &CS_VAR_TYPE_P) {
+           argtype != &CS_VAR_TYPE_P && argtype != &CS_VAR_TYPE_R) {
           csound->Message(csound, Str("%s inarg %d, expected type: %s got: %s\n"),
                           opname, i+1,CS_VAR_TYPE_I.varTypeName, argtype->varTypeName);
           return NOTOK;
@@ -1420,7 +1427,8 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
         return NOTOK;
       }
       if(argtype != &CS_VAR_TYPE_P && argtype != &CS_VAR_TYPE_C
-         && argtype != &CS_VAR_TYPE_I && argtype != &CS_VAR_TYPE_K) {
+         && argtype != &CS_VAR_TYPE_I && argtype != &CS_VAR_TYPE_K
+         && argtype != &CS_VAR_TYPE_R) {
         csound->Message(csound, Str("%s inarg %d, expected type: k got: %s\n"),
                         opname, i+1,argtype->varTypeName);
         return NOTOK;
@@ -1435,7 +1443,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
         return NOTOK;
       }
       if(argtype != &CS_VAR_TYPE_P && argtype != &CS_VAR_TYPE_C
-         && argtype != &CS_VAR_TYPE_I) {
+         && argtype != &CS_VAR_TYPE_I && argtype != &CS_VAR_TYPE_R) {
         csound->Message(csound, Str("%s inarg %d, expected type: i got: %s\n"),
                         opname, i+1,argtype->varTypeName);
         return NOTOK;
@@ -1570,6 +1578,12 @@ static uint32_t input_slots(const char *types, uint32_t given) {
   return slots;
 }
 
+/* Constant, p-field and reserved global type headers all bind as i values. */
+static inline int32_t is_i_equivalent_arg_type(const CS_TYPE *type) {
+  return type == &CS_VAR_TYPE_I || type == &CS_VAR_TYPE_C ||
+         type == &CS_VAR_TYPE_R;
+}
+
 /**
  *  check the type of an existing argument, and set it
  *  this relies on arguments having been previously checked and set
@@ -1581,22 +1595,23 @@ static int32_t check_and_set_arg(CSOUND *csound, OPCODE_SNAPSHOT *snap,
   if(snap->inargp != NULL) {
     cs_float **inargp = snap->inargp;
     const TEXT *t = &(snap->dataspace->optext->t);
+    const CS_TYPE *oldType, *newType;
     // the slots setup_args filled; one a failed call left empty is none
     if(ndx >= input_slots(t->oentry->intypes, t->inArgCount) ||
        inargp[ndx] == NULL) return NOTOK;
-    if(csoundGetTypeForArg(inargp[ndx]) != csoundGetTypeForArg(arg)) {
+    oldType = csoundGetTypeForArg(inargp[ndx]);
+    newType = csoundGetTypeForArg(arg);
+    if(oldType != newType) {
       // We check if set arg was k and now we send in a constant or ivar
-      if(csoundGetTypeForArg(inargp[ndx]) == &CS_VAR_TYPE_K &&
-         (csoundGetTypeForArg(arg) == &CS_VAR_TYPE_I ||
-          csoundGetTypeForArg(arg) == &CS_VAR_TYPE_C)) inargp[ndx] = arg;
+      if(oldType == &CS_VAR_TYPE_K &&
+         (newType == &CS_VAR_TYPE_I || newType == &CS_VAR_TYPE_C ||
+          newType == &CS_VAR_TYPE_R)) inargp[ndx] = arg;
       // also for ivar and constant equivalence
-      else if((csoundGetTypeForArg(inargp[ndx]) == &CS_VAR_TYPE_I
-              && csoundGetTypeForArg(arg) == &CS_VAR_TYPE_C) ||
-              (csoundGetTypeForArg(inargp[ndx]) == &CS_VAR_TYPE_C
-               && csoundGetTypeForArg(arg) == &CS_VAR_TYPE_I)) inargp[ndx] = arg;
+      else if(is_i_equivalent_arg_type(oldType) &&
+              is_i_equivalent_arg_type(newType)) inargp[ndx] = arg;
        // otherwise no cigar as we can't guarantee the opcode will take arg
       else return NOTOK;
-    } else if(csoundGetTypeForArg(inargp[ndx]) == &CS_VAR_TYPE_ARRAY) {
+    } else if(oldType == &CS_VAR_TYPE_ARRAY) {
       ARRAYDAT *src = (ARRAYDAT *) arg;
       ARRAYDAT *dest = (ARRAYDAT *) inargp[ndx];
       // matching array types only (no i-k equivalence test)
@@ -1702,6 +1717,7 @@ struct opcode_dataspace_header {
   cs_float creator_esr;
   uint32_t creator_ksmps;
   size_t size;
+  size_t allocationSize;
   cs_float **outargp;
   cs_float **inargp;
   INSDS *binding_owner;
@@ -1748,10 +1764,11 @@ static OPCODE_DATASPACE_HEADER *opcode_dataspace_header(OPDS *dataspace) {
     ((char *) dataspace - OPCODE_DATASPACE_PREFIX);
 }
 
-/* Invoke a callback on an opcode dataspace. Native opcode dataspace memory
-   holds embedded AUXCH/FDCH descriptors, so its allocations and files are
-   linked into the dataspace and released with it rather than into the note
-   that happens to be calling the object. */
+/* Invoke a callback on an opcode dataspace. Native opcode allocators may
+   pass either AUXCH/FDCH descriptors embedded in the dataspace (such as
+   vcomb's buffer) or descriptors owned by the caller (such as a PVSDAT output
+   frame). Only descriptors inside this dataspace allocation are routed to the
+   dataspace-owned chains; caller-owned ones stay on the normal chain. */
 static int32_t opcode_dataspace_invoke(CSOUND *csound, INSDS *instrument,
                                        OPDS *dataspace, SUBR callback,
                                        OPCODE_PHASE phase) {
@@ -1759,8 +1776,10 @@ static int32_t opcode_dataspace_invoke(CSOUND *csound, INSDS *instrument,
   OPCODE_EXECUTION execution;
   opcode_execution_enter(csound, &execution, phase, instrument, dataspace);
   if(!header->isUdo) {
-    execution.auxiliary = &header->auxchp;
-    execution.files = &header->fdchp;
+    execution.ownedBase = header->allocation;
+    execution.ownedSize = header->allocationSize;
+    execution.ownedAuxiliary = &header->auxchp;
+    execution.ownedFiles = &header->fdchp;
   }
   int32_t result = callback(csound, dataspace);
   opcode_execution_leave(&execution);
@@ -2922,6 +2941,7 @@ static OPDS *opcode_dataspace_new(CSOUND *csound, OENTRY *entry, OPDS *h) {
                           ~(uintptr_t) (OPCODE_DATASPACE_ALIGNMENT - 1));
     header = opcode_dataspace_header(dataspace);
     header->allocation = allocation;
+    header->allocationSize = total;
     header->setp = NULL;
     header->setp_stale = NULL;
     header->auxchp = NULL;

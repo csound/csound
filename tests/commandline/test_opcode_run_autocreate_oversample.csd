@@ -7,7 +7,7 @@ output_excludes = ["INIT ERROR", "no overload", "DIFF", "Segmentation fault", "A
 </CsTest>
 <CsoundSynthesizer>
 <CsOptions>
--n -d -m0
+-n -d -m0 --sample-accurate
 </CsOptions>
 <CsInstruments>
 sr = 48000
@@ -18,7 +18,9 @@ ksmps = 32
 #include "libassert.orc"
 
 opcode Gain(x:a, g:k):a
-  xout x * g
+  ; Include the inner opcode's cycle count so the comparison catches an
+  ; autocreated instance whose clock did not advance on skipped cycles.
+  xout x * g + lastcycle() * 0.001
 endop
 
 ; Both outers run at 2x so sample-accurate note edges exercise the
