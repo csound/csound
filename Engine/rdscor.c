@@ -187,7 +187,7 @@ static size_t prepare_pfields(CSOUND *csound, EVTBLK *e, int32_t has_score)
 {
   size_t capacity = has_score ? PMAX + 1U : 3U;
   if (e == &csound->evt) {
-    if (e->p != NULL) {
+    if (e->p != NULL && csound->Free == csoundFree) {
       capacity = csound_allocated_bytes(e->p) / sizeof(cs_float);
       memset(e->p, 0, capacity * sizeof(cs_float));
       return capacity;

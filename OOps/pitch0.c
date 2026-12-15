@@ -201,51 +201,51 @@ int32_t maxalloc_S(CSOUND *csound, CPU_MAXALLOC *p)
     return OK;
 }
 
-int32_t pfun(CSOUND *csound, PFUN *p)
+/* p() returns zero for missing fields, even when a reused buffer has
+   spare capacity. Keep CS_FLOAT2LONG rounding for fractional indices. */
+static cs_float read_pfield(const cs_float *fields, int32_t count, cs_float index)
 {
-  if(csound->init_event != NULL) {  
-    int32_t n = (int32_t)CS_FLOAT2LONG(*p->pnum);
-    cs_float ans;
-    if (n<1) ans = FL(0.0);
-    else ans = csound->init_event->p[n];
-    /*csound->Message(csound, "p(%d) %f\n", n,ans);*/
-    *p->ans = ans;
-    return OK;
-  }
-  return csoundInitError(csound, Str("no pfields available\n"));
+    if (fields == NULL || count <= 0)
+      return FL(0.0);
+    if (!(index > FL(0.0) && (cs_double)index < (cs_double)count + 1.0))
+      return FL(0.0);
+    int32_t n = (int32_t)CS_FLOAT2LONG(index);
+    return n >= 1 && n <= count ? fields[n] : FL(0.0);
 }
 
-int32_t pfunk_init(CSOUND *csound, PFUNK *p)
+int32_t pfun(CSOUND *csound, PFUN *p)
 {
-  if(csound->init_event != NULL) { 
-    int32_t i, n = (int32_t)CS_FLOAT2LONG(*p->pnum);
-    cs_float ans, *pfield;
-    if (n<1 || n>PMAX) ans = FL(0.0);
-    else ans = csound->init_event->p[n];
-    /* save the pfields of the current event */
-    csound->AuxAlloc(csound,
-                     (csound->init_event->pcnt+1)*sizeof(cs_float), &p->pfield);
-    pfield = p->pfield.auxp;
-    for (i=1; i<=csound->init_event->pcnt; i++)
-      pfield[i] = csound->init_event->p[i];
-    *p->ans = ans;
+    const EVTBLK *event = csound->init_event;
+    if (event == NULL)
+      return csoundInitError(csound, Str("no pfields available\n"));
+    *p->ans = read_pfield(event->p, event->pcnt, *p->pnum);
     return OK;
-  }
-    return csoundInitError(csound, Str("no pfields available\n"));
 }
 
 int32_t pfunk(CSOUND *csound, PFUNK *p)
 {
     IGN(csound);
-    int32_t n = (int32_t)CS_FLOAT2LONG(*p->pnum);
-    cs_float ans, *pfield;
-    if (n<1 || n>PMAX) {
-      ans = FL(0.0);
-    }
-    else {
-      pfield = p->pfield.auxp;
-      ans = pfield[n];
-    }
-    *p->ans = ans;
+    /* The saved event includes the unused p[0] slot. */
+    int32_t count = p->pfield.size >= sizeof(cs_float)
+                      ? (int32_t)(p->pfield.size / sizeof(cs_float) - 1)
+                      : 0;
+    *p->ans = read_pfield(p->pfield.auxp, count, *p->pnum);
     return OK;
+}
+
+int32_t pfunk_init(CSOUND *csound, PFUNK *p)
+{
+    const EVTBLK *event = csound->init_event;
+    if (event == NULL)
+      return csoundInitError(csound, Str("no pfields available\n"));
+
+    int32_t count = event->p != NULL && event->pcnt > 0 ? event->pcnt : 0;
+    if (UNLIKELY((size_t)count >= SIZE_MAX / sizeof(cs_float)))
+      return csoundInitError(csound, Str("pfield count out of range\n"));
+    csound->AuxAlloc(csound, ((size_t)count + 1U) * sizeof(cs_float),
+                     &p->pfield);
+    if (count > 0 && p->pfield.auxp != NULL)
+      memcpy((cs_float *)p->pfield.auxp + 1, event->p + 1,
+             (size_t)count * sizeof(cs_float));
+    return pfunk(csound, p);
 }
