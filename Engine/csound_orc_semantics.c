@@ -5150,7 +5150,6 @@ void handle_optional_args(CSOUND *csound, TREE *l)
     if (incnt < nreqd) {         /*  or set defaults: */
       do {
         switch (*inArgParts[incnt]) {
-        case '?':             /* optional arg of any type */
         case 'O':             /* Will this work?  Doubtful code.... */
         case 'o':
           temp = make_leaf(csound, l->line, l->locn, INTEGER_TOKEN,

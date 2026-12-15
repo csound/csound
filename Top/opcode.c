@@ -3549,13 +3549,12 @@ static int32_t overload_arg_is_string(const void *arg) {
   return arg != NULL && csoundGetTypeForArg(arg) == &CS_VAR_TYPE_S;
 }
 
-/* The integer form accepts the same scalar types as an optional i-rate arg,
-   including reserved numeric values such as 0dbfs and sr. */
+/* The integer form accepts the same scalar types as an optional i-rate ('o')
+   arg, including reserved numeric values such as 0dbfs and sr. */
 static int32_t overload_arg_is_index(const void *arg) {
   const CS_TYPE *type = arg != NULL ? csoundGetTypeForArg(arg) : NULL;
-  return type == &CS_VAR_TYPE_I || type == &CS_VAR_TYPE_K ||
-         type == &CS_VAR_TYPE_C || type == &CS_VAR_TYPE_P ||
-         type == &CS_VAR_TYPE_R;
+  return type == &CS_VAR_TYPE_I || type == &CS_VAR_TYPE_C ||
+         type == &CS_VAR_TYPE_P || type == &CS_VAR_TYPE_R;
 }
 
 /* Normalise one side of a type signature: trim whitespace, drop the commas
