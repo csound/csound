@@ -50,7 +50,7 @@ static void install_aux(CSOUND *csound, AUXCH *auxchp, size_t nbytes,
   if (auxchp->auxp != NULL)
     csound->Free(csound, auxchp->auxp);
   else {
-    AUXCH **chain = opcode_execution_auxiliary(csound);
+    AUXCH **chain = opcode_execution_auxiliary_for(csound, auxchp);
     auxchp->nxtchp = *chain;
     *chain = auxchp;
   }
@@ -60,7 +60,7 @@ static void install_aux(CSOUND *csound, AUXCH *auxchp, size_t nbytes,
   if (UNLIKELY(csoundGetDebug(csound) & 0x01)) {
     INSDS *ip = opcode_execution_instrument(csound);
     if (ip != NULL)
-      auxchprint(csound, ip, *opcode_execution_auxiliary(csound));
+      auxchprint(csound, ip, *opcode_execution_auxiliary_for(csound, auxchp));
   }
 }
 
@@ -131,7 +131,7 @@ int32_t csoundAuxAllocAsync(CSOUND *csound, size_t nbytes, AUXCH *auxchp,
 void csoundFDRecord(CSOUND *csound, FDCH *fdchp)
 {
   INSDS *ip = opcode_execution_instrument(csound);
-  FDCH **chain = opcode_execution_files(csound);
+  FDCH **chain = opcode_execution_files_for(csound, fdchp);
   fdchp->nxtchp = *chain;
   *chain = fdchp;
   if (UNLIKELY(csoundGetDebug(csound) & 0x01))
@@ -145,7 +145,7 @@ void csoundFDClose(CSOUND *csound, FDCH *fdchp)
   FDCH    *prvchp = NULL, *nxtchp;
   INSDS *ip = opcode_execution_instrument(csound);
 
-  FDCH **chain = opcode_execution_files(csound);
+  FDCH **chain = opcode_execution_files_for(csound, fdchp);
   nxtchp = *chain;              /* from current insds,  */
   while (LIKELY(nxtchp != NULL)) {            /* chain through fdlocs */
     if (UNLIKELY(nxtchp == fdchp)) {          /*   till find this one */

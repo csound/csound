@@ -238,6 +238,13 @@ extern "C" {
     OPDS *initOpcode;
     AUXCH **auxiliary;
     FDCH **files;
+    /* Native opcode object callbacks: descriptors physically inside this
+       owned allocation use the dataspace chains; caller-owned descriptors
+       keep using the normal instrument chain. */
+    const void *ownedBase;
+    size_t ownedSize;
+    AUXCH **ownedAuxiliary;
+    FDCH **ownedFiles;
     REINIT_EXECUTION *reinit;
   } OPCODE_EXECUTION;
   void opcode_execution_enter(CSOUND *, OPCODE_EXECUTION *, OPCODE_PHASE,
@@ -253,6 +260,8 @@ extern "C" {
   OPDS **opcode_execution_init_cursor(CSOUND *);
   AUXCH **opcode_execution_auxiliary(CSOUND *);
   FDCH **opcode_execution_files(CSOUND *);
+  AUXCH **opcode_execution_auxiliary_for(CSOUND *, AUXCH *);
+  FDCH **opcode_execution_files_for(CSOUND *, FDCH *);
   void opcode_execution_unwind(const CSOUND *);
 #ifdef CSOUND_WASI_REALTIME
   OPCODE_EXECUTION *opcode_execution_current(void);

@@ -1015,6 +1015,10 @@ void opcode_execution_enter(CSOUND *csound, OPCODE_EXECUTION *execution,
   execution->initOpcode = initOpcode;
   execution->auxiliary = NULL;
   execution->files = NULL;
+  execution->ownedBase = NULL;
+  execution->ownedSize = 0;
+  execution->ownedAuxiliary = NULL;
+  execution->ownedFiles = NULL;
   execution->reinit = outer != NULL ? outer->reinit : NULL;
   opcode_execution = execution;
 }
@@ -1105,6 +1109,37 @@ FDCH **opcode_execution_files(CSOUND *csound)
   if (execution != NULL && execution->files != NULL)
     return execution->files;
   return &opcode_execution_instrument(csound)->fdchp;
+}
+
+/* Return the innermost execution frame whose owned allocation contains ptr. */
+static OPCODE_EXECUTION *opcode_execution_owning(CSOUND *csound,
+                                                 const void *ptr) {
+  OPCODE_EXECUTION *execution = opcode_execution_of(csound);
+  uintptr_t address = (uintptr_t) ptr;
+  for (; execution != NULL && execution->csound == csound;
+       execution = execution->outer) {
+    uintptr_t base = (uintptr_t) execution->ownedBase;
+    if (base != 0 && address >= base &&
+        address - base < (uintptr_t) execution->ownedSize)
+      return execution;
+  }
+  return NULL;
+}
+
+AUXCH **opcode_execution_auxiliary_for(CSOUND *csound, AUXCH *auxchp)
+{
+  OPCODE_EXECUTION *owner = opcode_execution_owning(csound, auxchp);
+  if (owner != NULL && owner->ownedAuxiliary != NULL)
+    return owner->ownedAuxiliary;
+  return opcode_execution_auxiliary(csound);
+}
+
+FDCH **opcode_execution_files_for(CSOUND *csound, FDCH *fdchp)
+{
+  OPCODE_EXECUTION *owner = opcode_execution_owning(csound, fdchp);
+  if (owner != NULL && owner->ownedFiles != NULL)
+    return owner->ownedFiles;
+  return opcode_execution_files(csound);
 }
 
 /* All execution frames for this instance have been unwound on this thread. */
