@@ -3586,12 +3586,12 @@ static char *normalize_overload_type_list(CSOUND *csound, const char *start,
   return result;
 }
 
-/* Split "<in-types>-><out-types>" at the arrow. Unlike ':', the arrow cannot
-   occur inside a ":TypeName;" struct type name. */
+/* Split "<in-types>-><out-types>" at the single arrow. Unlike ':', the arrow
+   cannot occur inside a ":TypeName;" struct type name. */
 static int32_t split_overload_signature(CSOUND *csound, const char *signature,
                                        char **intypes, char **outypes) {
   const char *arrow = strstr(signature, "->");
-  if (arrow == NULL)
+  if (arrow == NULL || strstr(arrow + 2, "->") != NULL)
     return NOTOK;
   *intypes = normalize_overload_type_list(csound, signature,
                                          (size_t) (arrow - signature));
@@ -4629,9 +4629,13 @@ array_perf_done:
    Constants, p-fields and reserved symbols all behave as i-rate values, so
    they contribute "i" to keep inferred signatures readable ("kiii->k" rather
    than "kccc->k"). This matches the resolver, where an i input accepts c, p
-   or r and a k or x input accepts i. */
-static const char *opruncreate_arg_type_name(const void *arg) {
+   or r and a k or x input accepts i. Named types are written in the internal
+   ":Name;" form used by OENTRY signatures; names already carrying that
+   wrapper are left unchanged. */
+static const char *opruncreate_arg_type_name(const void *arg,
+                                             int32_t *wrapped) {
   const CS_TYPE *type;
+  const char *name;
   if (arg == NULL)
     return NULL;
   type = csoundGetTypeForArg(arg);
@@ -4641,8 +4645,14 @@ static const char *opruncreate_arg_type_name(const void *arg) {
   }
   if (type == &CS_VAR_TYPE_C || type == &CS_VAR_TYPE_P ||
       type == &CS_VAR_TYPE_R)
-    return CS_VAR_TYPE_I.varTypeName;
-  return type != NULL ? type->varTypeName : NULL;
+    name = CS_VAR_TYPE_I.varTypeName;
+  else
+    name = type != NULL ? type->varTypeName : NULL;
+  if (name == NULL)
+    return NULL;
+  *wrapped = strlen(name) > 1 &&
+             !(name[0] == ':' && name[strlen(name) - 1] == ';');
+  return name;
 }
 
 /* Build the type-list text for one side of the inferred signature. */
@@ -4652,18 +4662,26 @@ static char *opruncreate_type_list(CSOUND *csound, cs_float **args,
   char *result, *dest;
   int32_t i;
   for (i = 0; i < count; i++) {
-    const char *name = opruncreate_arg_type_name(args[start + i]);
+    int32_t wrapped = 0;
+    const char *name = opruncreate_arg_type_name(args[start + i], &wrapped);
     if (name == NULL)
       return NULL;
-    length += strlen(name);
+    length += strlen(name) + (wrapped ? 2 : 0);
   }
   result = csound->Malloc(csound, length);
+  if (result == NULL)
+    return NULL;
   dest = result;
   for (i = 0; i < count; i++) {
-    const char *name = opruncreate_arg_type_name(args[start + i]);
+    int32_t wrapped = 0;
+    const char *name = opruncreate_arg_type_name(args[start + i], &wrapped);
     size_t len = strlen(name);
+    if (wrapped)
+      *dest++ = ':';
     memcpy(dest, name, len);
     dest += len;
+    if (wrapped)
+      *dest++ = ';';
   }
   *dest = '\0';
   return result;

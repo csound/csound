@@ -53,10 +53,17 @@ instr 2
   turnoff
 endin
 
+instr 3
+  ; A single arrow remains valid.
+  runObj:Opcode = create(opcoderef("run"), ":Opcode;i->a")
+  turnoff
+endin
+
 </CsInstruments>
 <CsScore>
 i 1 0 0.1
 i 2 0.1 0.1
+i 3 0.2 0.1
 e
 </CsScore>
 </CsoundSynthesizer>
