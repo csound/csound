@@ -45,10 +45,10 @@ static void dummy_rtaudio_timer(CSOUND *csound, const cs_double *p) {
   cs_double timeWait;
   int32_t i;
 
-  timeWait = p[0] - csoundGetRealTime(csound->csRtClock);
+  timeWait = p[0] - csound->GetRealTime(csound->csRtClock);
   i = (int32_t)(timeWait * 1000.0 + 0.5);
   if (i > 0)
-    CSOUND_OUTPUT_WAIT(csound, csoundSleep((size_t)i));
+    CSOUND_OUTPUT_WAIT(csound, csound->Sleep((size_t)i));
 }
 
 int32_t playopen_dummy(CSOUND *csound, const csRtAudioParams *parm) {
