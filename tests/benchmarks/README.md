@@ -47,6 +47,17 @@ whole-array `sumarray` opcode, so the benchmark has no per-element Csound loop.
 It is a wall-clock microbenchmark, not a pass/fail CI check. Run it with the
 built `csound` executable; see the linked README for the workload and method.
 
+## vudb
+
+[`vudb/`](vudb/README.md) compares the built-in `vudb` opcode against the
+reference pure Csound chain
+`lagud(dbamp(rms(asig) + 1e-12), kup, kdown)`. Both paths use the same input
+and must agree within about 1 dB per block; the benchmark fails on checksum
+mismatch, and `tests/commandline/test_vudb_equivalence.csd` provides
+per-block equivalence coverage. It is a wall-clock microbenchmark, not a
+pass/fail CI check. Run it with the built `csound` executable; see the linked
+README for the workload and method.
+
 
 Timing alone does not establish correctness. Run
 `test_poscil_block_phase.csd` and `test_poscil_sample_bounds.csd` in the command-line

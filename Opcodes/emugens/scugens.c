@@ -22,9 +22,13 @@
 */
 
 #include <math.h>
+#include <float.h>
 #include "emugens_common.h"
 #include "csound_smoothing.h"
 #include "interlocks.h"
+#if defined(__AVX2__) && defined(USE_DOUBLE)
+#include <immintrin.h>
+#endif
 
 #define LOG001 ((cs_double)-6.907755278982137)
 #define LAG_COEFFICIENT(coeff, time, rate) do { \
@@ -371,6 +375,455 @@ lagud_a(CSOUND *csound, LagUD *p) {
     return OK;
 }
 
+
+
+// ------------------------- VUdb ---------------------------
+
+/*
+
+  kout vudb asig, kup=0.05, kdown=0.5, ihp=10
+
+  After resolving the effective lag times below, closely follows the
+  pure Csound chain (within about 1 dB):
+    lagud(dbamp(rms(asig, ihp) + 1e-12), kup, kdown)
+
+  kup and kdown are optional k-rate inputs; -1 means omitted and is
+  resolved to effective lag times as follows:
+    - if kup >= 0 and kdown < 0, kdown = kup * 10;
+    - if kup < 0 and kdown < 0, kup = 0.05 and kdown = kup * 10;
+    - if kup < 0 and kdown >= 0, kup = kdown / 10;
+    - if kup == 0, kup = 0.01;
+    - if kdown == 0, kdown = kup * 10.
+  Explicit zero lag times are therefore substituted before filtering:
+  kup=0 becomes 0.01, and kdown=0 becomes the resolved kup * 10. Pass a
+  positive value to request a non-default lag time. If ihp is 0, it is
+  set to 10.
+
+*/
+
+/* Own RMS detector state so scugens can also be built as a plugin without
+   private engine headers or symbols. */
+typedef struct {
+    cs_double value, correction;
+    int32_t exponent;
+} VUDB_RMS_ENERGY;
+
+typedef struct {
+    cs_double c1, c2, weight;
+    int32_t weight_exponent;
+} VUDB_RMS_COEFS;
+
+#ifdef USE_FLOAT
+#define VUDB_RMS_FREXP(x, exponent) frexpf((x), (exponent))
+#define VUDB_RMS_LDEXP(x, exponent) ldexpf((x), (exponent))
+#define VUDB_RMS_SQRT(x) sqrtf(x)
+#define VUDB_RMS_FMA(a, b, c) fmaf((a), (b), (c))
+#define VUDB_RMS_EPSILON FLT_EPSILON
+#define VUDB_RMS_LOWEST_EXPONENT \
+    (3 * (FLT_MIN_EXP - FLT_MANT_DIG) - FLT_MANT_DIG)
+#else
+#define VUDB_RMS_FREXP(x, exponent) frexp((x), (exponent))
+#define VUDB_RMS_LDEXP(x, exponent) ldexp((x), (exponent))
+#define VUDB_RMS_SQRT(x) sqrt(x)
+#define VUDB_RMS_FMA(a, b, c) fma((a), (b), (c))
+#define VUDB_RMS_EPSILON DBL_EPSILON
+#define VUDB_RMS_LOWEST_EXPONENT \
+    (3 * (DBL_MIN_EXP - DBL_MANT_DIG) - DBL_MANT_DIG)
+#endif
+
+static void vudb_rms_split_sample(cs_double sample, cs_double *mantissa,
+                                  int *exponent) {
+#if defined(USE_FLOAT) && FLT_RADIX == 2 && FLT_MANT_DIG == 24 && \
+    FLT_MIN_EXP == -125 && FLT_MAX_EXP == 128
+    union {
+        cs_double value;
+        uint32_t bits;
+    } split;
+    split.value = sample;
+    const int field = (int)((split.bits >> 23) & 0xffU);
+    if (LIKELY(field > 0 && field < 255)) {
+        split.bits = (split.bits & UINT32_C(0x807fffff)) |
+                     UINT32_C(0x3f000000);
+        *mantissa = split.value;
+        *exponent = field - 126;
+        return;
+    }
+#endif
+    *mantissa = VUDB_RMS_FREXP(sample, exponent);
+}
+
+static cs_double vudb_rms_align_input(cs_double input, int shift) {
+#if defined(USE_FLOAT) && FLT_RADIX == 2 && FLT_MANT_DIG == 24 && \
+    FLT_MIN_EXP == -125 && FLT_MAX_EXP == 128
+    union {
+        cs_double value;
+        uint32_t bits;
+    } aligned;
+    aligned.value = input;
+    const int field = (int)((aligned.bits >> 23) & 0xffU);
+    const int scaled = field + shift;
+    if (LIKELY(field > 0 && field < 255 && scaled > 0 && scaled < 255)) {
+        aligned.bits = (aligned.bits & UINT32_C(0x807fffff)) |
+                       ((uint32_t)scaled << 23);
+        return aligned.value;
+    }
+#endif
+    return VUDB_RMS_LDEXP(input, shift);
+}
+
+static void vudb_rms_add_input(cs_double c1, VUDB_RMS_ENERGY *state,
+                               cs_double input) {
+    volatile cs_double decay = c1 * (state->value - state->correction);
+    volatile cs_double change = input - decay;
+    volatile cs_double step = change - state->correction;
+    volatile cs_double next = state->value + step;
+    volatile cs_double applied = next - state->value;
+    state->correction = applied - step;
+    state->value = next;
+}
+
+static void vudb_rms_normalize(VUDB_RMS_ENERGY *state) {
+    if (state->value > FL(0.0) &&
+        (state->value < FL(0.25) || state->value >= FL(1.0))) {
+        int shift = 0;
+        state->value = VUDB_RMS_FREXP(state->value, &shift);
+        state->correction = VUDB_RMS_LDEXP(state->correction, -shift);
+        state->exponent += shift;
+    }
+    if (state->exponent < VUDB_RMS_LOWEST_EXPONENT) {
+        state->value = state->correction = FL(0.0);
+        state->exponent = 0;
+    }
+}
+
+static void vudb_rms_update(const VUDB_RMS_COEFS *coefficients,
+                            VUDB_RMS_ENERGY *energy, cs_double sample) {
+    if (coefficients->c1 == FL(0.0))
+        return;
+
+    cs_double input = FL(0.0);
+    if (sample != FL(0.0)) {
+        int exponent = 0;
+        cs_double mantissa;
+        vudb_rms_split_sample(sample, &mantissa, &exponent);
+        input = coefficients->weight * mantissa * mantissa;
+        exponent = 2 * exponent + coefficients->weight_exponent;
+        if (energy->value == FL(0.0)) {
+            energy->exponent = exponent;
+            energy->correction = FL(0.0);
+        }
+        if (exponent > energy->exponent) {
+            const int shift = energy->exponent - exponent;
+            energy->value = VUDB_RMS_LDEXP(energy->value, shift);
+            energy->correction = VUDB_RMS_LDEXP(energy->correction, shift);
+            energy->exponent = exponent;
+        } else {
+            input = vudb_rms_align_input(input, exponent - energy->exponent);
+        }
+    }
+    if (coefficients->c1 > FL(0.5)) {
+        volatile cs_double prior = coefficients->c2 * energy->value;
+        volatile cs_double residual =
+            VUDB_RMS_FMA(coefficients->c2, energy->value, -prior) -
+            coefficients->c2 * energy->correction;
+        volatile cs_double next = prior + input;
+        volatile cs_double applied = next - prior;
+        energy->correction = (applied - input) - residual;
+        energy->value = next;
+    } else {
+        vudb_rms_add_input(coefficients->c1, energy, input);
+    }
+    vudb_rms_normalize(energy);
+}
+
+static cs_double vudb_rms_level(const VUDB_RMS_ENERGY *energy) {
+    return VUDB_RMS_LDEXP(
+        VUDB_RMS_SQRT(
+            VUDB_RMS_LDEXP(energy->value, energy->exponent % 2)),
+        energy->exponent / 2);
+}
+
+static void vudb_rms_coefficients(cs_double omega, VUDB_RMS_COEFS *c) {
+    if (omega < FL(0.0))
+        omega = -omega;
+    if (omega < VUDB_RMS_EPSILON) {
+        c->c1 = omega;
+        c->c2 = FL(1.0) - omega;
+    } else {
+        const cs_double s = fabs(sin(0.5 * omega));
+        const cs_double c1 = 2.0 * s / (sqrt(1.0 + s * s) + s);
+        c->c1 = c1;
+        c->c2 = FL(1.0) - c1;
+    }
+    int exponent = 0;
+    c->weight = VUDB_RMS_FREXP(c->c1, &exponent);
+    c->weight_exponent = exponent;
+}
+
+static VUDB_RMS_ENERGY vudb_rms_accumulate(const VUDB_RMS_COEFS *coefficients,
+                                           VUDB_RMS_ENERGY energy,
+                                           const cs_float *input,
+                                           uint32_t n, uint32_t end) {
+    if (coefficients->c1 == FL(0.0))
+        return energy;
+    for (; n < end; ++n)
+        vudb_rms_update(coefficients, &energy, (cs_double)input[n]);
+    return energy;
+}
+
+typedef struct {
+    OPDS h;
+    cs_float *out, *asig, *kup, *kdown, *ihp;
+    VUDB_RMS_COEFS coefficients;
+    VUDB_RMS_ENERGY energy;
+    cs_double fast_energy;
+    cs_float rms_out;
+    cs_float lagu, lagd;
+    cs_double y1, sr;
+    CS_SMOOTH_COEFF up, down;
+    CS_SMOOTH_CORRECTION_FIELD
+    int32_t started;
+    int32_t fast_mode;
+} VUDB;
+
+
+static void vudb_update_rms_full(VUDB *p) {
+    const uint32_t offset = p->h.insdshead->ksmps_offset;
+    const uint32_t early = p->h.insdshead->ksmps_no_end;
+    uint32_t nsmps = CS_KSMPS;
+    if (UNLIKELY(early)) nsmps -= early;
+    const VUDB_RMS_ENERGY energy = vudb_rms_accumulate(
+        &p->coefficients, p->energy, p->asig, offset, nsmps);
+    p->energy = energy;
+    p->rms_out = (cs_float)vudb_rms_level(&energy);
+}
+
+
+#ifndef USE_FLOAT
+/* Keep the fused detector in its raw-energy fast path only while all
+   intermediate values are comfortably inside the cs_double range. Blocks
+   with extreme amplitudes or tiny weights use the full RMS implementation,
+   which tracks the mantissa exponent separately. */
+static const cs_double VUDB_FAST_INPUT_MAX = (cs_double)1e100;
+static const cs_double VUDB_FAST_INPUT_MIN = (cs_double)1e-100;
+static const cs_double VUDB_FAST_ENERGY_MAX = (cs_double)1e205;
+static const cs_double VUDB_FAST_ENERGY_FLOOR = (cs_double)1e-280;
+static const cs_double VUDB_FAST_MIN_C1 = (cs_double)1e-30;
+
+static void vudb_fast_to_rms(VUDB *p) {
+    VUDB_RMS_ENERGY *e = &p->energy;
+    if (p->fast_energy > 0.0 && isfinite(p->fast_energy)) {
+        int exponent = 0;
+        cs_double value = frexp(p->fast_energy, &exponent);
+        e->value = value;
+        e->correction = 0.0;
+        e->exponent = exponent;
+    } else {
+        e->value = 0.0;
+        e->correction = 0.0;
+        e->exponent = 0;
+    }
+    p->fast_mode = 0;
+}
+
+static void vudb_update_rms(VUDB *p) {
+    if (UNLIKELY(!p->fast_mode)) {
+        vudb_update_rms_full(p);
+        return;
+    }
+
+    const cs_double c1 = p->coefficients.c1;
+    if (c1 == 0.0) {
+        p->rms_out = (cs_float)sqrt(p->fast_energy);
+        return;
+    }
+    const cs_double old_energy = p->fast_energy;
+    if (UNLIKELY(!(c1 >= VUDB_FAST_MIN_C1 && c1 < 1.0) ||
+                 !(old_energy == 0.0 ||
+                   (old_energy >= VUDB_FAST_ENERGY_FLOOR &&
+                    old_energy <= VUDB_FAST_ENERGY_MAX)))) {
+        vudb_fast_to_rms(p);
+        vudb_update_rms_full(p);
+        return;
+    }
+
+    const cs_float *restrict asig = p->asig;
+    uint32_t nsmps = CS_KSMPS;
+    const uint32_t early = p->h.insdshead->ksmps_no_end;
+    if (UNLIKELY(early)) nsmps -= early;
+    const uint32_t offset = p->h.insdshead->ksmps_offset;
+
+    const cs_double c2 = p->coefficients.c2;
+    const cs_double c2_2 = c2 * c2;
+    const cs_double c2_3 = c2_2 * c2;
+    const cs_double c2_4 = c2_2 * c2_2;
+    cs_double sum = 0.0;
+    cs_double maxabs = 0.0;
+    cs_double decay;
+    uint32_t k = nsmps;
+
+#if defined(__AVX2__) && defined(USE_DOUBLE)
+    const __m256d step = _mm256_set1_pd(c2_4);
+    const __m256d sign = _mm256_set1_pd(-0.0);
+    __m256d weights = _mm256_set_pd(1.0, c2, c2_2, c2_3);
+    __m256d acc = _mm256_setzero_pd();
+    __m256d vmax = _mm256_setzero_pd();
+    while (k - offset >= 4) {
+        k -= 4;
+        const __m256d x = _mm256_loadu_pd(&asig[k]);
+        const __m256d x2 = _mm256_mul_pd(x, x);
+        const __m256d ax = _mm256_andnot_pd(sign, x);
+        vmax = _mm256_max_pd(vmax, ax);
+        acc = _mm256_add_pd(acc, _mm256_mul_pd(weights, x2));
+        weights = _mm256_mul_pd(weights, step);
+    }
+    cs_double w[4];
+    _mm256_storeu_pd(w, weights);
+    const __m128d acc_lo = _mm256_castpd256_pd128(acc);
+    const __m128d acc_hi = _mm256_extractf128_pd(acc, 1);
+    const __m128d acc_sum = _mm_add_pd(acc_lo, acc_hi);
+    sum = _mm_cvtsd_f64(
+        _mm_add_sd(acc_sum, _mm_unpackhi_pd(acc_sum, acc_sum)));
+    const __m128d max_lo = _mm256_castpd256_pd128(vmax);
+    const __m128d max_hi = _mm256_extractf128_pd(vmax, 1);
+    const __m128d max_pair = _mm_max_pd(max_lo, max_hi);
+    maxabs = _mm_cvtsd_f64(
+        _mm_max_sd(max_pair, _mm_unpackhi_pd(max_pair, max_pair)));
+    decay = w[3];
+    const uint32_t rem = k - offset;
+    for (uint32_t j = 0; j < rem; j++) {
+        const cs_double x = (cs_double)asig[k - 1 - j];
+        const cs_double ax = fabs(x);
+        if (ax > maxabs) maxabs = ax;
+        sum += w[3 - j] * x * x;
+    }
+    for (uint32_t j = 0; j < rem; j++)
+        decay *= c2;
+#else
+    cs_double w[4] = { c2_3, c2_2, c2, 1.0 };
+    const cs_double step = c2_4;
+    while (k - offset >= 4) {
+        k -= 4;
+        const cs_double x0 = (cs_double)asig[k];
+        const cs_double x1 = (cs_double)asig[k + 1];
+        const cs_double x2 = (cs_double)asig[k + 2];
+        const cs_double x3 = (cs_double)asig[k + 3];
+        cs_double ax = fabs(x0); if (ax > maxabs) maxabs = ax;
+        ax = fabs(x1); if (ax > maxabs) maxabs = ax;
+        ax = fabs(x2); if (ax > maxabs) maxabs = ax;
+        ax = fabs(x3); if (ax > maxabs) maxabs = ax;
+        sum += w[0] * x0 * x0 + w[1] * x1 * x1 +
+               w[2] * x2 * x2 + w[3] * x3 * x3;
+        w[0] *= step; w[1] *= step; w[2] *= step; w[3] *= step;
+    }
+    decay = w[3];
+    const uint32_t rem = k - offset;
+    for (uint32_t j = 0; j < rem; j++) {
+        const cs_double x = (cs_double)asig[k - 1 - j];
+        const cs_double ax = fabs(x);
+        if (ax > maxabs) maxabs = ax;
+        sum += w[3 - j] * x * x;
+    }
+    for (uint32_t j = 0; j < rem; j++)
+        decay *= c2;
+#endif
+
+    const cs_double next_energy = old_energy * decay + c1 * sum;
+    if (UNLIKELY((maxabs > 0.0 && maxabs < VUDB_FAST_INPUT_MIN) ||
+                 maxabs > VUDB_FAST_INPUT_MAX ||
+                 !isfinite(next_energy) || next_energy < 0.0)) {
+        p->fast_energy = old_energy;
+        vudb_fast_to_rms(p);
+        vudb_update_rms_full(p);
+        return;
+    }
+    p->fast_energy = next_energy < VUDB_FAST_ENERGY_FLOOR ? 0.0 : next_energy;
+    p->rms_out = (cs_float)sqrt(p->fast_energy);
+}
+#else
+static void vudb_update_rms(VUDB *p) {
+    vudb_update_rms_full(p);
+}
+#endif
+
+
+static int32_t vudb_init(CSOUND *csound, VUDB *p) {
+    IGN(csound);
+    cs_float ihp = *p->ihp;
+    if (ihp == FL(0.0))
+        ihp = FL(10.0);
+    const cs_double omega = (cs_double)ihp *
+        (2.0 * (cs_double)p->h.insdshead->pidsr);
+    vudb_rms_coefficients(omega, &p->coefficients);
+    memset(&p->energy, 0, sizeof(p->energy));
+    p->fast_energy = 0.0;
+#ifndef USE_FLOAT
+    p->fast_mode = 1;
+#else
+    p->fast_mode = 0;
+#endif
+
+    p->lagu = -1;
+    p->lagd = -1;
+    p->y1 = FL(0.0);
+    CS_SMOOTH_INIT(p->up, FL(0.0));
+    p->down = p->up;
+    CS_SMOOTH_RESET(p);
+    p->started = 0;
+    p->sr = CS_EKR;
+    return OK;
+}
+
+
+static int32_t vudb_perf(CSOUND *csound, VUDB *p) {
+    cs_float kup = *p->kup;
+    cs_float kdown = *p->kdown;
+
+    if (UNLIKELY(!(kup == FL(-1.0) || kup >= FL(0.0)) ||
+                 !(kdown == FL(-1.0) || kdown >= FL(0.0)))) {
+        return PERFERR("vudb: kup and kdown must be -1 or non-negative\n");
+    }
+    if (kup >= FL(0.0) && kdown < FL(0.0)) {
+        kdown = kup * FL(10.0);
+    } else if (kup < FL(0.0) && kdown < FL(0.0)) {
+        kup = FL(0.05);
+        kdown = kup * FL(10.0);
+    } else if (kup < FL(0.0) && kdown >= FL(0.0)) {
+        kup = kdown / FL(10.0);
+    }
+    if (kup == FL(0.0))
+        kup = FL(0.01);
+    if (kdown == FL(0.0))
+        kdown = kup * FL(10.0);
+
+    vudb_update_rms(p);
+    cs_float amp = p->rms_out + FL(1e-12);
+    cs_float y0 = (cs_float)(LOG(FABS(amp)) / LOG10D20);
+    cs_double y1;
+
+    if (UNLIKELY(!isfinite(y0))) {
+        return PERFERRF("Non-finite value detected: %f\n", y0);
+    }
+
+    if (LIKELY(p->started))
+        y1 = p->y1;
+    else {
+        p->started = 1;
+        y1 = y0;
+    }
+
+    if (kup != p->lagu || kdown != p->lagd) {
+        LAG_COEFFICIENT(p->up, kup, p->sr);
+        p->lagu = kup;
+        LAG_COEFFICIENT(p->down, kdown, p->sr);
+        p->lagd = kdown;
+    }
+    const CS_SMOOTH_COEFF coeff = y0 > y1 ? p->up : p->down;
+    CS_SMOOTH_ADVANCE(y1, p->correction, y0, coeff);
+    p->y1 = y1;
+    *p->out = (cs_float)y1;
+    return OK;
+}
 
 
 /* ------------------ Trig -------------------------
@@ -764,7 +1217,10 @@ static OENTRY scugens_localops[] = {
      (SUBR)phasor_init, (SUBR)phasor_a_kk }, /* alias */
 
     {"trigphasor", S(Phasor), 0,  "a", "kkkkO",
-     (SUBR)phasor_init, (SUBR)phasor_a_kk }
+     (SUBR)phasor_init, (SUBR)phasor_a_kk },
+
+    {"vudb", S(VUDB), 0, "k", "aJJo",
+     (SUBR)vudb_init, (SUBR)vudb_perf }
 };
 
 LINKAGE_BUILTIN(scugens_localops)
