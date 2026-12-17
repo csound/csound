@@ -128,7 +128,7 @@ int32_t ctrlnameinit(CSOUND *csound, CTLINITS *p)
 
 int32_t notnum(CSOUND *csound, MIDIKMB *p)       /* valid only at I-time */
 {
-    *p->r = csound->curip->m_pitch;
+    *p->r = opcode_execution_instrument(csound)->m_pitch;
     return OK;
 }
 
@@ -185,7 +185,7 @@ int32_t cpstmid(CSOUND *csound, CPSTABLE *p)
 {
     FUNC  *ftp;
     cs_float *func;
-    int32_t notenum = csound->curip->m_pitch;
+    int32_t notenum = opcode_execution_instrument(csound)->m_pitch;
     int32_t grade;
     int32_t numgrades;
     int32_t basekeymidi;
@@ -217,7 +217,7 @@ int32_t cpstmid(CSOUND *csound, CPSTABLE *p)
 
 int32_t veloc(CSOUND *csound, MIDIMAP *p)           /* valid only at I-time */
 {
-    *p->r = *p->ilo + csound->curip->m_veloc*(*p->ihi - *p->ilo) * dv127;
+    *p->r = *p->ilo + opcode_execution_instrument(csound)->m_veloc*(*p->ihi - *p->ilo) * dv127;
     return OK;
 }
 
@@ -237,7 +237,7 @@ int32_t pchmidib(CSOUND *csound, MIDIKMB *p)
 {
     INSDS *lcurip = p->h.insdshead;
     cs_double fract, oct, ioct;
-    MCHNBLK *xxx = csound->curip->m_chnbp;
+    MCHNBLK *xxx = opcode_execution_instrument(csound)->m_chnbp;
     cs_float bend = pitchbend_value(xxx);
     oct = (lcurip->m_pitch + (bend * p->scale)) / FL(12.0) + FL(3.0);
     fract = cs_modf(oct, &ioct);
@@ -331,7 +331,7 @@ int32_t ampmidi(CSOUND *csound, MIDIAMP *p)   /* convert midi veloc to amplitude
     int32_t  fno;
     FUNC *ftp;
 
-    amp = csound->curip->m_veloc / FL(128.0);     /* amp = normalised veloc */
+    amp = opcode_execution_instrument(csound)->m_veloc / FL(128.0);     /* amp = normalised veloc */
     if ((fno = (int32_t)*p->ifn) > 0) {              /* if valid ftable,       */
       if (UNLIKELY((ftp = csound->FTFind(csound, p->ifn)) == NULL))
         return NOTOK;                             /*     use amp as index   */
@@ -383,7 +383,7 @@ int32_t imidictl(CSOUND *csound, MIDICTL *p)
     int32_t  ctlno;
     if (UNLIKELY((ctlno = (int32_t)*p->ictlno) < 0 || ctlno > 127))
       return csound->InitError(csound, Str("illegal controller number\n"));
-    else *p->r = MIDI_VALUE(csound->curip->m_chnbp, ctl_val[ctlno])
+    else *p->r = MIDI_VALUE(opcode_execution_instrument(csound)->m_chnbp, ctl_val[ctlno])
            * (*p->ihi - *p->ilo) * dv127 + *p->ilo;
     return OK;
 }
@@ -414,7 +414,7 @@ int32_t imidiaft(CSOUND *csound, MIDICTL *p)
     int32_t  ctlno;
     if (UNLIKELY((ctlno = (int32_t)*p->ictlno) < 0 || ctlno > 127))
       return csound->InitError(csound, Str("illegal controller number\n"));
-    else *p->r = MIDI_VALUE(csound->curip->m_chnbp, polyaft[ctlno])
+    else *p->r = MIDI_VALUE(opcode_execution_instrument(csound)->m_chnbp, polyaft[ctlno])
            * (*p->ihi - *p->ilo) * dv127 + *p->ilo;
     return OK;
 }

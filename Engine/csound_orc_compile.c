@@ -23,6 +23,8 @@
 */
 
 #include "csoundCore.h"
+#include "engine_clock.h"
+#include "csound_data_structures_internal.h"
 #include "csound_orc.h"
 #include "csound_module.h"
 #include "parse_param.h"
@@ -40,6 +42,9 @@
 #include "namedins.h"
 #include "udo.h"
 #include "aops.h"
+#include "entry.h"
+#include "interlocks.h"
+#include "opcode.h"
 
 #include "csound_orc_expressions.h"
 
@@ -59,13 +64,13 @@ cs_float initialise_io(CSOUND *csound);
 int32_t merge_state_enqueue(CSOUND *csound, ENGINE_STATE *e, TYPE_TABLE *t,
                             OPDS *ids);
 OENTRY* find_opcode(CSOUND*, char*);
-void sanitize(CSOUND *csound);
-void add_opcode_defs(CSOUND *csound);
 
 static int32_t udo_entry_is_init_control(CSOUND *csound,
+                                         const ENGINE_STATE *engineState,
                                          const INSTRTXT *ip,
                                          const TEXT *text) {
   const CS_VARIABLE *variable;
+  const char *name;
 
   if (ip == NULL || text == NULL || text->oentry == NULL) {
     return 0;
@@ -80,8 +85,16 @@ static int32_t udo_entry_is_init_control(CSOUND *csound,
       text->inlist == NULL || text->inlist->count < 1) {
     return 0;
   }
-  variable = csoundFindVariableWithName(csound, ip->varPool,
-                                        text->inlist->arg[0]);
+  name = text->inlist->arg[0];
+  variable = csoundFindVariableWithName(csound, ip->varPool, name);
+  /* true, false and a global are not in the UDO's own pool */
+  if (variable == NULL) {
+    variable = csoundFindVariableWithName(csound, engineState->varPool, name);
+  }
+  if (variable == NULL) {
+    variable = csoundFindVariableWithName(csound, csound->engineState.varPool,
+                                          name);
+  }
   return variable != NULL && variable->varType == &CS_VAR_TYPE_b;
 }
 
@@ -93,6 +106,13 @@ static int32_t variable_has_perf_type(const CS_VARIABLE *variable) {
          type == &CS_VAR_TYPE_F || subtype == &CS_VAR_TYPE_A ||
          subtype == &CS_VAR_TYPE_K || subtype == &CS_VAR_TYPE_B ||
          subtype == &CS_VAR_TYPE_W || subtype == &CS_VAR_TYPE_F;
+}
+
+/* What the compiler puts where a boolean meets a number has a performance pass
+   for a UDO that runs at performance. It is no reason for one to. */
+static int32_t udo_entry_is_boolean_conversion(const OENTRY *entry) {
+  return !strncmp(entry->opname, "##b2", 4) ||
+         !strncmp(entry->opname, "##k2", 4);
 }
 
 static int32_t udo_pool_has_perf_types(const CS_VAR_POOL *pool) {
@@ -118,8 +138,9 @@ static OPCODINFO *udo_called_definition(const OENTRY *entry) {
 /* A UDO call is classified after every definition in this compilation has
    been built. Ignoring calls here lets mutually recursive, init-only UDOs
    reach the same fixed point as direct recursion. */
-static int32_t udo_has_intrinsic_perf(CSOUND *csound, INSTRTXT *ip,
-                                      OPCODINFO *opinfo) {
+static int32_t udo_has_intrinsic_perf(CSOUND *csound,
+                                      const ENGINE_STATE *engineState,
+                                      INSTRTXT *ip, OPCODINFO *opinfo) {
   OPTXT *optxt = (OPTXT *) ip;
   if (opinfo != NULL &&
       (udo_pool_has_perf_types(opinfo->in_arg_pool) ||
@@ -134,7 +155,8 @@ static int32_t udo_has_intrinsic_perf(CSOUND *csound, INSTRTXT *ip,
     if (udo_called_definition(ttp->oentry) != NULL) {
       continue;
     }
-    if (udo_entry_is_init_control(csound, ip, ttp)) {
+    if (udo_entry_is_init_control(csound, engineState, ip, ttp) ||
+        udo_entry_is_boolean_conversion(ttp->oentry)) {
       continue;
     }
     if (ttp->oentry->perf != NULL) {
@@ -194,7 +216,8 @@ static void classify_udo_rates(CSOUND *csound, ENGINE_STATE *engineState) {
   for (instrument = engineState->instxtanchor.nxtinstxt;
        instrument != NULL; instrument = instrument->nxtinstxt) {
     OPCODINFO *opinfo = instrument->opcode_info;
-    if (opinfo != NULL && udo_has_intrinsic_perf(csound, instrument, opinfo))
+    if (opinfo != NULL &&
+        udo_has_intrinsic_perf(csound, engineState, instrument, opinfo))
       opinfo->oentry->perf = (SUBR)useropcd;
   }
   /* One scan often settles small or callee-first graphs. Avoid allocating a
@@ -604,32 +627,33 @@ void free_split_args(CSOUND *csound, char **args)
   for (i = 0; args[i] != NULL; i++) csound->Free(csound, args[i]);
   csound->Free(csound, args);
 }
-char* get_struct_expr_string(CSOUND* csound, TREE* structTree) {
-  char temp[512];
-  int32_t index = 0;
-  char* name = (char*)structTree->markup;
-  int32_t len;
-  TREE* current;
-
-  if (name != NULL) {
-    return csoundStrdup(csound, name);
+static void append_struct_str(CSOUND *csound, char **buf, size_t *cap,
+                              size_t *len, const char *s, size_t slen) {
+  if (*len + slen + 1 > *cap) {
+    size_t newCap = (*cap == 0) ? 128 : *cap;
+    while (*len + slen + 1 > newCap) {
+      newCap *= 2;
+    }
+    *buf = (char *)csound->ReAlloc(csound, *buf, newCap);
+    *cap = newCap;
   }
+  memcpy(*buf + *len, s, slen);
+  *len += slen;
+  (*buf)[*len] = '\0';
+}
 
-  current = structTree->right;
-  memset(temp, 0, 512);
+char* get_struct_expr_string(CSOUND* csound, TREE* structTree) {
+  char *buf = NULL;
+  size_t cap = 0, len = 0;
+  TREE *current = structTree->right;
 
   // Handle nested STRUCT_EXPR (e.g., var1.complex_num.imaginary)
   if (structTree->left->type == STRUCT_EXPR) {
-
-    // Recursively get the string for the nested struct expression
     char* nestedStr = get_struct_expr_string(csound, structTree->left);
     if (nestedStr == NULL) {
       return NULL;
     }
-
-    len = (int32_t) strlen(nestedStr);
-    memcpy(temp, nestedStr, len);
-    index += len;
+    append_struct_str(csound, &buf, &cap, &len, nestedStr, strlen(nestedStr));
     csound->Free(csound, nestedStr);
   }
   // Handle both simple struct access (struct.member) and array struct access (array[index].member)
@@ -639,36 +663,38 @@ char* get_struct_expr_string(CSOUND* csound, TREE* structTree) {
         structTree->left->left->value->lexeme == NULL) {
       return NULL; // Cannot get struct name for array access
     }
-    name = structTree->left->left->value->lexeme;
-    len = (int32_t) strlen(name);
-    memcpy(temp, name, len);
-    index += len;
+    const char *base = structTree->left->left->value->lexeme;
+    append_struct_str(csound, &buf, &cap, &len, base, strlen(base));
   } else {
     // Simple struct access
     if (structTree->left->value->lexeme == NULL) {
       return NULL; // Cannot get struct name
     }
-    name = structTree->left->value->lexeme;
-    len = (int32_t) strlen(name);
-    memcpy(temp, name, len);
-    index += len;
+    const char *base = structTree->left->value->lexeme;
+    append_struct_str(csound, &buf, &cap, &len, base, strlen(base));
   }
 
-  while(current != NULL) {
-    temp[index++] = '.';
-    name = current->value->lexeme;
-    len = (int32_t) strlen(name);
-    memcpy(temp + index, name, len);
-    index += len;
+  while (current != NULL) {
+    if (current->value == NULL || current->value->lexeme == NULL) {
+      csound->Free(csound, buf);
+      return NULL;
+    }
+    append_struct_str(csound, &buf, &cap, &len, ".", 1);
+    append_struct_str(csound, &buf, &cap, &len, current->value->lexeme,
+                      strlen(current->value->lexeme));
     current = current->next;
-
   }
 
-  name = csoundStrdup(csound, temp);
-  structTree->markup = name;
-
-  return name;
+  return buf;
 }
+
+static char *strip_global_annotation(CSOUND *csound, const char *varName);
+
+/* Private to compiled call sites. Keep the resolved name and flags for
+   diagnostics and dependencies, with one argument slot after OPDS. */
+static OENTRY out_single_entry = {
+    "out.a", sizeof(OUTM), IR, "", "a", ochn, out_single
+};
 
 /**
  * Create an Opcode (OPTXT) from the AST node given for a given engineState
@@ -725,14 +751,21 @@ static OPTXT *create_opcode(CSOUND *csound, TREE *root, INSTRTXT *ip,
                       root->value->lexeme);
     /* INITIAL SETUP */
     tp->oentry = (OENTRY *)root->markup;
+    if (UNLIKELY(tp->oentry == NULL)) {
+      csound->synterrcnt++;
+      csound->Free(csound, optxt);
+      return NULL;
+    }
     tp->opcod = strsav_string(csound, engineState, tp->oentry->opname);
-    ip->opdstot += tp->oentry->dsblksiz;
-
     /* BUILD ARG LISTS */
     {
       int32_t incount = tree_arg_list_count(root->right);
       int32_t outcount = tree_arg_list_count(root->left);
       int32_t argcount = 0;
+      if (tp->oentry == csound->builtin_variadic_out &&
+          incount == 1 && outcount == 0)
+        tp->oentry = &out_single_entry;
+      ip->opdstot += tp->oentry->dsblksiz;
       size_t m = sizeof(ARGLST) + (incount - 1) * sizeof(char *);
       tp->inlist = (ARGLST *)csound->ReAlloc(csound, tp->inlist, m);
       tp->inlist->count = incount;
@@ -745,11 +778,14 @@ static OPTXT *create_opcode(CSOUND *csound, TREE *root, INSTRTXT *ip,
 
       for (inargs = root->right; inargs != NULL; inargs = inargs->next) {
         /* INARGS */
-        if (inargs->type == STRUCT_EXPR) {
-          arg = get_struct_expr_string(csound, inargs);
+        int32_t freeArg = (inargs->type == STRUCT_EXPR);
+        char *origArg;
+        if (freeArg) {
+          origArg = get_struct_expr_string(csound, inargs);
         } else {
-          arg = inargs->value->lexeme;
+          origArg = inargs->value->lexeme;
         }
+        arg = strip_global_annotation(csound, origArg);
         tp->inlist->arg[argcount++] = strsav_string(csound, engineState, arg);
 
         if ((n = get_pfield(csound, engineState, ip, arg)) >= 0) {
@@ -764,6 +800,12 @@ static OPTXT *create_opcode(CSOUND *csound, TREE *root, INSTRTXT *ip,
         else {
           build_const_pool(csound, ip, arg, 1, engineState);
         }
+        if (arg != origArg) {
+          csound->Free(csound, arg);
+        }
+        if (freeArg) {
+          csound->Free(csound, origArg);
+        }
         if (inargs->markup != &SYNTHESIZED_ARG) {
           tp->inArgCount++;
         }
@@ -773,22 +815,28 @@ static OPTXT *create_opcode(CSOUND *csound, TREE *root, INSTRTXT *ip,
     {
       int32_t argcount = 0;
       for (outargs = root->left; outargs != NULL; outargs = outargs->next) {
-        if (outargs->type == STRUCT_EXPR) {
-          arg = get_struct_expr_string(csound, outargs);
+        int32_t freeArg = (outargs->type == STRUCT_EXPR);
+        char *origArg;
+        if (freeArg) {
+          origArg = get_struct_expr_string(csound, outargs);
         } else {
-          arg = outargs->value->lexeme;
+          origArg = outargs->value->lexeme;
         }
+        arg = strip_global_annotation(csound, origArg);
         tp->outlist->arg[argcount++] = strsav_string(csound, engineState, arg);
+        if (arg != origArg) {
+          csound->Free(csound, arg);
+        }
+        if (freeArg) {
+          csound->Free(csound, origArg);
+        }
       }
 
       tp->outArgCount = 0;
+      argcount = 0;
       /* OUTARGS */
       for (outargs = root->left; outargs != NULL; outargs = outargs->next) {
-        if (outargs->type == STRUCT_EXPR) {
-          arg = get_struct_expr_string(csound, outargs);
-        } else {
-          arg = outargs->value->lexeme;
-        }
+        arg = tp->outlist->arg[argcount++];
 
         if ((n = get_pfield(csound, engineState, ip, arg)) >= 0) {
 	  if(csoundGetDebug(csound) & DEBUG_COMPILER)
@@ -1204,7 +1252,7 @@ static INSTRTXT *create_instrument0(CSOUND *csound, TREE *root,
   csound->kicvt = FMAXLEN / csound->ekr;
   csound->onedsr = FL(1.0) / csound->esr;
   csound->onedkr = FL(1.0) / csound->ekr;
-  csound->global_kcounter = csound->kcounter;
+  ENGINE_CLOCK_SET(csound, global_kcounter, engine_kcounter(csound));
 
   if (csound->ksmps != DFLT_KSMPS) {
     csoundReallocateVarPoolMemory(csound, engineState->varPool);
@@ -1286,19 +1334,6 @@ static INSTRTXT *create_global_instrument(CSOUND *csound, TREE *root,
   return ip;
 }
 
-static int32_t tree_contains_fn_p(CSOUND *csound, TREE* t)
-{
-
-  while (t!=NULL) {
-    // FIXME - this does not work with the structure in parser3 branch. Rework
-    // into area where opcodes/functions are resolved
-    if (t->left  && tree_contains_fn_p(csound, t->left)) return 1;
-    if (t->right && tree_contains_fn_p(csound, t->right)) return 1;
-    t = t->next;
-  }
-  return 0;
-}
-
 /**
  * Create an Instrument (INSTRTXT) from the AST node given. Called from
  * csound_orc_compile.
@@ -1323,12 +1358,13 @@ static INSTRTXT *create_instrument(CSOUND *csound, TREE *root,
   if (typeTable != NULL) {
     typeTable->localPool = ip->varPool;
   }
+  root->markup = NULL; /* The instrument now owns the pool. */
 
   op = (OPTXT *)ip;
   statements = root->right;
   // ip->mdepends = 0;
   ip->opdstot = 0;
-  ip->nocheckpcnt = tree_contains_fn_p(csound, root->right);
+  ip->nocheckpcnt = 0;
   ip->pmax = 3L;
   /* Initialize */
   ip->t.oentry = find_opcode(csound, "instr");
@@ -1429,6 +1465,22 @@ void close_instrument(CSOUND *csound, ENGINE_STATE *engineState, INSTRTXT *ip) {
 /**
    This function deletes an inactive instrument which has been replaced
 */
+static void free_arg_list(CSOUND *csound, ARG *current) {
+  while (current != NULL) {
+    ARG *tmp = current;
+    current = current->next;
+    if (tmp->structPath != NULL) {
+      csound->Free(csound, tmp->structPath);
+    }
+    if (tmp->type == ARG_LABEL && tmp->argPtr != NULL) {
+      csound->Free(csound, tmp->argPtr);
+    } else if (tmp->type == ARG_STRING && tmp->argPtr != NULL) {
+      csound->Free(csound, (char *)tmp->argPtr - CS_VAR_TYPE_OFFSET);
+    }
+    csound->Free(csound, tmp);
+  }
+}
+
 void free_instrtxt(CSOUND *csound, INSTRTXT *instrtxt) {
   INSTRTXT *ip = instrtxt;
   INSDS *active = ip->instance;
@@ -1449,19 +1501,9 @@ void free_instrtxt(CSOUND *csound, INSTRTXT *instrtxt) {
   while (t) {
     OPTXT *s = t->nxtop;
     TEXT *ttp = &t->t;
-    ARG *current = ttp->outArgs;
-    while (current != NULL) {
-      ARG *tmp = current;
-      current = current->next;
-      csound->Free(csound, tmp);
-    }
+    free_arg_list(csound, ttp->outArgs);
     csound->Free(csound, t->t.outlist);
-    current = ttp->inArgs;
-    while (current != NULL) {
-      ARG *tmp = current;
-      current = current->next;
-      csound->Free(csound, tmp);
-    }
+    free_arg_list(csound, ttp->inArgs);
     csound->Free(csound, t->t.inlist);
     csound->Free(csound, t);
     t = s;
@@ -1469,15 +1511,18 @@ void free_instrtxt(CSOUND *csound, INSTRTXT *instrtxt) {
 
   csound->Free(csound, ip->t.outlist);
   csound->Free(csound, ip->t.inlist);
-  CS_VARIABLE *var = ip->varPool->head;
-  while (var != NULL) {
-    CS_VARIABLE *tmp = var;
-    var = var->next;
-    csound->Free(csound, tmp->varName);
+  csound->Free(csound, ip->psetdata);
+  csound->Free(csound, ip->insname);
+  if (ip->varPool != NULL) {
+    CS_VARIABLE *var = ip->varPool->head;
+    while (var != NULL) {
+      CS_VARIABLE *tmp = var;
+      var = var->next;
+      csound->Free(csound, tmp->varName);
+    }
+    csoundFreeVarPool(csound, ip->varPool);
   }
-
   csoundFreeModuleInstrument(csound, ip);
-  csoundFreeVarPool(csound, ip->varPool);
   csound->Free(csound, ip);
   if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
     csound->Message(csound, Str("-- deleted instr from deadpool\n"));
@@ -1538,79 +1583,131 @@ static void unlink_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,ENGINE_STATE  *en
    instrument number is set to insno
    If named instr exists, it is replaced.
 */
+/* Numbered instruments and UDOs share one table. Neither kind of growth may
+   shrink storage reserved for the other. Both maxima are inclusive indices. */
+static size_t instrtxtp_alloc_size(const ENGINE_STATE *state) {
+  int32_t last = state->maxinsno > state->maxopcno
+                   ? state->maxinsno : state->maxopcno;
+  return ((size_t)last + 1) * sizeof(INSTRTXT *);
+}
+
+static void ensure_instrtxtp_capacity(CSOUND *csound, ENGINE_STATE *state,
+                                      int32_t insno) {
+  if (insno <= state->maxinsno) return;
+  int32_t oldMax = state->maxinsno;
+  while (insno > state->maxinsno) {
+    state->maxinsno += MAXINSNO;
+  }
+  state->instrtxtp = (INSTRTXT **)
+    csound->ReAlloc(csound, state->instrtxtp, instrtxtp_alloc_size(state));
+  for (int32_t i = oldMax + 1; i <= state->maxinsno; i++) {
+    state->instrtxtp[i] = NULL;
+  }
+}
+
 static int32_t named_instr_alloc(CSOUND *csound, char *s, INSTRTXT *ip,
                                  int32 insno, ENGINE_STATE *engineState,
                                  int32_t merge) {
-  INSTRNAME *inm, *inm2, *inm_head;
+  INSTRNAME *inm, *inm2, *inm_head, *old_inm;
   int32_t no = insno;
 
   if (UNLIKELY(!engineState->instrumentNames))
     engineState->instrumentNames = cs_hash_table_create(csound);
 
   /* now check if instrument is already defined */
-  inm = cs_hash_table_get(csound, engineState->instrumentNames, s);
-  if (inm != NULL) {
+  old_inm = inm = cs_hash_table_get(csound, engineState->instrumentNames, s);
+  if (old_inm != NULL) {
     int32_t i;
     if (!csound->oparms->redef && !merge) {
       synterr(csound, Str("named instr %s redefined\n"),
               ip->insname);
       return CSOUND_ERROR;
     }
-    if(!merge) {
+    if (!merge) {
       // redefinition in the same compilation
-      INSTRTXT *for_deletion = inm->ip;
-      if(csoundGetDebug(csound) & DEBUG_COMPILER)
+      INSTRTXT *for_deletion = old_inm->ip;
+      INSTRNAME *prev = NULL;
+      INSTRNAME *cur = cs_hash_table_get(csound, engineState->instrumentNames,
+                                         (char *)INSTR_NAME_FIRST);
+      while (cur != NULL) {
+        if ((INSTRNAME *)cur->name == old_inm) {
+          if (prev == NULL) {
+            if (cur->next != NULL) {
+              cs_hash_table_put(csound, engineState->instrumentNames,
+                                (char *)INSTR_NAME_FIRST, cur->next);
+            } else {
+              cs_hash_table_remove_owned(csound, engineState->instrumentNames,
+                                         INSTR_NAME_FIRST);
+            }
+          } else {
+            prev->next = cur->next;
+          }
+          csound->Free(csound, cur);
+          break;
+        }
+        prev = cur;
+        cur = cur->next;
+      }
+      if (csoundGetDebug(csound) & DEBUG_COMPILER)
         csoundMessage(csound, "delete instrument %s: %p \n",
                       ip->insname, ip);
       unlink_instrtxt(csound, for_deletion, engineState);
       free_instrtxt(csound, for_deletion);
+      csound->Free(csound, old_inm->name);
+      csound->Free(csound, old_inm);
     } else {
-      inm->ip->isNew = 1;
+      int32_t oldNo = old_inm->instno;
+      int32_t duplicated = 0;
+      old_inm->ip->isNew = 1;
       /* redefinition does not raise an error now, just a warning */
       if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
         csound->Warning(csound, Str("named instr %" PRIi32 " redefined, "
                                     "replacing previous definition\n"),
-                        inm->instno);
+                        oldNo);
       // VL 26.05.2018 get the existing instr allocated number
-      no = inm->instno;
-      /* here we should move the old instrument definition into a deadpool
-         which will be checked for active instances and freed when there are no
-         further ones
-      */
-      for (i = 0; i < engineState->maxinsno; i++) {
-        /* check for duplicate numbers and do nothing */
-        if (i != inm->instno &&
-            engineState->instrtxtp[i] == engineState->instrtxtp[inm->instno]) {
-          if(csound->GetDebug(csound) > 99)
-            csound->Message(csound, "duplicate %d %d\n", i, inm->instno);
-          // so fill this with the new instrument pointer
-          engineState->instrtxtp[i] = ip;
-          goto cont;
+      no = oldNo;
+      if (oldNo >= 0 && oldNo <= engineState->maxinsno &&
+          engineState->instrtxtp[oldNo] != NULL) {
+        /* here we should move the old instrument definition into a deadpool
+           which will be checked for active instances and freed when there are no
+           further ones
+        */
+        for (i = 0; i <= engineState->maxinsno; i++) {
+          /* check for duplicate numbers and replace alias */
+          if (i != oldNo &&
+              engineState->instrtxtp[i] == engineState->instrtxtp[oldNo]) {
+            if (csound->GetDebug(csound) > 99)
+              csound->Message(csound, "duplicate %d %d\n", i, oldNo);
+            // so fill this with the new instrument pointer
+            engineState->instrtxtp[i] = ip;
+            duplicated = 1;
+            break;
+          }
+        }
+        if (!duplicated) {
+          INSDS *active = engineState->instrtxtp[oldNo]->instance;
+          while (active != NULL) {
+            if (!instance_is_reclaimable(csound, active)) {
+              /* this marks the instrument number ready for replacement */
+              add_to_deadpool(csound, engineState->instrtxtp[oldNo]);
+              engineState->instrtxtp[oldNo] = NULL;
+              break;
+            }
+            active = active->nxtinstance;
+          }
+          /* no active instances */
+          if (active == NULL) {
+            if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
+              csound->Message(csound, Str("no active instances\n"));
+            free_instrtxt(csound, engineState->instrtxtp[oldNo]);
+            engineState->instrtxtp[oldNo] = NULL;
+          }
         }
       }
-      INSDS *active = engineState->instrtxtp[inm->instno]->instance;
-      while (active != NULL) {
-        if (!instance_is_reclaimable(csound, active)) {
-          /* this marks the instrument number ready for replacement */
-          engineState->instrtxtp[inm->instno] = NULL;
-          break;
-        }
-        active = active->nxtinstance;
-      }
-      /* no active instances */
-      if (active == NULL) {
-        if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
-          csound->Message(csound, Str("no active instances\n"));
-        free_instrtxt(csound, engineState->instrtxtp[inm->instno]);
-        engineState->instrtxtp[inm->instno] = NULL;
-      }
-      else {
-        inm->ip->instance = inm->ip->act_instance =
-          inm->ip->lst_instance = NULL;
-      }
+      csound->Free(csound, old_inm->name);
+      csound->Free(csound, old_inm);
     }
   }
- cont:
 
   /* allocate entry, */
   inm = (INSTRNAME *)csound->Calloc(csound, sizeof(INSTRNAME));
@@ -1652,15 +1749,6 @@ static int32_t named_instr_alloc(CSOUND *csound, char *s, INSTRTXT *ip,
   return CSOUND_SUCCESS;
 }
 
-
-/* Numbered instruments and UDOs share one table. Neither kind of growth may
-   shrink storage reserved for the other. Both maxima are inclusive indices. */
-static size_t instrtxtp_alloc_size(const ENGINE_STATE *state) {
-  int32_t last = state->maxinsno > state->maxopcno
-                   ? state->maxinsno : state->maxopcno;
-  return ((size_t)last + 1) * sizeof(INSTRTXT *);
-}
-
 /**
    assign instrument numbers to all named instruments
 */
@@ -1675,31 +1763,6 @@ void named_instr_assign_numbers(CSOUND *csound,
                                 (char *)INSTR_NAME_FIRST);
 
   while (--insno_priority > -3) {
-    if (insno_priority == -2) {
-      int32_t found = 0;
-      /* check both this state & current state */
-      if(engineState->maxinsno > csound->engineState.maxinsno) {
-        for(num=engineState->maxinsno;
-            num > csound->engineState.maxinsno; num--) {
-          if(engineState->instrtxtp[num]) {
-            found = 1;
-            break;
-          }
-        }
-      } else {
-        for(num=csound->engineState.maxinsno;
-            num > engineState->maxinsno; num--) {
-          if(csound->engineState.instrtxtp[num]) {
-            found = 1;
-            break;
-          }
-        }
-      }
-      if(!found) {
-        while(!engineState->instrtxtp[num] &&
-              !csound->engineState.instrtxtp[num] && --num);
-      }
-    }
     for (inm = inm_first; inm; inm = inm->next) {
       INSTRNAME *temp = (INSTRNAME *)inm->name;
       int32_t no = 0;
@@ -1712,25 +1775,19 @@ void named_instr_assign_numbers(CSOUND *csound,
         /* VL, start from instr 1 */
         num = 1;
         /* check both this state & current state */
-        while (num <= engineState->maxinsno
-               && (engineState->instrtxtp[num]
-                   || csound->engineState.instrtxtp[num])) num++;
+        while ((num <= engineState->maxinsno &&
+                engineState->instrtxtp[num] != NULL) ||
+               (num <= csound->engineState.maxinsno &&
+                csound->engineState.instrtxtp[num] != NULL))
+          num++;
 
         /* we may need to expand the instrument array */
-        if (num > engineState->maxinsno) {
-          int32_t m = engineState->maxinsno;
-          engineState->maxinsno += MAXINSNO; /* Expand */
-          engineState->instrtxtp = (INSTRTXT **)
-            csound->ReAlloc(csound, engineState->instrtxtp,
-                            instrtxtp_alloc_size(engineState));
-          /* Array expected to be nulled so.... */
-          while (++m <= engineState->maxinsno)
-            engineState->instrtxtp[m] = NULL;
-        }
+        ensure_instrtxtp_capacity(csound, engineState, num);
         inum = num;
 
       } else {
         inum = no; // else use existing number
+        ensure_instrtxtp_capacity(csound, engineState, inum);
       }
       /* hack: "name" actually points to the corresponding INSTRNAME */
       inm2 = (INSTRNAME *)(inm->name); /* entry in the table */
@@ -1749,8 +1806,8 @@ void named_instr_assign_numbers(CSOUND *csound,
     csound->Free(csound, inm);
     inm = nxtinm;
   }
-  cs_hash_table_remove(csound, engineState->instrumentNames,
-                       (char *)INSTR_NAME_FIRST);
+  cs_hash_table_remove_owned(csound, engineState->instrumentNames,
+                             INSTR_NAME_FIRST);
 }
 
 /** unlink it from instrument chain and
@@ -1768,7 +1825,7 @@ static void unlink_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,ENGINE_STATE  *en
     }
     prv = ip;
   }
-  for (i = 0; i < engineState->maxinsno; i++) {
+  for (i = 0; i <= engineState->maxinsno; i++) {
     /* check for duplicate numbers and NULL them */
     if (engineState->instrtxtp[i] == instrtxt) {
       engineState->instrtxtp[i] = NULL;
@@ -1828,14 +1885,14 @@ static void insert_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,
         csoundMessage(csound, Str("instr %" PRIi32 " redefined, "
                                   "replacing previous definition\n"), instrNum);
       /* inherit active & maxalloc flags */
-      instrtxt->active = engineState->instrtxtp[instrNum]->active;
+      instrtxt->active = PERF_ATOMIC_GET(engineState->instrtxtp[instrNum]->active);
       instrtxt->maxalloc = engineState->instrtxtp[instrNum]->maxalloc;
 
       /* here we should move the old instrument definition into a deadpool
          which will be checked for active instances and freed when there are no
          further ones
       */
-      for (i = 0; i < engineState->maxinsno; i++) {
+      for (i = 0; i <= engineState->maxinsno; i++) {
         /* check for duplicate numbers and do nothing */
         if (i != instrNum &&
             engineState->instrtxtp[i] == engineState->instrtxtp[instrNum]) {
@@ -1944,6 +2001,12 @@ static void varpool_merge(CSOUND *csound, ENGINE_STATE *current_state,
       gVar = gVar->next;
       continue;
     }
+    if (var != NULL && var->varType == &CS_VAR_TYPE_INSTR &&
+        gVar->varType == &CS_VAR_TYPE_OPCODEREF) {
+      opcode_def_namespace_changed(csound, gVar->varName);
+      gVar = gVar->next;
+      continue;
+    }
     if (var == NULL || var->varType != gVar->varType ||
         var->subType != gVar->subType || var->dimensions != gVar->dimensions) {
       ARRAY_VAR_INIT varInit;
@@ -1956,6 +2019,8 @@ static void varpool_merge(CSOUND *csound, ENGINE_STATE *current_state,
       /* Share the memBlock pointer - the source pool must not free memBlocks */
       var->memBlock = gVar->memBlock;
       var->memBlockSize = gVar->memBlockSize;
+      if (gVar->varType == &CS_VAR_TYPE_INSTR)
+        opcode_def_namespace_changed(csound, gVar->varName);
       if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
         csound->Message(csound, Str(" adding %p %d) %s:%s\n"), var, count,
                         gVar->varName, gVar->varType->varTypeName);
@@ -2080,7 +2145,8 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
     instr0_wait(csound, current_state->instrtxtp[0]);
   /* merge opcodinfo */
   insert_instrtxt(csound, engineState->instrtxtp[0], 0, current_state, 1);
-  for (i = 1; i < end; i++) {
+  csound->instr0 = engineState->instrtxtp[0];
+  for (i = 1; i <= end; i++) {
     current = engineState->instrtxtp[i];
     if (current != NULL) {
       if (current->insname == NULL) {
@@ -2099,10 +2165,36 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
            the current engine */
         int32 nnum =
           named_instr_find_in_engine(csound, current->insname, engineState);
-        named_instr_alloc(csound, current->insname, current, nnum, current_state,
-                          1);
-        /* place it in the corresponding slot */
-        current_state->instrtxtp[i] = current;
+        if (i == nnum) {
+          named_instr_alloc(csound, current->insname, current, nnum,
+                            current_state, 1);
+          ensure_instrtxtp_capacity(csound, current_state, i);
+          /* place it in the corresponding slot */
+          current_state->instrtxtp[i] = current;
+        } else if (i > current_state->maxinsno ||
+                   current_state->instrtxtp[i] != current) {
+          insert_instrtxt(csound, current, i, current_state, 1);
+        }
+      }
+    }
+  }
+
+  {
+    int32_t hasUdo = 0;
+    for (current = engineState->instxtanchor.nxtinstxt;
+         current != NULL; current = current->nxtinstxt) {
+      if (current->opcode_info != NULL) {
+        current->opcode_info->ip = current;
+        hasUdo = 1;
+      }
+    }
+    if (hasUdo) {
+      classify_udo_rates(csound, engineState);
+      for (current = engineState->instxtanchor.nxtinstxt;
+           current != NULL; current = current->nxtinstxt) {
+        if (current->opcode_info != NULL) {
+          build_user_opcode_rewire_plan(csound, current->opcode_info);
+        }
       }
     }
   }
@@ -2124,26 +2216,34 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   /* now we need to patch up instr order */
   end = current_state->maxinsno;
   end = end < current_state->maxopcno ? current_state->maxopcno : end;
-  for (i = 0; i < end; i++) {
-    int32_t j;
-    current = current_state->instrtxtp[i];
-    if (current != NULL) {
+  {
+    INSTRTXT sentinel;
+    INSTRTXT *prev = &(current_state->instxtanchor);
+    prev->nxtinstxt = NULL;
+    for (i = 0; i <= end; i++) {
+      current = current_state->instrtxtp[i];
+      if (current != NULL) {
+        current->nxtinstxt = &sentinel;
+      }
+    }
+    for (i = 0; i <= end; i++) {
+      current = current_state->instrtxtp[i];
+      if (current == NULL || current->nxtinstxt != &sentinel)
+        continue;
       if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
         csound->Message(csound, "instr %d:%p\n", i, current);
       current->nxtinstxt = NULL;
-      j = i;
-      while (++j < end - 1) {
-        if (current_state->instrtxtp[j] != NULL) {
-          current->nxtinstxt = current_state->instrtxtp[j];
-          break;
-        }
-      }
+      prev->nxtinstxt = current;
+      prev = current;
     }
   }
-  (&(current_state->instxtanchor))->nxtinstxt = csound->instr0;
   finish_instr_references(csound, engineState, 1);
   publish_imported_instruments(csound);
   named_instr_publish_numbers(csound);
+  csound_publish_latest_udos(csound);
+  if (csound->oparms->numThreads > 1) {
+    PERF_ATOMIC_ADD(csound->dag_changed, 1);
+  }
 
   // VL 23-09-2022
   // At the moment, instr0 can't be freed anywhere because it may hold state
@@ -2156,12 +2256,35 @@ static int32_t enginestate_free(CSOUND *csound, ENGINE_STATE *engineState) {
   cs_hash_table_free(csound, engineState->constantsPool);
   /* Parsed trees and queued namespace versions can still borrow this pool.
      Its variables share published memory and live until engine reset. */
+  if (engineState->instrumentNames != NULL) {
+    CONS_CELL *values =
+      cs_hash_table_values(csound, engineState->instrumentNames);
+    CONS_CELL *head = values;
+    while (values != NULL) {
+      INSTRNAME *inm = (INSTRNAME *)values->value;
+      if (inm != NULL) {
+        csound->Free(csound, inm->name);
+        csound->Free(csound, inm);
+      }
+      values = values->next;
+    }
+    cs_cons_free(csound, head);
+    cs_hash_table_free(csound, engineState->instrumentNames);
+  }
   csound->Free(csound, engineState->instrtxtp);
   csound->Free(csound, engineState);
   return 0;
 }
 
 static void free_typetable(CSOUND *csound, TYPE_TABLE *typeTable) {
+  if (typeTable->retainedStructs != NULL) {
+    cs_cons_free(csound, typeTable->retainedStructs);
+    typeTable->retainedStructs = NULL;
+  }
+  if (typeTable->retainedInstrs != NULL) {
+    cs_cons_free(csound, typeTable->retainedInstrs);
+    typeTable->retainedInstrs = NULL;
+  }
   cs_cons_free_complete(csound, typeTable->labelList);
   csound->Free(csound, typeTable);
 }
@@ -2223,13 +2346,11 @@ static void discard_compile_var_pool(CSOUND *csound, CS_VAR_POOL *pool) {
   csound->Free(csound, pool);
 }
 
-static void discard_compile_state(CSOUND *csound, ENGINE_STATE *state) {
-  finish_instr_references(csound, state, 0);
-  INSTRTXT *instrument = state->instxtanchor.nxtinstxt;
+static void discard_instr_chain(CSOUND *csound, INSTRTXT *instrument) {
   while (instrument != NULL) {
     INSTRTXT *next = instrument->nxtinstxt;
     OPTXT *opcode = (OPTXT *)instrument;
-    /* Rejected private templates have no instances or prepared ARG lists. */
+    /* Rejected unmerged templates have no instances or prepared ARG lists. */
     while (opcode != NULL) {
       OPTXT *nextOpcode = opcode->nxtop;
       csound->Free(csound, opcode->t.inlist);
@@ -2237,12 +2358,16 @@ static void discard_compile_state(CSOUND *csound, ENGINE_STATE *state) {
       if (opcode != (OPTXT *)instrument) csound->Free(csound, opcode);
       opcode = nextOpcode;
     }
-    discard_compile_var_pool(csound, instrument->varPool);
+    if (instrument->varPool != NULL)
+      discard_compile_var_pool(csound, instrument->varPool);
     csound->Free(csound, instrument->insname);
     csoundFreeModuleInstrument(csound, instrument);
     csound->Free(csound, instrument);
     instrument = next;
   }
+}
+
+static void discard_instrument_names(CSOUND *csound, ENGINE_STATE *state) {
   if (state->instrumentNames != NULL) {
     INSTRNAME *name = cs_hash_table_get(csound, state->instrumentNames,
                                         (char *)INSTR_NAME_FIRST);
@@ -2258,7 +2383,14 @@ static void discard_compile_state(CSOUND *csound, ENGINE_STATE *state) {
       name = next;
     }
     cs_hash_table_free(csound, state->instrumentNames);
+    state->instrumentNames = NULL;
   }
+}
+
+static void discard_compile_state(CSOUND *csound, ENGINE_STATE *state) {
+  finish_instr_references(csound, state, 0);
+  discard_instr_chain(csound, state->instxtanchor.nxtinstxt);
+  discard_instrument_names(csound, state);
   cs_hash_table_mfree_complete(csound, state->constantsPool);
   discard_compile_var_pool(csound, state->varPool);
   csound->Free(csound, state->instrtxtp);
@@ -2298,16 +2430,29 @@ static void run_merged_global_init(CSOUND *csound, OPDS *ids) {
 */
 void merge_state(CSOUND *csound, ENGINE_STATE *engineState,
                  TYPE_TABLE *typetable, OPDS *ids) {
+  INIT_LANDING landing;
+  int32_t landed = init_landing_push(csound, &landing);
   if (csound->init_pass_threadlock)
     csoundLockMutex(csound->init_pass_threadlock);
-  merge_engine_state(csound, engineState, typetable);
-  run_merged_global_init(csound, ids);
+  if (!landed || setjmp(landing.target) == 0) {
+#ifdef PARCS
+    if (csound->oparms->numThreads > 1)
+      (void)dag_publish_active_snapshot_locked(csound);
+#endif
+    merge_engine_state(csound, engineState, typetable);
+    run_merged_global_init(csound, ids);
+  }
   if (csound->init_pass_threadlock)
     csoundUnlockMutex(csound->init_pass_threadlock);
+  if (landed)
+    init_landing_pop(&landing);
 }
 
 void merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
                           TYPE_TABLE *typetable, OPDS *ids) {
+  INIT_LANDING landing;
+  int32_t landed;
+  volatile int32_t allocLocked = 0;
 #ifdef CSOUND_WASI_REALTIME
   CSOUND_WASI_COMPILE_JUMP *compile = csoundWasiCompileJumpContext(csound);
   int32_t canRecover = compile != NULL ? compile->enabled : 0;
@@ -2316,17 +2461,33 @@ void merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
   if (compile != NULL)
     compile->enabled = 0;
 #endif
+  landed = init_landing_push(csound, &landing);
   if (csound->init_pass_threadlock)
     csoundLockMutex(csound->init_pass_threadlock);
-  /* Keep the init-lock-before-allocation-lock order used by realtime init. */
-  csoundSpinLock(&csound->alloc_spinlock);
-  named_instr_assign_numbers(csound, engineState);
-  merge_engine_state(csound, engineState, typetable);
-  csoundSpinUnLock(&csound->alloc_spinlock);
-  /* Global i-time opcodes may acquire the allocation lock themselves. */
-  run_merged_global_init(csound, ids);
+  if (landed && setjmp(landing.target) != 0) {
+    if (allocLocked) {
+      csoundSpinUnLock(&csound->alloc_spinlock);
+      allocLocked = 0;
+    }
+  } else {
+    /* Keep the init-lock-before-allocation-lock order used by realtime init. */
+    csoundSpinLock(&csound->alloc_spinlock);
+    allocLocked = 1;
+#ifdef PARCS
+    if (csound->oparms->numThreads > 1)
+      (void)dag_publish_active_snapshot_locked(csound);
+#endif
+    named_instr_assign_numbers(csound, engineState);
+    merge_engine_state(csound, engineState, typetable);
+    csoundSpinUnLock(&csound->alloc_spinlock);
+    allocLocked = 0;
+    /* Global i-time opcodes may acquire the allocation lock themselves. */
+    run_merged_global_init(csound, ids);
+  }
   if (csound->init_pass_threadlock)
     csoundUnlockMutex(csound->init_pass_threadlock);
+  if (landed)
+    init_landing_pop(&landing);
 #ifdef CSOUND_WASI_REALTIME
   if (compile != NULL)
     compile->enabled = canRecover;
@@ -2714,6 +2875,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
   ENGINE_STATE *engineState;
   TYPE_TABLE* typeTable;
   INSTRTXT *previousInstr0 = csound->instr0;
+  INSTRTXT *global_init;
   COMPILE_REFERENCE *references = NULL;
   int32_t plansBuilt = 0;
 
@@ -2755,7 +2917,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
     if (typeTable->instr0LocalPool && typeTable->instr0LocalPool->parent == NULL) {
       typeTable->instr0LocalPool->parent = typeTable->globalPool;
     }
-    csound->instr0 = create_instrument0(csound, current, engineState,
+    global_init = csound->instr0 = create_instrument0(csound, current, engineState,
                                         typeTable->instr0LocalPool);
     cs_hash_table_put_key(csound, engineState->stringPool, "\"\"");
     prvinstxt = &(engineState->instxtanchor);
@@ -2785,18 +2947,18 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       (INSTRTXT **) csound->Calloc(csound, (1 + engineState->maxinsno) *
                                    sizeof(INSTRTXT*));
     typeTable->instr0LocalPool->parent = csound->engineState.varPool;
-    csound->instr0 = create_global_instrument(csound, current, engineState,
+    global_init = create_global_instrument(csound, current, engineState,
                                               typeTable->instr0LocalPool);
-    insert_instrtxt(csound, csound->instr0, 0, engineState,1);
+    insert_instrtxt(csound, global_init, 0, engineState,1);
     engineState->opcodeInfo = csound->opcodeInfo;
 
-    prvinstxt = prvinstxt->nxtinstxt = csound->instr0;
+    prvinstxt = prvinstxt->nxtinstxt = global_init;
   }
 
 
-  csoundModuleInstrument(csound, csound->instr0)->module = csoundModuleOwner(typeTable->module);
-  csoundModuleInstrument(csound, csound->instr0)->aliases = typeTable->module_aliases;
-  if (compile_definitions(csound, root, engineState, csound->instr0,
+  csoundModuleInstrument(csound, global_init)->module = csoundModuleOwner(typeTable->module);
+  csoundModuleInstrument(csound, global_init)->aliases = typeTable->module_aliases;
+  if (compile_definitions(csound, root, engineState, global_init,
                            &references) != CSOUND_SUCCESS) goto invalid;
   root->markup = NULL;
 
@@ -2834,6 +2996,10 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
     /* merge ENGINE_STATE */
     /* lock to ensure thread-safety */
     if (!async) {
+      /* Commit retained structs before merge frees typeTable, so a deleted
+         earlier parse cannot roll them back out from under live instruments. */
+      commit_provisional_structs(csound, &typeTable->retainedStructs);
+      release_provisional_instrs(csound, &typeTable->retainedInstrs);
       if (csound->oparms->realtime && csound->realtime_locks_initialized) {
         /* A synchronous background caller needs the same publication lock
            as the realtime init queue. Rendering only tries this spinlock. */
@@ -2841,17 +3007,36 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       } else {
         /* now add the instruments with names, assigning them fake instr numbers */
         named_instr_assign_numbers(csound, engineState);
-        csoundLockMutex(csound->API_lock);
-        merge_state(csound, engineState, typeTable, ids);
-        csoundUnlockMutex(csound->API_lock);
+        {
+          INIT_LANDING apiLanding;
+          int32_t apiLanded = init_landing_push(csound, &apiLanding);
+          csoundLockMutex(csound->API_lock);
+          if (!apiLanded || setjmp(apiLanding.target) == 0) {
+            merge_state(csound, engineState, typeTable, ids);
+          }
+          csoundUnlockMutex(csound->API_lock);
+          if (apiLanded)
+            init_landing_pop(&apiLanding);
+        }
       }
     } else {
+      CONS_CELL *retained = typeTable->retainedStructs;
+      CONS_CELL *retainedInstrs = typeTable->retainedInstrs;
+      typeTable->retainedStructs = NULL;
+      typeTable->retainedInstrs = NULL;
+      /* Defer UDO opcode table binding updates until async merge runs under lock. */
+      finish_compile_references(csound, references, 1, plansBuilt);
+      references = NULL;
       if (UNLIKELY(merge_state_enqueue(csound, engineState,
                                        typeTable, ids) != CSOUND_SUCCESS)) {
+        typeTable->retainedStructs = retained;
+        typeTable->retainedInstrs = retainedInstrs;
         csound->ErrorMsg(csound, "%s", Str("cannot merge compiled orchestra: "
                                            "async queue is full or busy\n"));
         goto invalid;
       }
+      commit_provisional_structs(csound, &retained);
+      release_provisional_instrs(csound, &retainedInstrs);
     }
   } else {
     /* now add the instruments with names, assigning them fake instr numbers */
@@ -2946,11 +3131,17 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       csound->Message(csound, Str("Warning: Could not find or access 'A4' variable\n"));
     }
   }
-  if (firstCompilation) free_typetable(csound, typeTable);
   finish_compile_references(csound, references, 0, 0);
+  if (firstCompilation) {
+    csound_publish_latest_udos(csound);
+    commit_provisional_structs(csound, &typeTable->retainedStructs);
+    release_provisional_instrs(csound, &typeTable->retainedInstrs);
+    free_typetable(csound, typeTable);
+  }
   return CSOUND_SUCCESS;
 
  invalid:
+  csound->synterrcnt = 0;
   root->markup = NULL;
   csoundFinishModuleUpdate(csound, typeTable->module_update, 0);
   typeTable->module_update = NULL;
@@ -2965,10 +3156,24 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
   }
   finish_compile_references(csound, references, 1, plansBuilt);
   if (engineState != &csound->engineState) {
-    csound->instr0 = previousInstr0;
     discard_compile_state(csound, engineState);
-  } else finish_instr_references(csound, engineState, 0);
-  /* Initial compilation writes the persistent state owned by CSOUND. */
+  } else {
+    finish_instr_references(csound, engineState, 0);
+    csound->instr0 = previousInstr0;
+    if (previousInstr0 == NULL) {
+      discard_instr_chain(csound, engineState->instxtanchor.nxtinstxt);
+      engineState->instxtanchor.nxtinstxt = NULL;
+      discard_instrument_names(csound, engineState);
+      if (engineState->instrtxtp != NULL) {
+        csound->Free(csound, engineState->instrtxtp);
+        engineState->instrtxtp = NULL;
+      }
+      engineState->maxinsno = 0;
+    }
+  }
+  /* Release only structs and instruments no other live parsed tree or committed compile owns. */
+  release_provisional_structs(csound, &typeTable->retainedStructs);
+  release_provisional_instrs(csound, &typeTable->retainedInstrs);
   free_typetable(csound, typeTable);
   return CSOUND_ERROR;
 }
@@ -3003,10 +3208,6 @@ static int32_t compile_orc(CSOUND *csound, const char *str, int32_t async) {
     if (context != NULL) context->enabled = 0;
 #endif
     retVal = csound_compile_tree(csound, root, async);
-#ifdef PARCS
-    // Sanitise semantic sets here
-    sanitize(csound);
-#endif
     csoundDeleteTree(csound, root);
   } else {
     /* csoundParseOrc only returns NULL when parsing itself failed; empty
@@ -3018,6 +3219,18 @@ static int32_t compile_orc(CSOUND *csound, const char *str, int32_t async) {
   if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
     debug_print(csound);
   return retVal;
+}
+
+/* compile_orc, taking the jumps made inside it at the call's target: this
+   frame's. The API_CALL is the caller's, out of this setjmp's frame. */
+static CS_NOINLINE int32_t compile_orc_own_jumps(CSOUND *csound,
+                                                API_CALL *call,
+                                                const char *str, int32_t async)
+{
+  int32_t retVal;
+  if ((retVal = setjmp(call->target)))
+    return retVal;
+  return compile_orc(csound, str, async);
 }
 
 int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async) {
@@ -3037,6 +3250,7 @@ int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async) {
     }
     context.csound = csound;
     context.enabled = 1;
+    context.execution = opcode_execution_current();
     previous = csoundWasiSwapCompileJumpContext(&context);
     /* Never borrow the render caller's jump buffer. Only parser failures
        recover here; compilation disables the target before publishing state. */
@@ -3055,15 +3269,13 @@ int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async) {
     return retVal;
   }
 #endif
-  volatile jmp_buf tmpExitJmp;
-  memcpy((void *)&tmpExitJmp, (void *)&csound->exitjmp, sizeof(jmp_buf));
-  if ((retVal = setjmp(csound->exitjmp))) {
-    memcpy((void *)&csound->exitjmp, (void *)&tmpExitJmp, sizeof(jmp_buf));
-    return retVal;
-  }
-  retVal = compile_orc(csound, str, async);
-  memcpy((void *)&csound->exitjmp, (void *)&tmpExitJmp, sizeof(jmp_buf));
-  return retVal;
+  API_CALL call;
+  api_call_begin(csound, &call);
+  retVal = compile_orc_own_jumps(csound, &call, str, async);
+  api_call_end(&call);
+  /* the first jump that an init pass of the global code took, as exitjmp
+     would give it */
+  return call.jumped ? call.jumped : retVal;
 }
 
 static void print_instr(CSOUND *csound, INSTRTXT *tp, ENGINE_STATE *e) {
@@ -3133,6 +3345,19 @@ static void print_instr(CSOUND *csound, INSTRTXT *tp, ENGINE_STATE *e) {
 
 /* prep an instr template for efficient allocs  */
 /* repl arg refs by offset ndx to lcl/gbl space */
+static int32_t intype_is_label(const char *intypes, int32_t index)
+{
+  const char *p = intypes;
+  if (intypes == NULL || index < 0) return 0;
+  for (int32_t idx = 0; idx < index && *p != '\0'; idx++) {
+    const char *next = udo_next_type_token(p);
+    if (next == p) return 0;
+    p = next;
+  }
+  if (*p == '\0') return 0;
+  return (udo_next_type_token(p) - p == 1 && *p == 'l');
+}
+
 static void instr_prep(CSOUND *csound, INSTRTXT *tp, ENGINE_STATE *engineState)
 {
   OPTXT *optxt;
@@ -3140,7 +3365,6 @@ static void instr_prep(CSOUND *csound, INSTRTXT *tp, ENGINE_STATE *engineState)
   char **argp;
 
   int32_t n, inreqd;
-  char **argStringParts;
   ARGLST *outlist, *inlist;
 
   /* Log prep entry for all instruments */
@@ -3175,34 +3399,34 @@ static void instr_prep(CSOUND *csound, INSTRTXT *tp, ENGINE_STATE *engineState)
     if ((outlist = ttp->outlist) == NULL || !outlist->count)
       ttp->outArgs = NULL;
     else {
+      ARG *outTail = NULL;
+      ttp->outArgs = NULL;
       n = outlist->count;
       argp = outlist->arg; /* get outarg indices */
       while (n--) {
         ARG *arg = create_arg(csound, tp, *argp++, engineState);
-        if (ttp->outArgs == NULL) {
+        arg->next = NULL;
+        if (outTail == NULL) {
           ttp->outArgs = arg;
         } else {
-          ARG *current = ttp->outArgs;
-          while (current->next != NULL) {
-            current = current->next;
-          }
-          current->next = arg;
-          arg->next = NULL;
+          outTail->next = arg;
         }
+        outTail = arg;
       }
     }
     if ((inlist = ttp->inlist) == NULL || !inlist->count)
       ttp->inArgs = NULL;
     else {
-      inreqd = args_required(ep->intypes);
-      argStringParts = split_args(csound, ep->intypes);
-      if (argStringParts == NULL) {
+      ARG *inTail = NULL;
+      ttp->inArgs = NULL;
+      if (ep->intypes == NULL) {
         csoundDie(csound, Str("Malformed opcode type string for %s\n"), ep->opname);
       }
+      inreqd = args_required(ep->intypes);
       argp = inlist->arg; /* get inarg indices */
       for (n = 0; n < inlist->count; n++, argp++) {
         ARG *arg = NULL;
-        if (n < inreqd && *argStringParts[n] == 'l') {
+        if (n < inreqd && intype_is_label(ep->intypes, n)) {
           arg = csound->Calloc(csound, sizeof(ARG));
           arg->type = ARG_LABEL;
           arg->argPtr = csound->Malloc(csound, strlen(*argp) + 1);
@@ -3214,17 +3438,13 @@ static void instr_prep(CSOUND *csound, INSTRTXT *tp, ENGINE_STATE *engineState)
           arg = create_arg(csound, tp, s, engineState);
         }
 
-        if (ttp->inArgs == NULL) {
+        arg->next = NULL;
+        if (inTail == NULL) {
           ttp->inArgs = arg;
         } else {
-          ARG *current = ttp->inArgs;;
-          while (current->next != NULL) {
-            current = current->next;
-          }
-          current->next = arg;
-
-          arg->next = NULL;
+          inTail->next = arg;
         }
+        inTail = arg;
       }
 
       if (ttp->oentry == pset) {
@@ -3268,10 +3488,6 @@ static void instr_prep(CSOUND *csound, INSTRTXT *tp, ENGINE_STATE *engineState)
         if(csound->GetDebug(csound) & DEBUG_COMPILER)
           csound->Message(csound, "\n");
       }
-      for (n = 0; argStringParts[n] != NULL; n++) {
-        csound->Free(csound, argStringParts[n]);
-      }
-      csound->Free(csound, argStringParts);
     }
 
     if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
@@ -3310,17 +3526,20 @@ static void build_const_pool(CSOUND *csound, INSTRTXT *ip, char *s,
   }
 }
 
-static void remove_global_annotation(char *varName) {
-  if (*varName == '"') return;
-  // find global annotation
-  if(strchr(varName, '@') != NULL) {
-    char* th;
-    char* baseType = strtok_r(varName, "@", &th);
-    char* global = strtok_r(NULL, "@", &th);
-    if(!strcmp(global, "global")) {
-      varName = baseType;
-    }
+static char *strip_global_annotation(CSOUND *csound, const char *varName) {
+  const char *tag;
+  if (varName == NULL || *varName == '"') return (char *)varName;
+  tag = strstr(varName, "@global");
+  if (tag != NULL && (tag[7] == '\0' || tag[7] == '.')) {
+    size_t prefixLen = (size_t)(tag - varName);
+    const char *suffix = tag + 7;
+    size_t suffixLen = strlen(suffix);
+    char *stripped = (char *)csound->Malloc(csound, prefixLen + suffixLen + 1);
+    memcpy(stripped, varName, prefixLen);
+    memcpy(stripped + prefixLen, suffix, suffixLen + 1);
+    return stripped;
   }
+  return (char *)varName;
 }
 
 
@@ -3352,9 +3571,10 @@ static ARG *create_arg(CSOUND *csound, INSTRTXT *ip, char *s,
                        ENGINE_STATE *engineState) {
   char c;
   char *temp;
+  char *orig = s;
   int32_t n;
   // remove global annotation still present
-  remove_global_annotation(s);
+  s = strip_global_annotation(csound, orig);
 
   c = *s;
   ARG *arg = csound->Calloc(csound, sizeof(ARG));
@@ -3447,6 +3667,9 @@ static ARG *create_arg(CSOUND *csound, INSTRTXT *ip, char *s,
   if (arg->type == ARG_GLOBAL &&
       is_audio_var(csound, arg->argPtr, arg->structPath))
     ip->glbvarcnt++;
+  if (s != orig) {
+    csound->Free(csound, s);
+  }
   return arg;
 }
 
@@ -3454,15 +3677,17 @@ static ARG *create_arg(CSOUND *csound, INSTRTXT *ip, char *s,
 uint8_t file_to_int(CSOUND *csound, const char *name) {
   uint8_t n = 0;
   char **filedir = csound->filedir;
-  while (n < 255 && filedir[n] && n < 255) { /* Do we have it already? */
+  while (n < 254 && filedir[n] != NULL) { /* Do we have it already? */
     if (strcmp(filedir[n], name) == 0)
       return n; /* yes */
     n++;      /* look again */
   }
   // Not there so add
-  // ensure long enough?
-  if (UNLIKELY(n == 255)) {
-    filedir[n] = csoundStrdup(csound, Str("**unrecorded**"));
+  if (UNLIKELY(n == 254)) {
+    if (filedir[254] == NULL) {
+      filedir[254] = csoundStrdup(csound, Str("**unrecorded**"));
+    }
+    filedir[255] = NULL;
   } else {
     filedir[n] = csoundStrdup(csound, (char *)name);
     filedir[n + 1] = NULL;
@@ -3475,6 +3700,8 @@ static void debug_print(CSOUND *csound) {
   CONS_CELL *val = cs_hash_table_keys(csound, csound->engineState.stringPool);
   CONS_CELL *const_val =
     cs_hash_table_values(csound, csound->engineState.constantsPool);
+  CONS_CELL *valHead = val;
+  CONS_CELL *constHead = const_val;
   int32_t count = 0;
   csound->Message(csound, "Compile State:\n");
   csound->Message(csound, "String Pool:\n");
@@ -3493,6 +3720,8 @@ static void debug_print(CSOUND *csound) {
   csound->Message(csound, "Global Variables:\n");
   if (csound->engineState.varPool == NULL) {
     csound->Message(csound, "  varPool is NULL\n");
+    cs_cons_free(csound, valHead);
+    cs_cons_free(csound, constHead);
     return;
   }
   CS_VARIABLE *gVar = csound->engineState.varPool->head;
@@ -3528,11 +3757,6 @@ static void debug_print(CSOUND *csound) {
     count++;
     current = current->nxtinstxt;
   }
-}
-
-#include "interlocks.h"
-int32_t query_reversewrite_opcode(CSOUND *csound, ORCTOKEN *o) {
-  char *name = o->lexeme;
-  OENTRY *ep = find_opcode(csound, name);
-  return (ep->flags & WI);
+  cs_cons_free(csound, valHead);
+  cs_cons_free(csound, constHead);
 }

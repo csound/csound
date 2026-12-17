@@ -230,10 +230,38 @@ See "Useful CMake Options" above for common options to customise the
 build.
 
 The optional PipeWire backend requires PipeWire 0.3.50 or newer, provided by
-`libpipewire-0.3-dev` on Debian and Ubuntu. CMake skips this backend when a
-suitable version is unavailable. To disable it explicitly, add
-`-DUSE_PIPEWIRE=OFF` to the CMake command. Other enabled audio backends remain
-available.
+`libpipewire-0.3-dev` on Debian and Ubuntu and `pipewire-devel` on openSUSE.
+CMake skips this backend when a suitable version is unavailable. To disable it
+explicitly, add `-DUSE_PIPEWIRE=OFF` to the CMake command. Other enabled audio
+backends remain available.
+
+openSUSE Linux
+------
+
+On openSUSE Linux, we first make sure all required packages are
+installed, then we run the normal cmake build.
+
+```
+sudo zypper refresh
+sudo zypper install cmake libsndfile-devel alsa-devel libjack-devel \
+portaudio-devel portmidi-devel libpulse-devel swig \
+java-21-openjdk-devel liblo-devel \
+bison flex \
+gettext-tools libsamplerate-devel
+mkdir build
+cd build
+cmake ..
+make
+```
+To install the software, super-user access is normally required as the
+default installation location includes directories under `/usr/local`
+
+```
+sudo make install
+```
+
+See "Useful CMake Options" above for common options to customise the
+build.
 
 Windows (Visual Studio / vcpkg)
 ----
@@ -287,7 +315,7 @@ iscc /o. installer\windows\csound7_x86_github.iss
 
 ### Windows library names
 
-Csound 7 uses `csound7_64.dll` for double-precision samples and `csound7.dll`
+Starting with 7.1, Csound uses `csound7_64.dll` for double-precision samples and `csound7.dll`
 for single-precision samples. The `_64` suffix refers to sample precision,
 not CPU architecture. The x64 and ARM64 installers use double precision;
 the x86 installer uses single precision.

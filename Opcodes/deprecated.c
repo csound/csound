@@ -106,12 +106,12 @@ static CS_NOINLINE void fsg_assign(CSOUND *csound,
     fdst->wintype = fsrc->wintype;
     fdst->format = fsrc->format;
     if (fdst->frame.auxp == NULL ||
-        fdst->frame.size != (uint32_t)((fdst->N + 2L) * sizeof(float)))
+        fdst->frame.size != (uint32_t)((fdst->N + 2L) * sizeof(cs_float32)))
       csound->AuxAlloc(csound,
-                       (fdst->N + 2L) * (int64_t) sizeof(float), &(fdst->frame));
+                       (fdst->N + 2L) * (int64_t) sizeof(cs_float32), &(fdst->frame));
     if (fdst->framecount != fsrc->framecount) {
-      memcpy((float*) fdst->frame.auxp, (float*) fsrc->frame.auxp,
-             ((size_t) fdst->N + (size_t) 2) * sizeof(float));
+      memcpy((cs_float32*) fdst->frame.auxp, (cs_float32*) fsrc->frame.auxp,
+             ((size_t) fdst->N + (size_t) 2) * sizeof(cs_float32));
       fdst->framecount = fsrc->framecount;
     }
 }

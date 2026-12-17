@@ -12,6 +12,7 @@ export default function loadWasm(options) {
         messagePort: options.messagePort,
         ports: [],
         mayBlock: options.mayBlock === true,
+        monotonicNow: options.monotonicNow,
       })
     : loadLegacyWasm(options);
 }

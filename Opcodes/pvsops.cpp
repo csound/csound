@@ -28,7 +28,7 @@
    (cs_double(value) >= cs_double(available) ? (available) : int32_t(value)))
 
 struct PVTrace : csnd::FPlugin<1, 2> {
-  csnd::AuxMem<float> amps;
+  csnd::AuxMem<cs_float32> amps;
   static constexpr char const *otypes = "f";
   static constexpr char const *itypes = "fk";
 
@@ -51,7 +51,7 @@ struct PVTrace : csnd::FPlugin<1, 2> {
     csnd::pv_frame &fout = outargs.fsig_data(0);
     if (framecount < fin.count()) {
       int32_t n = fin.len() - PVSTRACE_COUNT(inargs[1], fin.len());
-      float thrsh;
+      cs_float32 thrsh;
       std::transform(fin.begin(), fin.end(), amps.begin(),
                      [](csnd::pv_bin f) { return f.amp(); });
       std::nth_element(amps.begin(), amps.begin() + n, amps.end());
@@ -74,11 +74,11 @@ struct PVTrace : csnd::FPlugin<1, 2> {
 
 struct binamp {
   int32_t bin;
-  float amp;
+  cs_float32 amp;
 };
 
 struct PVTrace2 : csnd::FPlugin<2, 5> {
-  csnd::AuxMem<float> amps;
+  csnd::AuxMem<cs_float32> amps;
   csnd::AuxMem<binamp> binlist;
   int32_t start, end;
   static constexpr char const *otypes = "fk[]";
@@ -133,7 +133,7 @@ struct PVTrace2 : csnd::FPlugin<2, 5> {
         return OK;
       }
       int32_t n = available - PVSTRACE_COUNT(inargs[1], available);
-      float thrsh;
+      cs_float32 thrsh;
       int32_t cnt = 0;
       int32_t bin = start;
       std::transform(fin.begin() + start, fin.begin() + end, amps.begin(),

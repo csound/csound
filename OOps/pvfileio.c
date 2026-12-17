@@ -84,7 +84,7 @@ typedef struct pvoc_file {
     int32_t         to_delete;
     int32_t         readonly;
     char        *name;
-    float       *customWindow;
+    cs_float32       *customWindow;
 } PVOCFILE;
 
 static const char *pvErrorStrings[] = {
@@ -275,12 +275,12 @@ static int32_t write_fmt(PVOCFILE *p)
     return err;
 }
 
-static int32_t pvoc_writeWindow(PVOCFILE *p, float *window, uint32_t length)
+static int32_t pvoc_writeWindow(PVOCFILE *p, cs_float32 *window, uint32_t length)
 {
     return (pvfile_write_32(p, window, (int32_t) length));
 }
 
-static int32_t pvoc_readWindow(PVOCFILE *p, float *window, uint32_t length)
+static int32_t pvoc_readWindow(PVOCFILE *p, cs_float32 *window, uint32_t length)
 {
     return (pvfile_read_32(p, window, (int32_t) length) != (int32_t) length);
 }
@@ -398,13 +398,13 @@ int32_t  csoundPVOC_CreateFile(CSOUND *csound, const char *filename,
                      uint32 fftlen, uint32 overlap,
                      uint32 chans, uint32 format,
                      int32_t srate, int32_t stype, int32_t wtype,
-                     float wparam, float *fWindow, uint32 dwWinlen)
+                     cs_float32 wparam, cs_float32 *fWindow, uint32 dwWinlen)
 {
     int32_t       fd;
     int32_t     N, D;
     char      *pname;
     PVOCFILE  *p = NULL;
-    float     winparam = 0.0f;
+    cs_float32     winparam = 0.0f;
 
     N = fftlen;                         /* keep the CARL varnames for now */
     D = overlap;
@@ -464,12 +464,12 @@ int32_t  csoundPVOC_CreateFile(CSOUND *csound, const char *filename,
       p->pvdata.dwOverlap     = N / 8;
     else
       p->pvdata.dwOverlap     = D;
-    p->pvdata.dwFrameAlign    = p->pvdata.nAnalysisBins * 2 * sizeof(float);
-    p->pvdata.fAnalysisRate   = (float) srate / (float) p->pvdata.dwOverlap;
+    p->pvdata.dwFrameAlign    = p->pvdata.nAnalysisBins * 2 * sizeof(cs_float32);
+    p->pvdata.fAnalysisRate   = (cs_float32) srate / (cs_float32) p->pvdata.dwOverlap;
     p->pvdata.fWindowParam    = winparam;
     if (fWindow != NULL) {
-      p->customWindow = csound->Malloc(csound, dwWinlen * sizeof(float));
-      memcpy(p->customWindow, fWindow, dwWinlen * sizeof(float));
+      p->customWindow = csound->Malloc(csound, dwWinlen * sizeof(cs_float32));
+      memcpy(p->customWindow, fWindow, dwWinlen * sizeof(cs_float32));
     }
 
     p->fd = csound->FileOpen(csound, &(p->fp), CSFILE_STD, filename, "wb",
@@ -711,7 +711,7 @@ static int32_t pvoc_readheader(CSOUND *csound, PVOCFILE *p,
           csound->pvErrorCode = -23;
           return -1;
         }
-        if (UNLIKELY((uint64_t) p->pvdata.dwWinlen * sizeof(float) != size)) {
+        if (UNLIKELY((uint64_t) p->pvdata.dwWinlen * sizeof(cs_float32) != size)) {
           csound->pvErrorCode = -24;
           return -1;
         }
@@ -820,7 +820,7 @@ static int32_t pvoc_writeheader(CSOUND *csound, PVOCFILE *p)
         csound->pvErrorCode = -30;
         return -1;
       }
-      size = p->pvdata.dwWinlen * sizeof(float);
+      size = p->pvdata.dwWinlen * sizeof(cs_float32);
       if (UNLIKELY(pvfile_write_32(p, &size, 1L) != 0)) {
         csound->pvErrorCode = -30;
         return -1;
@@ -931,7 +931,7 @@ int32_t csoundPVOC_Closefile(CSOUND *csound, int32_t ofd)
  *
  * return 0 for error, 1 for success. This could change....
  */
-int32_t csoundPVOC_PutFrames(CSOUND *csound, int32_t ofd, const float *frame,
+int32_t csoundPVOC_PutFrames(CSOUND *csound, int32_t ofd, const cs_float32 *frame,
                        int32_t numframes)
 {
     PVOCFILE  *p = pvsys_getFileHandle(csound, ofd);
@@ -952,7 +952,7 @@ int32_t csoundPVOC_PutFrames(CSOUND *csound, int32_t ofd, const float *frame,
       return 0;
     }
     p->FramePos += numframes;
-    p->curpos += towrite * sizeof(float);
+    p->curpos += towrite * sizeof(cs_float32);
     return 1;
 }
 
@@ -960,7 +960,7 @@ int32_t csoundPVOC_PutFrames(CSOUND *csound, int32_t ofd, const float *frame,
  * best practice here is to read nChannels frames
  * return -1 for error, 0 for EOF, else numframes read
  */
-int32_t csoundPVOC_GetFrames(CSOUND *csound, int32_t ifd, float *frames,
+int32_t csoundPVOC_GetFrames(CSOUND *csound, int32_t ifd, cs_float32 *frames,
                                     uint32 nframes)
 {
     PVOCFILE  *p = pvsys_getFileHandle(csound, ifd);
@@ -981,12 +981,12 @@ int32_t csoundPVOC_GetFrames(CSOUND *csound, int32_t ifd, float *frames,
         csound->pvErrorCode = -40;
         return -1;
       }
-      p->curpos += (int32_t) (got * sizeof(float));
+      p->curpos += (int32_t) (got * sizeof(cs_float32));
       got = got / (int32_t) (p->pvdata.nAnalysisBins * 2);
       p->FramePos += got;
       return (int32_t) got;
     }
-    p->curpos += (toread * sizeof(float));
+    p->curpos += (toread * sizeof(cs_float32));
     p->FramePos += (int32_t) nframes;
 
     return (int32_t) nframes;

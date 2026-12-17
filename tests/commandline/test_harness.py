@@ -76,13 +76,19 @@ stderr = ["no threads"]
                      'expect = {exit = 0, output_regex = ["["]}',
                      'expect = {exit = 0, output_excludes = [""]}',
                      'expect = {exit = 0, stdout_excludes = "crash"}',
-                     'expect = {exit = "nonzero", output = ["error"]}',
+                     'expect = {exit = "nonzero", output_excludes = ["crash"]}',
                      'args = "-n"', 'stack_limit_kb = -1',
                      'profiles.wasm.skip = true'):
             with self.subTest(data=data):
                 path = self.write(metadata=data)
                 with self.assertRaisesRegex(ValueError, "test.csd:"):
                     load_test(path, self.root)
+
+    def test_expected_failure_can_declare_a_diagnostic_on_either_stream(self):
+        for key in ("output", "output_regex"):
+            with self.subTest(key=key):
+                path = self.write(metadata=f'expect = {{exit = "nonzero", {key} = ["error"]}}')
+                self.assertEqual(load_test(path, self.root).expect[key], ["error"])
 
     def test_malformed_duplicate_and_unclosed_headers_are_errors(self):
         for source in ('<CsTest>\nexpect = [\n</CsTest>',

@@ -22,18 +22,16 @@
 #ifndef __PARSE_PARAM_H
 #define __PARSE_PARAM_H
 
-typedef struct IFDEFSTACK_ {
-    struct IFDEFSTACK_  *prv;
-    unsigned char   isDef;      /* non-zero if #ifdef is true, or #ifndef   */
-                                /*   is false                               */
-    unsigned char   isElse;     /* non-zero between #else and #endif        */
-    unsigned char   isSkip;     /* sum of: 1: skipping code due to this     */
-                                /*   #ifdef, 2: skipping due to parent      */
-} IFDEFSTACK;
+#include "scanner_buffers.h"
+#include "csound_pre_shared.h"
 
+
+struct CSOUND_;
 
 typedef struct pre_parm_s {
+    struct CSOUND_  *csound;
     void            *yyscanner;
+    SCANNER_BUFFERS buffers;
   //MACRO           *macros;
     MACRON          *alt_stack; //[MAX_INCLUDE_DEPTH];
     unsigned int macro_stack_ptr;
@@ -43,6 +41,7 @@ typedef struct pre_parm_s {
     char            *macro_name_buffer; /* temporary argument-name storage */
     MACRO           *pending_arguments; /* argument group not yet stacked */
     int32_t         pending_argument_count;
+    int             rstr_depth;     /* nesting depth inside R{ ... }R raw strings */
     unsigned char   isIfndef;
     unsigned char   isString;
     uint16_t        line;
@@ -64,7 +63,12 @@ typedef struct parse_parm_s {
     uint64_t        ilocn;      /* and location */
     uint32_t        first_column;
     uint32_t        last_column;  
+    int             previous_char;
     uint32_t        paren_depth;  /* suppress newlines inside parentheses */
+    uint32_t        bracket_depth;
+    /* Expression depth of each '?' still waiting for its ':'. */
+    uint32_t        *ternary_depths;
+    size_t          ternary_count, ternary_capacity;
     int             xsubstr;    /* count for substr */
 } PARSE_PARM;
 

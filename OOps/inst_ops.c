@@ -22,6 +22,7 @@
 
 
 #include "csoundCore.h"
+#include "engine_clock.h"
 #include "inst_ops.h"
 #include "namedins.h"
 #include "interlocks.h"
@@ -102,7 +103,7 @@ static int32_t prealloc_(CSOUND *csound, AOP *p, int32_t instname)
   if (UNLIKELY(n == NOT_AN_INSTRUMENT)) return NOTOK;
   if (csound->oparms->realtime)
     csoundSpinLock(&csound->alloc_spinlock);
-  a = (int32_t) *p->a - csound->engineState.instrtxtp[n]->active;
+  a = (int32_t) *p->a - PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->active);
   for ( ; a > 0; a--)
     instance(csound, n);
   if (csound->oparms->realtime)
@@ -116,6 +117,31 @@ int32_t prealloc(CSOUND *csound, AOP *p){
 
 int32_t prealloc_S(CSOUND *csound, AOP *p){
   return prealloc_(csound,p,1);
+}
+
+static int32_t inst_ops_refresh_snapshot_for_delete(CSOUND *csound)
+{
+#ifdef PARCS
+  if (csound->oparms->numThreads > 1) {
+    int32_t snapRes;
+    int32_t hasSnap;
+#if CSOUND_SPINLOCK_AVAILABLE
+    if (csound->realtime_locks_initialized)
+      csoundSpinLock(&csound->alloc_spinlock);
+#endif
+    snapRes = dag_publish_active_snapshot_locked(csound);
+    hasSnap = (dag_load_active_snapshot(csound) != NULL);
+#if CSOUND_SPINLOCK_AVAILABLE
+    if (csound->realtime_locks_initialized)
+      csoundSpinUnLock(&csound->alloc_spinlock);
+#endif
+    if (snapRes != CSOUND_SUCCESS && hasSnap)
+      return CSOUND_MEMORY;
+  }
+#else
+  IGN(csound);
+#endif
+  return CSOUND_SUCCESS;
 }
 
 int32_t delete_instr(CSOUND *csound, DELETEIN *p)
@@ -138,6 +164,11 @@ int32_t delete_instr(CSOUND *csound, DELETEIN *p)
                csound->engineState.instrtxtp[n] == NULL))
     return OK;                /* Instrument does not exist so noop */
   ip = csound->engineState.instrtxtp[n];
+  if (UNLIKELY(inst_ops_refresh_snapshot_for_delete(csound) != CSOUND_SUCCESS))
+    return csound->InitError(
+        csound,
+        Str("Cannot update active chain snapshot before deleting instrument %d\n"),
+        n);
   active = ip->instance;
   while (active != NULL) {    /* Check there are no active instances */
     INSDS   *nxt = active->nxtinstance;
@@ -198,6 +229,11 @@ int32_t delete_instrdef_opcode(CSOUND *csound, DELETE_INSTRDEF *p)
                csound->engineState.instrtxtp[n] == NULL))
     return OK;                /* Instrument does not exist so noop */
   ip = csound->engineState.instrtxtp[n];
+  if (UNLIKELY(inst_ops_refresh_snapshot_for_delete(csound) != CSOUND_SUCCESS))
+    return csound->InitError(
+        csound,
+        Str("Cannot update active chain snapshot before deleting instrument %d\n"),
+        n);
   active = ip->instance;
   while (active != NULL) {    /* Check there are no active instances */
     INSDS   *nxt = active->nxtinstance;
@@ -275,40 +311,37 @@ int32 sa_early(CSOUND *csound, AOP *p){
    Returns CSOUND_SUCCESS or an error code.
 */
 static int32_t perf_instance(CSOUND *csound, INSDS *ip) {
+  OPCODE_EXECUTION execution;
+  opcode_execution_enter(csound, &execution, OPCODE_PERF, ip, NULL);
   int32_t error = CSOUND_SUCCESS;
   OPDS  *opstart = (OPDS*) ip;
   ip->spin = csound->spin;
   ip->spout = csound->spout_tmp;
-  ip->kcounter =  csound->kcounter;
+  ip->kcounter =  engine_kcounter(csound);
   if (ip->ksmps == csound->ksmps) {
-    csound->mode = 2;
     while (error == 0 && opstart != NULL &&
            (opstart = opstart->nxtp) != NULL && ip->actflg) {
       opstart->insdshead->pds = opstart;
-      csound->op = opstart->optext->t.opcod;
       error = (*opstart->perf)(csound, opstart); /* run each opcode */
       opstart = opstart->insdshead->pds;
     }
-    csound->mode = 0;
   } else {
     int32_t i, n = csound->nspout, start = 0;
     int32_t lksmps = ip->ksmps;
     int32_t incr = csound->nchnls*lksmps;
-    ip->kcounter = (csound->kcounter-1)*csound->ksmps/lksmps;
+    ip->kcounter = (engine_kcounter(csound)-1)*csound->ksmps/lksmps;
     for (i=start; i < n; i+=incr, ip->spin+=incr, ip->spout+=incr) {
       ip->kcounter++;
       opstart = (OPDS*) ip;
-      csound->mode = 2;
       while (error ==  0 && (opstart = opstart->nxtp) != NULL &&
              ip->actflg) {
         opstart->insdshead->pds = opstart;
-        csound->op = opstart->optext->t.opcod;
         error = (*opstart->perf)(csound, opstart); /* run each opcode */
         opstart = opstart->insdshead->pds;
       }
-      csound->mode = 0;
     }
   }
+  opcode_execution_leave(&execution);
   return error;
 }
 
@@ -389,12 +422,14 @@ int32_t play_instr(CSOUND *csound, LINEVENT2 *p) {
     INSDS *ip;
     int32_t res, i;
     INSTREF *ref = (INSTREF *) p->args[0];
-    char  pfields[PMAX+1] = {0};
-    evt.p = (cs_float *) pfields;
+    cs_float pfields[PMAX+1] = {0};
+    evt.p = pfields;
     res = instr_num(csound, ref);
     evt.strarg = NULL; evt.scnt = 0;
     evt.opcod = 'i';
     evt.pcnt = p->INOCOUNT + 2;
+    if (UNLIKELY(evt.pcnt > PMAX))
+      return csound->InitError(csound, Str("too many pfields\n"));
     evt.p[1] = FL(res);
     evt.p[2] = FL(0.0);
     evt.p[3] = -1;
@@ -406,6 +441,13 @@ int32_t play_instr(CSOUND *csound, LINEVENT2 *p) {
       int32_t err = init_instance(csound, ip, &evt);
       if(err == 0) {
         INSDS *prvp, *nxtp;
+#if CSOUND_SPINLOCK_AVAILABLE
+        int32_t locked = 0;
+        if (csound->realtime_locks_initialized) {
+          csoundSpinLock(&csound->alloc_spinlock);
+          locked = 1;
+        }
+#endif
         nxtp = &(csound->actanchor);
         // splice at end of chain
         while ((prvp = nxtp) &&
@@ -414,6 +456,33 @@ int32_t play_instr(CSOUND *csound, LINEVENT2 *p) {
         ip->nxtact = nxtp;
         ip->prvact = prvp;
         prvp->nxtact = ip;
+#ifdef PARCS
+        if (csound->oparms->numThreads > 1 &&
+            dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS) {
+          prvp->nxtact = nxtp;
+          ip->nxtact = NULL;
+          ip->prvact = NULL;
+          ATOMIC_SET(ip->init_done, 0);
+          ATOMIC_SET8(ip->actflg, 0);
+#if CSOUND_SPINLOCK_AVAILABLE
+          if (locked)
+            csoundSpinUnLock(&csound->alloc_spinlock);
+#endif
+          free_instance(csound, ip);
+          return csound->InitError(
+              csound, Str("could not publish active chain snapshot for instr %d\n"),
+              res);
+        }
+#endif
+        if (csound->oparms->numThreads > 1) {
+          PERF_ATOMIC_ADD(csound->dag_changed, 1);
+        } else {
+          csound->dag_changed++;
+        }
+#if CSOUND_SPINLOCK_AVAILABLE
+        if (locked)
+          csoundSpinUnLock(&csound->alloc_spinlock);
+#endif
         ((INSTANCEREF *) p->inst)->instance = ip;
         const OPARMS* O = csound->GetOParms(csound);
         if (UNLIKELY(O->msglevel & CS_RNGEMSG)) {
@@ -472,8 +541,8 @@ int32_t create_instance_opcode(CSOUND *csound, CREATE_INSTANCE *p) {
 */
 int32_t init_instance_opcode(CSOUND *csound, INIT_INSTANCE *p) {
   EVTBLK evt;
-  char  pfields[PMAX+1] = {0};
-  evt.p = (cs_float *) pfields;
+  cs_float pfields[PMAX+1] = {0};
+  evt.p = pfields;
   INSTANCEREF *ref = (INSTANCEREF *) p->args[0];
   int32_t i;
   if(ref->instance != NULL) {
@@ -484,6 +553,12 @@ int32_t init_instance_opcode(CSOUND *csound, INIT_INSTANCE *p) {
     evt.scnt = 0;
     evt.opcod = 'i';
     evt.pcnt = p->INOCOUNT + 2;
+    if (UNLIKELY(evt.pcnt > PMAX)) {
+      // an error code, as for the instance's own init errors
+      csound->ErrorMsg(csound, Str("too many pfields\n"));
+      *p->err = NOTOK;
+      return OK;
+    }
     for (i = 4; i <= evt.pcnt; i++)
       evt.p[i] = *p->args[i-3];
     // pass on any init errors to output, do not act on them
@@ -516,12 +591,18 @@ int32_t perf_instance_opcode(CSOUND *csound, PERF_INSTR *p) {
         }
       // Ensure the instance is initialised; if not, try to initialise now using the same args
       if (!ip->init_done) {
-        EVTBLK evt; char pfields[PMAX+1] = {0}; evt.p = (cs_float*) pfields;
+        EVTBLK evt; cs_float pfields[PMAX+1] = {0}; evt.p = pfields;
         evt.p[1] = FL(ip->insno); evt.p[2] = FL(0.0); evt.p[3] = -1;
         evt.strarg = NULL; evt.scnt = 0; evt.opcod = 'i';
         evt.pcnt = p->INOCOUNT + 2;
-        for (int32_t i = 4; i <= evt.pcnt; i++) evt.p[i] = *p->args[i-3];
+        if (UNLIKELY(evt.pcnt > PMAX))
+          return csound->PerfError(csound, &(p->h), Str("too many pfields\n"));
+        // the instance is p->in: the p-fields start at args[0]
+        for (int32_t i = 4; i <= evt.pcnt; i++) evt.p[i] = *p->args[i-4];
+        // run by a note's performance: what its init opens is the note's
+        const CSOUND *outer = note_init_enter(csound);
         int32_t ierr = init_instance(csound, ip, &evt);
+        note_init_leave(outer);
         if (UNLIKELY(ierr != OK))
           return csound->PerfError(csound, &(p->h),
                                    Str("instr %d not initialised (init failed)\n"),
@@ -578,10 +659,12 @@ int32_t pause_instance_opcode(CSOUND *csound, PAUSE_INSTR *p) {
 int32_t set_instance_parameter(CSOUND *csound, PARM_INSTR *p){
   INSDS *ip = p->in->instance;
   if(ip != NULL) {
-    int32_t n = *p->par;
+    cs_float n = *p->par;
     INSTRTXT *tp = csound->engineState.instrtxtp[ip->insno];
-    if(n <= tp->pmax) {
-      CS_VAR_MEM* pfield = ((CS_VAR_MEM*) &ip->p0) + n;
+    // checked before it is converted, which truncates: an index that
+    // truncates to p0 to pmax, which no NaN does
+    if(n > -1 && n < tp->pmax + 1) {
+      CS_VAR_MEM* pfield = ((CS_VAR_MEM*) &ip->p0) + (int32_t) n;
       pfield->value = *p->val;
     }
   }
@@ -669,12 +752,57 @@ int32_t xtratim(CSOUND *csound, XTRADUR *p)
     runs only at i-time
 */
 int32_t splice_instance(CSOUND *csound, SPLICE_INSTR *p) {
-  if(p->in->instance && p->nxt->instance)
-    *p->out = (cs_float) ((int32_t) *p->mode == 0 ?
-      splice_before_instance(csound, p->in->instance,
+  if (p->in->instance && p->nxt->instance) {
+    int32_t res;
+    INSDS *ip = p->in->instance;
+    INSDS *old_prv;
+    INSDS *old_nxt;
+#if CSOUND_SPINLOCK_AVAILABLE
+    int32_t locked = 0;
+    if (csound->realtime_locks_initialized) {
+      csoundSpinLock(&csound->alloc_spinlock);
+      locked = 1;
+    }
+#endif
+    old_prv = ip->prvact;
+    old_nxt = ip->nxtact;
+    res = ((int32_t) *p->mode == 0) ?
+      splice_before_instance(csound, ip,
                              p->nxt->instance) :
-      splice_after_instance(csound, p->in->instance,
-                            p->nxt->instance));
+      splice_after_instance(csound, ip,
+                            p->nxt->instance);
+#ifdef PARCS
+    if (res == CSOUND_SUCCESS && csound->oparms->numThreads > 1 &&
+        dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS) {
+      if (ip->prvact != old_prv || ip->nxtact != old_nxt) {
+        if (ip->prvact != NULL)
+          ip->prvact->nxtact = ip->nxtact;
+        if (ip->nxtact != NULL)
+          ip->nxtact->prvact = ip->prvact;
+        ip->prvact = old_prv;
+        ip->nxtact = old_nxt;
+        if (old_prv != NULL) {
+          old_prv->nxtact = ip;
+          if (old_nxt != NULL)
+            old_nxt->prvact = ip;
+        }
+      }
+      res = CSOUND_MEMORY;
+    }
+#endif
+    if (res == CSOUND_SUCCESS) {
+      if (csound->oparms->numThreads > 1) {
+        PERF_ATOMIC_ADD(csound->dag_changed, 1);
+      } else {
+        csound->dag_changed++;
+      }
+    }
+#if CSOUND_SPINLOCK_AVAILABLE
+    if (locked)
+      csoundSpinUnLock(&csound->alloc_spinlock);
+#endif
+    *p->out = (cs_float) res;
+  }
   else *p->out = FL(-1.);
   return OK;
 }

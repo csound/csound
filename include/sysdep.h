@@ -200,6 +200,30 @@ typedef uint_least16_t uint16;
 
 #define FL(x) ((cs_float) (x))
 
+/* Subtract a nearby value from an unrounded product. Clang with fast-math
+   can split an explicit fma on targets without the instruction. On generic
+   x86 with SSE2, a binary64 product retains all 48 binary32 significand bits
+   and avoids a library call. Other targets use a fused operation. */
+#if defined(USE_FLOAT) && defined(__clang__) && defined(__SSE2__) && !defined(__FMA__)
+# define CS_PRODUCT_RESIDUAL(out, a, b, rounded) \
+    ((out) = (cs_double)((cs_float64)(a) * (cs_float64)(b) - (cs_float64)(rounded)))
+#else
+# if defined(USE_FLOAT)
+#  define CS_RESIDUAL_FMA fmaf
+# else
+#  define CS_RESIDUAL_FMA fma
+# endif
+# if defined(__clang__)
+#  define CS_RESIDUAL_STEP _Pragma("clang fp reassociate(off)")
+# else
+#  define CS_RESIDUAL_STEP
+# endif
+# define CS_PRODUCT_RESIDUAL(out, a, b, rounded) do { \
+    CS_RESIDUAL_STEP \
+    (out) = CS_RESIDUAL_FMA((a), (b), -(rounded)); \
+  } while (0)
+#endif
+
 /* find out operating system if not specified on the command line */
 
 #if defined(_WIN32) || defined(__WIN32__)
@@ -356,9 +380,9 @@ typedef unsigned long       uintptr_t;
 #ifdef USE_LRINT
 #  ifndef USE_DOUBLE
 #    define CS_FLOAT2LONG(x) (x > LONG_MIN && x < (cs_double)LONG_MAX ? \
-                           (int32) lrintf((float) (x)) : 0)
+                           (int32) lrintf((cs_float) (x)) : 0)
 #    define CS_FLOAT2LRND(x) (x > LONG_MIN && x < (cs_double)LONG_MAX ? \
-                           (int32) lrintf((float) (x)) : 0)
+                           (int32) lrintf((cs_float) (x)) : 0)
 #  else
 #    define CS_FLOAT2LONG(x) (x > LONG_MIN && x < (cs_double)LONG_MAX ? \
                            (int32) lrint((cs_double) (x)) : 0)
@@ -373,11 +397,11 @@ typedef unsigned long       uintptr_t;
 #include <emmintrin.h>
 #  ifndef USE_DOUBLE
 // From Agner Fog optimisation manuals p.144
-static inline int32_t CS_FLOAT2LONG (float const x) {
+static inline int32_t CS_FLOAT2LONG (cs_float const x) {
     return _mm_cvtss_si32 (_mm_load_ss (&x));
 }
 
-static inline int32_t CS_FLOAT2LRND (float const x) {
+static inline int32_t CS_FLOAT2LRND (cs_float const x) {
     return _mm_cvtss_si32 (_mm_load_ss (&x));
 }
 
@@ -394,9 +418,9 @@ static inline int32_t CS_FLOAT2LRND (cs_double const x) {
 #  ifndef USE_DOUBLE
 #    define CS_FLOAT2LONG(x) ((int32) (x))
 #    if defined(HAVE_GCC3) && defined(__i386__) && !defined(__ICC)
-#      define CS_FLOAT2LRND(x) ((int32) lrintf((float) (x)))
+#      define CS_FLOAT2LRND(x) ((int32) lrintf((cs_float) (x)))
 #    else
-static inline int32 CS_FLOAT2LRND(float fval)
+static inline int32 CS_FLOAT2LRND(cs_float fval)
 {
     return ((int32) (fval + (fval < 0.0f ? -0.5f : 0.5f)));
 }
@@ -432,9 +456,9 @@ static inline int64_t CS_FLOAT2LRND64(cs_double fval)
 /* inline functions and macros for clamping denormals to zero */
 
 #if defined(__i386__) || defined(MSVC)
-static inline float csoundUndenormalizeFloat(float x)
+static inline cs_float32 csoundUndenormalizeFloat(cs_float32 x)
 {
-    volatile float  tmp = 1.0e-30f;
+    volatile cs_float32  tmp = 1.0e-30f;
     return ((x + 1.0e-30f) - tmp);
 }
 
@@ -509,6 +533,27 @@ char *strNcpy(char *dst, const char *src, size_t siz);
 #define ATOMIC_GET8(var) var
 #endif
 
+/* For a size_t: ATOMIC_SET and ATOMIC_GET are 32 bits wide under MSVC.
+   A C file using these includes <intrin.h> after csoundCore.h. */
+#if defined(MSVC) && defined(_WIN64)
+#define ATOMIC_SET_SIZE(var, val) \
+  ((void) _InterlockedExchange64((volatile __int64 *) &(var), (__int64) (val)))
+#define ATOMIC_GET_SIZE(var) \
+  ((size_t) _InterlockedExchangeAdd64((volatile __int64 *) &(var), 0))
+#elif defined(MSVC)
+#define ATOMIC_SET_SIZE(var, val) \
+  ((void) _InterlockedExchange((volatile long *) &(var), (long) (val)))
+#define ATOMIC_GET_SIZE(var) \
+  ((size_t) _InterlockedExchangeAdd((volatile long *) &(var), 0))
+#elif defined(HAVE_ATOMIC_BUILTIN)
+#define ATOMIC_SET_SIZE(var, val) \
+  __atomic_store_n(&(var), (val), __ATOMIC_RELAXED)
+#define ATOMIC_GET_SIZE(var) __atomic_load_n(&(var), __ATOMIC_RELAXED)
+#else
+#define ATOMIC_SET_SIZE(var, val) ((var) = (val))
+#define ATOMIC_GET_SIZE(var) (var)
+#endif
+
 #ifdef MSVC
 #define ATOMIC_SET_BOOL(var, val) \
   ((void) InterlockedExchange8((volatile char *) &(var), (char) !!(val)))
@@ -533,7 +578,7 @@ char *strNcpy(char *dst, const char *src, size_t siz);
 #elif defined(HAVE_ATOMIC_BUILTIN)
 #define ATOMIC_INCR(var) __atomic_add_fetch(&var, 1, __ATOMIC_SEQ_CST)
 #else
-#define ATOMIC_INCR(var) var += 1
+#define ATOMIC_INCR(var) ((var) += 1)
 #endif
 
 #ifdef MSVC
@@ -595,6 +640,9 @@ typedef int32_t spin_lock_t;
 #define SPINLOCK_INIT 0
 #elif defined(__GNUC__) && defined(HAVE_PTHREAD_SPIN_LOCK)
 typedef pthread_spinlock_t spin_lock_t;
+#ifndef PTHREAD_SPINLOCK_INITIALIZER
+#define PTHREAD_SPINLOCK_INITIALIZER 0
+#endif
 #define SPINLOCK_INIT PTHREAD_SPINLOCK_INITIALIZER
 #elif defined(__GNUC__) && defined(HAVE_ATOMIC_BUILTIN)
 typedef char spin_lock_t;

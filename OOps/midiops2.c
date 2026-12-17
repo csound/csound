@@ -57,7 +57,7 @@
     if (UNLIKELY((ctlno = (int32)*p->ictlno) < 0 || ctlno > 127))
       return csound->InitError(csound, Str("illegal controller number\n"));
     else {
-      value = (cs_float)(csound->curip->m_chnbp->ctl_val[ctlno] * oneTOf7bit);
+      value = (cs_float)(opcode_execution_instrument(csound)->m_chnbp->ctl_val[ctlno] * oneTOf7bit);
       if (*p->ifn > 0) {
         if (UNLIKELY((ftp = csound->FTFind(csound, p->ifn)) == NULL))
           return NOTOK; /* if valid ftable, use value as index   */
@@ -122,8 +122,8 @@
                  (ctlno2 = (int32)*p->ictlno2) < 0 || ctlno2 > 127 ))
       return csound->InitError(csound, Str("illegal controller number\n"));
     else {
-      value = (cs_float) ((csound->curip->m_chnbp->ctl_val[ctlno1] * 128 +
-                        csound->curip->m_chnbp->ctl_val[ctlno2])
+      value = (cs_float) ((opcode_execution_instrument(csound)->m_chnbp->ctl_val[ctlno1] * 128 +
+                        opcode_execution_instrument(csound)->m_chnbp->ctl_val[ctlno2])
                        * oneTOf14bit);
       if (*p->ifn > 0) {
         /* linear interpolation routine */
@@ -213,9 +213,9 @@
                  (ctlno3 = (int32)*p->ictlno3) < 0 || ctlno3 > 127))
       return csound->InitError(csound, Str("illegal controller number\n"));
     else {
-      value = (cs_float) ((csound->curip->m_chnbp->ctl_val[ctlno1] * 16384 +
-                        csound->curip->m_chnbp->ctl_val[ctlno2] * 128   +
-                        csound->curip->m_chnbp->ctl_val[ctlno3])
+      value = (cs_float) ((opcode_execution_instrument(csound)->m_chnbp->ctl_val[ctlno1] * 16384 +
+                        opcode_execution_instrument(csound)->m_chnbp->ctl_val[ctlno2] * 128   +
+                        opcode_execution_instrument(csound)->m_chnbp->ctl_val[ctlno3])
                        * oneTOf21bit);
       if (*p->ifn > 0) {
         /* linear interpolation routine */

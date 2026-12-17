@@ -72,11 +72,13 @@
 /* Savitzky-Golay coefficient matrix, row-major. Row d holds the weights of
    the d-th derivative of the fit for a sample spacing of 1, before the
    1 / delta^d scaling applied by get_coeffs(). */
+#ifndef USE_FLOAT
 typedef struct {
-    double *coeffs;
+    cs_float64 *coeffs;
     uint32_t nrows; // order + 1
     uint32_t ncols; // winsize
 } SAVGOL_BUFFER;
+#endif
 
 typedef struct {
     OPDS h;
@@ -89,12 +91,24 @@ typedef struct {
     cs_float *deriv;
     cs_float *delta;
     // private
-    AUXCH coeffs;     // winsize scaled doubles for the requested derivative
+    AUXCH coeffs;     // winsize taps for the requested derivative
     AUXCH buffer_mem; // a-rate: (winsize - 1) history samples + ksmps
                       // k-rate: winsize samples used as a ring buffer
     cs_float *buffer_ptr;
     uint32_t winsize_i;
     uint32_t write_pos; // k-rate only: next ring slot to overwrite
+#ifdef USE_FLOAT
+    int64_t scale_exponent;
+    AUXCH dc_correction;
+    uint32_t dc_count;
+    int32_t kernel_exponent;
+    int32_t invalid_scale;
+    cs_float fast_scale;
+    cs_float fast_minimum;
+    uint32_t last_sample_bits;
+    uint32_t same_samples;
+    int32_t derivative;
+#endif
 } SAVGOL;
 
 typedef struct {

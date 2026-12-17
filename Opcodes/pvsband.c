@@ -57,9 +57,9 @@ static int32_t pvsbandinit(CSOUND *csound, PVSBAND *p)
     else
       {
         if (p->fout->frame.auxp == NULL ||
-            p->fout->frame.size < (N+2)*sizeof(float))  /* RWD MUST be 32bit */
-          csound->AuxAlloc(csound, (N+2)*sizeof(float), &p->fout->frame);
-        else memset(p->fout->frame.auxp, 0, (N+2)*sizeof(float));
+            p->fout->frame.size < (N+2)*sizeof(cs_float32))  /* RWD MUST be 32bit */
+          csound->AuxAlloc(csound, (N+2)*sizeof(cs_float32), &p->fout->frame);
+        else memset(p->fout->frame.auxp, 0, (N+2)*sizeof(cs_float32));
       }
     p->fout->N = N;
     p->fout->overlap = p->fin->overlap;
@@ -112,8 +112,8 @@ static int32_t pvsband(CSOUND *csound, PVSBAND *p)
     int32_t i, N = p->fin->N;
     cs_float lowcut = *p->klowcut, lowbnd = *p->klowbnd;
     cs_float higbnd = *p->khigbnd, higcut = *p->khigcut;
-    float *fin = (float *) p->fin->frame.auxp;
-    float *fout = (float *) p->fout->frame.auxp;
+    cs_float32 *fin = (cs_float32 *) p->fin->frame.auxp;
+    cs_float32 *fout = (cs_float32 *) p->fout->frame.auxp;
     cs_double fade = *p->fade;
     cs_double curvebase = fade > 1.0 ? exp(-fade) : 0.0;
     cs_double curveden = fade > 1.0 ? 1.0-curvebase :
@@ -178,8 +178,8 @@ static int32_t pvsbrej(CSOUND *csound, PVSBAND *p)
     int32_t i, N = p->fin->N;
     cs_float lowcut = *p->klowcut, lowbnd = *p->klowbnd;
     cs_float higbnd = *p->khigbnd, higcut = *p->khigcut;
-    float *fin = (float *) p->fin->frame.auxp;
-    float *fout = (float *) p->fout->frame.auxp;
+    cs_float32 *fin = (cs_float32 *) p->fin->frame.auxp;
+    cs_float32 *fout = (cs_float32 *) p->fout->frame.auxp;
     cs_double fade = *p->fade;
     cs_double curvebase = fade > 1.0 ? exp(-fade) : 0.0;
     cs_double curveden = fade > 1.0 ? 1.0-curvebase :

@@ -33,18 +33,26 @@ extern "C" {
   void *csoundCallocAligned(CSOUND *, size_t, size_t);  
   void *csoundRealloc(CSOUND *, void *, size_t);
   void csoundFree(CSOUND *, void *);
+  /* Requested size of a live block owned by Engine/memalloc.c. */
+  size_t csound_allocated_bytes(const void *);
   void *csoundMalloc_debug(CSOUND *, size_t, char*, int32_t);
   void *csoundCalloc_debug(CSOUND *, size_t, char*, int32_t);
   void *csoundRealloc_debug(CSOUND *, void *, size_t, char*, int32_t);
   void csoundFree_debug(CSOUND *, void *, char*, int32_t);
+  /* For tests: the number of blocks Csound holds until a reset, and whether
+     a pointer is the data of one of them. */
+  size_t csound_tracked_block_count(CSOUND *);
+  int32_t csound_is_tracked_block(CSOUND *, const void *);
   void csoundAuxAlloc(CSOUND *, size_t, AUXCH *);
   void csoundAuxAllocAligned(CSOUND *, size_t, size_t, AUXCH *);
   void auxchfree(CSOUND *, INSDS *);
+  void auxchfree_chain(CSOUND *, AUXCH **);
   int32_t csoundAuxAllocAsync(CSOUND *, size_t , AUXCH *,
                          AUXASYNC *, aux_cb , void *);
   void csoundFDRecord(CSOUND *, FDCH *);
   void csoundFDClose(CSOUND *, FDCH *);
   void fdchclose(CSOUND *, INSDS *);
+  void fdchclose_chain(CSOUND *, FDCH **);
   char *csoundStrdup(CSOUND*, const char*);
   char *cs_strndup(CSOUND*, const char*, size_t);
   /* Messaging functions never append a newline. Complete diagnostics must
@@ -59,6 +67,10 @@ extern "C" {
   void csoundErrorMsgS(CSOUND *, int32_t attr, const char *, ...);
   void csoundErrMsgV(CSOUND *, const char *, const char *, va_list);
   CS_NORETURN void csoundLongJmp(CSOUND *, int32_t retval);
+  /* Passes on a jump that setjmp gives as n, as longjmp(exitjmp, n) did:
+     to the innermost API call on this thread, or to exitjmp. For a frame
+     that caught a jump to clean up, and the parser's NULL tree. */
+  CS_NORETURN void jump_on(CSOUND *, int32_t n);
   TEXT *getoptxt(CSOUND *, int32_t *);
   void  csoundInitDisplay(CSOUND *);
   int32_t init0(CSOUND *);
@@ -66,6 +78,9 @@ extern "C" {
   void instr0_wait(CSOUND *, INSTRTXT *);
   void scsort(CSOUND *, FILE *, FILE *);
   char *scsortstr(CSOUND *, CORFIL *);
+  char *scsortstr_events(CSOUND *, CORFIL *);
+  void scsortstr_merge(CSOUND *);
+  void scsortstr_forget(CSOUND *);
   int32_t scxtract(CSOUND *, CORFIL *, FILE *);
   int32_t rdscor(CSOUND *, EVTBLK *);
   int32_t start_engine(CSOUND *);
@@ -84,6 +99,7 @@ extern "C" {
   void  xturnoff(CSOUND *, INSDS *);
   void  xturnoff_now(CSOUND *, INSDS *);
   void  deinit_pass(CSOUND *, INSDS *);
+  int32_t reinit_pass(CSOUND *, INSDS *, OPDS *);
   INSDS *instance(CSOUND *, int32_t);
   INSDS *allocate_or_take_instance(CSOUND *, INSTRTXT *, int32_t);
   void recycle_inactive_instance(CSOUND *, INSDS *);
@@ -102,6 +118,7 @@ extern "C" {
   } INSTANCE_TURNOFF_STATE;
   int32_t instance_init_begin(CSOUND *, INSDS *);
   INSTANCE_INIT_RESULT instance_init_finish(CSOUND *, INSDS *);
+  void instance_native_callbacks_finished(CSOUND *, INSDS *);
   void instance_init_request_turnoff(CSOUND *, INSDS *);
   void instance_process_pending_turnoffs(CSOUND *);
   INSDS *create_instance(CSOUND *csound, int32_t insno);
@@ -118,6 +135,9 @@ extern "C" {
   int32_t alloc_queue_enqueue(CSOUND *csound,
                               const struct _alloc_data_ *data);
   int32_t alloc_queue_has_pending(CSOUND *csound);
+  int32_t alloc_queue_holds_note(CSOUND *csound, int32_t insno, cs_float p1,
+                                 int32_t any_p1, int32_t *waiting,
+                                 uint64_t *ticket);
   int32_t alloc_queue_midi_ready(CSOUND *csound, int32_t wait_for_init);
   void alloc_queue_stop(CSOUND *csound);
   int32_t realtime_message_queue_start(CSOUND *csound);
@@ -134,6 +154,13 @@ extern "C" {
   void csound_recycle_rt_event_list_with_tail(CSOUND *csound,
                                               EVTNODE *events,
                                               EVTNODE *tail);
+  /* Realtime events held for a rewind of the score (musmon.c): dropped;
+     put in from the rewind's time origin; kept for the rewind; or put in
+     by it. */
+  void rt_events_drop(CSOUND *csound, EVTNODE *events);
+  void rt_events_insert_held(CSOUND *csound, EVTNODE *events);
+  void rt_events_keep_for_rewind(CSOUND *csound, EVTNODE *events);
+  void rt_events_after_rewind(CSOUND *csound);
   int32_t diskin2_async_setup(CSOUND *csound);
   void diskin2_async_drain_deferred(CSOUND *csound);
   void diskin2_async_prepare_shutdown(CSOUND *csound);
@@ -180,6 +207,168 @@ extern "C" {
   int32_t realtset(CSOUND *, SRTBLK *);
   cs_float   realt(CSOUND *, cs_float);
   uintptr_t event_insert_thread(void *);
+  /* PARCS dispatch uses compiler atomics even in serial-fallback builds. */
+#if defined(PARCS) && !defined(MSVC) && !defined(HAVE_ATOMIC_BUILTIN)
+#define PERF_ATOMIC_GET(var) __atomic_load_n(&(var), __ATOMIC_SEQ_CST)
+#define PERF_ATOMIC_SET(var, val) __atomic_store_n(&(var), (val), __ATOMIC_SEQ_CST)
+#define PERF_ATOMIC_ADD(var, val) __atomic_add_fetch(&(var), (val), __ATOMIC_SEQ_CST)
+#define PERF_ATOMIC_CMP_XCH(ptr, val, old) \
+  !__atomic_compare_exchange_n((ptr), &(old), (val), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
+#else
+#define PERF_ATOMIC_GET ATOMIC_GET
+#define PERF_ATOMIC_SET ATOMIC_SET
+#define PERF_ATOMIC_ADD ATOMIC_ADD
+#define PERF_ATOMIC_CMP_XCH ATOMIC_CMP_XCH
+#endif
+
+  typedef enum {
+    OPCODE_IDLE,
+    OPCODE_INIT,
+    OPCODE_PERF
+  } OPCODE_PHASE;
+  typedef struct {
+    volatile int32_t errors;
+    const struct _alloc_data_ *request;
+  } REINIT_EXECUTION;
+  typedef struct opcode_execution_s {
+    CSOUND *csound;
+    struct opcode_execution_s *outer;
+    OPCODE_PHASE phase;
+    INSDS *instrument;
+    OPDS *initOpcode;
+    AUXCH **auxiliary;
+    FDCH **files;
+    /* Native opcode object callbacks: descriptors physically inside this
+       owned allocation use the dataspace chains; caller-owned descriptors
+       keep using the normal instrument chain. */
+    const void *ownedBase;
+    size_t ownedSize;
+    AUXCH **ownedAuxiliary;
+    FDCH **ownedFiles;
+    REINIT_EXECUTION *reinit;
+  } OPCODE_EXECUTION;
+  void opcode_execution_enter(CSOUND *, OPCODE_EXECUTION *, OPCODE_PHASE,
+                              INSDS *, OPDS *);
+  void opcode_execution_leave(const OPCODE_EXECUTION *);
+  void opcode_execution_copy(CSOUND *, OPCODE_EXECUTION *, INSDS *, AUXCH **);
+  int32_t opcode_execution_invoke(CSOUND *, OPDS *, SUBR, OPCODE_PHASE);
+  int32_t opcode_execution_init_depth(CSOUND *, INSTRTXT *);
+  OPCODE_PHASE opcode_execution_phase(CSOUND *);
+  INSDS *opcode_execution_instrument(CSOUND *);
+  void opcode_execution_sample_bounds(CSOUND *, const INSDS *,
+                                      uint32_t *, uint32_t *);
+  OPDS **opcode_execution_init_cursor(CSOUND *);
+  AUXCH **opcode_execution_auxiliary(CSOUND *);
+  FDCH **opcode_execution_files(CSOUND *);
+  AUXCH **opcode_execution_auxiliary_for(CSOUND *, AUXCH *);
+  FDCH **opcode_execution_files_for(CSOUND *, FDCH *);
+  void opcode_execution_unwind(const CSOUND *);
+#ifdef CSOUND_WASI_REALTIME
+  OPCODE_EXECUTION *opcode_execution_current(void);
+  void opcode_execution_restore(OPCODE_EXECUTION *);
+#endif
+  #define CSOUND_INIT_OP(csound) (*opcode_execution_init_cursor(csound))
+
+  /* The landings of the init passes for a fatal jump, on the realtime init
+     thread and in an API call (insert.c). The unwind does not return inside
+     such a pass. */
+  typedef struct init_landing_s {
+    CSOUND *csound;
+    jmp_buf target;
+    struct init_landing_s *outer;
+    int32_t opcodeCallbackDepth;
+    OPCODE_EXECUTION *execution;
+  } INIT_LANDING;
+  void init_pass_unwind(CSOUND *, int32_t n);
+  /* Sets a landing, if this thread lands this instance's jumps, and says
+     whether it did; a frame that runs init opcodes of its own (a UDO's)
+     takes the jumps made in them too. Pop it on every way out. */
+  int32_t init_landing_push(CSOUND *, INIT_LANDING *);
+  void init_landing_pop(const INIT_LANDING *);
+  /* Whether an init pass on this thread must stop: a pass took a jump. A
+     loop that runs init opcodes of its own (a UDO's, subinstr's) stops too. */
+  int32_t init_jump_pending(const CSOUND *);
+  /* On the thread that performs: makes the jump the init thread took, if
+     any, and does not return then. */
+  void init_thread_jump_make(CSOUND *);
+  /* In an item the realtime init thread runs for the instance (an init, a
+     reinit, global code, and any API call they make), beside the
+     performance: records that the item asks for a rewind of the score,
+     which the performance makes once the item is done, and returns 1. */
+  int32_t init_item_asks_rewind(CSOUND *);
+  /* Whether this is such an item, which asked, and no rewind came since,
+     or the one that serves it is under way: it holds the events it
+     schedules (init_item_holds_event), which go in from the rewind's new
+     time origin. */
+  int32_t init_item_rewinding(const CSOUND *);
+  void init_item_holds_event(EVTNODE *);
+  /* Whether this thread runs such an item, asking or not. */
+  int32_t init_item_runs(const CSOUND *);
+  /* A rewind since the ask served it and is done: what the item held goes
+     in now, before what it schedules next, or is dropped if a later
+     rewind came too. */
+  void init_item_release_served(CSOUND *);
+  /* The init pass of a note the score or MIDI started, or a reinit, on
+     this thread: entered (giving what to restore) and left; whether one of
+     the instance's runs; reset as a performance starts, at each period
+     and at each item of the realtime init thread, as a jump can leave
+     one. */
+  const CSOUND *note_init_enter(const CSOUND *);
+  void note_init_leave(const CSOUND *outer);
+  int32_t note_init_runs(const CSOUND *);
+  void note_inits_reset(const CSOUND *);
+  typedef enum {
+    OUTPUT_INACTIVE, OUTPUT_DELIVERING, OUTPUT_WAITING
+  } OUTPUT_STATE;
+  /* A call that takes the jumps made inside it, on its own thread, as its
+     error: csound_compile_orc, csoundCompileTree, csoundCompileCSD, the
+     plugin loaders and csoundCatchJump, csoundRunUtility, argdecode's for an
+     options file and for csoundSetOption, csoundScoreSort and
+     csoundScoreExtract, and the calls below made inside another call on
+     their thread (api_call_nested), and each performance call. A jump
+     lands at the innermost target on its thread. In a compile's (api_call_begin), an init pass takes its own
+     jump and the call gives it (jumped), and the init thread's landings
+     stand aside while it runs. A call that reads jumped after a jump makes
+     its setjmp in a frame of its own, under the record's. linevent.c's
+     input_message takes its jumps on an init landing inside its call.
+     A forwarding call owns pass landings and restores its context before
+     passing other jumps to its enclosing performance call. */
+  typedef struct api_call_s {
+    CSOUND *csound;
+    struct api_call_s *outer;
+    CSOUND *initThread;
+    INIT_LANDING *initLanding;
+    OPCODE_EXECUTION *execution;
+    const CSOUND *noteInitOf;
+    int32_t initJumped;
+    int32_t jumped;             /* the jump a pass inside the call took */
+    OUTPUT_STATE output;       /* only the current performer can lend API_lock */
+    int32_t catching;           /* api_call_catch's */
+    int32_t forwardJumpDepth;   /* callback depth for a forwarded jump, or -1 */
+    const CSOUND *ownerBefore;  /* api_call_nested's, when it gave exitjmp */
+    jmp_buf target;             /* where a jump inside the call lands */
+  } API_CALL;
+  void api_call_begin(CSOUND *, API_CALL *);
+  void api_call_end(const API_CALL *);
+  void api_call_unwind(const API_CALL *);
+  API_CALL *api_call_of(const CSOUND *);
+  /* The other calls catch their jumps as the frame that held exitjmp for
+     their length did (api_call_catch): they stand aside for the passes and
+     the compile around them, and the init context is reset as for exitjmp
+     unless a compile's call is open around them (api_call_takes_passes). */
+  void api_call_catch(CSOUND *, API_CALL *);
+  int32_t api_call_takes_passes(const CSOUND *);
+  /* For the calls that set exitjmp and keep it when they run on their own
+     (csoundCompile, csoundStart, csoundSetOption): whether they run inside
+     another call on this thread
+     (api_call_running); then they catch in a call of their own, and
+     exitjmp stays. api_call_nested gives the landing, exitjmp or the target
+     of a call it began, and marks the thread while it runs on its own;
+     api_call_nested_end ends that, on every way out, after a jump to its
+     landing too. */
+  int32_t api_call_running(const CSOUND *);
+  jmp_buf *api_call_nested(CSOUND *, API_CALL *);
+  void api_call_nested_end(const API_CALL *);
   int32_t sens_midi(CSOUND *);
   void sort(CSOUND*);
   void twarp(CSOUND*);

@@ -30,6 +30,7 @@
 #include "sndinfUG.h"
 #include "pvfileio.h"
 #include "convolve.h"
+#include "strarg2name.h"
 
 static int32_t getsndinfo(CSOUND *csound, SNDINFO *p, SFLIB_INFO *hdr, int32_t strin)
 {
@@ -41,11 +42,11 @@ static int32_t getsndinfo(CSOUND *csound, SNDINFO *p, SFLIB_INFO *hdr, int32_t s
     memset(hdr, 0, sizeof(SFLIB_INFO));
     /* leap thru std hoops to get the name */
     if (strin)
-      strNcpy(soundiname, ((STRINGDAT*)p->ifilno)->data, 1023);
+      strname_bounded(csound, soundiname, 1023, ((STRINGDAT*)p->ifilno)->data);
     else if (IsStringCode(*p->ifilno)){
-      strNcpy(soundiname, csoundGetArgString(csound, *p->ifilno), 1023);
+      strname_bounded(csound, soundiname, 1023, csoundGetArgString(csound, *p->ifilno));
     }
-    else csound->StringArg2Name(csound, soundiname, p->ifilno, "soundin.",0);
+    else strarg2name_bounded(csound, soundiname, sizeof(soundiname), p->ifilno, "soundin.",0);
 
 
     sfname = soundiname;
@@ -286,7 +287,7 @@ static int32_t filepeak_(CSOUND *csound, SNDINFOPEAK *p, char *soundiname)
     char    *sfname;
     void    *fd;
     SNDFILE *sf;
-    double  peakVal = -1.0;
+    cs_float64  peakVal = -1.0;
     int32_t     fmt, typ;
     SFLIB_INFO sfinfo;
 
@@ -306,17 +307,17 @@ static int32_t filepeak_(CSOUND *csound, SNDINFOPEAK *p, char *soundiname)
                                sfname, Str(csound->SndfileStrError(csound,NULL)));
     }
     if (channel <= 0) {
-      if (csound->SndfileCommand(csound,sf, SFC_GET_SIGNAL_MAX, &peakVal, sizeof(double))
+      if (csound->SndfileCommand(csound,sf, SFC_GET_SIGNAL_MAX, &peakVal, sizeof(cs_float64))
           == SFLIB_FALSE) {
         csound->Warning(csound, Str("%s: no PEAK chunk was found, scanning "
                                     "file for maximum amplitude\n"), sfname);
         if (csound->SndfileCommand(csound,sf, SFC_CALC_NORM_SIGNAL_MAX,
-                       &peakVal, sizeof(double)) != 0)
+                       &peakVal, sizeof(cs_float64)) != 0)
           peakVal = -1.0;
       }
     }
     else {
-      double  *peaks;
+      cs_float64  *peaks;
       size_t  nBytes;
       if (UNLIKELY(channel > sfinfo.channels)) {
         csound->FileClose(csound, fd, CSFILE_CLOSE_SYNC);
@@ -324,8 +325,8 @@ static int32_t filepeak_(CSOUND *csound, SNDINFOPEAK *p, char *soundiname)
                                  Str("Input channel for peak exceeds number "
                                 "of channels in file\n"));
       }
-      nBytes = sizeof(double)* sfinfo.channels;
-      peaks = (double*)csound->Malloc(csound, nBytes);
+      nBytes = sizeof(cs_float64)* sfinfo.channels;
+      peaks = (cs_float64*)csound->Malloc(csound, nBytes);
       if (csound->SndfileCommand(csound,sf, SFC_GET_MAX_ALL_CHANNELS, peaks, (int32_t) nBytes) == SFLIB_FALSE) {
         csound->Warning(csound, Str("%s: no PEAK chunk was found, scanning "
                                     "file for maximum amplitude\n"), sfname);
@@ -344,7 +345,7 @@ static int32_t filepeak_(CSOUND *csound, SNDINFOPEAK *p, char *soundiname)
     typ = SF2TYPE(sfinfo.format);
     if ((fmt != AE_FLOAT && fmt != AE_DOUBLE) ||
         (typ == TYP_WAV || typ == TYP_W64 || typ == TYP_AIFF))
-      *p->r1 = (cs_float)(peakVal * (double)csound->e0dbfs);
+      *p->r1 = (cs_float)(peakVal * (cs_float64)csound->e0dbfs);
     else
       *p->r1 = (cs_float)peakVal;
     return OK;
@@ -355,9 +356,9 @@ int32_t filepeak(CSOUND *csound, SNDINFOPEAK *p){
 
  char soundiname[1024];
  if (IsStringCode(*p->ifilno)){
-      strNcpy(soundiname, csoundGetArgString(csound, *p->ifilno), 1023);
+      strname_bounded(csound, soundiname, 1023, csoundGetArgString(csound, *p->ifilno));
     }
-  else csound->StringArg2Name(csound, soundiname, p->ifilno,
+  else strarg2name_bounded(csound, soundiname, sizeof(soundiname), p->ifilno,
                         "soundin.", 0);
 
  return filepeak_(csound, p, soundiname);
@@ -366,44 +367,63 @@ int32_t filepeak(CSOUND *csound, SNDINFOPEAK *p){
 int32_t filepeak_S(CSOUND *csound, SNDINFOPEAK *p){
 
  char soundiname[1024];
- strNcpy(soundiname, ((STRINGDAT*)p->ifilno)->data, 1023);
+ strname_bounded(csound, soundiname, 1023, ((STRINGDAT*)p->ifilno)->data);
 
  return filepeak_(csound, p, soundiname);
 }
 
 /* From matt ingalls */
-int32_t filevalid(CSOUND *csound, FILEVALID *p)
+static int32_t filevalid_(CSOUND *csound, FILEVALID *p, const char *soundiname)
 {
-    char soundiname[1024];       /* There is no check on this length */
+    char *path;
     *p->r1 = 0;
-    if (IsStringCode(*p->ifilno)){
-      strNcpy(soundiname, csoundGetArgString(csound, *p->ifilno), 1023);
-    }
-    else csound->StringArg2Name(csound, soundiname, p->ifilno,
-                        "soundin.", 0);
-
     if (UNLIKELY(strcmp(soundiname, "-i") == 0)) {    /* get info on the -i    */
       if (csound->oparms->infilename)  /* commandline inputfile */
         *p->r1 = 1;
       return OK;
     }
-    if (LIKELY(csound->FindInputFile(csound, soundiname, "SFDIR;SSDIR")))
+    path = csound->FindInputFile(csound, soundiname, "SFDIR;SSDIR");
+    if (LIKELY(path != NULL)) {
       *p->r1 = 1;
+      csound->Free(csound, path);
+    }
     return OK;
+}
+
+int32_t filevalid(CSOUND *csound, FILEVALID *p)
+{
+    char soundiname[1024];
+    if (IsStringCode(*p->ifilno)){
+      strname_bounded(csound, soundiname, 1023, csoundGetArgString(csound, *p->ifilno));
+    }
+    else strarg2name_bounded(csound, soundiname, sizeof(soundiname), p->ifilno,
+                        "soundin.", 0);
+    return filevalid_(csound, p, soundiname);
+}
+
+/* A string p-field can only be looked up at init, so at k-rate its name is
+   read here; a strset number is looked up on the performance path as before. */
+int32_t filevalid_k_set(CSOUND *csound, FILEVALID *p)
+{
+    if (IsStringCode(*p->ifilno))
+      strname_bounded(csound, p->name, 1023, csoundGetArgString(csound, *p->ifilno));
+    return OK;
+}
+
+int32_t filevalid_k(CSOUND *csound, FILEVALID *p)
+{
+    char soundiname[1024];
+    if (IsStringCode(*p->ifilno))
+      return filevalid_(csound, p, p->name);
+    strarg2name_bounded(csound, soundiname, sizeof(soundiname), p->ifilno,
+                        "soundin.", 0);
+    return filevalid_(csound, p, soundiname);
 }
 
 
 int32_t filevalid_S(CSOUND *csound, FILEVALID *p)
 {
-    char soundiname[1024];       /* There is no check on this length */
-    *p->r1 = 0;
-    strNcpy(soundiname, ((STRINGDAT*)p->ifilno)->data, 1023);
-    if (UNLIKELY(strcmp(soundiname, "-i") == 0)) {    /* get info on the -i    */
-      if (csound->oparms->infilename)  /* commandline inputfile */
-        *p->r1 = 1;
-      return OK;
-    }
-    if (LIKELY(csound->FindInputFile(csound, soundiname, "SFDIR;SSDIR")))
-      *p->r1 = 1;
-    return OK;
+    char soundiname[1024];
+    strname_bounded(csound, soundiname, 1023, ((STRINGDAT*)p->ifilno)->data);
+    return filevalid_(csound, p, soundiname);
 }

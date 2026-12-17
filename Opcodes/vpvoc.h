@@ -45,7 +45,7 @@ typedef struct {
     int32   baseFr, maxFr, frSiz, prFlg, opBpos;
     /* base Frame (in frameData0) and maximum frame on file, ptr to fr, size */
     cs_float   frPktim, frPrtim, asr, scale, lastPex;
-    float   *frPtr;
+    cs_float32   *frPtr;
     /* asr is analysis sample rate */
     /* fft frames per k-time (equals phase change expansion factor) */
     AUXCH   auxch;          /* manage AUXDS for the following 5 buffer spaces */

@@ -1,4 +1,4 @@
-Csound for Android 7.0
+Csound for Android
 =======================================
 
 Csound for Android consists of the Csound library, dedicated
@@ -8,6 +8,8 @@ plugin libraries, and some test/example applications.
 The following are the required toolchain components to build Csound:
 
 - Android Studio: https://developer.android.com/studio/index.html.
+
+- CMake on `PATH` to generate the native release version header.
 
 - Android Native Development Kit (NDK):
 http://developer.android.com/tools/sdk/ndk/index.html.

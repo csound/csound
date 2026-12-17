@@ -154,7 +154,7 @@ PUBLIC  int32_t     csoundModuleInfo(void);
  */
 #define CSOUND_MODULE_INFO \
   ((CS_VERSION << 16) | (CS_SUBVER << 8) | (int32_t) sizeof(cs_float) | \
-   (sizeof(cs_double) == sizeof(float) ? CSOUND_MODULE_USE_FLOAT : 0))
+   (sizeof(cs_double) == sizeof(cs_float32) ? CSOUND_MODULE_USE_FLOAT : 0))
 
 /** The LINKAGE macro sets up linking of opcode list*/
 

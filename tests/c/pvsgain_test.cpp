@@ -64,7 +64,7 @@ protected:
                     frame[index + 1] = second;
                 }
                 else {
-                    auto *frame = static_cast<float *>(input->frame.auxp);
+                    auto *frame = static_cast<cs_float32 *>(input->frame.auxp);
                     frame[index] = magnitude;
                     frame[index + 1] = second;
                 }
@@ -75,7 +75,7 @@ protected:
     static cs_double value(PVSDAT *frame, int index)
     {
         return frame->sliding ? static_cast<cs_float *>(frame->frame.auxp)[index]
-                              : static_cast<float *>(frame->frame.auxp)[index];
+                              : static_cast<cs_float32 *>(frame->frame.auxp)[index];
     }
 
     void checkGain(cs_double gain, int activeStart = 0, int activeEnd = 16)
@@ -176,8 +176,8 @@ TEST_F(PvsGainTests, AChangedSourceSizeRequiresReinitialization)
     csoundEventString(csound, "i 1 0 1", 0);
     ASSERT_EQ(csoundPerformKsmps(csound), 0);
     auto *output = signal("gfScaled");
-    auto *data = static_cast<float *>(output->frame.auxp);
-    const std::vector<float> before(data, data + 66);
+    auto *data = static_cast<cs_float32 *>(output->frame.auxp);
+    const std::vector<cs_float32> before(data, data + 66);
     // A smaller, valid source fits both allocations but changes the frame layout.
     ASSERT_EQ(csoundCompileOrc(csound, "gfSource pvsinit 32, 16, 32, 1\n", 0), 0);
     csoundPerformKsmps(csound);
@@ -188,7 +188,7 @@ TEST_F(PvsGainTests, AChangedSourceSizeRequiresReinitialization)
     }
     EXPECT_NE(messages.find("pvsgain: source format changed; reinitialise"),
               std::string::npos);
-    EXPECT_EQ(std::vector<float>(data, data + 66), before);
+    EXPECT_EQ(std::vector<cs_float32>(data, data + 66), before);
 }
 
 } // namespace

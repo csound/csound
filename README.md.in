@@ -1,5 +1,5 @@
 # CSOUND
-Version ${CS_VERSION}.${CS_SUBVER}.${CS_PATCHLEVEL} (beta)
+Version ${CS_RELEASE_VERSION} (beta)
 
 This is the develop branch of the Csound main code repository. The
 latest beta installers for MacOS, iOS, and Windows can be

@@ -88,7 +88,7 @@ protected:
 
     void publishFrame(uint32_t frameNumber)
     {
-        auto *frame = static_cast<float *>(source->frame.auxp);
+        auto *frame = static_cast<cs_float32 *>(source->frame.auxp);
         for (int bin = 0; bin < bins; ++bin) {
             frame[2 * bin] = bin + .5f;
             frame[2 * bin + 1] = bin * 128.0f + 1;
@@ -177,7 +177,7 @@ TEST_F(PvsftwTests, FrequencyTableCanCarryPhaseData)
 {
     ASSERT_NO_FATAL_FAILURE(start("0, 2", PVS_AMP_PHASE));
     EXPECT_EQ(channel("initial_frequency"), FL(0.0));
-    auto *frame = static_cast<float *>(source->frame.auxp);
+    auto *frame = static_cast<cs_float32 *>(source->frame.auxp);
     for (int bin = 0; bin < bins; ++bin)
         frame[2 * bin + 1] = (bin - 16) / 16.0f;
     source->framecount++;

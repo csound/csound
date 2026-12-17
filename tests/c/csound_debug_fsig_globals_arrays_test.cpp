@@ -163,7 +163,7 @@ TEST_F (DebugFsigGlobalsArraysTests, testSerializeFsigInstrumentLocal)
 
     const int32_t expectedNB = 1024 / 2 + 1;
     debug_fsig_info_t info;
-    float buf[2 * (1024 / 2 + 1)];
+    cs_float32 buf[2 * (1024 / 2 + 1)];
     int32_t total = csoundDebugSerializeFsig(
         csound, fSig->data, buf,
         (int32_t)(sizeof(buf) / sizeof(buf[0])), &info, 0);
@@ -222,7 +222,7 @@ TEST_F (DebugFsigGlobalsArraysTests, testSerializeFsigSlidingLocalKsmps)
 
     const int32_t expectedNB = 512 / 2 + 1;
     debug_fsig_info_t info;
-    float buf[2 * (512 / 2 + 1)];
+    cs_float32 buf[2 * (512 / 2 + 1)];
     int32_t total = csoundDebugSerializeFsig(
         csound, fSig->data, buf,
         (int32_t)(sizeof(buf) / sizeof(buf[0])), &info, 1);
@@ -290,8 +290,8 @@ TEST_F (DebugFsigGlobalsArraysTests, testSerializeFsigSlidingReuseAfterKsmpsChan
 
     const int32_t expectedNB = 512 / 2 + 1;
     debug_fsig_info_t info;
-    float bufActive[2 * (512 / 2 + 1)];
-    float bufStale[2 * (512 / 2 + 1)];
+    cs_float32 bufActive[2 * (512 / 2 + 1)];
+    cs_float32 bufStale[2 * (512 / 2 + 1)];
     int32_t total = csoundDebugSerializeFsig(
         csound, fSig->data, bufActive,
         (int32_t)(sizeof(bufActive) / sizeof(bufActive[0])), &info, 1);
@@ -346,7 +346,7 @@ TEST_F (DebugFsigGlobalsArraysTests, testSerializeFsigReportsSizeWithNullBuffer)
 TEST_F (DebugFsigGlobalsArraysTests, testSerializeFsigNullSafe)
 {
     debug_fsig_info_t info;
-    float buf[8];
+    cs_float32 buf[8];
     ASSERT_EQ(csoundDebugSerializeFsig(csound, NULL, buf, 8, &info, 0), 0);
     ASSERT_EQ(info.NB, 0);
     /* NULL info pointer must also be tolerated */

@@ -295,7 +295,7 @@ static int32_t osc_send(CSOUND *csound, OSCSEND *p)
             break;
           }
         case 'f':
-          lo_message_add_float(msg, (float)(*arg[i]));
+          lo_message_add_float(msg, (cs_float32)(*arg[i]));
           break;
         case 'd':
           lo_message_add_double(msg, (cs_double)(*arg[i]));

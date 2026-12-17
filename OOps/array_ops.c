@@ -28,16 +28,20 @@
 #include "arrays_internal.h"
 #include "csound_orc_semantics.h"
 #include "csound_standard_types.h"
+#include "opcode.h"
 
 static int32_t is_intentionally_empty_array(CSOUND *csound,
                                             const ARRAYDAT *dat)
 {
-  size_t allocated = csound_array_allocated_bytes(csound, dat);
-
   return dat != NULL && dat->data != NULL && dat->dimensions == 1 &&
          dat->sizes != NULL && dat->sizes[0] == 0 &&
          dat->arrayMemberSize > 0 &&
-         allocated == (size_t)dat->arrayMemberSize;
+         (csound_array_allocated_bytes(csound, dat) ==
+            (size_t)dat->arrayMemberSize ||
+          /* A zero-length view has no owned capacity, but it is still
+             intentionally empty: keep its extent at zero instead of inferring
+             one element from the (absent) allocation. */
+          (dat->storage != NULL && csound_array_is_view(csound, dat)));
 }
 
 int32_t array_init(CSOUND *csound, ARRAYINIT *p)
@@ -51,6 +55,10 @@ int32_t array_init(CSOUND *csound, ARRAYINIT *p)
   if (UNLIKELY(arrayDat == NULL))
     return csound->InitError(csound, "%s\n",
                              Str("array_init: NULL output array"));
+  if (UNLIKELY(csound_array_has_views(csound, arrayDat)))
+    return csound->InitError(csound, "%s\n",
+      Str("array_init: cannot reinitialize an array while shared slices "
+          "refer to it"));
   if (UNLIKELY(inArgCount == 0))
     return
       csound->InitError(csound, "%s\n",
@@ -134,6 +142,27 @@ int32_t tabfill(CSOUND *csound, TABFILL *p)
   int32_t i, size;
   size_t memMyfltSize;
   cs_float  **valp = p->iargs;
+  if (p->ans != NULL && p->ans->arrayType == &CS_VAR_TYPE_OPCODEOBJ) {
+    for (i = 0; i < nargs; i++) {
+      OPCODEOBJ *src = (OPCODEOBJ *) valp[i];
+      OPDS *dataspace = NULL;
+      OPCODE_COPY_STATUS status =
+        opcode_dataspace_acquire_copy(csound, src, p->h.insdshead,
+                                      &dataspace, NULL, NULL, NULL, NULL);
+      if (status == OPCODE_COPY_ENDED || status == OPCODE_COPY_CONTEXT ||
+          status == OPCODE_COPY_BUSY) {
+        const char *message = status == OPCODE_COPY_ENDED
+          ? Str("opcode object UDO instance has ended\n")
+          : status == OPCODE_COPY_CONTEXT
+            ? Str("could not copy opcode object: incompatible context\n")
+            : Str("opcode object changed during copy\n");
+        if (opcode_execution_phase(csound) == OPCODE_INIT) return csound->InitError(csound, "%s", message);
+        return csound->PerfError(csound, &p->h, "%s", message);
+      }
+      if (status == OPCODE_COPY_OK)
+        opcode_dataspace_release_acquired(csound, NULL, dataspace, 0);
+    }
+  }
   if (UNLIKELY(tabinit(csound, p->ans, nargs, p->h.insdshead) != OK))
     return csound_array_init_resize_error(csound);
 
@@ -173,41 +202,38 @@ int32_t tabfill(CSOUND *csound, TABFILL *p)
 }
 
 
-static cs_float nextval(FILE *f)
+/* Return 1 for a value, 0 at EOF, and -1 for an overlong token. */
+static int32_t nextval(FILE *f, cs_float *value)
 {
-  /* Read the next character; suppress multiple space and comments to a
-     single space */
   int32_t c;
- top:
-  c = getc(f);
- top1:
-  if (UNLIKELY(feof(f))) return NAN; /* Return NAN to indicate EOF */
-  if (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.') {
-    cs_double d;                           /* A number starts */
-    char buff[128];
-    int32_t j = 0;
-    do {                                /* Fill buffer */
-      buff[j++] = c;
-      c = getc(f);
-    } while (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.');
-    buff[j]='\0';
-    d = atof(buff);
-    if (c==';' || c=='#') {             /* If extended with comment clear it now */
-      while ((c = getc(f)) != '\n');
+  while ((c = getc(f)) != EOF) {
+    if (c == ';' || c == '#' || c == '<') {
+      while ((c = getc(f)) != '\n' && c != EOF)
+        ;
     }
-    return (cs_float)d;
+    else if (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.') {
+      char buff[128];
+      int32_t j = 0;
+      do {
+        if (UNLIKELY(j >= (int32_t)sizeof(buff) - 1))
+          return -1;
+        buff[j++] = (char)c;
+        c = getc(f);
+      } while (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.');
+      buff[j] = '\0';
+      if (c != EOF)
+        ungetc(c, f);
+      *value = (cs_float)atof(buff);
+      return 1;
+    }
+    /* else whitespace/comma/other separator: continue */
   }
-  while (isspace(c) || c == ',') c = getc(f);       /* Whitespace */
-  if (c==';' || c=='#' || c=='<') {     /* Comment and tag*/
-    while ((c = getc(f)) != '\n');
-  }
-  if (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.') goto top1;
-  goto top;
+  return 0;
 }
 
 int32_t tabfillf(CSOUND* csound, TABFILLF* p)
 {
-  int32_t i = 0, flen = 0, size;
+  int32_t i = 0, flen = 0, size, status;
   char *fname = p->fname->data;
   FILE    *infile;
   void    *fd = csound->FileOpen(csound, &infile, CSFILE_STD, fname, "r",
@@ -215,13 +241,19 @@ int32_t tabfillf(CSOUND* csound, TABFILLF* p)
   if (UNLIKELY(fd == NULL)) {
     return csound->InitError(csound, Str("error opening ASCII file %s\n"), fname);
   }
-  do {
-    flen++;
-    nextval(infile);
-  } while (!feof(infile));
-  flen--; // overshoots by 1
-  if (UNLIKELY(tabinit(csound, p->ans, flen, p->h.insdshead) != OK))
+  {
+    cs_float tmp;
+    while ((status = nextval(infile, &tmp)) > 0)
+      flen++;
+  }
+  if (UNLIKELY(status < 0 || ferror(infile))) {
+    csound->FileClose(csound, fd, CSFILE_CLOSE_SYNC);
+    return csound->InitError(csound, Str("fillarray: error reading numeric data from %s\n"), fname);
+  }
+  if (UNLIKELY(tabinit(csound, p->ans, flen, p->h.insdshead) != OK)) {
+    csound->FileClose(csound, fd, CSFILE_CLOSE_SYNC);
     return csound_array_init_resize_error(csound);
+  }
   size = p->ans->sizes[0];
   for (i=1; i<p->ans->dimensions; i++) size *= p->ans->sizes[i];
   if (size<flen) flen = size;
@@ -231,51 +263,55 @@ int32_t tabfillf(CSOUND* csound, TABFILLF* p)
     flen = p->ans->sizes[0]*p->ans->sizes[1];
   rewind(infile);
   i = 0;
-  while (!feof(infile) && i < flen)
-    ((cs_float*)p->ans->data)[i++] = nextval(infile);
+  while (i < flen) {
+    cs_float v;
+    status = nextval(infile, &v);
+    if (UNLIKELY(status <= 0))
+      break;
+    ((cs_float*)p->ans->data)[i++] = v;
+  }
   return OK;
 }
 
-static cs_float nextsval(char **ff)
+/* Return 1 for a value, 0 at end, and -1 for an overlong token. */
+static int32_t nextsval(char **ff, cs_float *value)
 {
-  /* Read the next character; suppress multiple space
-   * should use stdtod */
   int32_t c;
   char *f = *ff;
- top:
-  c = *f++;
- top1:
-  if (UNLIKELY(c=='\0')) { *ff = f; return SSTRCOD; }
-  if (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.') {
-    cs_double d;                           /* A number starts */
-    char buff[128];
-    int32_t j = 0;
-    do {                                /* Fill buffer */
-      buff[j++] = c;
-      c = *f++;
-    } while (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.');
-    buff[j]='\0';
-    d = atof(buff);
-    while (isspace(c) || c == ',') c = *f++;       /* Whitespace */
-    *ff = --f;
-    //printf(">> %f\n", d);
-    return (cs_float)d;
+  while ((c = *f++) != '\0') {
+    if (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.') {
+      char buff[128];
+      int32_t j = 0;
+      do {
+        if (UNLIKELY(j >= (int32_t)sizeof(buff) - 1)) {
+          *ff = f;
+          return -1;
+        }
+        buff[j++] = (char)c;
+        c = *f++;
+      } while (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.');
+      buff[j] = '\0';
+      *value = (cs_float)atof(buff);
+      while (isspace(c) || c == ',') c = *f++;
+      *ff = --f;
+      return 1;
+    }
+    /* else whitespace/comma/other separator: continue */
   }
-  while (isspace(c) || c == ',') c = *f++;       /* Whitespace */
-  if (isdigit(c) || c=='e' || c=='E' || c=='+' || c=='-' || c=='.') goto top1;
-  goto top;
+  *ff = f;
+  return 0;
 }
 
 int32_t tabsfill(CSOUND *csound, TABFILLF *p)
 {
-  int32_t i = 0, flen = 0, size;
+  int32_t i = 0, flen = 0, size, status;
   char *string = p->fname->data;
   cs_float x;
-  do {
-    x = nextsval(&string);
-    if (isnan(x)) break;
+  while ((status = nextsval(&string, &x)) > 0)
     flen++;
-  } while (*string!='\0');
+  if (UNLIKELY(status < 0))
+    return csound->InitError(csound, "%s\n",
+                             Str("string2array: error reading numeric data"));
   if (UNLIKELY(tabinit(csound, p->ans, flen, p->h.insdshead) != OK))
     return csound_array_init_resize_error(csound);
   size = p->ans->sizes[0];
@@ -287,8 +323,8 @@ int32_t tabsfill(CSOUND *csound, TABFILLF *p)
     flen = p->ans->sizes[0]*p->ans->sizes[1];
   string = p->fname->data;
   i = 0;
-  while ((*string!='\0') && i < flen)
-    ((cs_float*)p->ans->data)[i++] = nextsval(&string);
+  while (i < flen && (status = nextsval(&string, &x)) > 0)
+    ((cs_float*)p->ans->data)[i++] = x;
   return OK;
 }
 
@@ -398,6 +434,13 @@ static int32_t array_set_common(CSOUND *csound, ARRAY_SET *p,
           Str("Array index %d out of range (negative) for dimension %d\n"),
           end, i+1);
       if (UNLIKELY(end >= dat->sizes[i])) {
+        /* A shared slice has its own fixed extent, and an array with live
+           slices must keep its buffer in place so writes stay visible. */
+        if (UNLIKELY(csound_array_is_view(csound, dat) ||
+                     csound_array_has_views(csound, dat))) {
+          return ARRAY_PHASE_ERROR(
+            Str("Cannot grow an array that is shared with a slice\n"));
+        }
         /* Auto-grow 1-D numeric arrays on demand to accommodate writes from fillarray */
         if (!(dat->arrayType && dat->arrayType->userDefinedType) && dat->dimensions == 1) {
           int32_t newSize = end + 1;
@@ -550,8 +593,8 @@ static int32_t array_get_common(CSOUND *csound, ARRAY_GET *p,
   }
   // Check if this is a struct array that needs auto-sizing before bounds checking
   if (dat->dimensions > 0 && dat->sizes != NULL &&
-      !is_intentionally_empty_array(csound, dat) &&
-      dat->arrayType && dat->arrayType->userDefinedType) {
+      dat->arrayType && dat->arrayType->userDefinedType &&
+      !is_intentionally_empty_array(csound, dat)) {
     int needsAutoSizing = 0;
     for (int32_t j = 0; j < dat->dimensions; j++) {
       if (dat->sizes[j] <= 0) {
@@ -644,7 +687,17 @@ static int32_t array_get_common(CSOUND *csound, ARRAY_GET *p,
     return ARRAY_PHASE_ERROR("%s\n", Str("Invalid array element offset"));
   }
   size_t offset = (size_t)index * (size_t)dat->arrayMemberSize;
-  size_t allocatedBytes = csound_array_allocated_bytes(csound, dat);
+  size_t allocatedBytes = dat->allocated;
+  if (UNLIKELY(allocatedBytes == 0)) {
+    size_t count;
+    /* The index has already been checked against sizes. A view or any other
+       non-owning alias therefore has a safe logical read extent; use it
+       instead of taking the shared-storage protocol lock per element. */
+    if (csound_array_member_count(dat, &count) == OK) {
+      (void)csound_array_allocation_size(dat->arrayMemberSize, count,
+                                         &allocatedBytes);
+    }
+  }
   if (UNLIKELY(allocatedBytes > 0 &&
                offset + (size_t)dat->arrayMemberSize > allocatedBytes)) {
     return ARRAY_PHASE_ERROR(
@@ -3471,6 +3524,21 @@ int32_t tabscale1(CSOUND *csound, TABSCALE *p)
   else return NOTOK;
 }
 
+static int32_t tabcopy_opcode_array(CSOUND *csound, TABCPY *p,
+                                    int32_t initializing)
+{
+  if (UNLIKELY(csound_array_copy_independent(
+                 csound, p->dst, p->src, p->h.insdshead,
+                 initializing ? CSOUND_ARRAY_COPY_ALLOW_ALLOCATION
+                              : CSOUND_ARRAY_COPY_NO_ALLOCATION) != OK)) {
+    return initializing
+      ? csound->InitError(csound, "%s\n", Str("could not copy opcode object array"))
+      : csound->PerfError(csound, &p->h, "%s\n",
+                          Str("could not copy opcode object array"));
+  }
+  return OK;
+}
+
 int32_t tabcopy(CSOUND *csound, TABCPY *p)
 {
   if (UNLIKELY(p->src->data==NULL) || p->src->dimensions <= 0 )
@@ -3485,6 +3553,8 @@ int32_t tabcopy(CSOUND *csound, TABCPY *p)
     return csound->InitError(csound, "%s\n",
                              Str("array-variable types do not match"));
   if (p->src == p->dst) return OK;
+  if (p->src->arrayType == &CS_VAR_TYPE_OPCODEOBJ)
+    return tabcopy_opcode_array(csound, p, 1);
 
   /* The registered copy routine owns element lifetime and keeps dimensions,
      capacity, and backing-storage metadata in sync. Reimplementing resize here
@@ -3549,6 +3619,8 @@ int32_t tabcopyk(CSOUND *csound, TABCPY *p)
                              Str("array-variable types do not match"));
 
   if (p->src == p->dst) return OK;
+  if (p->src->arrayType == &CS_VAR_TYPE_OPCODEOBJ)
+    return tabcopy_opcode_array(csound, p, 0);
 
   if (p->src->arrayType != NULL && p->src->arrayType->userDefinedType) {
     if (UNLIKELY(csound_array_copy_independent(
@@ -3576,10 +3648,23 @@ int32_t tabcopy1(CSOUND *csound, TABCPY *p)
                              Str("array-variable dimensions do not match"));
 
   if (p->src == p->dst) return OK;
+  if (p->src->arrayType == &CS_VAR_TYPE_OPCODEOBJ)
+    return tabcopy_opcode_array(csound, p, 1);
 
   CS_VAR_TYPE_ARRAY.copyValue(csound, &CS_VAR_TYPE_ARRAY,
                               p->dst, p->src, p->h.insdshead);
   return OK;
+}
+
+/* =.b[] copies a b[] at init, as =.I does an i[], and in performance, as
+   =._ did: a b[] can be written at a k index. A source with no value at
+   init, as an array member read at a k index, is only sized, as =._ did,
+   and copied in performance. */
+int32_t tabcopy_b_init(CSOUND *csound, TABCPY *p)
+{
+  if (p->src->data == NULL || p->src->dimensions <= 0)
+    return tabcopyk_init(csound, p);
+  return tabcopy1(csound, p);
 }
 
 static int32_t tabcopy_audio(CSOUND *csound, TABCPY *p, int32_t initializing)
@@ -3605,6 +3690,24 @@ static int32_t tabcopy_audio(CSOUND *csound, TABCPY *p, int32_t initializing)
   if (UNLIKELY(csound_array_member_count(p->src, &count) != OK))
     return csound->InitError(csound, "%s\n",
                              Str("array-variable dimensions overflow"));
+  /* Whole-array assignment to a view variable rebinds it: the variable becomes
+     a shared view of the source instead of writing through the old slice. Only
+     non-view destinations, or sources a view cannot represent, take the copy
+     path below, which preserves the block-boundary rules. */
+  if (UNLIKELY(csound_array_is_view(csound, p->dst))) {
+    if (p->src->dimensions == 1 && p->src->sizes != NULL &&
+        p->src->data != NULL && count <= (size_t)INT32_MAX) {
+      if (p->dst->dimensions == 1 && p->dst->data == p->src->data &&
+          p->dst->arrayMemberSize == p->src->arrayMemberSize &&
+          p->dst->sizes != NULL && p->dst->sizes[0] == (int32_t)count &&
+          p->dst->storage == p->src->storage)
+        return OK;
+      if (csound_array_view_create(csound, p->dst, p->src, 0,
+                                   (int32_t)count, p->h.insdshead) == OK)
+        return OK;
+    }
+    csound_free_array_storage(csound, p->dst);
+  }
   if (UNLIKELY(tabinit_local(csound, p->dst, p->src,
                              p->h.insdshead) != OK))
     return csound_array_init_resize_error(csound);
@@ -3843,6 +3946,38 @@ static const char *tabslice_bounds(TABSLICE *p, int32_t *start,
   return NULL;
 }
 
+/* Performance-time string copies call string_copy_value, which resizes the
+   destination STRINGDAT when the new text does not fit. Check every selected
+   element before copying anything, so the k-rate paths can reject a long
+   string without allocating. */
+static const char *tabslice_string_capacity(TABSLICE *p, int32_t start,
+                                            int32_t inc, int32_t size)
+{
+  char *src, *dst;
+  size_t srcStride, dstStride;
+
+  if (p->tab->arrayType != &CS_VAR_TYPE_S || size <= 0)
+    return NULL;
+  src = (char *)p->tabin->data;
+  dst = (char *)p->tab->data;
+  srcStride = (size_t)p->tabin->arrayMemberSize;
+  dstStride = (size_t)p->tab->arrayMemberSize;
+  for (int32_t i = 0; i < size; i++) {
+    size_t index = (size_t)start + (size_t)i * inc;
+    const STRINGDAT *from = (const STRINGDAT *)(src + index * srcStride);
+    STRINGDAT *to = (STRINGDAT *)(dst + (size_t)i * dstStride);
+    size_t bytes;
+
+    if ((const void *)from == (const void *)to || from->data == NULL)
+      continue;
+    bytes = strlen(from->data) + 1;
+    /* refcount -1 marks borrowed storage, which also has to be replaced. */
+    if (to->data == NULL || to->refcount == -1 || bytes > to->size)
+      return Str("slicearray: destination string buffer too small");
+  }
+  return NULL;
+}
+
 static void tabslice_copy(CSOUND *csound, TABSLICE *p, int32_t start,
                           int32_t inc, int32_t size)
 {
@@ -3914,6 +4049,105 @@ int32_t tabslice_perf(CSOUND *csound, TABSLICE *p)
     }
   }
   p->tab->sizes[0] = size;
+  /* Outside realtime, preserve the historical behaviour where string_copy_value
+     may grow a destination string buffer. Under --realtime there must be no
+     allocation, so reject before copying. */
+  if (csound->oparms->realtime &&
+      UNLIKELY((error = tabslice_string_capacity(p, start, inc, size)) != NULL))
+    return csound->PerfError(csound, &p->h, "%s\n", error);
+  tabslice_copy(csound, p, start, inc, size);
+  return OK;
+}
+
+static const char *sliceview_bounds(SLICEVIEW *p, int32_t *start,
+                                    int32_t *size)
+{
+  ARRAYDAT *src = p->tabin;
+
+  if (UNLIKELY(p->tab == NULL || src == NULL || p->start == NULL ||
+               p->end == NULL || p->tab == src))
+    return Str("sliceview: output and source must be different arrays");
+  if (UNLIKELY(src->dimensions != 1 || src->sizes == NULL ||
+               src->data == NULL || src->sizes[0] < 0 ||
+               src->arrayMemberSize <= 0 || p->tab->dimensions > 1))
+    return Str("sliceview: expected one-dimensional arrays");
+  if (UNLIKELY(src->arrayType == NULL || src->arrayType->userDefinedType))
+    return Str("sliceview: struct arrays are not supported");
+  cs_double first = (cs_double)*p->start;
+  cs_double last = (cs_double)*p->end;
+  if (UNLIKELY(!(first >= 0 && first <= src->sizes[0] &&
+                 last >= INT32_MIN && last < (INT32_MAX + 0.0) + 1)))
+    return Str("sliceview: invalid slice bounds");
+  *start = (int32_t)first;
+  int32_t end = (int32_t)last;
+  if (end < 0) end = src->sizes[0] - 1;
+  if (UNLIKELY(end >= src->sizes[0]))
+    return Str("sliceview: slice larger than original size");
+  /* End is inclusive; reversed ranges and an empty input have no elements. */
+  *size = end >= *start ? end - *start + 1 : 0;
+  return NULL;
+}
+
+int32_t sliceview(CSOUND *csound, SLICEVIEW *p)
+{
+  int32_t start, size;
+  const char *error = sliceview_bounds(p, &start, &size);
+  p->bound = 0;
+  if (UNLIKELY(error != NULL))
+    return csound->InitError(csound, "%s\n", error);
+  if (UNLIKELY(csound_array_view_create(csound, p->tab, p->tabin, start,
+                                        size, p->h.insdshead) != OK))
+    return csound->InitError(csound, "%s\n",
+                             Str("sliceview: could not create shared slice"));
+  p->bound = 1;
+  p->boundData = p->tab->data;
+  p->boundLength = p->tab->sizes[0];
+  p->boundStorage = p->tab->storage;
+  return OK;
+}
+
+int32_t sliceview_perf(CSOUND *csound, SLICEVIEW *p)
+{
+  int32_t start, size;
+  const char *error;
+  /* A whole-array assignment rebinds the view variable. Once the descriptor no
+     longer matches what this opcode installed, stop owning it and let the
+     reassigned variable keep working. The update below only edits the
+     descriptor in place, so compare the recorded target and extent. */
+  if (UNLIKELY(!p->bound))
+    return OK;
+  if (p->tab->data != p->boundData || p->tab->sizes == NULL ||
+      p->tab->sizes[0] != p->boundLength ||
+      p->tab->storage != p->boundStorage) {
+    p->bound = 0;
+    return OK;
+  }
+  error = sliceview_bounds(p, &start, &size);
+  if (UNLIKELY(error != NULL))
+    return csound->PerfError(csound, &p->h, "%s\n", error);
+  if (UNLIKELY(csound_array_view_update(csound, p->tab, p->tabin, start,
+                                        size) != OK))
+    return csound->PerfError(csound, &p->h, "%s\n",
+                             Str("sliceview: could not update shared slice"));
+  p->boundData = p->tab->data;
+  p->boundLength = p->tab->sizes[0];
+  p->boundStorage = p->tab->storage;
+  return OK;
+}
+
+int32_t tabslice_kperf(CSOUND *csound, TABSLICE *p)
+{
+  int32_t start, inc, size;
+  const char *error = tabslice_bounds(p, &start, &inc, &size);
+  if (UNLIKELY(error != NULL))
+    return csound->PerfError(csound, &p->h, "%s\n", error);
+  /* The bounds are k-rate, so the requested length can grow on any control
+     block. tabcheck only claims write access and checks capacity; it never
+     allocates. A slice larger than the preallocated output fails here. */
+  if (UNLIKELY(tabcheck(csound, p->tab, size, &p->h) != OK))
+    return NOTOK;
+  if (UNLIKELY((error = tabslice_string_capacity(p, start, inc, size)) != NULL))
+    return csound->PerfError(csound, &p->h, "%s\n", error);
   tabslice_copy(csound, p, start, inc, size);
   return OK;
 }
@@ -4058,9 +4292,11 @@ int32_t scalarset(CSOUND *csound, TABCOPY *p) {
   uint32_t dim = p->tab->dimensions;
   uint32_t i;
   uint32_t siz = 1;
-  // If not a real array, bail out defensively
+  // If not a real array, bail out defensively. Shared slices keep their
+  // capacity in their logical extent rather than in allocated.
   if (UNLIKELY(dim == 0 || p->tab->sizes == NULL || p->tab->data == NULL ||
-               p->tab->allocated == 0 || p->tab->arrayMemberSize == 0)) {
+               csound_array_allocated_bytes(csound, p->tab) == 0 ||
+               p->tab->arrayMemberSize == 0)) {
     return OK;
   }
   for (i = 0; i < dim; i++) {

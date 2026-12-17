@@ -837,6 +837,9 @@ int32_t table_ra(CSOUND *csound, TABLRA *p) {
 
 int32_t table_wa_set(CSOUND *csound, TABLWA *p) {
     IGN(csound);
+    /* Opcode instances are recycled, so the position is stale unless it is
+       reset here.  skipinit is optional ('o' in the entry table) and
+       defaults to zero, so omitting it does not skip this initialisation. */
     if(!*p->skipinit) p->pos = 0;
     p->pos += *p->off;
     return OK;

@@ -130,7 +130,8 @@ endif()
 message(STATUS "VCPKG_TARGET_TRIPLET: ${VCPKG_TARGET_TRIPLET}")
 message(STATUS "CMAKE_TOOLCHAIN_FILE: ${CMAKE_TOOLCHAIN_FILE}")
 
-project(Csound)
+include(cmake/CsoundVersion.cmake)
+project(Csound VERSION ${CS_RELEASE_VERSION})
 
 enable_testing()
 
@@ -151,18 +152,12 @@ endif()
 message(STATUS "Csound directory: ${CMAKE_HOME_DIRECTORY}")
 
 
-# Project definitions
-set(CS_VERSION "7")
-set(CS_SUBVER "0")
-set(CS_PATCHLEVEL "0")
-set(APIVERSION "${CS_VERSION}.${CS_SUBVER}")
-
-message(STATUS "Csound version: ${CS_VERSION}.${CS_SUBVER}.${CS_PATCHLEVEL}")
+message(STATUS "Csound version: ${CS_RELEASE_VERSION}")
 
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/README.md.in ${CMAKE_CURRENT_SOURCE_DIR}/README.md)
 
-set(MACOSX_FRAMEWORK_BUNDLE_VERSION "${CS_VERSION}.${CS_SUBVER}.${CS_PATCHLEVEL}")
-set(MACOSX_FRAMEWORK_SHORT_VERSION_STRING "${CS_VERSION}.${CS_SUBVER}.${CS_PATCHLEVEL}")
+set(MACOSX_FRAMEWORK_BUNDLE_VERSION "${CS_RELEASE_VERSION}")
+set(MACOSX_FRAMEWORK_SHORT_VERSION_STRING "${CS_RELEASE_VERSION}")
 set(MACOSX_FRAMEWORK_IDENTIFIER "CSND")
 
 # Relative install paths
@@ -568,10 +563,10 @@ endif()
 
 if(USE_DOUBLE)
     message(STATUS "Building with 64-bit floats")
-    set(PLUGIN_INSTALL_DIR "${LIBRARY_INSTALL_DIR}/csound/plugins64-${APIVERSION}")
+    set(PLUGIN_INSTALL_DIR "${LIBRARY_INSTALL_DIR}/csound/plugins64-${CS_ABI_VERSION}")
 else()
     message(STATUS "Building with 32-bit floats")
-    set(PLUGIN_INSTALL_DIR "${LIBRARY_INSTALL_DIR}/csound/plugins-${APIVERSION}")
+    set(PLUGIN_INSTALL_DIR "${LIBRARY_INSTALL_DIR}/csound/plugins-${CS_ABI_VERSION}")
 endif()
 
 if(WIN32 AND NOT MSVC)
@@ -717,7 +712,7 @@ endif()
 if(USE_DOUBLE)
     if(APPLE)
         set(CSOUNDLIB "CsoundLib64")
-        set(PLUGIN_INSTALL_DIR "${CS_FRAMEWORK_DEST}/${CSOUNDLIB}.framework/Versions/${APIVERSION}/Resources/Opcodes64")
+        set(PLUGIN_INSTALL_DIR "${CS_FRAMEWORK_DEST}/${CSOUNDLIB}.framework/Versions/${CS_ABI_VERSION}/Resources/Opcodes64")
     elseif(WIN32)
         set(CSOUNDLIB "csound${CS_VERSION}_64")
     else()
@@ -726,7 +721,7 @@ if(USE_DOUBLE)
 else()
     if(APPLE)
         set(CSOUNDLIB "CsoundLib")
-        set(PLUGIN_INSTALL_DIR "${CS_FRAMEWORK_DEST}/${CSOUNDLIB}.framework/Versions/${APIVERSION}/Resources/Opcodes")
+        set(PLUGIN_INSTALL_DIR "${CS_FRAMEWORK_DEST}/${CSOUNDLIB}.framework/Versions/${CS_ABI_VERSION}/Resources/Opcodes")
     elseif(WIN32)
         set(CSOUNDLIB "csound${CS_VERSION}")
     else()
@@ -734,32 +729,27 @@ else()
     endif()
 endif()
 
-# set default user plugin directory (independent of CS_OPCODE_DIR)
+# User plugin discovery follows the released ABI independently of CS_OPCODE_DIR.
 if(APPLE)
     # dir relative to $HOME
     if(USE_DOUBLE)
-      set(DEFAULT_USER_PLUGINDIR "Library/csound/${APIVERSION}/plugins64")
+      set(DEFAULT_USER_PLUGINDIR "Library/csound/${CS_ABI_VERSION}/plugins64")
    else()
-      set(DEFAULT_USER_PLUGINDIR "Library/csound/${APIVERSION}/plugins")
+      set(DEFAULT_USER_PLUGINDIR "Library/csound/${CS_ABI_VERSION}/plugins")
     endif()
 
     add_definitions("-DCS_DEFAULT_USER_PLUGINDIR=\"${DEFAULT_USER_PLUGINDIR}\"")
 endif()
 
-if(CS_OPCODE_DIR STREQUAL "")
 if(APPLE)
     if(BUILD_INSTALLER)
-       	set(CS_FRAMEWORK_FULL_PATH "/Library/Frameworks/${CSOUNDLIB}.framework/Versions/${APIVERSION}/Resources/Opcodes64")
+        get_filename_component(opcode_directory "${PLUGIN_INSTALL_DIR}" NAME)
+        set(CS_FRAMEWORK_FULL_PATH "/Library/Frameworks/${CSOUNDLIB}.framework/Versions/${CS_ABI_VERSION}/Resources/${opcode_directory}")
     else()
         get_filename_component(CS_FRAMEWORK_FULL_PATH ${PLUGIN_INSTALL_DIR} ABSOLUTE)
     endif()
 
-    add_definitions("-DCS_DEFAULT_PLUGINDIR=\"${CS_FRAMEWORK_FULL_PATH}\"")
     set(DEFAULT_OPCODEDIR "${CS_FRAMEWORK_FULL_PATH}")
-endif()
-else()
-   add_definitions("-DCS_DEFAULT_PLUGINDIR=\"${CS_OPCODE_DIR}\"")
-   set(DEFAULT_OPCODEDIR "${CS_OPCODE_DIR}")
 endif()
 
 
@@ -773,12 +763,11 @@ endif()
 
 if(LINUX)
     set(DEFAULT_OPCODEDIR "${PLUGIN_INSTALL_DIR}")
-    add_definitions("-DCS_DEFAULT_PLUGINDIR=\"${DEFAULT_OPCODEDIR}\"")
     # dir relative to $HOME
     if(USE_DOUBLE)
-        set(DEFAULT_USER_PLUGINDIR ".local/lib/csound/${APIVERSION}/plugins64")
+        set(DEFAULT_USER_PLUGINDIR ".local/lib/csound/${CS_ABI_VERSION}/plugins64")
     else()
-        set(DEFAULT_USER_PLUGINDIR ".local/lib/csound/${APIVERSION}/plugins")
+        set(DEFAULT_USER_PLUGINDIR ".local/lib/csound/${CS_ABI_VERSION}/plugins")
     endif()
     add_definitions("-DCS_DEFAULT_USER_PLUGINDIR=\"${DEFAULT_USER_PLUGINDIR}\"")
 endif()
@@ -786,11 +775,21 @@ endif()
 if(WIN32)
     # dir relaive to %LOCALAPPDATA%
     if(USE_DOUBLE)
-        set(DEFAULT_USER_PLUGINDIR "csound/${APIVERSION}/plugins64")
+        set(DEFAULT_USER_PLUGINDIR "csound/${CS_ABI_VERSION}/plugins64")
     else()
-        set(DEFAULT_USER_PLUGINDIR "csound/${APIVERSION}/plugin")
+        set(DEFAULT_USER_PLUGINDIR "csound/${CS_ABI_VERSION}/plugin")
     endif()
     add_definitions("-DCS_DEFAULT_USER_PLUGINDIR=\"${DEFAULT_USER_PLUGINDIR}\"")
+endif()
+
+if("${DEFAULT_OPCODEDIR}" STREQUAL "")
+    set(DEFAULT_OPCODEDIR "${CS_OPCODE_DIR}")
+elseif(NOT "${CS_OPCODE_DIR}" STREQUAL "")
+    set(DEFAULT_OPCODEDIR "${CS_OPCODE_DIR}:${DEFAULT_OPCODEDIR}")
+endif()
+
+if(NOT "${DEFAULT_OPCODEDIR}" STREQUAL "")
+    add_definitions("-DCS_DEFAULT_PLUGINDIR=\"${DEFAULT_OPCODEDIR}\"")
 endif()
 
 if(APPLE OR LINUX)
@@ -1160,6 +1159,8 @@ set(libcsound_SRCS
     OOps/structs.c
     OOps/ugens1.c
     OOps/ugens2.c
+    OOps/wavelet_coeffs.c
+    OOps/wavelets.c
     OOps/ugens3.c
     OOps/ugens4.c
     OOps/ugens5.c
@@ -1380,6 +1381,7 @@ set(stdopcod_SRCS
     Opcodes/savgol.c
     Opcodes/remap.c
     Opcodes/stm.c
+    Opcodes/strlosc.c
     )
 
 set(sock_ops_SRCS
@@ -1511,6 +1513,11 @@ set(LEX_SRC ${CMAKE_CURRENT_SOURCE_DIR}/Engine/csound_orc.lex)
 set(LEX_OUT ${CMAKE_CURRENT_BINARY_DIR}/csound_orclex.c)
 set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/csound_orclex.c
     PROPERTIES COMPILE_FLAGS "-Wno-implicit-fallthrough -Wno-misleading-indentation")
+# Flex 2.6.5's generated input routine narrows a size to int.
+if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+    set_property(SOURCE ${LEX_OUT} APPEND_STRING PROPERTY COMPILE_FLAGS
+        " -Wno-shorten-64-to-32")
+endif()
 
 set(PRELEX_SRC ${CMAKE_CURRENT_SOURCE_DIR}/Engine/csound_pre.lex)
 set(PRELEX_OUT ${CMAKE_CURRENT_BINARY_DIR}/csound_prelex.c)
@@ -1553,6 +1560,7 @@ list(APPEND libcsound_SRCS
     Engine/csound_orc_optimize.c
     Engine/csound_orc_compile.c
     Engine/csound_orc_structs.c
+    Engine/csound_pre_shared.c
     Engine/new_orc_parser.c
     Engine/symbtab.c)
 
@@ -1563,6 +1571,7 @@ list(APPEND libcsound_static_SRCS
     Engine/csound_orc_optimize.c
     Engine/csound_orc_compile.c
     Engine/csound_orc_structs.c
+    Engine/csound_pre_shared.c
     Engine/new_orc_parser.c
     Engine/symbtab.c)
 
@@ -1597,51 +1606,35 @@ if(MSVC)
         COMPILE_FLAGS -DYY_NO_UNISTD_H)
 endif()
 
-# Handling New Score Parser
-
-##list(APPEND libcsound_CFLAGS -DSCORE_PARSER)
-
-#set(YACC_SCOSRC ${CMAKE_CURRENT_SOURCE_DIR}/Engine/csound_sco.y)
-#set(YACC_SCOOUT ${CMAKE_CURRENT_BINARY_DIR}/csound_scoparse.c)
-#set(YACC_SCOOUTH ${CMAKE_CURRENT_BINARY_DIR}/csound_scoparse.h)
-
-#set(LEX_SCOSRC ${CMAKE_CURRENT_SOURCE_DIR}/Engine/csound_sco.lex)
-#set(LEX_SCOOUT ${CMAKE_CURRENT_BINARY_DIR}/csound_scolex.c)
+# Score preprocessor lexer
 
 set(PRELEX_SCOSRC ${CMAKE_CURRENT_SOURCE_DIR}/Engine/csound_prs.lex)
 set(PRELEX_SCOOUT ${CMAKE_CURRENT_BINARY_DIR}/csound_prslex.c)
 
-##message("${CMAKE_CURRENT_BINARY_DIR}/csound_prslex.c")
-##message("${CMAKE_CURRENT_BINARY_DIR}/csound_scolex.c")
-##message("${CMAKE_CURRENT_BINARY_DIR}/csound_scoparse.c")
+# Flex emits an unused fatal handler when YY_FATAL_ERROR is overridden.
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    set_property(SOURCE ${PRELEX_OUT} ${PRELEX_SCOOUT}
+        APPEND_STRING PROPERTY COMPILE_FLAGS " -Wno-unused-function")
+endif()
 
-#add_custom_command(
-#    OUTPUT ${LEX_SCOOUT}
-#    DEPENDS ${LEX_SCOSRC}
-#    COMMAND ${FLEX_EXECUTABLE} ARGS -B -t ${LEX_SCOSRC} > ${LEX_SCOOUT}
-#    )
-
-add_custom_command(
-    OUTPUT ${PRELEX_SCOOUT}
-    DEPENDS ${PRELEX_SCOSRC}
-    COMMAND ${FLEX_EXECUTABLE} ARGS -B -t -d ${PRELEX_SCOSRC} > ${PRELEX_SCOOUT}
-)
-
-#add_custom_command(
-#    OUTPUT ${YACC_SCOOUT} ${YACC_SCOOUTH}
-#    DEPENDS ${YACC_SCOSRC} ${LEX_SCOOUT}
-#    COMMAND ${BISON_EXECUTABLE}
-#    ARGS -pcsound_sco -t -d --report=itemset -o ${YACC_SCOOUT} ${YACC_SCOSRC}
-#    )
+if(LEXER_DEBUG)
+    add_custom_command(
+        OUTPUT ${PRELEX_SCOOUT}
+        DEPENDS ${PRELEX_SCOSRC}
+        COMMAND ${FLEX_EXECUTABLE} ARGS -B -t -d ${PRELEX_SCOSRC} > ${PRELEX_SCOOUT}
+    )
+else()
+    add_custom_command(
+        OUTPUT ${PRELEX_SCOOUT}
+        DEPENDS ${PRELEX_SCOSRC}
+        COMMAND ${FLEX_EXECUTABLE} ARGS -B -t ${PRELEX_SCOSRC} > ${PRELEX_SCOOUT}
+    )
+endif()
 
 list(APPEND libcsound_SRCS ${PRELEX_SCOOUT})
-    #${LEX_SCOOUT} ${YACC_SCOOUT} ${PRELEX_SCOOUT})
 
 list(APPEND libcsound_static_SRCS ${PRELEX_SCOOUT})
-    #${LEX_SCOOUT} ${YACC_SCOOUT} ${PRELEX_SCOOUT})
 
-#set_source_files_properties(${YACC_SCOOUT} GENERATED)
-#set_source_files_properties(${LEX_SCOOUT} GENERATED)
 set_source_files_properties(${PRELEX_SCOOUT} GENERATED)
 if(MSVC)
     set_source_files_properties(${PRELEX_SCOOUT} PROPERTIES
@@ -1660,13 +1653,11 @@ if(BUILD_MULTI_CORE)
 
     list(APPEND libcsound_SRCS
         Engine/cs_new_dispatch.c
-        Engine/cs_par_base.c
-        Engine/cs_par_orc_semantic_analysis.c)
+        Engine/cs_par_base.c)
 
     list(APPEND libcsound_static_SRCS
         Engine/cs_new_dispatch.c
-        Engine/cs_par_base.c
-        Engine/cs_par_orc_semantic_analysis.c)
+        Engine/cs_par_base.c)
 
     list(APPEND libcsound_CFLAGS -DPARCS)
 
@@ -1706,7 +1697,15 @@ if(NOT IOS OR OSXCROSS_TARGET)
     endif()
     target_include_directories(${CSOUNDLIB} PRIVATE ${libcsound_private_include_dirs})
     target_include_directories(${CSOUNDLIB} PUBLIC ${libcsound_public_include_dirs})
-    set_target_properties(${CSOUNDLIB} PROPERTIES SOVERSION ${APIVERSION})
+    if(NOT BARE_METAL AND _csound_library_type STREQUAL "SHARED" AND NOT ANDROID)
+        set_target_properties(${CSOUNDLIB} PROPERTIES
+            VERSION "${CS_RELEASE_VERSION}" SOVERSION "${CS_ABI_VERSION}")
+        if(WIN32)
+            enable_language(RC)
+            configure_file(installer/windows/csound-version.rc.in csound-version.rc @ONLY)
+            target_sources(${CSOUNDLIB} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/csound-version.rc")
+        endif()
+    endif()
 endif()
 
 
@@ -1715,8 +1714,10 @@ endif()
 if(APPLE)
     if(NOT IOS OR OSXCROSS_TARGET)
         target_link_options(${CSOUNDLIB} PRIVATE LINKER:-adhoc_codesign)
-        set_target_properties(${CSOUNDLIB} PROPERTIES FRAMEWORK YES)
-        set_target_properties(${CSOUNDLIB} PROPERTIES FRAMEWORK_VERSION "${APIVERSION}")
+        set_target_properties(${CSOUNDLIB} PROPERTIES FRAMEWORK YES
+            FRAMEWORK_VERSION "${CS_ABI_VERSION}"
+            MACHO_CURRENT_VERSION "${CS_RELEASE_VERSION}"
+            MACHO_COMPATIBILITY_VERSION "${CS_MACHO_COMPATIBILITY_VERSION}")
         set_target_properties(${CSOUNDLIB} PROPERTIES PUBLIC_HEADER
             "${csheaders};${CMAKE_CURRENT_BINARY_DIR}/include/float-version.h;${CMAKE_CURRENT_BINARY_DIR}/include/version.h"
         )
@@ -2062,10 +2063,10 @@ endif()
 
 set (CPACK_PACKAGE_NAME "csound")
 set (CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/COPYING")
-set (CPACK_PACKAGE_VERSION "7.0.0")
-set (CPACK_PACKAGE_VERSION_MAJOR "7")
-set (CPACK_PACKAGE_VERSION_MINOR "0")
-set (CPACK_PACKAGE_VERSION_PATCH "0")
+set(CPACK_PACKAGE_VERSION "${CS_RELEASE_VERSION}")
+set(CPACK_PACKAGE_VERSION_MAJOR "${CS_VERSION}")
+set(CPACK_PACKAGE_VERSION_MINOR "${CS_SUBVER}")
+set(CPACK_PACKAGE_VERSION_PATCH "${CS_PATCHLEVEL}")
 include (CPack)
 
 # Documentation
@@ -2131,8 +2132,8 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/CsoundConfig.cmake"
 # generate and install CsoundConfigVersion.cmake
 write_basic_package_version_file(
     "${CMAKE_CURRENT_BINARY_DIR}/CsoundConfigVersion.cmake"
-    VERSION "${CS_VERSION}.${CS_SUBVER}.${CS_PATCHLEVEL}"
-    COMPATIBILITY AnyNewerVersion
+    VERSION "${CS_RELEASE_VERSION}"
+    COMPATIBILITY SameMajorVersion
 )
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/CsoundConfigVersion.cmake"
     DESTINATION "${CSOUND_CMAKE_INSTALL_DIR}"
@@ -2175,7 +2176,7 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/csound.pc"
 # install samples
 if(APPLE)
     install(DIRECTORY ${CMAKE_SOURCE_DIR}/samples
-            DESTINATION  ${CS_FRAMEWORK_DEST}/${CSOUNDLIB}.framework/Versions/${APIVERSION})
+            DESTINATION  ${CS_FRAMEWORK_DEST}/${CSOUNDLIB}.framework/Versions/${CS_ABI_VERSION})
 else()
     install(DIRECTORY ${CMAKE_SOURCE_DIR}/samples
             DESTINATION ${CMAKE_INSTALL_PREFIX}/share)

@@ -10,13 +10,13 @@
 #include <windows.h>
 #endif
 
-static double now(void)
+static cs_float64 now(void)
 {
 #ifdef _WIN32
   LARGE_INTEGER ticks, frequency;
   if (!QueryPerformanceCounter(&ticks) || !QueryPerformanceFrequency(&frequency))
     return -1;
-  return (double)ticks.QuadPart / (double)frequency.QuadPart;
+  return (cs_float64)ticks.QuadPart / (cs_float64)frequency.QuadPart;
 #else
   struct timespec ticks;
   if (clock_gettime(CLOCK_MONOTONIC, &ticks))
@@ -25,11 +25,11 @@ static double now(void)
 #endif
 }
 
-static double number(const char *text, double minimum, double maximum)
+static cs_float64 number(const char *text, cs_float64 minimum, cs_float64 maximum)
 {
   char *end;
   errno = 0;
-  double value = strtod(text, &end);
+  cs_float64 value = strtod(text, &end);
   if (errno || end == text || *end || !isfinite(value) ||
       value < minimum || value > maximum) {
     fprintf(stderr, "Invalid benchmark argument: %s\n", text);
@@ -40,7 +40,7 @@ static double number(const char *text, double minimum, double maximum)
 
 static int count(const char *text, int minimum, int maximum)
 {
-  double value = number(text, minimum, maximum);
+  cs_float64 value = number(text, minimum, maximum);
   if (value != floor(value)) {
     fprintf(stderr, "Expected a whole number: %s\n", text);
     exit(2);
@@ -65,8 +65,8 @@ int main(int argc, char **argv)
   int block = count(argv[1], 1, 4096);
   int voices = count(argv[2], 1, 1024);
   int length = count(argv[3], 2, 1048576);
-  double frequency = number(argv[4], -192000, 192000);
-  double seconds = number(argv[5], 1, 3600);
+  cs_float64 frequency = number(argv[4], -192000, 192000);
+  cs_float64 seconds = number(argv[5], 1, 3600);
   const int rate = 48000;
   int warmups = (rate + block - 1) / block;
   int blocks = (int)(seconds * rate / block);
@@ -98,18 +98,18 @@ int main(int argc, char **argv)
     if (csoundPerformKsmps(csound))
       goto done;
 
-  double start = now();
+  cs_float64 start = now();
   if (start < 0)
     goto done;
   for (int i = 0; i < blocks; i++)
     if (csoundPerformKsmps(csound))
       goto done;
-  double end = now();
+  cs_float64 end = now();
   if (end <= start)
     goto done;
 
   /* Read the output outside the timed loop and reject a silent failed setup. */
-  double energy = 0;
+  cs_float64 energy = 0;
   const cs_float *output = csoundGetSpout(csound);
   for (int i = 0; i < block; i++) {
     if (!isfinite(output[i]))
@@ -121,7 +121,7 @@ int main(int argc, char **argv)
   printf("sample_bytes=%zu ksmps=%d voices=%d table_size=%d frequency=%.9g "
          "audio_seconds=%.9g elapsed_seconds=%.9g\n",
          sizeof(cs_float), block, voices, length, frequency,
-         (double)blocks * block / rate, end - start);
+         (cs_float64)blocks * block / rate, end - start);
   result = 0;
 done:
   if (result)

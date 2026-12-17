@@ -79,7 +79,7 @@
 
 - (void)updataDisplayData
 {
-    float scalingFactor = 0.9;
+    cs_float32 scalingFactor = 0.9;
     int width = self.frame.size.width;
     int height = self.frame.size.height;
     int middle = (height / 2);
@@ -87,7 +87,7 @@
     displayData = malloc(sizeof(cs_float) * width);
     
     for(int i = 0; i < width; i++) {
-        float percent = i / (float)(width);
+        cs_float32 percent = i / (cs_float32)(width);
         int index = (int)(percent * tableLength);
         displayData[i] = (-(table[index] * middle * scalingFactor) + middle);
     }

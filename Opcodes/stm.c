@@ -1277,19 +1277,88 @@ int32_t graph_current(CSOUND *csound, GRAPH_CURRENT *p) {
     return OK;
 }
 
+#ifdef USE_FLOAT
+/* Divide the exact significands of two binary32 rates. The numerator may
+   need more than 64 bits, so divide it in two 32-bit pieces before applying
+   the rate exponent. Keep the remainder for half-up rounding. */
+static uint64_t stm_fractional_period(uint64_t frames, cs_float engine_sr,
+                                      cs_float local_sr) {
+    if (frames == 0 || !isfinite(engine_sr) || !isfinite(local_sr) ||
+        !(engine_sr > FL(0.0)) || !(local_sr > FL(0.0)))
+        return 0;
+
+    int engine_exp, local_exp;
+    uint32_t engine_sig = (uint32_t)(frexpf(engine_sr, &engine_exp) * 0x1p24f);
+    uint32_t local_sig = (uint32_t)(frexpf(local_sr, &local_exp) * 0x1p24f);
+    uint64_t low = (uint64_t)(uint32_t)frames * engine_sig;
+    uint64_t high = (frames >> 32) * engine_sig + (low >> 32);
+    uint64_t quotient_high = 0;
+    if (UNLIKELY(high > UINT32_MAX)) {
+        quotient_high = high / local_sig;
+        high -= quotient_high * local_sig;
+    }
+    uint64_t tail = (high << 32) | (uint32_t)low;
+    uint64_t quotient_low = tail / local_sig;
+    uint64_t quotient = (quotient_high << 32) | quotient_low;
+    uint32_t remainder = (uint32_t)(tail - quotient_low * local_sig);
+    int shift = engine_exp - local_exp;
+
+    if (shift < 0) {
+        int right = -shift;
+        if (right >= 64) return 0;
+        return (quotient >> right) + ((quotient >> (right - 1)) & 1U);
+    }
+    while (shift-- > 0) {
+        if (quotient > UINT64_MAX / 2U) return UINT64_MAX;
+        quotient <<= 1;
+        remainder <<= 1;
+        if (remainder >= local_sig) {
+            remainder -= local_sig;
+            quotient++;
+        }
+    }
+    if (2U * remainder >= local_sig && quotient < UINT64_MAX) quotient++;
+    return quotient;
+}
+#endif
+
 /* Length of the calling instance's control period, local ksmps / local sr,
    in STM_TIME_UNITS_PER_FRAME units of the engine rate. Oversampled UDOs run
    ksmps frames at sr * factor, undersampled ones scale ksmps and sr together;
    rounding only matters for factors that do not divide the unit. */
 static uint64_t stm_period_time_units(CSOUND *csound, const INSDS *ip) {
-    double units = (double) ip->ksmps * STM_TIME_UNITS_PER_FRAME
-                   * (double) csound->GetEngineSr(csound) / (double) ip->esr;
+    cs_double engine_sr = csound->GetEngineSr(csound);
+    uint64_t frames = (uint64_t) ip->ksmps * STM_TIME_UNITS_PER_FRAME;
+    if (engine_sr == ip->esr) return frames;
+#ifdef USE_FLOAT
+    /* Integer sample rates cover the ordinary resampled-clock case.
+       Round the rational period in ticks without losing fractional ticks
+       to float rounding or promoting the samples to binary64. */
+    if (engine_sr >= FL(1.0) && engine_sr < FL(4294967296.0) &&
+        ip->esr >= FL(1.0) && ip->esr < FL(4294967296.0)) {
+        uint32_t engine_rate = (uint32_t) engine_sr;
+        uint32_t local_rate = (uint32_t) ip->esr;
+        uint32_t half = local_rate / 2U;
+        /* Two 32-bit factors leave enough room for the rounding term.
+           Only very large blocks need the 64-bit overflow check. */
+        if (engine_sr == (cs_double) engine_rate &&
+            ip->esr == (cs_double) local_rate &&
+            (frames <= UINT32_MAX ||
+             frames <= (UINT64_MAX - half) / engine_rate))
+            return (frames * engine_rate + half) / local_rate;
+    }
+    return stm_fractional_period(frames, engine_sr, ip->esr);
+#else
+    cs_float64 units = (cs_float64) ip->ksmps * STM_TIME_UNITS_PER_FRAME
+                   * (cs_float64) engine_sr / (cs_float64) ip->esr;
     return (uint64_t) (units + 0.5);
+#endif
 }
 
 static cs_float stm_time_units_to_seconds(CSOUND *csound, uint64_t units) {
-    return (cs_float) ((double) units
-                       / ((double) csound->GetEngineSr(csound) * STM_TIME_UNITS_PER_FRAME));
+    return (cs_float) ((cs_double) units
+                       / ((cs_double) csound->GetEngineSr(csound) *
+                          (cs_double) STM_TIME_UNITS_PER_FRAME));
 }
 
 /* return the current node id (for orchestra-side dispatch) */

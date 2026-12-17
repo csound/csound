@@ -94,7 +94,7 @@ int main(int argc, char **argv) {
         for (int block = 0; block < 128; ++block)
             check(cs, csoundPerformKsmps(cs));
         const auto end = std::chrono::steady_clock::now();
-        const double ms = std::chrono::duration<double, std::milli>(end - start).count();
+        const cs_float64 ms = std::chrono::duration<cs_float64, std::milli>(end - start).count();
         capture();
         std::printf("{\"step\":%d,\"seconds\":%.6f,\"voices\":%d,"
                     "\"pool_bytes\":%d,\"variables\":%d,\"instance_bytes\":%zu,"

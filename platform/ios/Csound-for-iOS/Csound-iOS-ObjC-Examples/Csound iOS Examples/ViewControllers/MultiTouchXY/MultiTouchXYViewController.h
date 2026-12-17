@@ -30,10 +30,10 @@
 	<CsoundBinding> {
 	
 		int touchIds[10];
-		float touchX[10];
-		float touchY[10];
-		float* touchXPtr[10];
-		float* touchYPtr[10];
+		cs_float32 touchX[10];
+		cs_float32 touchY[10];
+		cs_float* touchXPtr[10];
+		cs_float* touchYPtr[10];
 		UITouch* touchArray[10];
         unsigned long touchesCount;
         

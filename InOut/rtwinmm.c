@@ -22,6 +22,7 @@
 
 #include <windows.h>
 #include "csdl.h"
+#include "rt_audio_wait.h"
 #include "soundio.h"
 
 #ifdef MAXBUFFERS
@@ -41,7 +42,7 @@ typedef struct rtWinMMDevice_ {
     /* record sample conversion function */
     void      (*rec_conv)(int32_t, void*, cs_float*);
     int64_t   prv_time;
-    float     timeConv, bufTime;
+    cs_float32     timeConv, bufTime;
     HGLOBAL   bufferHandles[MAXBUFFERS];
     WAVEHDR   buffers[MAXBUFFERS];
 } rtWinMMDevice;
@@ -219,12 +220,12 @@ static void CS_FLOAT_to_long(int32_t nSmps, cs_float *inBuf, int32_t *outBuf, in
     }
 }
 
-static void CS_FLOAT_to_float(int32_t nSmps, cs_float *inBuf, float *outBuf, int32_t *seed)
+static void CS_FLOAT_to_float(int32_t nSmps, cs_float *inBuf, cs_float32 *outBuf, int32_t *seed)
 {
     (void) seed;
     int32_t n;
     for (n=0; n<nSmps; n++)
-      outBuf[n] = (float) inBuf[n];
+      outBuf[n] = (cs_float32) inBuf[n];
 }
 
 /* sample conversion routines for recording */
@@ -242,7 +243,7 @@ static void long_to_CS_FLOAT(int32_t nSmps, int32_t *inBuf, cs_float *outBuf)
       outBuf[n] = (cs_float) inBuf[n] * (FL(1.0) / (cs_float) 0x80000000UL);
 }
 
-static void float_to_CS_FLOAT(int32_t nSmps, float *inBuf, cs_float *outBuf)
+static void float_to_CS_FLOAT(int32_t nSmps, cs_float32 *inBuf, cs_float *outBuf)
 {
     int32_t n;
     for (n=0; n<nSmps; n++)
@@ -366,8 +367,8 @@ static int32_t open_device(CSOUND *csound,
     if (!is_playback)
       waveInStart(dev->inDev);
     QueryPerformanceFrequency(&pp);
-    dev->timeConv = 1000.0f / (float) large_integer_to_int64(&pp);
-    dev->bufTime = 1000.0f * (float) parm->bufSamp_SW / parm->sampleRate;
+    dev->timeConv = 1000.0f / (cs_float32) large_integer_to_int64(&pp);
+    dev->bufTime = 1000.0f * (cs_float32) parm->bufSamp_SW / parm->sampleRate;
     QueryPerformanceCounter(&pp);
     dev->prv_time = large_integer_to_int64(&pp);
     return 0;
@@ -425,11 +426,11 @@ static void rtplay_(CSOUND *csound, const cs_float *outBuf, int32_t nbytes)
     volatile DWORD  *dwFlags = &(buf->dwFlags);
     LARGE_INTEGER   pp;
     int64_t         curTime;
-    float           timeDiff, timeWait;
+    cs_float32           timeDiff, timeWait;
     int32_t             i, nbufs;
 
     while (!(*dwFlags & WHDR_DONE))
-      Sleep(1);
+      CSOUND_OUTPUT_WAIT(csound, Sleep(1));
     dev->playconv(nbytes / (int32_t) sizeof(cs_float),
                   (cs_float*) outBuf, (void*) buf->lpData, &(dev->seed));
     waveOutWrite(dev->outDev, (LPWAVEHDR) buf, sizeof(WAVEHDR));
@@ -441,7 +442,7 @@ static void rtplay_(CSOUND *csound, const cs_float *outBuf, int32_t nbytes)
 
     QueryPerformanceCounter(&pp);
     curTime = large_integer_to_int64(&pp);
-    timeDiff = (float) (curTime - dev->prv_time) * dev->timeConv;
+    timeDiff = (cs_float32) (curTime - dev->prv_time) * dev->timeConv;
     dev->prv_time = curTime;
     for (i = nbufs = 0; i < dev->nBuffers; i++) {
       if (!(dev->buffers[i].dwFlags & WHDR_DONE))
@@ -450,11 +451,11 @@ static void rtplay_(CSOUND *csound, const cs_float *outBuf, int32_t nbytes)
     if (nbufs <= 1)
       return;
     timeWait = dev->bufTime;
-    timeWait *= (((float) nbufs / (float) dev->nBuffers) * 0.25f + 0.875f);
+    timeWait *= (((cs_float32) nbufs / (cs_float32) dev->nBuffers) * 0.25f + 0.875f);
     timeWait -= timeDiff;
     i = CS_FLOAT2LRND(timeWait);
     if (i > 0)
-      Sleep((DWORD) i);
+      CSOUND_OUTPUT_WAIT(csound, Sleep((DWORD) i));
 }
 
 static void rtclose_(CSOUND *csound)
@@ -741,6 +742,9 @@ static int32_t midi_out_close(CSOUND *csound, void *userData)
       csound->Message(csound, Str("Windows MME real time audio and MIDI module "
                                   "for Csound by Istvan Varga\n"));
 
+    /* A second copy of this module shares the first one's globals. */
+    if (csound->QueryGlobalVariable(csound, "_rtwinmm_globals") != NULL)
+      return 0;
     if (UNLIKELY(csound->CreateGlobalVariable(csound, "_rtwinmm_globals",
                                               sizeof(rtWinMMGlobals)) != 0))
       return err_msg(csound, Str("could not allocate global structure\n"));

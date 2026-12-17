@@ -60,7 +60,7 @@ static int32_t pvsgendyinit(CSOUND *csound, PVSGENDY *p)
       return csound->InitError(csound, "%s\n",
                               Str("pvsgendy: invalid input frame size"));
 
-    stride = p->fin->sliding ? sizeof(cs_float) : sizeof(float);
+    stride = p->fin->sliding ? sizeof(cs_float) : sizeof(cs_float32);
     samples = p->fin->sliding ? CS_KSMPS : 1;
     if (UNLIKELY((size_t)(N + 2) > SIZE_MAX / stride / samples))
       return csound->InitError(csound, "%s\n",
@@ -90,8 +90,8 @@ static int32_t pvsgendy(CSOUND *csound, PVSGENDY *p)
     uint32_t seed = p->seed;
     cs_float   mrate = *p->kmrate;
     cs_float   frate = *p->kfrate;
-    float   *finf = (float *) p->fin->frame.auxp;
-    float   *foutf = (float *) p->fout->frame.auxp;
+    cs_float32   *finf = (cs_float32 *) p->fin->frame.auxp;
+    cs_float32   *foutf = (cs_float32 *) p->fout->frame.auxp;
 
     if (UNLIKELY(finf == NULL || foutf == NULL ||
                  p->fin->frame.size < p->framebytes ||

@@ -88,6 +88,7 @@ typedef struct memAllocBlock_s {
     struct memAllocBlock_s  *prv;       /* previous structure in chain  */
     struct memAllocBlock_s  *nxt;       /* next structure in chain      */
     void                    *base;      /* address to pass to CS_FREE   */
+    size_t                   size;      /* payload bytes, in header padding */
 #ifdef CSOUND_WASI_REALTIME
     CSOUND_WASI_ALLOC_SCOPE *owner;
     struct memAllocBlock_s *owner_prv, *owner_nxt;
@@ -112,10 +113,14 @@ static size_t alloc_bytes(size_t size)
     return (HDR_SIZE + size + MALIGN) & ~(size_t)MALIGN;
 }
 
-/* Only aligned blocks need a stored size and alignment for ReAlloc. This
-   record lives at base, before the padding and the regular block header. */
+size_t csound_allocated_bytes(const void *ptr)
+{
+    return HDR_PTR(ptr)->size;
+}
+
+/* Aligned blocks keep the requested alignment at the allocation base. */
 typedef struct {
-    size_t size, align;
+    size_t align;
 } alignedAllocInfo_t;
 
 static size_t aligned_alloc_bytes(size_t size, size_t align)
@@ -130,7 +135,7 @@ static size_t aligned_alloc_bytes(size_t size, size_t align)
     return overhead + align - 1 + size;
 }
 
-static memAllocBlock_t *alloc_aligned(size_t size, size_t align, size_t bytes)
+static memAllocBlock_t *alloc_aligned(size_t align, size_t bytes)
 {
     const size_t overhead = sizeof(alignedAllocInfo_t) + HDR_SIZE;
     alignedAllocInfo_t *base;
@@ -143,7 +148,6 @@ static memAllocBlock_t *alloc_aligned(size_t size, size_t align, size_t bytes)
     base = CS_CALLOC(bytes, 1);
     if (UNLIKELY(base == NULL)) return NULL;
 
-    base->size = size;
     base->align = align;
     /* Align the data, not the allocation base. Keep the regular header
        immediately before it so Free, ReAlloc and ownership tracking agree. */
@@ -261,6 +265,40 @@ static void memdie(CSOUND *csound, size_t nbytes)
     csound->LongJmp(csound, CSOUND_MEMORY);
 }
 
+/* The lock protects tracking links. Heap operations and payload copies
+   run outside it. As with malloc, the caller owns the block being resized
+   or freed, and reset requires all users to have stopped. */
+static void *track_block(CSOUND *csound, memAllocBlock_t *block, size_t size)
+{
+    block->size = size;
+#ifdef CSOUND_WASI_REALTIME
+    block->owner = NULL;
+#endif
+#ifdef MEMDEBUG
+    block->magic = MEMALLOC_MAGIC;
+    block->ptr = DATA_PTR(block);
+#endif
+    CSOUND_MEM_SPINLOCK
+    block->prv = NULL;
+    block->nxt = MEMALLOC_DB;
+    if (block->nxt != NULL)
+      block->nxt->prv = block;
+    MEMALLOC_DB = block;
+    CSOUND_MEM_SPINUNLOCK
+    return DATA_PTR(block);
+}
+
+/* Caller holds memlock. */
+static void unlink_block(CSOUND *csound, memAllocBlock_t *block)
+{
+    if (block->nxt != NULL)
+      block->nxt->prv = block->prv;
+    if (block->prv != NULL)
+      block->prv->nxt = block->nxt;
+    else
+      MEMALLOC_DB = block->nxt;
+}
+
 void *csoundMalloc(CSOUND *csound, size_t size)
 {
     void  *p;
@@ -279,24 +317,8 @@ void *csoundMalloc(CSOUND *csound, size_t size)
         memdie(csound, size);     /* does a long jump */
         return NULL;
     }
-    /* link into chain */
     ((memAllocBlock_t*) p)->base = p;
-#ifdef CSOUND_WASI_REALTIME
-    ((memAllocBlock_t*) p)->owner = NULL;
-#endif
-#ifdef MEMDEBUG
-    ((memAllocBlock_t*) p)->magic = MEMALLOC_MAGIC;
-    ((memAllocBlock_t*) p)->ptr = DATA_PTR(p);
-#endif
-    CSOUND_MEM_SPINLOCK
-    ((memAllocBlock_t*) p)->prv = (memAllocBlock_t*) NULL;
-    ((memAllocBlock_t*) p)->nxt = (memAllocBlock_t*) MEMALLOC_DB;
-    if (MEMALLOC_DB != NULL)
-      ((memAllocBlock_t*) MEMALLOC_DB)->prv = (memAllocBlock_t*) p;
-    MEMALLOC_DB = (void*) p;
-    CSOUND_MEM_SPINUNLOCK
-    /* return with data pointer */
-    return DATA_PTR(p);
+    return track_block(csound, p, size);
 }
 
 void *csoundMalloc_debug(CSOUND *csound, size_t size, char *file, int32_t line)
@@ -325,24 +347,8 @@ void *csoundCalloc(CSOUND *csound, size_t size)
       memdie(csound, size);     /* does longjump */
       return NULL;
     }
-    /* link into chain */
     ((memAllocBlock_t*) p)->base = p;
-#ifdef CSOUND_WASI_REALTIME
-    ((memAllocBlock_t*) p)->owner = NULL;
-#endif
-#ifdef MEMDEBUG
-    ((memAllocBlock_t*) p)->magic = MEMALLOC_MAGIC;
-    ((memAllocBlock_t*) p)->ptr = DATA_PTR(p);
-#endif
-    CSOUND_MEM_SPINLOCK
-    ((memAllocBlock_t*) p)->prv = (memAllocBlock_t*) NULL;
-    ((memAllocBlock_t*) p)->nxt = (memAllocBlock_t*) MEMALLOC_DB;
-    if (MEMALLOC_DB != NULL)
-      ((memAllocBlock_t*) MEMALLOC_DB)->prv = (memAllocBlock_t*) p;
-    MEMALLOC_DB = (void*) p;
-    CSOUND_MEM_SPINUNLOCK
-    /* return with data pointer */
-    return DATA_PTR(p);
+    return track_block(csound, p, size);
 }
 
 void *csoundCalloc_debug(CSOUND *csound, size_t size, char *file, int32_t line)
@@ -365,28 +371,12 @@ void *csoundCallocAligned(CSOUND *csound, size_t size, size_t align) {
     }
 #endif
     /* allocate memory */
-    if (UNLIKELY((p = alloc_aligned(size, align, bytes)) == NULL)) {
+    if (UNLIKELY((p = alloc_aligned(align, bytes)) == NULL)) {
       csound->ErrorMsg(csound, Str("CallocAligned failed: "));
       memdie(csound, size);     /* does longjump */
       return NULL;
     }
-    /* link into chain */
-#ifdef CSOUND_WASI_REALTIME
-    ((memAllocBlock_t*) p)->owner = NULL;
-#endif
-#ifdef MEMDEBUG
-    ((memAllocBlock_t*) p)->magic = MEMALLOC_MAGIC;
-    ((memAllocBlock_t*) p)->ptr = DATA_PTR(p);
-#endif
-    CSOUND_MEM_SPINLOCK
-    ((memAllocBlock_t*) p)->prv = (memAllocBlock_t*) NULL;
-    ((memAllocBlock_t*) p)->nxt = (memAllocBlock_t*) MEMALLOC_DB;
-    if (MEMALLOC_DB != NULL)
-      ((memAllocBlock_t*) MEMALLOC_DB)->prv = (memAllocBlock_t*) p;
-    MEMALLOC_DB = (void*) p;
-    CSOUND_MEM_SPINUNLOCK
-    /* return with data pointer */
-    return DATA_PTR(p);
+    return track_block(csound, p, size);
 }
 
 
@@ -407,36 +397,24 @@ void csoundFree(CSOUND *csound, void *p)
       if (cur->ptr == p) { pp = cur; break; }
       cur = cur->nxt;
     }
-    CSOUND_MEM_SPINUNLOCK
-    if (UNLIKELY(pp == NULL || pp->magic != MEMALLOC_MAGIC || pp->ptr != p)) {
-      if (pp != NULL && pp->magic != MEMALLOC_MAGIC) {
+    if (UNLIKELY(pp == NULL || pp->magic != MEMALLOC_MAGIC)) {
+      CSOUND_MEM_SPINUNLOCK
+      if (pp != NULL)
         csound->Warning(csound, Str("csound->Free() called with corrupted pointer (%p)\n"),
                         p);
-      }
       return;
     }
     pp->magic = 0;
-    CSOUND_MEM_SPINLOCK
 #else
     pp = HDR_PTR(p);
     CSOUND_MEM_SPINLOCK
 #endif
-    /* unlink from chain */
 #ifdef CSOUND_WASI_REALTIME
     unlink_owner(pp);
 #endif
-    {
-      memAllocBlock_t *prv = pp->prv, *nxt = pp->nxt;
-      if (nxt != NULL)
-        nxt->prv = prv;
-      if (prv != NULL)
-        prv->nxt = nxt;
-      else
-        MEMALLOC_DB = (void*)nxt;
-    }
-    /* free memory */
-    CS_FREE(pp->base);
+    unlink_block(csound, pp);
     CSOUND_MEM_SPINUNLOCK
+    CS_FREE(pp->base);
 }
 
 void csoundFree_debug(CSOUND *csound, void *ans, char *file, int32_t line)
@@ -465,78 +443,77 @@ void *csoundRealloc(CSOUND *csound, void *oldp, size_t size)
       return NULL;
     }
     pp = HDR_PTR(oldp);
-    /* Keep the live list locked while realloc can move its block header.
-       Other threads must not follow the old links before we repair them. */
-    CSOUND_MEM_SPINLOCK
 #ifdef MEMDEBUG
     if (UNLIKELY(pp->magic != MEMALLOC_MAGIC || pp->ptr != oldp)) {
-      CSOUND_MEM_SPINUNLOCK
       csound->DebugMsg(csound, " *** internal error: csoundRealloc() called with invalid "
                       "pointer (%p)\n", oldp);
-      /* exit() is ugly, but this is a fatal error that can only occur */
-      /* as a result of a bug */
       exit(-1);
     }
-    /* mark old header as invalid */
-    pp->magic = 0;
-    pp->ptr = NULL;
 #endif
-    /* allocate memory */
-    if (pp->base == pp) {
-      p = CS_REALLOC((void*) pp, bytes);
-      if (p != NULL) ((memAllocBlock_t*)p)->base = p;
+    CSOUND_MEM_SPINLOCK
+    if (pp->base == pp
+#ifdef CSOUND_WASI_REALTIME
+        && pp->owner == NULL
+#endif
+       ) {
+      /* realloc may invalidate the header. Do not retain links to either
+         neighbour across the unlocked interval. Restore tracking on failure
+         before reporting the error, which may longjmp. */
+      unlink_block(csound, pp);
+      CSOUND_MEM_SPINUNLOCK
+      p = CS_REALLOC(pp, bytes);
+      if (LIKELY(p != NULL)) {
+        ((memAllocBlock_t *)p)->base = p;
+        return track_block(csound, p, size);
+      }
+      track_block(csound, pp, pp->size);
     }
     else {
-      alignedAllocInfo_t *info = (alignedAllocInfo_t*)pp->base;
-      memAllocBlock_t *newblock = alloc_aligned(
-          size, info->align, aligned_alloc_bytes(size, info->align));
-      p = newblock;
-      if (newblock != NULL) {
-        void *base = newblock->base;
-        memcpy(DATA_PTR(newblock), oldp, size < info->size ? size : info->size);
-        /* Preserve list links and any WASI allocation owner. The common
-           code below repairs their pointers after moving the header. */
-        *newblock = *pp;
-        newblock->base = base;
+      /* A moved aligned block must retain its alignment. A parser-owned
+         block must keep its position in the scope's disposal order. */
+      CSOUND_MEM_SPINUNLOCK
+      memAllocBlock_t *replacement;
+#ifdef CSOUND_WASI_REALTIME
+      if (pp->base == pp) {
+        replacement = CS_MALLOC(bytes);
+        if (replacement != NULL) replacement->base = replacement;
+      }
+      else
+#endif
+      {
+        size_t align = ((alignedAllocInfo_t *)pp->base)->align;
+        replacement = alloc_aligned(align, aligned_alloc_bytes(size, align));
+      }
+      if (replacement != NULL) {
+        void *base = replacement->base;
+        memcpy(DATA_PTR(replacement), oldp, size < pp->size ? size : pp->size);
+        /* Neighbours can change while allocating. Read and replace all
+           links together, only after allocation and copying succeeded. */
+        CSOUND_MEM_SPINLOCK
+        *replacement = *pp;
+        replacement->base = base;
+        replacement->size = size;
+#ifdef MEMDEBUG
+        replacement->ptr = DATA_PTR(replacement);
+#endif
+#ifdef CSOUND_WASI_REALTIME
+        if (pp->owner != NULL) {
+          if (pp->owner_prv != NULL) pp->owner_prv->owner_nxt = replacement;
+          else pp->owner->allocations = replacement;
+          if (pp->owner_nxt != NULL) pp->owner_nxt->owner_prv = replacement;
+        }
+#endif
+        if (pp->nxt != NULL) pp->nxt->prv = replacement;
+        if (pp->prv != NULL) pp->prv->nxt = replacement;
+        else MEMALLOC_DB = replacement;
+        CSOUND_MEM_SPINUNLOCK
         CS_FREE(pp->base);
+        return DATA_PTR(replacement);
       }
     }
-    if (UNLIKELY(p == NULL)) {
-#ifdef MEMDEBUG
-      /* alloc failed, restore original header */
-      pp->magic = MEMALLOC_MAGIC;
-      pp->ptr = oldp;
-#endif
-      CSOUND_MEM_SPINUNLOCK
-      csound->ErrorMsg(csound, Str("Realloc failed: "));
-      memdie(csound, size);
-      return NULL;
-    }
-    /* create new header and update chain pointers */
-    pp = (memAllocBlock_t*) p;
-#ifdef CSOUND_WASI_REALTIME
-    if (pp->owner != NULL) {
-      if (pp->owner_prv != NULL) pp->owner_prv->owner_nxt = pp;
-      else pp->owner->allocations = pp;
-      if (pp->owner_nxt != NULL) pp->owner_nxt->owner_prv = pp;
-    }
-#endif
-#ifdef MEMDEBUG
-    pp->magic = MEMALLOC_MAGIC;
-    pp->ptr = DATA_PTR(pp);
-#endif
-    {
-      memAllocBlock_t *prv = pp->prv, *nxt = pp->nxt;
-      if (nxt != NULL)
-        nxt->prv = pp;
-      if (prv != NULL)
-        prv->nxt = pp;
-      else
-        MEMALLOC_DB = (void*) pp;
-    }
-    CSOUND_MEM_SPINUNLOCK
-    /* return with data pointer */
-    return DATA_PTR(pp);
+    csound->ErrorMsg(csound, Str("Realloc failed: "));
+    memdie(csound, size);
+    return NULL;
 }
 
 void *csoundRealloc_debug(CSOUND *csound, void *oldp, size_t size, char *file, int32_t line)
@@ -544,6 +521,33 @@ void *csoundRealloc_debug(CSOUND *csound, void *oldp, size_t size, char *file, i
     void *p = csoundRealloc(csound, oldp, size);
     csound->DebugMsg(csound, "Realloc %p->%p (%zu) %s:%d\n", oldp, p, size, file, line);
     return p;
+}
+
+/* For tests: what Csound holds until a reset, counted and looked up without
+   knowing the block header above. */
+size_t csound_tracked_block_count(CSOUND *csound)
+{
+    size_t count = 0;
+    memAllocBlock_t *pp;
+
+    CSOUND_MEM_SPINLOCK
+    for (pp = (memAllocBlock_t*) MEMALLOC_DB; pp != NULL; pp = pp->nxt)
+      count++;
+    CSOUND_MEM_SPINUNLOCK
+    return count;
+}
+
+int32_t csound_is_tracked_block(CSOUND *csound, const void *p)
+{
+    int32_t found = 0;
+    memAllocBlock_t *pp;
+
+    CSOUND_MEM_SPINLOCK
+    for (pp = (memAllocBlock_t*) MEMALLOC_DB; pp != NULL && !found;
+         pp = pp->nxt)
+      found = DATA_PTR(pp) == p;
+    CSOUND_MEM_SPINUNLOCK
+    return found;
 }
 
 void memreset(CSOUND *csound)

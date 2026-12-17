@@ -1,5 +1,5 @@
 # CSOUND
-Version 7.0.0 (beta)
+Version 7.1.0 (beta)
 
 This is the develop branch of the Csound main code repository. The
 latest beta installers for MacOS, iOS, and Windows can be

@@ -25,7 +25,7 @@
 
 typedef struct {
   PVSDAT  header;
-  float   *data;
+  cs_float32   *data;
   uint32  frames;
 } FSIG_HANDLE;
 
@@ -63,14 +63,14 @@ static int32_t pvsbufferset(CSOUND *csound, PVSBUFFER *p)
     p->handle->header.framecount = p->fin->framecount;
     p->nframes = p->handle->frames = (*p->len) * CS_ESR/hop;
     if (p->buffer.auxp == NULL ||
-        p->buffer.size < sizeof(float) * (N + 2) * p->nframes)
-      csound->AuxAlloc(csound, (N + 2) * sizeof(float) * p->nframes, &p->buffer);
+        p->buffer.size < sizeof(cs_float32) * (N + 2) * p->nframes)
+      csound->AuxAlloc(csound, (N + 2) * sizeof(cs_float32) * p->nframes, &p->buffer);
     else
-      memset(p->buffer.auxp, 0, (N + 2) * sizeof(float) * p->nframes);
+      memset(p->buffer.auxp, 0, (N + 2) * sizeof(cs_float32) * p->nframes);
 
     p->handle->header.frame.auxp = p->buffer.auxp;
     p->handle->header.frame.size = p->buffer.size;
-    p->handle->data = (float *)  p->buffer.auxp;
+    p->handle->data = (cs_float32 *)  p->buffer.auxp;
 
 
     while ((phandle = (FSIG_HANDLE **)csound->QueryGlobalVariable(csound,varname))
@@ -99,11 +99,11 @@ static int32_t pvsbufferset(CSOUND *csound, PVSBUFFER *p)
 
 static int32_t pvsbufferproc(CSOUND *csound, PVSBUFFER *p)
 {
-     float *fin = p->fin->frame.auxp;
+     cs_float32 *fin = p->fin->frame.auxp;
 
     if (p->lastframe < p->fin->framecount) {
       int32 framesize = p->fin->N + 2, i;
-      float *fout = (float *) p->buffer.auxp;
+      cs_float32 *fout = (cs_float32 *) p->buffer.auxp;
       fout += framesize*p->cframes;
       for (i=0;i < framesize; i+=2) {
         fout[i] = fin[i];
@@ -168,8 +168,8 @@ static int32_t pvsbufreadset(CSOUND *csound, PVSBUFFERREAD *p)
     }
 
     if (p->fout->frame.auxp == NULL ||
-         p->fout->frame.size < sizeof(float) * (N + 2))
-          csound->AuxAlloc(csound, (N + 2) * sizeof(float), &p->fout->frame);
+         p->fout->frame.size < sizeof(cs_float32) * (N + 2))
+          csound->AuxAlloc(csound, (N + 2) * sizeof(cs_float32), &p->fout->frame);
 
     p->fout->sliding = 0;
     p->scnt = p->fout->overlap;
@@ -182,7 +182,7 @@ static int32_t pvsbufreadset(CSOUND *csound, PVSBUFFERREAD *p)
     uint32_t posi, frames;
     cs_float pos, sr = CS_ESR, frac;
     FSIG_HANDLE *handle =  p->handle, **phandle;
-    float *fout, *buffer;
+    cs_float32 *fout, *buffer;
     int32_t strt = *p->strt, end = *p->end, i, N;
     uint32_t overlap;
     p->iclear = *p->clear;
@@ -201,13 +201,13 @@ static int32_t pvsbufreadset(CSOUND *csound, PVSBUFFERREAD *p)
 
    if (handle == NULL) goto err1;
 
-   fout = (float *) p->fout->frame.auxp,
+   fout = (cs_float32 *) p->fout->frame.auxp,
      buffer = handle->data;
    N = p->fout->N;
    overlap = p->fout->overlap;
 
    if (p->scnt >= overlap){
-     float *frame1, *frame2;
+     cs_float32 *frame1, *frame2;
      strt /= (sr/N);
      end /= (sr/N);
      // the ranges are originally being used at 1/2 target freqs
@@ -218,7 +218,7 @@ static int32_t pvsbufreadset(CSOUND *csound, PVSBUFFERREAD *p)
      frames = handle->frames;
      pos = *p->ktime*(sr/overlap);
 
-     if (p->iclear) memset(fout, 0, sizeof(float)*(N+2));
+     if (p->iclear) memset(fout, 0, sizeof(cs_float32)*(N+2));
      while (pos >= frames) pos -= frames;
      while (pos < 0) pos += frames;
      posi = (int32_t) pos;
@@ -257,7 +257,7 @@ static int32_t pvsbufreadproc2(CSOUND *csound, PVSBUFFERREAD *p)
     FSIG_HANDLE *handle =  p->handle, **phandle;
     cs_float    frac, *tab1, *tab2, *tab;
     FUNC     *ftab;
-    float    *fout, *buffer;
+    cs_float32    *fout, *buffer;
     uint32_t overlap, i;
     int32_t      N;
 
@@ -274,12 +274,12 @@ static int32_t pvsbufreadproc2(CSOUND *csound, PVSBUFFERREAD *p)
     }
 
     if (UNLIKELY(handle == NULL)) goto err1;
-    fout = (float *) p->fout->frame.auxp,
+    fout = (cs_float32 *) p->fout->frame.auxp,
     buffer = handle->data;
     N = p->fout->N;
     overlap = p->fout->overlap;
     if (p->scnt >= overlap) {
-      float *frame1, *frame2;
+      cs_float32 *frame1, *frame2;
       frames = handle->frames;
       ftab = csound->FTFind(csound, p->strt);
       if (UNLIKELY(ftab==NULL))

@@ -59,7 +59,7 @@ typedef struct {
 
     cs_float   frPktim, frPrtim, scale, asr, lastPex;
     cs_float   PvMaxAmp;
-    float   *frPtr, *pvcopy;
+    cs_float32   *frPtr, *pvcopy;
     FUNC    *AmpGateFunc;
     AUXCH   auxch;
     cs_float   *lastPhase; /* [PVDATASIZE] Keep track of cum. phase */

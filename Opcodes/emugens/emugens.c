@@ -2099,6 +2099,14 @@ arrayreshape(CSOUND *csound, ARRAYRESHAPE *p) {
                  != OK)) {
       return NOTOK;
     }
+    /* The sidecar keeps the owner's original size metadata; reallocating it
+       while slices are live would corrupt ownership bookkeeping and cleanup.
+       Rewriting the sizes in place (same dimension count) stays allowed. */
+    if (UNLIKELY(csound_array_layout_is_shared(a) &&
+                 a->dimensions != numdims)) {
+      return INITERR(Str("reshapearray: cannot reshape an array while shared "
+                         "views are live\n"));
+    }
 
     if(a->dimensions != numdims) {
         int32_t *resized = csound->ReAlloc(

@@ -162,6 +162,7 @@ class WorkletSinglethreadWorker extends AudioWorkletProcessor {
       wasmDataURI,
       withPlugins,
       messagePort: this.workerMessagePort,
+      monotonicNow: () => globalThis["currentTime"] * 1000,
     });
     if (this.isTerminated) throw new Error("Csound instance terminated during initialization");
     this.wasm = wasm;

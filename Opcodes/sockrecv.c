@@ -935,7 +935,7 @@ static int32_t oscraw_parse_message(CSOUND *csound, RAWOSC *p,
       str = csound_string_array_element(out, *count);
       switch (types[i]) {
       case 'f': {
-        float value;
+        cs_float32 value;
         if (oscraw_read_u32(&cursor, end, &raw) != OK) return NOTOK;
         memcpy(&value, &raw, sizeof(value));
         if (oscraw_reserve(csound, str, 31) != OK)

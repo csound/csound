@@ -31,7 +31,6 @@ void corfile_flush(CSOUND*,CORFIL *f);
 void corfile_rm(CSOUND*,CORFIL **ff);
 int32_t corfile_getc(CORFIL *f);
 void corfile_ungetc(CORFIL *f);
-char *corfile_fgets(char *b, int32_t len, CORFIL *f);
 #define corfile_ungetc(f)  (--f->p)
 cs_float corfile_get_flt(CORFIL *f);
 void corfile_reset(CORFIL *f);
@@ -52,7 +51,6 @@ void corfile_set(CORFIL *f, int32_t n);
 #define corfile_set(f,n) (f->p = n)
 void corfile_seek(CORFIL *f, int32_t n, int32_t dir);
 void corfile_preputs(CSOUND *csound, const char *s, CORFIL *f);
-void add_corfile(CSOUND* csound, CORFIL *smpf, char *filename);
 CORFIL *copy_string_to_corefile(CSOUND *csound, const char *string,
                                 int32_t fromScore);
 #endif

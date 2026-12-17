@@ -28,7 +28,7 @@ char* csoundGetArgString(CSOUND *csound, cs_float p)
 {
     int32 n;
     char *ss;
-    INSDS* ip = csound->ids->insdshead;
+    INSDS* ip = opcode_execution_instrument(csound);
     while (ip->opcod_iobufs != NULL) {
       ip = ((OPCOD_IOBUFS*)ip->opcod_iobufs)->parent_ip;
     }
@@ -36,29 +36,7 @@ char* csoundGetArgString(CSOUND *csound, cs_float p)
     if (ss == NULL)   /* none: no string behind the code */
       return NULL;
 
-#ifdef USE_DOUBLE
-    {
-      union {
-        cs_float d;
-        int32 i[2];
-      } ch;
-      ch.d = p;
-      if (byte_order()==0)
-        n = ch.i[1]&0xffff;
-      else
-        n = ch.i[0]&0xffff;
-      //printf("UNION %.8x %.8x\n", ch.i[0], ch.i[1]);
-    }
-#else
-    {
-      union {
-        cs_float d;
-        int32 j;
-      } ch;
-      ch.d = p; n = ch.j&0xffff;
-      //printf("SUNION %.8x \n", ch.j);
-    }
-#endif
+    n = csound_decode_sstrcod(p);
     while (n-- > 0) {
       ss += strlen(ss)+1;
     }
@@ -70,29 +48,10 @@ char* get_string_arg_from_evt(CSOUND *csound, cs_float p, EVTBLK *evt)
 {
     int32 n;
     char *ss = evt->strarg;
-#ifdef USE_DOUBLE
-    {
-      union {
-        cs_float d;
-        int32 i[2];
-      } ch;
-      ch.d = p;
-      if (byte_order()==0)
-        n = ch.i[1]&0xffff;
-      else
-        n = ch.i[0]&0xffff;
-      //printf("UNION %.8x %.8x\n", ch.i[0], ch.i[1]);
-    }
-#else
-    {
-      union {
-        cs_float d;
-        int32 j;
-      } ch;
-      ch.d = p; n = ch.j&0xffff;
-      //printf("SUNION %.8x \n", ch.j);
-    }
-#endif
+    IGN(csound);
+    if (ss == NULL)
+      return NULL;
+    n = csound_decode_sstrcod(p);
     while (n-- > 0) {
       ss += strlen(ss)+1;
     }
@@ -119,23 +78,8 @@ void set_evt_strarg(CSOUND *csound, EVTBLK *e, int32_t pcnt, const
     memcpy(e->strarg + offset, str, strsiz);
   }
 
-#ifdef USE_DOUBLE              
-  int32_t sel = (byte_order()+1)&1;
-  union {
-    cs_float d;
-    int32 i[2];
-  } ch;
-  ch.d = SSTRCOD; ch.i[sel] += scnt++;
-  e->p[pcnt] = ch.d;           /* set as string with count */
-#else
-  union {
-    cs_float d;
-    int32 i;
-  } ch;
-  ch.d = SSTRCOD; ch.i += scnt++;
-  e->p[pcnt] = ch.d;           /* set as string with count */
-#endif
- e->scnt = scnt;
+  e->p[pcnt] = csound_encode_sstrcod(scnt++); /* set as string with count */
+  e->scnt = scnt;
 }
 
 
@@ -145,7 +89,7 @@ static void dumpline(CSOUND *);
 static void flushline(CSOUND *csound)   /* flush scorefile to next newline */
 {
     int32_t     c;
-    while ((c = corfile_getc(csound->scstr)) != '\0' && c != '\n')
+    while ((c = corfile_getc(csound->scstr)) != EOF && c != '\0' && c != '\n')
         ;
 }
 
@@ -167,8 +111,16 @@ static int32_t scanflt(CSOUND *csound, cs_float *pfld)
         sstrp = csound->sstrbuf = csound->Malloc(csound, csound->strsiz=SSTRSIZ);
       while (n--!=0) sstrp += strlen(sstrp)+1;
       n = (int32_t) (sstrp-csound->sstrbuf);
-      while ((c = corfile_getc(csound->scstr)) != '"') {
-        if (c=='\\') { c = corfile_getc(csound->scstr);
+      if (n > csound->strsiz-10) {      /* an empty string grows it nowhere */
+        csound->sstrbuf = csound->ReAlloc(csound, csound->sstrbuf,
+                                          csound->strsiz+=SSTRSIZ);
+        sstrp = csound->sstrbuf+n;
+      }
+      while ((c = corfile_getc(csound->scstr)) != '"' && c != EOF) {
+        if (c=='\\') {
+          c = corfile_getc(csound->scstr);
+          if (UNLIKELY(c == EOF))
+            break;
           switch (c) {
           case '"': c = '"'; break;
           case '\'': c = '\''; break;
@@ -190,36 +142,18 @@ static int32_t scanflt(CSOUND *csound, cs_float *pfld)
           sstrp = csound->sstrbuf+n;
         }
       }
+      if (UNLIKELY(c != '"')) {
+        csound->ErrorMsg(csound, Str("ERROR: unterminated string in scoreline\n"));
+        return(0);
+      }
       *sstrp++ = '\0';
-#ifdef USE_DOUBLE
-      {
-        int32_t sel = (byte_order()+1)&1;
-        union {
-          cs_float d;
-          int32 i[2];
-        } ch;
-        ch.d = SSTRCOD;
-        //printf("**** %.8x %.8x\n", ch.i[0], ch.i[1]);
-        ch.i[sel] += csound->scnt++;
-        *pfld = ch.d;           /* set as string with count */
-        //printf("***  %.8x %.8x\n", ch.i[0], ch.i[1]);
-      }
-#else
-      {
-        union {
-          cs_float d;
-          int32 j;
-        } ch;
-        ch.d = SSTRCOD;
-        //printf("****** %.8x\n", ch.j);
-        ch.j += csound->scnt++;
-        *pfld = ch.d;           /* set as string with count */
-      }
-#endif
+      *pfld = csound_encode_sstrcod(csound->scnt++); /* set as string with count */
       csound->sstrlen = (int32_t) (sstrp - csound->sstrbuf);  /*    & overall length  */
       //printf("csound->sstrlen = %d\n", csound->sstrlen);
       return(1);
     }
+    if (UNLIKELY(c == EOF))
+      return(0);
     if (UNLIKELY(!((c>='0' && c<='9') || c=='+' || c=='-' || c=='.'))) {
       corfile_ungetc(csound->scstr);
       csound->Message(csound,
@@ -240,24 +174,65 @@ static int32_t scanflt(CSOUND *csound, cs_float *pfld)
 static void dumpline(CSOUND *csound)    /* print the line while flushing it */
 {
     int32_t     c;
-    while ((c = corfile_getc(csound->scstr)) != '\0' && c != '\n') {
+    while ((c = corfile_getc(csound->scstr)) != EOF && c != '\0' && c != '\n') {
       csound->Message(csound, "%c", c);
     }
     csound->Message(csound, Str("\n\tremainder of line flushed\n"));
 }
 
 
+/* Keep one buffer for the engine's working event. Threaded note init
+   copies the p-fields into its own event before this buffer is reused. */
+static size_t prepare_pfields(CSOUND *csound, EVTBLK *e, int32_t has_score)
+{
+  size_t capacity = has_score ? PMAX + 1U : 3U;
+  if (e == &csound->evt) {
+    if (e->p != NULL && csound->Free == csoundFree) {
+      capacity = csound_allocated_bytes(e->p) / sizeof(cs_float);
+      memset(e->p, 0, capacity * sizeof(cs_float));
+      return capacity;
+    }
+    capacity = 16;
+  }
+  /* Other callers own each returned allocation. */
+  e->p = csound->Calloc(csound, capacity * sizeof(cs_float));
+  return capacity;
+}
+
+static cs_float *grow_pfields(CSOUND *csound, EVTBLK *e, const cs_float *field,
+                              size_t *capacity)
+{
+  const size_t offset = (size_t)(field - e->p);
+  size_t max_capacity = (size_t)INT32_MAX + 1;
+  if (max_capacity > SIZE_MAX / sizeof(cs_float))
+    max_capacity = SIZE_MAX / sizeof(cs_float);
+  if (UNLIKELY(*capacity >= max_capacity)) {
+    csound->Die(csound, Str("Out of Memory\n"));
+    return NULL;
+  }
+  size_t next = *capacity <= max_capacity / 2 ? *capacity * 2 : max_capacity;
+  cs_float *fields = csound->ReAlloc(csound, e->p, next * sizeof(cs_float));
+  if (UNLIKELY(fields == NULL)) {
+    csound->Die(csound, Str("Out of Memory\n"));
+    return NULL;
+  }
+  memset(fields + *capacity, 0, (next - *capacity) * sizeof(cs_float));
+  e->p = fields;
+  *capacity = next;
+  return fields + offset;
+}
+
 int32_t rdscor(CSOUND *csound, EVTBLK *e) /* read next score-line from scorefile */
 /*  & maintain section warped status   */
 {                                     /*      presumes good format if warped */
   cs_float   *pp, *plim;
   int32_t c;
-  int msize = PMAX;
+  const int32_t has_score = csound->scstr != NULL &&
+                            csound->scstr->body[0] != '\0';
+  size_t capacity = prepare_pfields(csound, e, has_score);
   e->pinstance = NULL;
-  if (csound->scstr == NULL ||
-      csound->scstr->body[0] == '\0') {   /* if no concurrent scorefile  */
+  if (!has_score) {
     e->opcod = 'f';             /*     return an 'f 0 3600'    */
-    e->p = csound->Calloc(csound, sizeof(cs_float)*3);
     e->p[1] = FL(0.0);
     e->p[2] = FL(INF);
     e->p2orig = FL(INF);
@@ -265,8 +240,6 @@ int32_t rdscor(CSOUND *csound, EVTBLK *e) /* read next score-line from scorefile
 
     return(1);
   }
-    
-  e->p = csound->Calloc(csound, sizeof(cs_float)*(msize+1));
   /* else read the real score */
   while ((c = corfile_getc(csound->scstr)) != '\0') {
     csound->scnt = 0;
@@ -288,26 +261,18 @@ int32_t rdscor(CSOUND *csound, EVTBLK *e) /* read next score-line from scorefile
     unwarped:
       e->opcod = c;         /*  UNWARPED scorefile:         */
       pp = &e->p[0];
-      plim = &e->p[PMAX];             /*    caution, irregular format */  
+      plim = e->p + capacity - 1;
       while (1) {
         while ((c = corfile_getc(csound->scstr))==' ' ||
                c=='\t'); /* eat whitespace */
         if (c == ';') { flushline(csound); break; } /* comments? skip */
-        if (c == '\n' || c == '\0')   break;    /* newline? done  */
+        if (c == '\n' || c == '\0' || c == EOF) break; /* newline? done */
         corfile_ungetc(csound->scstr);          /* pfld:  back up */
         if (!scanflt(csound, ++pp))  break;     /*   & read value */
         if (UNLIKELY(pp >= plim)) {
-          size_t ofs;
-          ofs = pp - e->p;
-          msize += PMAX;
-          e->p =  (cs_float*) csound->ReAlloc(csound, e->p,
-                                           sizeof(cs_float)*(msize+1));
-          if (UNLIKELY(e->p==NULL)) {
-            fprintf(stderr, Str("Out of Memory\n"));
-            exit(7);
-          }
-          pp = e->p + ofs;
-          plim = e->p + msize;
+          pp = grow_pfields(csound, e, pp, &capacity);
+          if (UNLIKELY(pp == NULL)) return 0;
+          plim = e->p + capacity - 1;
         }
       }
       e->p2orig = e->p[2];                 /* now go count the pfields */
@@ -323,31 +288,23 @@ int32_t rdscor(CSOUND *csound, EVTBLK *e) /* read next score-line from scorefile
       if (!csound->warped) goto unwarped;
       e->opcod = c;                                       /* opcod */
       pp = &e->p[0];
-      plim = &e->p[PMAX];
-      if (corfile_getc(csound->scstr) != '\n' &&
+      plim = e->p + capacity - 1;
+      if ((c = corfile_getc(csound->scstr)) != '\n' && c != EOF &&
           scanflt(csound, ++pp))         /* p1      */
-        if (corfile_getc(csound->scstr) != '\n' &&
+        if ((c = corfile_getc(csound->scstr)) != '\n' && c != EOF &&
             scanflt(csound, &e->p2orig)) /* p2 orig */
-          if (corfile_getc(csound->scstr) != '\n' &&
+          if ((c = corfile_getc(csound->scstr)) != '\n' && c != EOF &&
               scanflt(csound, ++pp))     /* p2 warp */
-            if (corfile_getc(csound->scstr) != '\n' &&
+            if ((c = corfile_getc(csound->scstr)) != '\n' && c != EOF &&
                 scanflt(csound, &e->p3orig)) /* p3  */
-              if (corfile_getc(csound->scstr) != '\n' &&
+              if ((c = corfile_getc(csound->scstr)) != '\n' && c != EOF &&
                   scanflt(csound, ++pp)) /* p3 warp */
-                while (corfile_getc(csound->scstr) != '\n' &&
+                while ((c = corfile_getc(csound->scstr)) != '\n' && c != EOF &&
                        scanflt(csound, ++pp)) { /* p4....  */
                   if(pp >= plim) {
-                    size_t ofs;
-                    ofs = pp - e->p;
-                    msize += PMAX;
-                    e->p = (cs_float*) csound->ReAlloc(csound, e->p,
-                                                     sizeof(cs_float)*(msize+1));
-                    if (UNLIKELY(e->p==NULL)) {
-                      fprintf(stderr, Str("Out of Memory\n"));
-                      exit(7);
-                    }
-                    pp = e->p + ofs;
-                    plim = e->p + msize;
+                    pp = grow_pfields(csound, e, pp, &capacity);
+                    if (UNLIKELY(pp == NULL)) return 0;
+                    plim = e->p + capacity - 1;
                   }
                 }
     setp:

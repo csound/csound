@@ -25,9 +25,9 @@
 #import "CsoundAccelerometerBinding.h"
 
 @interface CsoundAccelerometerBinding () {
-    float *channelPtrX;
-    float *channelPtrY;
-    float *channelPtrZ;
+    cs_float *channelPtrX;
+    cs_float *channelPtrY;
+    cs_float *channelPtrZ;
     
     CMMotionManager* manager;
 }

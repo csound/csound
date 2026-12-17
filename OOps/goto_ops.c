@@ -31,7 +31,7 @@ extern int32_t csoundStringArg2Insno(CSOUND *, void *p, int32_t is_string);
 
 int32_t igoto(CSOUND *csound, GOTO *p)
 {
-  csound->ids = p->lblblk->prvi;
+  CSOUND_INIT_OP(csound) = p->lblblk->prvi;
   return OK;
 }
 
@@ -46,7 +46,7 @@ int32_t kgoto(CSOUND *csound, GOTO *p)
 int32_t icgoto(CSOUND *csound, CGOTO *p)
 {
   if (*p->cond)
-    csound->ids = p->lblblk->prvi;
+    CSOUND_INIT_OP(csound) = p->lblblk->prvi;
   return OK;
 }
 
@@ -64,7 +64,7 @@ int32_t ingoto(CSOUND *csound, CGOTO *p)
 {
     /* Make sure we have an i-time conditional */
     if (csoundGetTypeForArg(p->cond) == &CS_VAR_TYPE_b && !*p->cond)
-      csound->ids = p->lblblk->prvi;
+      CSOUND_INIT_OP(csound) = p->lblblk->prvi;
     return OK;
 }
 
@@ -103,15 +103,9 @@ int32_t rireturn(CSOUND *csound, LINK *p)
 
 int32_t reinit(CSOUND *csound, GOTO *p)
 {
-  csound->reinitflag = p->h.insdshead->reinitflag = 1;
+  p->h.insdshead->reinitflag = 1;
   if (csound->oparms->realtime == 0) {
-    csound->curip = p->h.insdshead;
-    csound->ids = p->lblblk->prvi;        /* now, despite ANSI C warning:  */
-    p->h.insdshead->init_pass++;
-    while ((csound->ids = csound->ids->nxti) != NULL &&
-           (csound->ids->init != (SUBR) rireturn))
-      (*csound->ids->init)(csound, csound->ids);
-    csound->reinitflag = p->h.insdshead->reinitflag = 0;
+    reinit_pass(csound, p->h.insdshead, p->lblblk->prvi);
   }
   else {
     int32_t init_done = ATOMIC_GET(p->h.insdshead->init_done);
@@ -122,21 +116,26 @@ int32_t reinit(CSOUND *csound, GOTO *p)
        concurrent turnoff is retained until the event thread finishes it. */
     if (UNLIKELY(instance_init_begin(csound, p->h.insdshead) !=
                  CSOUND_SUCCESS)) {
-      csound->reinitflag = p->h.insdshead->reinitflag = 0;
+      p->h.insdshead->reinitflag = 0;
       return csound->PerfError(csound, &p->h, "%s\n",
                                Str("reinit: instance is being turned off"));
     }
     ATOMIC_SET(p->h.insdshead->init_done, 0);
+    if (csound->oparms->numThreads > 1) {
+      PERF_ATOMIC_ADD(csound->dag_changed, 1);
+    }
     ATOMIC_SET8(p->h.insdshead->actflg, 0);
     data.ip = p->h.insdshead;
     data.ids = p->lblblk->prvi;
+    data.reinit_bounds.offset = p->h.insdshead->ksmps_offset;
+    data.reinit_bounds.no_end = p->h.insdshead->ksmps_no_end;
     data.type = ALLOC_DATA_REINIT_PASS;
 
     if (UNLIKELY(alloc_queue_enqueue(csound, &data) != CSOUND_SUCCESS)) {
       INSTANCE_INIT_RESULT initResult;
 
       initResult = instance_init_finish(csound, p->h.insdshead);
-      csound->reinitflag = p->h.insdshead->reinitflag = 0;
+      p->h.insdshead->reinitflag = 0;
       if (initResult != INSTANCE_INIT_TURNOFF) {
         ATOMIC_SET(p->h.insdshead->init_done, init_done);
         ATOMIC_SET8(p->h.insdshead->actflg, actflg);
@@ -152,14 +151,14 @@ int32_t reinit(CSOUND *csound, GOTO *p)
 int32_t rigoto(CSOUND *csound, GOTO *p)
 {
   if (p->h.insdshead->reinitflag)
-    csound->ids = p->lblblk->prvi;
+    CSOUND_INIT_OP(csound) = p->lblblk->prvi;
   return OK;
 }
 
 int32_t tigoto(CSOUND *csound, GOTO *p)     /* I-time only, NOP at reinit */
 {
   if (p->h.insdshead->tieflag && !p->h.insdshead->reinitflag)
-    csound->ids = p->lblblk->prvi;
+    CSOUND_INIT_OP(csound) = p->lblblk->prvi;
   return OK;
 }
 
@@ -176,8 +175,8 @@ int32_t ihold(CSOUND *csound, LINK *p)  /* make this note indefinit duration */
 {                                       /* called by ihold statmnt at Itime  */
   IGN(csound);
   if (!p->h.insdshead->reinitflag) {  /* no-op at reinit                   */
-    csound->curip->offbet = -1.0;
-    csound->curip->offtim = -1.0;
+    p->h.insdshead->offbet = -1.0;
+    p->h.insdshead->offtim = -1.0;
   }
   return OK;
 }
@@ -353,48 +352,60 @@ int32_t turnoff3k(CSOUND *csound, TURNOFF2 *p){
   return turnoff3(csound, p, 0);
 }
 
+/* These loop opcodes take the back edge only when the step moved the
+   counter. A step below the spacing of the counter's magnitude leaves it
+   unchanged, so the limit test can stay true forever; exit in that case
+   instead of looping on the back edge. The exit is a normal end of the loop:
+   no diagnostic is printed from these performance-critical paths. */
+#define LOOP_STEPPED(counter, before) ((counter) != (before))
+
 int32_t loop_l_i(CSOUND *csound, LOOP_OPS *p)
 {
   /* if ((indxvar += iincr) < ilimit) igoto l */
+  cs_float before = *(p->ndxvar);
   *(p->ndxvar) += *(p->incr);
-  if (*(p->ndxvar) < *(p->limit))
-    csound->ids = p->l->prvi;
+  if (LOOP_STEPPED(*(p->ndxvar), before) && *(p->ndxvar) < *(p->limit))
+    CSOUND_INIT_OP(csound) = p->l->prvi;
   return OK;
 }
 
 int32_t loop_le_i(CSOUND *csound, LOOP_OPS *p)
 {
   /* if ((indxvar += iincr) <= ilimit) igoto l */
+  cs_float before = *(p->ndxvar);
   *(p->ndxvar) += *(p->incr);
-  if (*(p->ndxvar) <= *(p->limit))
-    csound->ids = p->l->prvi;
+  if (LOOP_STEPPED(*(p->ndxvar), before) && *(p->ndxvar) <= *(p->limit))
+    CSOUND_INIT_OP(csound) = p->l->prvi;
   return OK;
 }
 
 int32_t loop_g_i(CSOUND *csound, LOOP_OPS *p)
 {
   /* if ((indxvar -= idecr) > ilimit) igoto l */
+  cs_float before = *(p->ndxvar);
   *(p->ndxvar) -= *(p->incr);
-  if (*(p->ndxvar) > *(p->limit))
-    csound->ids = p->l->prvi;
+  if (LOOP_STEPPED(*(p->ndxvar), before) && *(p->ndxvar) > *(p->limit))
+    CSOUND_INIT_OP(csound) = p->l->prvi;
   return OK;
 }
 
 int32_t loop_ge_i(CSOUND *csound, LOOP_OPS *p)
 {
   /* if ((indxvar -= idecr) >= ilimit) igoto l */
+  cs_float before = *(p->ndxvar);
   *(p->ndxvar) -= *(p->incr);
-  if (*(p->ndxvar) >= *(p->limit))
-    csound->ids = p->l->prvi;
+  if (LOOP_STEPPED(*(p->ndxvar), before) && *(p->ndxvar) >= *(p->limit))
+    CSOUND_INIT_OP(csound) = p->l->prvi;
   return OK;
 }
 
 int32_t loop_l_p(CSOUND *csound, LOOP_OPS *p)
 {
   /* if ((kndxvar += kincr) < klimit) kgoto l */
+  cs_float before = *(p->ndxvar);
   IGN(csound);
   *(p->ndxvar) += *(p->incr);
-  if (*(p->ndxvar) < *(p->limit))
+  if (LOOP_STEPPED(*(p->ndxvar), before) && *(p->ndxvar) < *(p->limit))
     CS_PDS = p->l->prvp;
   return OK;
 }
@@ -402,9 +413,10 @@ int32_t loop_l_p(CSOUND *csound, LOOP_OPS *p)
 int32_t loop_le_p(CSOUND *csound, LOOP_OPS *p)
 {
   /* if ((kndxvar += kincr) <= klimit) kgoto l */
+  cs_float before = *(p->ndxvar);
   IGN(csound);
   *(p->ndxvar) += *(p->incr);
-  if (*(p->ndxvar) <= *(p->limit))
+  if (LOOP_STEPPED(*(p->ndxvar), before) && *(p->ndxvar) <= *(p->limit))
     CS_PDS = p->l->prvp;
   return OK;
 }
@@ -412,9 +424,10 @@ int32_t loop_le_p(CSOUND *csound, LOOP_OPS *p)
 int32_t loop_g_p(CSOUND *csound, LOOP_OPS *p)
 {
   /* if ((kndxvar -= kdecr) > klimit) kgoto l */
+  cs_float before = *(p->ndxvar);
   IGN(csound);
   *(p->ndxvar) -= *(p->incr);
-  if (*(p->ndxvar) > *(p->limit))
+  if (LOOP_STEPPED(*(p->ndxvar), before) && *(p->ndxvar) > *(p->limit))
     CS_PDS = p->l->prvp;
   return OK;
 }
@@ -422,9 +435,12 @@ int32_t loop_g_p(CSOUND *csound, LOOP_OPS *p)
 int32_t loop_ge_p(CSOUND *csound, LOOP_OPS *p)
 {
   /* if ((kndxvar -= kdecr) >= klimit) kgoto l */
+  cs_float before = *(p->ndxvar);
   IGN(csound);
   *(p->ndxvar) -= *(p->incr);
-  if (*(p->ndxvar) >= *(p->limit))
+  if (LOOP_STEPPED(*(p->ndxvar), before) && *(p->ndxvar) >= *(p->limit))
     CS_PDS = p->l->prvp;
   return OK;
 }
+
+#undef LOOP_STEPPED

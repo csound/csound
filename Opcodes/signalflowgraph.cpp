@@ -764,8 +764,8 @@ struct Inletf : public OpcodeBase<Inletf> {
   int32_t audio(CSOUND *csound) {
     LockGuard guard(csound, sfg_globals->signal_flow_ports_lock);
     int32_t result = OK;
-    float *sink = 0;
-    float *source = 0;
+    cs_float32 *sink = 0;
+    cs_float32 *source = 0;
     CMPLX *sinkFrame = 0;
     CMPLX *sourceFrame = 0;
     std::map<const Outletf *, FsigSourceFrameState> &sourceFrames =
@@ -810,7 +810,7 @@ struct Inletf : public OpcodeBase<Inletf> {
          sourceI++) {
       // Loop over the source connection instances...
       const std::vector<Outletf *> *instances = sourceOutlets->at(sourceI);
-      const float gain = (float)sourceGains->at(sourceI);
+      const cs_float32 gain = (cs_float32)sourceGains->at(sourceI);
       for (size_t instanceI = 0, instanceN = instances->size();
            instanceI < instanceN; instanceI++) {
         const Outletf *sourceOutlet = instances->at(instanceI);
@@ -835,8 +835,8 @@ struct Inletf : public OpcodeBase<Inletf> {
             fsignal->NB = sourceOutlet->fsignal->NB;
             fsignal->sliding = 1;
           } else if (fsignal->frame.auxp == 0 ||
-                     fsignal->frame.size < sizeof(float) * (N + 2)) {
-            csound->AuxAlloc(csound, (N + 2) * sizeof(float),
+                     fsignal->frame.size < sizeof(cs_float32) * (N + 2)) {
+            csound->AuxAlloc(csound, (N + 2) * sizeof(cs_float32),
                              &fsignal->frame);
           }
           fsignal->N = N;
@@ -863,7 +863,7 @@ struct Inletf : public OpcodeBase<Inletf> {
             sourceFrame = (CMPLX *)sourceOutlet->fsignal->frame.auxp +
                           (fsignal->NB * frameI);
             for (size_t binI = 0, binN = fsignal->NB; binI < binN; binI++) {
-              float amp = sourceFrame[binI].re * gain;
+              cs_float32 amp = sourceFrame[binI].re * gain;
               if (amp > sinkFrame[binI].re) {
                 sinkFrame[binI].re = amp;
                 sinkFrame[binI].im = sourceFrame[binI].im;
@@ -871,12 +871,12 @@ struct Inletf : public OpcodeBase<Inletf> {
             }
           }
         } else {
-          sink = (float *)fsignal->frame.auxp;
-          source = (float *)sourceOutlet->fsignal->frame.auxp;
+          sink = (cs_float32 *)fsignal->frame.auxp;
+          source = (cs_float32 *)sourceOutlet->fsignal->frame.auxp;
           if (sourceFrameChanged) {
             for (size_t binI = 0, binN = fsignal->N + 2; binI < binN;
                  binI += 2) {
-              float amp = source[binI] * gain;
+              cs_float32 amp = source[binI] * gain;
               if (amp > sink[binI]) {
                 sink[binI] = amp;
                 sink[binI + 1] = source[binI + 1];

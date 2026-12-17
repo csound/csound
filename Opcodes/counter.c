@@ -93,7 +93,7 @@ static int32_t setcnt(CSOUND *csound, CNTSET *p)
       q->free--;
     } else {
       /* Counter handles must remain exact in either cs_float format. */
-      const int32_t limit = sizeof(cs_float) == sizeof(float) ? 16777216 : INT32_MAX;
+      const int32_t limit = sizeof(cs_float) == sizeof(cs_float32) ? 16777216 : INT32_MAX;
       if (q->used == limit)
         return csound->InitError(csound, "%s\n", Str("counter: too many counters"));
       if (q->used == q->max_num) {

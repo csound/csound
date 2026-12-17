@@ -22,6 +22,7 @@
 */
 
 #include "csoundCore.h"         /*                         MUSMON.C     */
+#include "engine_clock.h"
 #include "midiops.h"
 #include "midifile.h"
 #include "soundfile.h"
@@ -33,6 +34,18 @@
 #include "corfile.h"
 #include "fgens.h"
 #include "csdebug.h"
+#include "opcode.h"
+
+/* The line readers' list, which a host's first line links a reader into from
+   its own thread (linevent.c): taken with acquire loads */
+#if defined(MSVC)
+#define LOAD_LINK(link) \
+  _InterlockedCompareExchangePointer((void *volatile *) &(link), NULL, NULL)
+#elif defined(HAVE_ATOMIC_BUILTIN)
+#define LOAD_LINK(link) __atomic_load_n(&(link), __ATOMIC_ACQUIRE)
+#else
+#define LOAD_LINK(link) (link)
+#endif
 
 #define SEGAMPS CS_AMPLMSG
 #define SORMSG  CS_RNGEMSG
@@ -60,7 +73,8 @@
 void csound_rt_event_lock(CSOUND *csound)
 {
   /* Realtime init opcodes produce events while the performance thread
-     consumes them. Hold this lock only for list pointer changes. */
+     consumes them. Hold this lock only for list pointer changes, and a due
+     turnoff's look at the allocation queue, whose lock takes no other. */
   if (csound->realtime_locks_initialized)
     csoundSpinLock(&csound->rt_event_spinlock);
 }
@@ -108,6 +122,75 @@ void csound_recycle_rt_event_list_with_tail(CSOUND *csound, EVTNODE *events,
   csound_rt_event_unlock(csound);
 }
 
+/* A d, or an i whose p1, a number or a name, is negative */
+static int32_t is_turnoff(const EVTBLK *evt)
+{
+  if (evt->opcod == 'd')
+    return 1;
+  if (evt->opcod != 'i')
+    return 0;
+  if (IsStringCode(evt->p[1]))
+    return evt->strarg != NULL && *evt->strarg == '-';
+  return evt->p[1] < FL(0.0);
+}
+
+/* The instrument a name's number, or a p1, names, or 0 if none. A name that
+   remove() left still finds its number, and a tag adds to the number:
+   "Name.1e9" is 1e8 past it. So the number is bounded before it is
+   converted, and its definition checked, as a numbered p1's is. */
+static int32_t named_insno(CSOUND *csound, cs_float n)
+{
+  cs_float a = FABS(n);
+  int32_t  insno;
+
+  if (UNLIKELY(!(a >= FL(1.0) &&
+                 a < (cs_float) csound->engineState.maxinsno + FL(1.0))))
+    return 0;
+  insno = (int32_t) a;
+  return csound->engineState.instrtxtp[insno] != NULL ? insno : 0;
+}
+
+/* Under --realtime a note is inserted, and a reinit run, on the allocation
+   thread, and a turnoff looks for its note among the instances when it is
+   read. It waits while a note it would turn off, as indef_off matches one,
+   is still to be inserted by a request queued before it first waited, or
+   is in an init. With no such note active, it also waits for any earlier
+   request of its instrument, whose init may set p1 to its own. Polled each
+   k-cycle, with the allocation lock held, so that no insert or reinit ends
+   meanwhile. */
+static int32_t turnoff_waits(CSOUND *csound, const EVTBLK *evt,
+                             int32_t *waiting, uint64_t *ticket)
+{
+  const INSDS *ip;
+  cs_float n, p1;
+  int32_t  insno, active = 0, in_init = 0;
+
+  if (!csound->oparms->realtime || !is_turnoff(evt))
+    return 0;
+  n = IsStringCode(evt->p[1]) && evt->strarg != NULL ?
+    named_instr_find(csound, evt->strarg) : evt->p[1];
+  p1 = FABS(n);
+  if ((insno = named_insno(csound, n)) == 0) {
+    *waiting = 0;                     /* refused when it is processed */
+    return 0;
+  }
+  /* a reinit clears actflg as it queues the pass, which restores it */
+  for (ip = csound->engineState.instrtxtp[insno]->instance; ip != NULL;
+       ip = ip->nxtinstance)
+    if (ip->p1.value == p1 && ip->offtim < 0.0) {
+      if (ATOMIC_GET(ip->init_running) > 0)
+        in_init = 1;
+      else if (ATOMIC_GET8(ip->actflg))
+        active = 1;
+    }
+  if (alloc_queue_holds_note(csound, insno, p1, !active, waiting, ticket) ||
+      in_init)
+    return 1;
+  *waiting = 0;
+  return 0;
+}
+
+/* A turnoff that waits stays at the head, and the events after it with it */
 static EVTNODE *rt_event_take_due(CSOUND *csound)
 {
   EVTNODE *event;
@@ -116,7 +199,9 @@ static EVTNODE *rt_event_take_due(CSOUND *csound)
     return NULL;
   event = csound->OrcTrigEvts;
   if (event != NULL && event->start_kcnt <=
-      (uint32_t) csound->global_kcounter) {
+      (uint32_t) engine_global_kcounter(csound) &&
+      !turnoff_waits(csound, &event->evt, &event->turnoff_waiting,
+                     &event->turnoff_ticket)) {
     csound->OrcTrigEvts = event->nxt;
     event->nxt = NULL;
   }
@@ -377,8 +462,8 @@ int32_t start_engine(CSOUND *csound)
 
     /* Initialize unit test counters */
     if (csound->oparms->runUnitTests) {
-        csound->total_assert_cnt = 0;
-        csound->perferrcnt = 0;
+        PERF_ATOMIC_SET(csound->total_assert_cnt, 0);
+        PERF_ATOMIC_SET(csound->perferrcnt, 0);
     }
 
     dbfs_init(csound, csound->e0dbfs);
@@ -394,9 +479,10 @@ int32_t start_engine(CSOUND *csound)
     /* memset(csound->omaxamp, '\0', sizeof(cs_float)*MAXCHNLS); */
 
     /* initialise sense_events state */
+    note_inits_reset(csound);
     csound->prvbt = csound->curbt = csound->nxtbt = 0.0;
     csound->curp2 = csound->nxtim = csound->timeOffs = csound->beatOffs = 0.0;
-    csound->icurTimeSamples = 0L;
+    ENGINE_CLOCK_SET(csound, icurTimeSamples, 0);
     if (O->Beatmode && O->cmdTempo > 0.0) {
       /* if performing from beats, set the initial tempo */
       csound->curBeat_inc = O->cmdTempo / (60.0 * (cs_double) csound->ekr);
@@ -439,6 +525,22 @@ int32_t start_engine(CSOUND *csound)
 #endif
       return CSOUND_ERROR;
     }
+#ifdef PARCS
+    if (!O->realtime && O->numThreads > 1) {
+      if (UNLIKELY(realtime_spin_lock_init(&csound->async_ref_spinlock) != OK)) {
+        csound->ErrorMsg(csound, "%s",
+                         Str("Failed to initialise parallel instance lock\n"));
+        return CSOUND_ERROR;
+      }
+      if (UNLIKELY(realtime_spin_lock_init(&csound->instance_spinlock) != OK)) {
+        realtime_spin_lock_destroy(&csound->async_ref_spinlock);
+        csound->ErrorMsg(csound, "%s",
+                         Str("Failed to initialise parallel inactive instance lock\n"));
+        return CSOUND_ERROR;
+      }
+      csound->parcs_instance_lock = 1;
+    }
+#endif
 #endif
 
     /* diskin2 may be used by instr 0 before the realtime queue is started. */
@@ -472,13 +574,18 @@ int32_t start_engine(CSOUND *csound)
     if(!csound->io_initialised)
          initialise_io(csound);
 
-    if (csound->playscore!=NULL) corfile_flush(csound, csound->playscore);
+    if (csound->scstr != NULL) corfile_flush(csound, csound->scstr);
     ++STA(sectno);
     if (O->msglevel > 0)
       csound->Message(csound, Str("SECTION %d:\n"), STA(sectno));
     /* apply score offset if non-zero */
     if (csound->csoundScoreOffsetSeconds_ > FL(0.0))
       csoundSetScoreOffsetSeconds(csound, csound->csoundScoreOffsetSeconds_);
+
+    /* Startup modules and global init code can register opcodes after the
+       first parse. Publish their definitions before realtime notes start. */
+    if (UNLIKELY(add_opcode_defs(csound) != CSOUND_SUCCESS))
+      return CSOUND_ERROR;
 
 #ifndef __EMSCRIPTEN__
     if (csound->oparms->realtime && ATOMIC_GET(csound->event_insert_loop) == 0){
@@ -545,15 +652,10 @@ static void deactivate_all_notes(CSOUND *csound)
     }
 }
 
-static void delete_pending_rt_events(CSOUND *csound)
+void rt_events_drop(CSOUND *csound, EVTNODE *events)
 {
-  EVTNODE *events, *ep, *tail = NULL;
+  EVTNODE *ep = events, *tail = NULL;
 
-  csound_rt_event_lock(csound);
-  events = csound->OrcTrigEvts;
-  csound->OrcTrigEvts = NULL;
-  csound_rt_event_unlock(csound);
-  ep = events;
   while (ep != NULL) {
     if (ep->evt.strarg != NULL) {
       csound->Free(csound,ep->evt.strarg);
@@ -562,7 +664,19 @@ static void delete_pending_rt_events(CSOUND *csound)
     tail = ep;
     ep = ep->nxt;
   }
-  csound_recycle_rt_event_list_with_tail(csound, events, tail);
+  if (events != NULL)
+    csound_recycle_rt_event_list_with_tail(csound, events, tail);
+}
+
+static void delete_pending_rt_events(CSOUND *csound)
+{
+  EVTNODE *events;
+
+  csound_rt_event_lock(csound);
+  events = csound->OrcTrigEvts;
+  csound->OrcTrigEvts = NULL;
+  csound_rt_event_unlock(csound);
+  rt_events_drop(csound, events);
 }
 
 void delete_selected_rt_events(CSOUND *csound, cs_float instr)
@@ -616,13 +730,17 @@ static void stop_event_insert_thread(CSOUND *csound)
         csound->ids = NULL;
         csound->reinitflag = 0;
         csound->tieflag = 0;
-        csound->perferrcnt += csound->inerrcnt;
+        PERF_ATOMIC_ADD(csound->perferrcnt, csound->inerrcnt);
         csound->inerrcnt = 0;
       }
       csound->Free(csound, csound->alloc_queue);
       csound->alloc_queue = NULL;
       ATOMIC_SET(csound->alloc_queue_items, 0);
       csound->alloc_queue_active = 0;
+      /* a jump can leave a request uncompleted: no turnoff waits for it */
+      csound->alloc_queue_queued = 0;
+      csound->alloc_queue_work_insno = 0;
+      csound->score_turnoff_waiting = 0;
       ATOMIC_SET(csound->alloc_queue_midi, 0);
       csound->midi_event_pending = 0;
       csound->alloc_queue_wp = 0;
@@ -712,17 +830,35 @@ int32_t csound_cleanup(CSOUND *csound)
     diskin2_async_shutdown(csound);
     /* Unlinked deletes can wait non-blockingly for the final diskin2 borrow. */
     instance_process_pending_turnoffs(csound);
+    /* Native opcode deinit can still use its last bound note. Finish it
+       before freeing inactive instances and their locks. */
+    opcode_dataspace_drain(csound);
     delete_pending_rt_events(csound);
+    /* kept for a rewind that was never made */
+    rt_events_drop(csound, csound->rewind_events);
+    csound->rewind_events = NULL;
 
     while (csound->freeEvtNodes != NULL) {
-      p = (void*) csound->freeEvtNodes;
-      csound->freeEvtNodes = ((EVTNODE*) p)->nxt;
-      csound->Free(csound,p);
+      EVTNODE *node = csound->freeEvtNodes;
+      csound->freeEvtNodes = node->nxt;
+      if (node->evt.p != NULL && node->evt.p != node->pfields)
+        csound->Free(csound, node->evt.p);
+      csound->Free(csound, node);
     }
 
     free_inactive_instances(csound);
+#ifdef PARCS
+    dag_cleanup_active_snapshots(csound);
+#endif
 #ifndef __EMSCRIPTEN__
     realtime_engine_locks_destroy(csound);
+#ifdef PARCS
+    if (csound->parcs_instance_lock) {
+      realtime_spin_lock_destroy(&csound->instance_spinlock);
+      realtime_spin_lock_destroy(&csound->async_ref_spinlock);
+      csound->parcs_instance_lock = 0;
+    }
+#endif
 #endif
     corfile_rm(csound, &csound->scstr);
 
@@ -755,23 +891,25 @@ int32_t csound_cleanup(CSOUND *csound)
           }
         }
       }
-      if(csound->perferrcnt > 0) {
+      int32_t errors = PERF_ATOMIC_GET(csound->perferrcnt);
+      if(errors > 0) {
         csound->ErrorMsg(csound, Str("\n%d errors in performance\n"),
-                         csound->perferrcnt);
+                         errors);
       } else  csound->MessageS(csound, CSOUNDMSG_INFO, "\n");
       
       /* Print unit test report if enabled */
       if (csound->oparms->runUnitTests) {
-        int32_t passed = csound->total_assert_cnt - csound->perferrcnt;
+        int32_t assertions = PERF_ATOMIC_GET(csound->total_assert_cnt);
+        int32_t passed = assertions - errors;
         csound->ErrorMsg(csound, "\n");
         csound->ErrorMsg(csound, "=====================================\n");
         csound->ErrorMsg(csound, Str("         UNIT TEST REPORT            \n"));
         csound->ErrorMsg(csound, "=====================================\n");
-        csound->ErrorMsg(csound, Str("  Total assertions: %d\n"), csound->total_assert_cnt);
+        csound->ErrorMsg(csound, Str("  Total assertions: %d\n"), assertions);
         csound->ErrorMsg(csound, Str("  Passed: %d\n"), passed);
-        csound->ErrorMsg(csound, Str("  Failed: %d\n"), csound->perferrcnt);
+        csound->ErrorMsg(csound, Str("  Failed: %d\n"), errors);
         csound->ErrorMsg(csound, "\n");
-        if (csound->perferrcnt == 0) {
+        if (errors == 0) {
           csound->ErrorMsg(csound, Str("  Result: ✓ ALL TESTS PASSED\n"));
         } else {
           csound->ErrorMsg(csound, Str("  Result: ✗ TESTS FAILED\n"));
@@ -826,7 +964,7 @@ int32_t turnon(CSOUND *csound, TURNON *p)
   evt.p[0] = (cs_float) insno;
   evt.p[1] = *p->itime;
   evt.p[2] = FL(-1.0);
-  return insert_event_at_sample(csound, &evt, pfields, csound->icurTimeSamples);
+  return insert_event_at_sample(csound, &evt, pfields, engine_time_samples(csound));
 }
 
 /* make list to turn on instrs for indef */
@@ -854,7 +992,7 @@ int32_t turnon_S(CSOUND *csound, TURNON *p)
   evt.p[0] = (cs_float) insno;
   evt.p[1] = *p->itime;
   evt.p[2] = FL(-1.0);
-  return insert_event_at_sample(csound, &evt, pfields, csound->icurTimeSamples);
+  return insert_event_at_sample(csound, &evt, pfields, engine_time_samples(csound));
 }
 
 /* Print current amplitude values, and update section amps. A negative
@@ -969,12 +1107,11 @@ static void section_amps(CSOUND *csound, int32_t enable_msgs)
   }
 }
 
-static void indef_off(CSOUND *csound, cs_float p1)   /* turn off an indef copy of instr p1 */
+/* turn off an indef copy of instr insno, whose p1 is p1 */
+static void indef_off(CSOUND *csound, int32_t insno, cs_float p1)
 {
   INSDS *ip;
-  int32_t   insno;
 
-  insno = (int32_t) p1;
   if (LIKELY((ip = (csound->engineState.instrtxtp[insno])->instance) != NULL)) {
     do {
       if (ip->insno == insno          /* if find the insno */
@@ -1010,7 +1147,7 @@ static CS_NOINLINE void print_score_error(CSOUND *p, int32_t rtEvt,
   va_start(args, fmt);
   p->ErrMsgV(p, NULL, fmt, args);
   va_end(args);
-  p->perferrcnt++;
+  PERF_ATOMIC_ADD(p->perferrcnt, 1);
 }
 
 static const char *realtime_event_error_reason(int32_t status)
@@ -1049,7 +1186,7 @@ static int32_t process_score_event(CSOUND *csound, EVTBLK *evt, int32_t rtEvt)
   case 'q':
     if (IsStringCode(evt->p[1]) && evt->strarg) {    /* IV - Oct 31 2002 */
       cs_float n = named_instr_find(csound, evt->strarg);
-      if (UNLIKELY((insno = (int32_t) n) == 0)) {
+      if (UNLIKELY((insno = named_insno(csound, n)) == 0)) {
         print_score_error(csound, rtEvt,
                         Str(" - note deleted. instr %s undefined\n"),
                         evt->strarg);
@@ -1079,17 +1216,14 @@ static int32_t process_score_event(CSOUND *csound, EVTBLK *evt, int32_t rtEvt)
   case 'd':
     if (IsStringCode(evt->p[1]) && evt->strarg) {    /* IV - Oct 31 2002 */
       cs_float n = named_instr_find(csound, evt->strarg);
-      if (UNLIKELY((insno = (int)n) == 0)) {
+      if (UNLIKELY((insno = named_insno(csound, n)) == 0)) {
         print_score_error(csound, rtEvt,
                         Str(" - note deleted. instr %s undefined\n"),
                         evt->strarg);
         break;
       }
       evt->p[1] = n;
-      if (insno<0) {
-        evt->p[1] = insno; insno = -insno;
-      }
-      else if (evt->opcod=='d') evt->p[1]=-insno;
+      if (n < FL(0.0) || evt->opcod == 'd') evt->p[1] = -insno;
       if ((rfd = getRemoteInsRfd(csound, insno))) {
         /* RM: if this note labeled as remote_cleanup */
         if (rfd == GLOBAL_REMOT)
@@ -1100,6 +1234,10 @@ static int32_t process_score_event(CSOUND *csound, EVTBLK *evt, int32_t rtEvt)
         }
       }
       evt->p[1] = n;
+      if (n < FL(0.0) || evt->opcod == 'd') {  /* a turnoff, as below */
+        indef_off(csound, insno, FABS(n));
+        break;
+      }
       if (csound->oparms->Beatmode && !rtEvt && evt->p3orig > FL(0.0))
         evt->p[3] = evt->p3orig * (cs_float) csound->ibeatTime/csound->esr;
       /* else alloc, init, activate */
@@ -1144,8 +1282,8 @@ static int32_t process_score_event(CSOUND *csound, EVTBLK *evt, int32_t rtEvt)
           break;                      /* RM: and quit              */
         }
       }
-      if (evt->p[1] < FL(0.0))         /* if p1 neg,             */
-        indef_off(csound, -evt->p[1]);    /*  turnoff any infin cpy */
+      if (evt->p[1] < FL(0.0) || evt->opcod == 'd') /* if p1 neg, or d, */
+        indef_off(csound, insno, FABS(evt->p[1])); /* turnoff any infin cpy */
       else {
         if (csound->oparms->Beatmode && !rtEvt && evt->p3orig > FL(0.0))
           evt->p[3] = evt->p3orig * (cs_float) csound->ibeatTime/csound->esr;
@@ -1248,7 +1386,7 @@ static int32_t process_midi_event(CSOUND *csound, MEVENT *mep, MCHNBLK *chn,
           csound->ErrorMsg(csound, Str("\nINIT ERROR in instr %d: note deleted (%d init errors)\n"),
                           insno, n);
       }
-      csound->perferrcnt++;
+      PERF_ATOMIC_ADD(csound->perferrcnt, 1);
     }
   }
   else {                                          /* else midi note OFF:    */
@@ -1274,8 +1412,8 @@ static int32_t process_rt_score_event(CSOUND *csound, EVTNODE *e)
   EVTBLK *evt = &e->evt;
   int32_t retval;
 
-  if (csound->curp2 * csound->esr < (cs_double)csound->icurTimeSamples) {
-    csound->curp2 = (cs_double)csound->icurTimeSamples/csound->esr;
+  if (csound->curp2 * csound->esr < (cs_double)engine_time_samples(csound)) {
+    csound->curp2 = (cs_double)engine_time_samples(csound)/csound->esr;
     print_amp_values(csound, 0);
   }
   retval = process_score_event(csound, evt, 1);
@@ -1295,8 +1433,8 @@ static int32_t process_rt_event(CSOUND *csound, int32_t sensType)
     m_chanmsg(csound, csound->midiGlobals->Midevtblk);
     return 0;
   }
-  if (csound->curp2 * csound->esr < (cs_double)csound->icurTimeSamples) {
-    csound->curp2 = (cs_double)csound->icurTimeSamples/csound->esr;
+  if (csound->curp2 * csound->esr < (cs_double)engine_time_samples(csound)) {
+    csound->curp2 = (cs_double)engine_time_samples(csound)/csound->esr;
     print_amp_values(csound, 0);
   }
   if (sensType == 2) {                           /* Midievent:    */
@@ -1332,9 +1470,26 @@ int32_t sense_events(CSOUND *csound)
   int32_t     conn, *sinp;
   int32_t     waiting_for_realtime_work = 0;
 
+  /* Forward any fatal init-thread jump to this performance call. */
+  init_thread_jump_make(csound);
+
   csdebug_data_t *data = (csdebug_data_t *) csound->csdebug_data;
   if (UNLIKELY(data && data->status == CSDEBUG_STATUS_STOPPED)) {
     return 0; /* don't process events if we're in debug mode and stopped */
+  }
+  /* no note's init runs here now: what a jump out of one left is gone */
+  note_inits_reset(csound);
+  /* Rewinds an item of the realtime init thread asked for, once it is
+     done: one rewind serves them. As with turnoffs, it takes a period in
+     which this thread gets the allocation lock at the first try: the init
+     thread links notes in under it. */
+  if (UNLIKELY(ATOMIC_GET(csound->score_rewind_request) !=
+               ATOMIC_GET(csound->score_rewind_served))) {
+    RT_SPIN_TRYLOCK
+    if (ATOMIC_GET(csound->score_rewind_request) !=
+        ATOMIC_GET(csound->score_rewind_served))     /* not served since */
+      csoundRewindScore(csound);
+    RT_SPIN_UNLOCK
   }
   /* Clear realtime MIDI flags once per control cycle. sens_midi() may return
      for each note message, so clearing there loses flags from earlier bytes. */
@@ -1342,6 +1497,7 @@ int32_t sense_events(CSOUND *csound)
   csound->midi_start = 0;
   csound->midi_continue = 0;
   csound->midi_stop = 0;
+  csound->midiGlobals->devbytes = 0;  /* the device may give more again */
   if (UNLIKELY(csound->MTrkend && O->termifend)) {   /* end of MIDI file:  */
     deactivate_all_notes(csound);
     csound->ErrorMsg(csound, Str("terminating.\n"));
@@ -1360,7 +1516,7 @@ int32_t sense_events(CSOUND *csound)
       if (csound->frstoff->offbet <= tval) beat_expire(csound, tval);
     }
     else {
-      tval = ((cs_double)csound->icurTimeSamples + csound->ksmps * 0.505)/csound->esr;
+      tval = ((cs_double)engine_time_samples(csound) + csound->ksmps * 0.505)/csound->esr;
       if (csound->frstoff->offtim <= tval)
         time_expire(csound, tval);
     }
@@ -1397,15 +1553,10 @@ int32_t sense_events(CSOUND *csound)
            performance alive while an insertion is queued or in progress so
            the score cannot end before the new instance publishes its
            off-time. */
-        if (O->realtime && alloc_queue_has_pending(csound)) {
-          waiting_for_realtime_work = 1;
-          /* Polling the init worker does not end a score segment. */
-          STA(score_segment_polling) = 1;
-          csound->nxtim =
-            (csound->icurTimeSamples + csound->ksmps) / csound->esr;
-          csound->nxtbt = csound->curBeat + csound->curBeat_inc;
-          break;
-        }
+        if (O->realtime && (alloc_queue_has_pending(csound) ||
+                            ATOMIC_GET(csound->score_rewind_request) !=
+                            ATOMIC_GET(csound->score_rewind_served)))
+          goto wait_realtime;
         if (csound->frstoff != NULL) {    /* if still have notes
                                              with finite length, wait
                                              until all are turned off */
@@ -1419,14 +1570,39 @@ int32_t sense_events(CSOUND *csound)
         /* end of: 1: section, 2: score, 3: lplay list */
         retval = (e->opcod == 'l' ? 3 : (e->opcod == 's' ? 1 : 2));
         goto scode;
-      default:                            /* q, i, f, a:              */
+      default:                            /* q, i, d, f, a:           */
+        /* A realtime turnoff is read under the allocation lock, as a line
+           event's is: it waits for a note it turns off, and the score
+           after it waits with it; a busy lock waits a k-cycle too. */
+        if (O->realtime && is_turnoff(e)) {
+          int32_t waits = 1;
+          RT_SPIN_TRYLOCK
+          waits = turnoff_waits(csound, e, &csound->score_turnoff_waiting,
+                                &csound->score_turnoff_ticket);
+          if (!waits)
+            process_score_event(csound, e, 0);
+          RT_SPIN_UNLOCK
+          if (waits)
+            goto wait_realtime;
+          e->opcod = '\0';
+          continue;
+        }
         process_score_event(csound, e, 0);/*   handle event now       */
         e->opcod = '\0';                  /*   and get next one       */
         continue;
+      wait_realtime:
+        waiting_for_realtime_work = 1;
+        /* Polling the init worker does not end a score segment. */
+        STA(score_segment_polling) = 1;
+        csound->nxtim =
+          (engine_time_samples(csound) + csound->ksmps) / csound->esr;
+        csound->nxtbt = csound->curBeat + csound->curBeat_inc;
+        break;
       }
     }
     else {
       /* else read next score event */
+        csound->score_turnoff_waiting = 0;  /* a new event, no ticket */
         if (!(rdscor(csound, e))){
           /* or rd nxt evt from scstr */
           e->opcod = 'e';
@@ -1458,7 +1634,7 @@ int32_t sense_events(CSOUND *csound)
         csound->ErrorMsg(csound,
                         Str("error in score.  illegal opcode %c (ASCII %d)\n"),
                         e->opcod, e->opcod);
-        csound->perferrcnt++;
+        PERF_ATOMIC_ADD(csound->perferrcnt, 1);
         continue;
       }
     }
@@ -1469,9 +1645,9 @@ int32_t sense_events(CSOUND *csound)
           RNDINT64((csound->nxtbt - csound->curBeat) / csound->curBeat_inc);
       else {
         csound->cyclesRemaining =
-          RNDINT64((csound->nxtim*csound->esr - csound->icurTimeSamples)/csound->ksmps);
+          RNDINT64((csound->nxtim*csound->esr - engine_time_samples(csound))/csound->ksmps);
         csound->nxtim =
-          (csound->cyclesRemaining*csound->ksmps+csound->icurTimeSamples)/csound->esr;
+          (csound->cyclesRemaining*csound->ksmps+engine_time_samples(csound))/csound->esr;
       }
     }
     else {
@@ -1484,9 +1660,9 @@ int32_t sense_events(CSOUND *csound)
       else {
         csound->cyclesRemaining = (int64_t)
           FLOOR((csound->nxtim*csound->esr -
-                 csound->icurTimeSamples+csound->onedsr*0.5) / csound->ksmps);
+                 engine_time_samples(csound)+csound->onedsr*0.5) / csound->ksmps);
         csound->nxtim =
-          (csound->cyclesRemaining*csound->ksmps+csound->icurTimeSamples)/csound->esr;
+          (csound->cyclesRemaining*csound->ksmps+engine_time_samples(csound))/csound->esr;
       }
     }
     /* A note initialised asynchronously in realtime mode can become active
@@ -1507,11 +1683,11 @@ int32_t sense_events(CSOUND *csound)
   if (UNLIKELY(O->RTevents || getRemoteSocksIn(csound))) {
     int32_t nrecvd;
     /* run all registered callback functions */
-    if (csound->evtFuncChain != NULL && !csound->advanceCnt) {
-      EVT_CB_FUNC *fp = (EVT_CB_FUNC*) csound->evtFuncChain;
+    EVT_CB_FUNC *fp = (EVT_CB_FUNC*) LOAD_LINK(csound->evtFuncChain);
+    if (fp != NULL && !csound->advanceCnt) {
       do {
         fp->func(csound, fp->userData);
-        fp = fp->nxt;
+        fp = (EVT_CB_FUNC*) LOAD_LINK(fp->nxt);
       } while (fp != NULL);
     }
 
@@ -1552,7 +1728,7 @@ int32_t sense_events(CSOUND *csound)
 
             if (bp->type == SCOR_EVT) {
               EVTBLK *evt = (EVTBLK*)bp->data;
-              evt->p[2] = (cs_double)csound->icurTimeSamples/csound->esr;
+              evt->p[2] = (cs_double)engine_time_samples(csound)/csound->esr;
               if ((retval = process_score_event(csound, evt, 1)) != 0) {
                 e->opcod = evt->opcod;        /* pass any s, e, or l */
 
@@ -1631,7 +1807,7 @@ int32_t sense_events(CSOUND *csound)
     if (O->Beatmode)
       csound->curbt = csound->curBeat;
     csound->curp2 = csound->nxtim =
-      csound->timeOffs = csound->icurTimeSamples/csound->esr;
+      csound->timeOffs = engine_time_samples(csound)/csound->esr;
     csound->prvbt = csound->nxtbt = csound->beatOffs = csound->curbt;
     section_amps(csound, 1);
   }
@@ -1665,52 +1841,88 @@ static inline uint64_t time2kcnt(CSOUND *csound, cs_double tval)
 
 
 
-static EVTNODE  *copy_evtblk(CSOUND *csound, const EVTBLK *ep) {
-  EVTNODE       *e;
-  /* make a copy of the event... */
+static EVTNODE *copy_evtblk(CSOUND *csound, const EVTBLK *ep)
+{
+  EVTNODE *e;
+  if (UNLIKELY(ep->pcnt < 0))
+    return NULL;
+
+  /* A few short event types still read or write p1 through p3. */
+  size_t needed = (size_t)(ep->pcnt < 3 ? 3 : ep->pcnt) + 1;
+  if (UNLIKELY(needed > SIZE_MAX / sizeof(cs_float)))
+    return NULL;
+
   csound_rt_event_lock(csound);
   e = csound->freeEvtNodes;
   if (e != NULL)
     csound->freeEvtNodes = e->nxt;
   csound_rt_event_unlock(csound);
   if (e == NULL) {
-    e = (EVTNODE*) csound->Calloc(csound, sizeof(EVTNODE)); /* or alloc new one */
+    e = (EVTNODE *) csound->Calloc(csound, sizeof(EVTNODE));
     if (UNLIKELY(e == NULL))
       return NULL;
+    e->evt.p = e->pfields;
+    e->pfield_capacity = RT_EVENT_INLINE_PFIELDS;
   }
+
+  if (needed > e->pfield_capacity) {
+    cs_float *p = (cs_float *) csound->Malloc(csound, needed * sizeof(cs_float));
+    if (UNLIKELY(p == NULL)) {
+      recycle_rt_event(csound, e);
+      return NULL;
+    }
+    if (e->evt.p != e->pfields)
+      csound->Free(csound, e->evt.p);
+    e->evt.p = p;
+    e->pfield_capacity = needed;
+  }
+
   e->nxt = NULL;
-  if (ep->strarg != NULL) {  /* copy string argument if present */
-    /* NEED TO COPY WHOLE STRING STRUCTURE */
-    int32_t n = ep->scnt;
-    char *s = ep->strarg;
-    while (n--) { s += strlen(s)+1; };
-    e->evt.strarg = (char*) csound->Malloc(csound, (size_t) (s-ep->strarg)+1);
+  e->evt.strarg = NULL;
+  e->evt.scnt = 0;
+  if (ep->strarg != NULL) {
+    size_t bytes = evtblk_strarg_size(ep);
+    e->evt.strarg = (char *) csound->Malloc(csound, bytes);
     if (UNLIKELY(e->evt.strarg == NULL)) {
       recycle_rt_event(csound, e);
       return NULL;
     }
-    memcpy(e->evt.strarg, ep->strarg, s-ep->strarg+1 );
+    memcpy(e->evt.strarg, ep->strarg, bytes);
     e->evt.scnt = ep->scnt;
-  } else e->evt.strarg = NULL;
+  }
   e->evt.pinstance = ep->pinstance;
   e->evt.opcod = ep->opcod;
-  if(e->evt.p == NULL ||
-     e->evt.pcnt < ep->pcnt) {
-    // alloc memory
-     e->evt.pcnt = ep->pcnt;
-     if(e->evt.p != NULL) csound->Free(csound, e->evt.p);
-     e->evt.p = csound->Calloc(csound, sizeof(cs_float)*(ep->pcnt+1));
-     if (UNLIKELY(e->evt.p == NULL)) {
-       e->evt.pcnt = 0;
-       if (e->evt.strarg != NULL) {
-         csound->Free(csound, e->evt.strarg);
-         e->evt.strarg = NULL;
-       }
-       recycle_rt_event(csound, e);
-       return NULL;
-     }
-  } else e->evt.pcnt = ep->pcnt;
+  e->evt.pcnt = ep->pcnt;
+  e->evt.p[0] = FL(0.0);
+  for (int32_t i = ep->pcnt; i < 3; ++i)
+    e->evt.p[i + 1] = FL(0.0);
   return e;
+}
+
+/* The checks insert_event_node makes of an event before it queues it,
+   below, where it also takes what it checks: keep the two in step. */
+static int32_t event_node_valid(CSOUND *csound, const EVTNODE *e)
+{
+  const EVTBLK *evt = &(e->evt);
+  switch (evt->opcod) {
+  case 'f':
+    return !(evt->pcnt < 4 && evt->p[1] > 0);
+  case 'a':
+    return evt->pcnt >= 3;
+  case 'i':
+  case 'q':
+    if (evt->pcnt < 3)
+      return 0;
+    /* fall through */
+  case 'd':
+    return evt->strarg == NULL || !IsStringCode(evt->p[1]) ||
+      named_instr_find(csound, evt->strarg) != FL(0.0);
+  case 'e':
+  case 's':
+    return 1;
+  default:
+    return 0;
+  }
 }
 
 static int32_t insert_event_node(CSOUND *csound, EVTNODE *e, int64_t time_ofs) {
@@ -1718,9 +1930,16 @@ static int32_t insert_event_node(CSOUND *csound, EVTNODE *e, int64_t time_ofs) {
   EVTNODE       *prv;
   CSOUND        *st = csound;
   uint32        start_kcnt;
-  int32_t       i, retval = -1;
+  int32_t       i = 0, retval = -1;
   EVTBLK        *evt = &(e->evt);
   cs_float         *pf = evt->p;
+
+  /* scheduled by an init that asked for a rewind: it comes after it */
+  if (init_item_rewinding(csound) && event_node_valid(csound, e)) {
+    init_item_holds_event(e);
+    return 0;
+  }
+  init_item_release_served(csound);
 
    /* check for required p-fields */
   switch (evt->opcod) {
@@ -1744,7 +1963,7 @@ static int32_t insert_event_node(CSOUND *csound, EVTNODE *e, int64_t time_ofs) {
     if (pf[2] < FL(0.0))
       pf[2] = FL(0.0);
     /* start beat: this is possibly wrong */
-    evt->p2orig = (cs_float) (((start_time - st->icurTimeSamples/st->esr) /
+    evt->p2orig = (cs_float) (((start_time - engine_time_samples(st)/st->esr) /
                             st->ibeatTime)
                            + (st->curBeat - st->beatOffs));
     if (evt->p2orig < FL(0.0))
@@ -1765,29 +1984,26 @@ static int32_t insert_event_node(CSOUND *csound, EVTNODE *e, int64_t time_ofs) {
   case 'q':                         /* mute instrument */
     /* check for a valid instrument number or name: a name not found is 0,
        which in p1 would be a note for instr 0, the global code run again */
-    if (evt->opcod=='d') {
-      if (evt->strarg != NULL && IsStringCode(pf[1])) {
-        cs_float n = named_instr_find(csound, evt->strarg);
-        if (UNLIKELY(n == FL(0.0)))
-          goto missing_name;
-        i = (int32_t) n;
-        pf[1] = -i;
-      }
-      else {
-        i = (int32_t) fabs((cs_double) pf[1]);
-        pf[1] = -i;
-      }
-    }
-    else if (evt->strarg != NULL && IsStringCode(pf[1])) {
+    if (evt->strarg != NULL && IsStringCode(pf[1])) {
       cs_float n = named_instr_find(csound, evt->strarg);
       if (UNLIKELY(n == FL(0.0)))
         goto missing_name;
+      /* A tag can take the number past the table, and past an int: it is
+         bounded before it is converted. Under realtime locks the dispatch
+         checks it against the table, as a number, and here it must only be
+         an int. */
+      if (!csound->realtime_locks_initialized) {
+        if (UNLIKELY((i = named_insno(csound, n)) == 0))
+          goto missing_name;
+      }
+      else if (UNLIKELY(!(FABS(n) < FL(2147483648.0))))
+        goto missing_name;
       pf[1] = n;
-      i =(int32_t) n;
-      if (n<0) {i= -i;}
     }
     else
       i = (int32_t) fabs((cs_double) pf[1]);
+    if (evt->opcod=='d')            /* a turnoff, of the tagged note too */
+      pf[1] = -FABS(pf[1]);
 
     /* Realtime dispatch checks this under the publication lock. A render
        opcode must not inspect the table halfway through a background merge. */
@@ -1825,6 +2041,7 @@ static int32_t insert_event_node(CSOUND *csound, EVTNODE *e, int64_t time_ofs) {
   }
   /* queue new event */
   e->start_kcnt = start_kcnt;
+  e->turnoff_waiting = 0;          /* a turnoff takes its ticket when due */
   csound_rt_event_lock(csound);
   prv = csound->OrcTrigEvts;
   /* if list is empty, or at beginning of list: */
@@ -1857,6 +2074,52 @@ static int32_t insert_event_node(CSOUND *csound, EVTNODE *e, int64_t time_ofs) {
   recycle_rt_event(csound, e);
   return retval;
 
+}
+
+/* Held events go in as if scheduled at the rewind, from its time origin. */
+void rt_events_insert_held(CSOUND *csound, EVTNODE *events)
+{
+  while (events != NULL) {
+    EVTNODE *e = events;
+    events = e->nxt;
+    e->nxt = NULL;
+    insert_event_node(csound, e, 0);
+  }
+}
+
+/* An asking init's held events, kept for the rewind it asked for, newest
+   first. */
+void rt_events_keep_for_rewind(CSOUND *csound, EVTNODE *events)
+{
+  if (events == NULL)
+    return;
+  csound_rt_event_lock(csound);
+  while (events != NULL) {
+    EVTNODE *e = events;
+    events = e->nxt;
+    e->nxt = csound->rewind_events;
+    csound->rewind_events = e;
+  }
+  csound_rt_event_unlock(csound);
+}
+
+/* After a rewind, the events the inits that asked for it scheduled since,
+   oldest first. */
+void rt_events_after_rewind(CSOUND *csound)
+{
+  EVTNODE *events, *ordered = NULL;
+
+  csound_rt_event_lock(csound);
+  events = csound->rewind_events;
+  csound->rewind_events = NULL;
+  csound_rt_event_unlock(csound);
+  while (events != NULL) {
+    EVTNODE *e = events;
+    events = e->nxt;
+    e->nxt = ordered;
+    ordered = e;
+  }
+  rt_events_insert_held(csound, ordered);
 }
 
 /* Schedule new score event to be played. 'time_ofs' is the amount of */
@@ -1917,19 +2180,22 @@ int32_t insert_score_args_at_sample(CSOUND *csound, const EVTBLK *ep,
 /* called by csoundRewindScore() to reset performance to time zero */
 void rewind_score(CSOUND *csound)
 {
+  /* notes queued for a realtime init are dropped, as they are taken */
+  ATOMIC_INCR(csound->score_rewinds);
   /* deactivate all currently playing notes */
   deactivate_all_notes(csound);
   /* flush any pending real time events */
   delete_pending_rt_events(csound);
 
-  if (csound->global_kcounter != 0L) {
+  if (engine_global_kcounter(csound) != 0L) {
     /* reset score time */
-    csound->global_kcounter = csound->kcounter = 0L;
+    ENGINE_CLOCK_SET(csound, kcounter, 0);
+    ENGINE_CLOCK_SET(csound, global_kcounter, 0);
     csound->nxtbt = csound->curbt = csound->prvbt = 0.0;
     csound->nxtim = csound->curp2 = 0.0;
     csound->beatOffs = csound->timeOffs = 0.0;
     csound->curBeat  = 0.0;
-    csound->icurTimeSamples = 0L;
+    ENGINE_CLOCK_SET(csound, icurTimeSamples, 0);
     csound->cyclesRemaining = 0;
     STA(score_segment_polling) = 0;
     csound->evt.strarg = NULL;

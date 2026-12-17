@@ -146,7 +146,7 @@ TEST_F (EngineTests, testComplexFftMatchesDirectDft)
        FL(0.5), FL(1.75), FL(-1.0), FL(-0.25)}
     };
     const cs_double tolerance =
-      sizeof(cs_float) == sizeof(float) ? 0.0001 : 1.0e-10;
+      sizeof(cs_float) == sizeof(cs_float32) ? 0.0001 : 1.0e-10;
 
     for (const auto& input : inputs) {
         const int32_t size = static_cast<int32_t>(input.size() / 2);
@@ -369,6 +369,30 @@ TEST_F (EngineTests, testNestedInitKeepsTurnoffPending)
     instance.turnoff_pending = INSTANCE_TURNOFF_NONE;
 }
 
+TEST_F (EngineTests, testReleaseTurnoffQueuedDuringInitCanBeOverridden)
+{
+    INSDS instance {};
+    instance.csound = csound;
+    instance.actflg = 1;
+    instance.xtratim = 4;
+
+    ASSERT_EQ(instance_init_begin(csound, &instance), CSOUND_SUCCESS);
+    xturnoff(csound, &instance);
+    EXPECT_EQ(instance.turnoff_pending, INSTANCE_TURNOFF_REQUESTED);
+    EXPECT_EQ(instance.turnoff_allow_release, 1);
+    EXPECT_EQ(instance_init_finish(csound, &instance), INSTANCE_INIT_TURNOFF);
+    EXPECT_EQ(instance.turnoff_pending, INSTANCE_TURNOFF_FINALIZING);
+    EXPECT_EQ(csound->init_turnoff_pending, &instance);
+
+    xturnoff_now(csound, &instance);
+    EXPECT_EQ(instance.turnoff_pending, INSTANCE_TURNOFF_FINALIZING);
+    EXPECT_EQ(instance.turnoff_allow_release, 0);
+
+    csound->init_turnoff_pending = nullptr;
+    instance.init_turnoff_next = nullptr;
+    instance.turnoff_pending = INSTANCE_TURNOFF_NONE;
+}
+
 TEST_F (EngineTests, testRecycleDetachedInactiveInstance)
 {
     INSTRTXT instrument {};
@@ -404,6 +428,7 @@ TEST_F (EngineTests, testRealtimeLongJmpPreservesInitThreadContext)
       csoundLongJmp(csound, 1);
 
     EXPECT_NE(jumpResult, 0);
+    EXPECT_TRUE(csound->engineStatus & CS_STATE_JMP);
     EXPECT_EQ(csound->curip, &instance);
     EXPECT_EQ(csound->ids, &opcode);
     EXPECT_EQ(csound->reinitflag, 1);
@@ -623,11 +648,19 @@ TEST_F (EngineTests, testScoreRewind)
       endin
     )", 0);
                       
-    csoundStart(csound);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    EXPECT_EQ(csoundGetKcounter(csound), 0);
+    EXPECT_EQ(csoundGetCurrentTimeSamples(csound), 0);
     while(csoundPerformKsmps(csound) == 0)
       ;
+    EXPECT_GT(csoundGetKcounter(csound), 0);
+    EXPECT_GT(csoundGetCurrentTimeSamples(csound), 0);
     csoundRewindScore(csound);
-    ASSERT_TRUE(csoundPerformKsmps(csound) == 0); 
+    EXPECT_EQ(csoundGetKcounter(csound), 0);
+    EXPECT_EQ(csoundGetCurrentTimeSamples(csound), 0);
+    ASSERT_EQ(csoundPerformKsmps(csound), CSOUND_SUCCESS);
+    EXPECT_EQ(csoundGetKcounter(csound), 1);
+    EXPECT_EQ(csoundGetCurrentTimeSamples(csound), csoundGetKsmps(csound));
 }
 
 TEST_F (EngineTests, testInvalidTrimDoesNotStopFollowingInstrument)
@@ -937,7 +970,7 @@ TEST_F (EngineTests, testRealtimeInsertEventCopiesQueuedEvtblk)
     ALLOC_DATA *queued = &csound->alloc_queue[0];
     ASSERT_EQ(queued->type, ALLOC_DATA_SCORE_EVENT);
     ASSERT_EQ(queued->insno, 1);
-    ASSERT_NE(queued->blk.p, nullptr);
+    ASSERT_EQ(queued->blk.p, queued->pfields);
     ASSERT_NE(queued->blk.strarg, nullptr);
     ASSERT_NE(queued->blk.p, event.p);
     ASSERT_NE(queued->blk.strarg, event.strarg);
@@ -951,7 +984,6 @@ TEST_F (EngineTests, testRealtimeInsertEventCopiesQueuedEvtblk)
     ASSERT_EQ(queued->blk.p[1], FL(1.0));
     ASSERT_STREQ(queued->blk.strarg, "First");
 
-    csound->Free(csound, queued->blk.p);
     csound->Free(csound, queued->blk.strarg);
     queued->blk.p = nullptr;
     queued->blk.strarg = nullptr;

@@ -18,6 +18,7 @@ if(BUILD_TESTS)
         fixtures/atomic_fallback.c
         array_ops_test.cpp
         slicearray_test.cpp
+        sliceview_test.cpp
         array_size_conversion_test.cpp
         audio_array_io_test.cpp
         api_message_queue_test.cpp
@@ -37,6 +38,7 @@ if(BUILD_TESTS)
         convolution_outputs_test.cpp
         controller_print_test.cpp
         printsk_test.cpp
+        printks_format_test.cpp
         ftprint_test.cpp
         csound_data_structures_test.cpp
         csound_debug_callback_test.cpp
@@ -46,6 +48,7 @@ if(BUILD_TESTS)
         csound_diagnostics_test.cpp
         csound_option_parser_test.cpp
         rc_files_test.cpp
+        start_failure_test.cpp
         plugin_options_test.cpp
         csound_csd_compile_test.cpp
         module_tests.cpp
@@ -53,6 +56,7 @@ if(BUILD_TESTS)
         orc_optimizer_test.cpp
         csound_orc_semantics_test.cpp
         opcode_signature_test.cpp
+        opcode_refcount_test.cpp
         assertion_rate_test.cpp
         csound_type_system_test.cpp
         type_display_test.cpp
@@ -62,6 +66,7 @@ if(BUILD_TESTS)
         pitch_test.cpp
         delayk_test.cpp
         resonbnk_test.cpp
+        rms_test.cpp
         diode_ladder_test.cpp
         seed_state_test.cpp
         trigseq_test.cpp
@@ -73,16 +78,23 @@ if(BUILD_TESTS)
         nxtpow2_test.cpp
         dct_test.cpp
         fft_backend_test.cpp
+        pvlock_formants_test.cpp
+        fixtures/pvlock_formant_test_fixture.c
+        swtdat_test.cpp
         engine_test.cpp
         global_env_test.cpp
         realtime_chain_test.cpp
         realtime_readiness_test.cpp
+        exit_jump_test.cpp
         instance_variable_test.cpp
         doppler_test.cpp
         io_test.cpp
         readline_host_test.cpp
+        keyboard_callback_test.cpp
         local_ksmps_test.cpp
         lfsr_test.cpp
+        scale2_test.cpp
+        fixtures/scale2_test_opcode.c
         serial_test.cpp
         fixtures/serial_test_opcode.c
         joystick_test.cpp
@@ -112,6 +124,8 @@ if(BUILD_TESTS)
         pvsblur_test.cpp
         pvsanal_test.cpp
         pvstanal_test.cpp
+        pvlock_test.cpp
+        fixtures/pvlock_test_opcode.c
         pvscross_test.cpp
         pvsmorph_test.cpp
         pvsmaska_test.cpp
@@ -121,6 +135,8 @@ if(BUILD_TESTS)
         nreverb_test.cpp
         midi_file_test.cpp
         midi_realtime_input_test.cpp
+        midi_output_test.cpp
+        null_host_callback_test.cpp
         realtime_queue_test.cpp
         realtime_logging_test.cpp
         midiarp_test.cpp
@@ -135,6 +151,7 @@ if(BUILD_TESTS)
         perfthread_test.cpp
         thread_id_test.cpp
         rt_audio_fade_test.cpp
+        rt_audio_wait_test.cpp
         csound_test_sndfile.cpp
         analysis_file_safety_test.cpp
         test_new_type.cpp
@@ -142,6 +159,7 @@ if(BUILD_TESTS)
         pfield_names_test.cpp
         userrnd_test.cpp
         ugen_test.cpp
+        srconvert_linear_test.cpp
         ../../Opcodes/osc_blob.c
     )
 
@@ -184,7 +202,9 @@ if(BUILD_TESTS)
             ${libcsound_public_include_dirs})
         target_compile_definitions(requested_opcode_test_plugin PRIVATE
             BUILD_PLUGINS)
+        # Its directory is scanned too, and a scan takes .dylib on macOS.
         set_target_properties(requested_opcode_test_plugin PROPERTIES
+            SUFFIX "${CMAKE_SHARED_LIBRARY_SUFFIX}"
             LIBRARY_OUTPUT_DIRECTORY
                 ${CMAKE_CURRENT_BINARY_DIR}/requested-opcode-plugin
             RUNTIME_OUTPUT_DIRECTORY
@@ -209,7 +229,9 @@ if(BUILD_TESTS)
             ${libcsound_public_include_dirs})
         target_compile_definitions(failing_init_test_plugin PRIVATE
             BUILD_PLUGINS)
+        # Its directory is scanned too, and a scan takes .dylib on macOS.
         set_target_properties(failing_init_test_plugin PROPERTIES
+            SUFFIX "${CMAKE_SHARED_LIBRARY_SUFFIX}"
             LIBRARY_OUTPUT_DIRECTORY
                 ${CMAKE_CURRENT_BINARY_DIR}/failing-init-plugin
             RUNTIME_OUTPUT_DIRECTORY
@@ -221,6 +243,70 @@ if(BUILD_TESTS)
             CONTENT
                 "#pragma once\n#define CSOUND_TEST_FAILING_INIT_PLUGIN R\"csound($<TARGET_FILE:failing_init_test_plugin>)csound\"\n"
             TARGET failing_init_test_plugin)
+
+        add_library(jumping_init_test_plugin MODULE
+            fixtures/jumping_init_plugin.c)
+        target_include_directories(jumping_init_test_plugin PRIVATE
+            ${libcsound_private_include_dirs})
+        target_include_directories(jumping_init_test_plugin PUBLIC
+            ${libcsound_public_include_dirs})
+        target_compile_definitions(jumping_init_test_plugin PRIVATE
+            BUILD_PLUGINS)
+        set_target_properties(jumping_init_test_plugin PROPERTIES
+            SUFFIX "${CMAKE_SHARED_LIBRARY_SUFFIX}"
+            LIBRARY_OUTPUT_DIRECTORY
+                ${CMAKE_CURRENT_BINARY_DIR}/jumping-init-plugin
+            RUNTIME_OUTPUT_DIRECTORY
+                ${CMAKE_CURRENT_BINARY_DIR}/jumping-init-plugin)
+        add_dependencies(unittests jumping_init_test_plugin)
+        file(GENERATE
+            OUTPUT
+                ${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>/jumping_init_plugin_path.hpp
+            CONTENT
+                "#pragma once\n#define CSOUND_TEST_JUMPING_INIT_PLUGIN R\"csound($<TARGET_FILE:jumping_init_test_plugin>)csound\"\n"
+            TARGET jumping_init_test_plugin)
+
+        add_library(hook_test_plugin MODULE fixtures/hook_plugin.c)
+        target_include_directories(hook_test_plugin PRIVATE
+            ${libcsound_private_include_dirs})
+        target_include_directories(hook_test_plugin PUBLIC
+            ${libcsound_public_include_dirs})
+        target_compile_definitions(hook_test_plugin PRIVATE BUILD_PLUGINS)
+        set_target_properties(hook_test_plugin PROPERTIES
+            SUFFIX "${CMAKE_SHARED_LIBRARY_SUFFIX}"
+            LIBRARY_OUTPUT_DIRECTORY
+                ${CMAKE_CURRENT_BINARY_DIR}/hook-plugin
+            RUNTIME_OUTPUT_DIRECTORY
+                ${CMAKE_CURRENT_BINARY_DIR}/hook-plugin)
+        add_dependencies(unittests hook_test_plugin)
+        file(GENERATE
+            OUTPUT
+                ${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>/hook_plugin_path.hpp
+            CONTENT
+                "#pragma once\n#define CSOUND_TEST_HOOK_PLUGIN R\"csound($<TARGET_FILE:hook_test_plugin>)csound\"\n"
+            TARGET hook_test_plugin)
+
+        add_library(failing_create_test_plugin MODULE
+            fixtures/failing_create_plugin.c)
+        target_include_directories(failing_create_test_plugin PRIVATE
+            ${libcsound_private_include_dirs})
+        target_include_directories(failing_create_test_plugin PUBLIC
+            ${libcsound_public_include_dirs})
+        target_compile_definitions(failing_create_test_plugin PRIVATE
+            BUILD_PLUGINS)
+        set_target_properties(failing_create_test_plugin PROPERTIES
+            SUFFIX "${CMAKE_SHARED_LIBRARY_SUFFIX}"
+            LIBRARY_OUTPUT_DIRECTORY
+                ${CMAKE_CURRENT_BINARY_DIR}/failing-create-plugin
+            RUNTIME_OUTPUT_DIRECTORY
+                ${CMAKE_CURRENT_BINARY_DIR}/failing-create-plugin)
+        add_dependencies(unittests failing_create_test_plugin)
+        file(GENERATE
+            OUTPUT
+                ${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>/failing_create_plugin_path.hpp
+            CONTENT
+                "#pragma once\n#define CSOUND_TEST_FAILING_CREATE_PLUGIN R\"csound($<TARGET_FILE:failing_create_test_plugin>)csound\"\n"
+            TARGET failing_create_test_plugin)
 
         add_library(configuration_test_plugin MODULE
             fixtures/configuration_plugin.c)
@@ -243,6 +329,29 @@ if(BUILD_TESTS)
             TARGET configuration_test_plugin)
         target_compile_definitions(unittests PRIVATE
             CSOUND_TEST_HAS_CONFIGURATION_PLUGIN)
+
+        add_library(create_error_test_plugin MODULE
+            fixtures/create_error_plugin.c)
+        target_include_directories(create_error_test_plugin PRIVATE
+            ${libcsound_private_include_dirs})
+        target_include_directories(create_error_test_plugin PUBLIC
+            ${libcsound_public_include_dirs})
+        target_compile_definitions(create_error_test_plugin PRIVATE
+            BUILD_PLUGINS)
+        # Its directory is scanned, and a scan takes .dylib on macOS.
+        set_target_properties(create_error_test_plugin PROPERTIES
+            SUFFIX "${CMAKE_SHARED_LIBRARY_SUFFIX}"
+            LIBRARY_OUTPUT_DIRECTORY
+                ${CMAKE_CURRENT_BINARY_DIR}/create-error-plugin
+            RUNTIME_OUTPUT_DIRECTORY
+                ${CMAKE_CURRENT_BINARY_DIR}/create-error-plugin)
+        add_dependencies(unittests create_error_test_plugin)
+        file(GENERATE
+            OUTPUT
+                ${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>/create_error_plugin_path.hpp
+            CONTENT
+                "#pragma once\n#define CSOUND_TEST_CREATE_ERROR_PLUGIN R\"csound($<TARGET_FILE:create_error_test_plugin>)csound\"\n"
+            TARGET create_error_test_plugin)
 
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             # A second copy of each plugin that shares instance variables.
@@ -352,6 +461,15 @@ if(BUILD_TESTS)
         )
     endif()
 
+    if(TARGET rtalsa)
+        find_package(ALSA MODULE REQUIRED)
+        set_source_files_properties(rt_audio_wait_test.cpp PROPERTIES
+            COMPILE_DEFINITIONS CSOUND_TEST_ALSA)
+        target_sources(unittests PRIVATE alsaseq_devices_test.cpp
+                                         fixtures/alsaseq_test_module.c)
+        target_link_libraries(unittests PRIVATE ALSA::ALSA)
+    endif()
+
     if(TARGET pmidi AND NOT WIN32)
         # The PortMIDI module on stand-in PortMidi functions: its fixture
         # takes PortMidi's headers from the plugin, and not its library.
@@ -456,6 +574,15 @@ if(BUILD_TESTS)
             GTest::gtest_main ${CSOUNDLIB_STATIC})
         target_compile_features(api_queue_capacity_tests PRIVATE cxx_std_17)
         gtest_discover_tests(api_queue_capacity_tests PROPERTIES TIMEOUT 15)
+
+        add_executable(score_host_error_tests score_host_error_test.cpp)
+        target_compile_options(score_host_error_tests PRIVATE ${libcsound_CFLAGS})
+        target_include_directories(score_host_error_tests PRIVATE
+            ${libcsound_private_include_dirs} ${libcsound_public_include_dirs})
+        target_link_libraries(score_host_error_tests PRIVATE
+            GTest::gtest_main ${CSOUNDLIB_STATIC})
+        target_compile_features(score_host_error_tests PRIVATE cxx_std_17)
+        gtest_discover_tests(score_host_error_tests PROPERTIES TIMEOUT 120)
     endif()
 
     if(NOT EMSCRIPTEN AND NOT IOS AND NOT BARE_METAL AND

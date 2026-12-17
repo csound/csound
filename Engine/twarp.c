@@ -45,12 +45,23 @@ void twarp(CSOUND *csound) /* time-warp a score section acc to T-statement */
       if (UNLIKELY((bp = bp->nxtblk) == NULL))
         return;                             /*      we are done      */
     bp->text[0] = 'w';                      /* else mark the t used  */
+    {   /* Only one t is meaningful in a section: the first, which sort()
+           put first. Another one, written as it is, made rdscor() read
+           every line after it unwarped. */
+      SRTBLK *t;
+      for (t = bp->nxtblk; t != NULL; t = t->nxtblk)
+        if (t->text[0] == 't') {
+          t->prvblk->nxtblk = t->nxtblk;
+          if (t->nxtblk != NULL) t->nxtblk->prvblk = t->prvblk;
+        }
+    }
     if (!realtset(csound, bp))              /*  and init the t-array */
       return;                               /* (done if t0 60 or err) */
     bp  = csound->frstbp;
     negp3 = 0;
     do {
       switch (bp->text[0]) {                /* else warp all timvals */
+      case 'd':
       case 'i':
         absp3 = bp->newp3;
         if (UNLIKELY(absp3 < 0)) {
@@ -76,6 +87,9 @@ void twarp(CSOUND *csound) /* time-warp a score section acc to T-statement */
         break;
       case 't':
       case 'w':
+      case 'x':
+      case 'y':
+      case -1:
         break;
       case 's':
       case 'e':

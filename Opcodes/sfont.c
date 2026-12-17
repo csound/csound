@@ -56,6 +56,19 @@ static int32_t  fill_SfStruct(CSOUND *);
 static void layerDefaults(layerType *layer);
 static void splitDefaults(splitType *split);
 
+/* The keynum generator (SF2 2.01, 8.1.3) holds a MIDI key, 0 to 127. */
+static inline int32_t validKey(SHORT amount)
+{
+    return amount >= 0 && amount <= 127;
+}
+
+/* The key a zone sounds as: its keynum generator, when it has one, takes the
+   place of the key played everywhere but in choosing the zone. */
+static inline int32_t splitKey(const splitType *split, int32_t notnum)
+{
+    return split->keynum >= 0 ? split->keynum : notnum;
+}
+
 #define MAX_SFONT               (10)
 #define MAX_SFPRESET            (16384)
 #define GLOBAL_ATTENUATION      (FL(0.3))
@@ -384,8 +397,8 @@ static int32_t SfPlay_set(CSOUND *csound, SFPLAY *p)
             int32_t ipan;
             cs_double freq, orgfreq;
             cs_double tuneCorrection = split->coarseTune + layer->coarseTune +
-              (split->fineTune + layer->fineTune)*0.01;
-            int32_t orgkey = split->overridingRootKey, nm = notnum;
+              (split->fineTune + layer->fineTune + sample->chCorrection)*0.01;
+            int32_t orgkey = split->overridingRootKey, nm = splitKey(split, notnum);
             if (orgkey == -1) orgkey = sample->byOriginalKey;
             orgfreq = globals->pitches[orgkey];
             if (flag) {
@@ -749,8 +762,8 @@ static int32_t SfPlayMono_set(CSOUND *csound, SFPLAYMONO *p)
             DWORD start=sample->dwStart;
             cs_double freq, orgfreq;
             cs_double tuneCorrection = split->coarseTune + layer->coarseTune +
-              (split->fineTune + layer->fineTune)*0.01;
-            int32_t orgkey = split->overridingRootKey, nn = notnum;
+              (split->fineTune + layer->fineTune + sample->chCorrection)*0.01;
+            int32_t orgkey = split->overridingRootKey, nn = splitKey(split, notnum);
             if (orgkey == -1) orgkey = sample->byOriginalKey;
             orgfreq = globals->pitches[orgkey] ;
             if (flag) {
@@ -1019,8 +1032,9 @@ static int32_t SfInstrPlay_set(CSOUND *csound, SFIPLAY *p)
           DWORD start=sample->dwStart;
           cs_float attenuation, pan;
           cs_double freq, orgfreq;
-          cs_double tuneCorrection = split->coarseTune + split->fineTune*0.01;
-          int32_t orgkey = split->overridingRootKey, nn = notnum;
+          cs_double tuneCorrection = split->coarseTune +
+            (split->fineTune + sample->chCorrection)*0.01;
+          int32_t orgkey = split->overridingRootKey, nn = splitKey(split, notnum);
           if (orgkey == -1) orgkey = sample->byOriginalKey;
           orgfreq = globals->pitches[orgkey] ;
           if (flag) {
@@ -1302,8 +1316,9 @@ static int32_t SfInstrPlayMono_set(CSOUND *csound, SFIPLAYMONO *p)
           sfSample *sample = split->sample;
           DWORD start=sample->dwStart;
           cs_double freq, orgfreq;
-          cs_double tuneCorrection = split->coarseTune + split->fineTune/100.0;
-          int32_t orgkey = split->overridingRootKey, nn = (int32_t) notnum;
+          cs_double tuneCorrection = split->coarseTune +
+            (split->fineTune + sample->chCorrection)/100.0;
+          int32_t orgkey = split->overridingRootKey, nn = splitKey(split, notnum);
           if (orgkey == -1) orgkey = sample->byOriginalKey;
           orgfreq = globals->pitches[orgkey];
           if (flag) {
@@ -1674,7 +1689,7 @@ static int32_t fill_SfStruct(CSOUND *csound)
 #define UNUSE 0x7fffffff
               int32_t GsampleModes=UNUSE, GcoarseTune=UNUSE, GfineTune=UNUSE;
               int32_t Gpan=UNUSE, GinitialAttenuation=UNUSE,GscaleTuning=UNUSE;
-              int32_t GoverridingRootKey = UNUSE;
+              int32_t GoverridingRootKey = UNUSE, Gkeynum = UNUSE;
               splitType globalEnvelope;
               splitDefaults(&globalEnvelope);
 
@@ -1713,6 +1728,10 @@ static int32_t fill_SfStruct(CSOUND *csound)
                       break;
                     case overridingRootKey:
                       GoverridingRootKey = igen[m].genAmount.shAmount;
+                      break;
+                    case keynum:
+                      if (validKey(igen[m].genAmount.shAmount))
+                        Gkeynum = igen[m].genAmount.shAmount;
                       break;
                     case coarseTune:
                       GcoarseTune =  igen[m].genAmount.shAmount;
@@ -1753,6 +1772,8 @@ static int32_t fill_SfStruct(CSOUND *csound)
                   split->release = globalEnvelope.release;
                   if (GoverridingRootKey != UNUSE)
                     split->overridingRootKey = (SBYTE) GoverridingRootKey;
+                  if (Gkeynum != UNUSE)
+                    split->keynum = (SBYTE) Gkeynum;
                   if (GcoarseTune != UNUSE)
                     split->coarseTune = (SBYTE) GcoarseTune;
                   if (GfineTune != UNUSE)
@@ -1850,7 +1871,8 @@ static int32_t fill_SfStruct(CSOUND *csound)
                                            igen[m].genAmount.shAmount);
                       break;
                     case keynum:
-                      /*csound->Message(csound, "");*/
+                      if (validKey(igen[m].genAmount.shAmount))
+                        split->keynum = (SBYTE) igen[m].genAmount.shAmount;
                       break;
                     case velocity:
                       /*csound->Message(csound, "");*/
@@ -1906,7 +1928,7 @@ static int32_t fill_SfStruct(CSOUND *csound)
 #define UNUSE 0x7fffffff
         int32_t GsampleModes=UNUSE, GcoarseTune=UNUSE, GfineTune=UNUSE;
         int32_t Gpan=UNUSE, GinitialAttenuation=UNUSE,GscaleTuning=UNUSE;
-        int32_t GoverridingRootKey = UNUSE;
+        int32_t GoverridingRootKey = UNUSE, Gkeynum = UNUSE;
         splitType globalEnvelope;
         splitDefaults(&globalEnvelope);
 
@@ -1950,6 +1972,10 @@ static int32_t fill_SfStruct(CSOUND *csound)
               case overridingRootKey:
                 GoverridingRootKey = igen[m].genAmount.shAmount;
                 break;
+              case keynum:
+                if (validKey(igen[m].genAmount.shAmount))
+                  Gkeynum = igen[m].genAmount.shAmount;
+                break;
               case coarseTune:
                 GcoarseTune =  igen[m].genAmount.shAmount;
                 break;
@@ -1989,6 +2015,8 @@ static int32_t fill_SfStruct(CSOUND *csound)
             split->release = globalEnvelope.release;
             if (GoverridingRootKey != UNUSE)
               split->overridingRootKey = (SBYTE) GoverridingRootKey;
+            if (Gkeynum != UNUSE)
+              split->keynum = (SBYTE) Gkeynum;
             if (GcoarseTune != UNUSE)
               split->coarseTune = (SBYTE) GcoarseTune;
             if (GfineTune != UNUSE)
@@ -2080,7 +2108,8 @@ static int32_t fill_SfStruct(CSOUND *csound)
                                      igen[m].genAmount.shAmount);
                 break;
               case keynum:
-                /*csound->Message(csound, "");*/
+                if (validKey(igen[m].genAmount.shAmount))
+                  split->keynum = (SBYTE) igen[m].genAmount.shAmount;
                 break;
               case velocity:
                 /*csound->Message(csound, "");*/
@@ -2125,6 +2154,7 @@ static void splitDefaults(splitType *split)
     split->startLoopOffset    = 0;
     split->endLoopOffset      = 0;
     split->overridingRootKey  = -1;
+    split->keynum             = -1;
     split->coarseTune         = 0;
     split->fineTune           = 0;
     split->scaleTuning        = 100;
@@ -2339,8 +2369,8 @@ static int32_t sflooper_init(CSOUND *csound, sflooper *p)
             int32_t ipan;
             cs_double freq, orgfreq;
             cs_double tuneCorrection = split->coarseTune + layer->coarseTune +
-              (split->fineTune + layer->fineTune)*0.01;
-            int32_t orgkey = split->overridingRootKey;
+              (split->fineTune + layer->fineTune + sample->chCorrection)*0.01;
+            int32_t orgkey = split->overridingRootKey, nn = splitKey(split, notnum);
             if (orgkey == -1) orgkey = sample->byOriginalKey;
             orgfreq = globals->pitches[orgkey];
 
@@ -2351,7 +2381,7 @@ static int32_t sflooper_init(CSOUND *csound, sflooper *p)
             }
             else {
               freq = orgfreq * pow(2.0, ONETWELTH * tuneCorrection) *
-                pow(2.0, ONETWELTH * (split->scaleTuning*0.01) * (notnum-orgkey));
+                pow(2.0, ONETWELTH * (split->scaleTuning*0.01) * (nn-orgkey));
               p->freq[spltNum]= (freq/orgfreq) * sample->dwSampleRate*CS_ONEDSR;
             }
 

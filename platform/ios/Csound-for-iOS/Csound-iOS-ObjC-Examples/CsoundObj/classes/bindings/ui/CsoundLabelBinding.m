@@ -25,7 +25,7 @@
 #import "CsoundLabelBinding.h"
 
 @interface CsoundLabelBinding () {
-    float *channelPtr;
+    cs_float *channelPtr;
 }
 
 @property (nonatomic, strong) NSString *channelName;

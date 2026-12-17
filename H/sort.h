@@ -31,13 +31,13 @@ typedef struct srtblk {
         struct srtblk *nxtblk;
         struct srtblk *prvblk;
         int16   insno;
-        int16   pcnt;
+        int32_t pcnt;           /* a statement can have more than 32767 */
         cs_float   p1val;
         cs_float   p2val;
         cs_float   p3val;
         cs_float   newp2;
         cs_float   newp3;
-        int16   lineno;
+        int32_t lineno;
         char    preced;
         char    text[9];
 } SRTBLK;

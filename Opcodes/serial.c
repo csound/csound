@@ -660,7 +660,7 @@ int32_t arduinoReadFSetup(CSOUND* csound, ARD_READF* p)
 int32_t arduinoReadF(CSOUND* csound, ARD_READF* p)
 {
     ARDUINO_GLOBALS *q = p->q;
-    float val;
+    cs_float32 val;
     if (!(*p->index1 >= 0 && *p->index1 < MAXSENSORS &&
           *p->index2 >= 0 && *p->index2 < MAXSENSORS &&
           *p->index3 >= 0 && *p->index3 < MAXSENSORS))

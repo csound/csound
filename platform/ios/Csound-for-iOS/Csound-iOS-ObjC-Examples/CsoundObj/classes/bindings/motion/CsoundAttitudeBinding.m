@@ -25,9 +25,9 @@
 #import "CsoundAttitudeBinding.h"
 
 @interface CsoundAttitudeBinding () {
-    float *channelPtrRoll;
-    float *channelPtrPitch;
-    float *channelPtrYaw;
+    cs_float *channelPtrRoll;
+    cs_float *channelPtrPitch;
+    cs_float *channelPtrYaw;
     
     CMMotionManager* manager;
 }

@@ -239,9 +239,9 @@ struct TrillIn : csnd::Plugin<4, 2> {
     unsigned int activeTouches;
     size_t numTouches;
     unsigned int trillID;
-    float* touchSize;
-    float* touchVertLocation;
-    float* touchHoriLocation;
+    cs_float32* touchSize;
+    cs_float32* touchVertLocation;
+    cs_float32* touchHoriLocation;
 
     int init() {
         numTouches = inargs[0];
@@ -250,9 +250,9 @@ struct TrillIn : csnd::Plugin<4, 2> {
         if (gTouchSensors.size() < trillID + 1)
             return csound->init_error("No Trill sensor connected\n");
 
-        touchSize = new float[numTouches];
-        touchVertLocation = new float[numTouches];
-        touchHoriLocation = new float[numTouches];
+        touchSize = new cs_float32[numTouches];
+        touchVertLocation = new cs_float32[numTouches];
+        touchHoriLocation = new cs_float32[numTouches];
         return OK;
     }
 
@@ -442,7 +442,7 @@ void csound_render(BelaContext* context, void* p) {
         std::vector<CsChan>& ochannel = csData->ochannel;
         CsChan& schannel = csData->schannel;
         Scope& scope = csData->scope;
-        float frm = 0.f, incr = ((float)context->analogFrames) / context->audioFrames;
+        cs_float32 frm = 0.f, incr = ((cs_float32)context->analogFrames) / context->audioFrames;
         count = csData->count;
         counti = csData->counti;
         blocksize = csData->blocksize;

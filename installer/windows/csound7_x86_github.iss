@@ -21,8 +21,6 @@
 
 [setup]
 #define AppName "Csound7"
-#define AppVersion "7"
-#define AppMinVersion GetEnv("CSOUND_VERSION")
 #define BuildNumber GetEnv("GITHUB_RUN_NUMBER")
 #define AppPublisher "Csound"
 #define AppURL "https://csound.com/"
@@ -36,7 +34,8 @@ ChangesEnvironment=yes
 ; (To generate a new GUID, click Tools | Generate GUID inside the IDE.)
 AppId={{A85C3F2D-7B4E-4E9A-8C1F-5D6E9F8A3B2C}}
 AppName={#AppName}
-AppVersion={#AppVersion}
+AppVersion={#CsoundPackageVersion}
+VersionInfoVersion={#CsoundReleaseVersion}.0
 AppPublisher={#AppPublisher}
 AppPublisherURL={#AppURL}
 AppSupportURL={#AppURL}
@@ -47,7 +46,7 @@ AllowNoIcons=yes
 DisableDirPage=no
 LicenseFile="README.md"
 OutputDir="installer\windows"
-OutputBaseFilename="{#AppName}-windows_x86-{#AppMinVersion}-{#BuildNumber}"
+OutputBaseFilename="{#AppName}-windows_x86-{#CsoundPackageVersion}-{#BuildNumber}"
 Compression=lzma
 SolidCompression=yes
 ; Visual C++ Redistributable is installed via bundled vc_redist.x86.exe (see [Files]/Code).

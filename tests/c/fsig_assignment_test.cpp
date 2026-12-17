@@ -140,7 +140,7 @@ TEST_F(FsigAssignmentTests, InitializationCopiesAndSelfAssignmentPreservesData)
     EXPECT_EQ(contents(signal("gfSource")), initial);
 
     auto *source = signal("gfSource");
-    static_cast<float *>(source->frame.auxp)[0] = .75f;
+    static_cast<cs_float32 *>(source->frame.auxp)[0] = .75f;
     ASSERT_EQ(csoundCompileOrc(csound, "gfCopy init gfSource\n", 0), CSOUND_SUCCESS);
     EXPECT_EQ(contents(signal("gfCopy")), contents(source));
 }
@@ -156,7 +156,7 @@ TEST_F(FsigAssignmentTests, ReinitializationChangesFrameLayout)
         auto *source = signal("gfSource");
         auto *copy = signal("gfCopy");
         const size_t bytes = (source->N + 2) *
-            (source->sliding ? 32 * sizeof(cs_float) : sizeof(float));
+            (source->sliding ? 32 * sizeof(cs_float) : sizeof(cs_float32));
         EXPECT_EQ(copy->frame.size, bytes);
         EXPECT_EQ(std::memcmp(copy->frame.auxp, source->frame.auxp, bytes), 0);
     }

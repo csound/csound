@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "csdl.h"
+#include "rt_audio_wait.h"
 #include "soundio.h"
 
 /* Older MinGW headers omit these documented Windows audio engine flags. */
@@ -150,7 +151,7 @@ static DWORD WINAPI InputThread(LPVOID lpParam)
             if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
                 memset(inputBuffer, 0, numFramesAvailable * inchnls * sizeof(cs_float));
             } else {
-                float *pFloatData = (float *)pData;
+                cs_float32 *pFloatData = (cs_float32 *)pData;
                 for (i = 0; i < (int32_t)numFramesAvailable; i++) {
                     for (j = 0; j < inchnls; j++) {
                         inputBuffer[i * inchnls + j] = (cs_float)pFloatData[i * inchnls + j];
@@ -217,10 +218,10 @@ static DWORD WINAPI OutputThread(LPVOID lpParam)
                    ((numFramesAvailable * onchnls) - n) * sizeof(cs_float));
         }
 
-        float *pFloatData = (float *)pData;
+        cs_float32 *pFloatData = (cs_float32 *)pData;
         for (i = 0; i < (int32_t)numFramesAvailable; i++) {
             for (j = 0; j < onchnls; j++) {
-                pFloatData[i * onchnls + j] = (float)outputBuffer[i * onchnls + j];
+                pFloatData[i * onchnls + j] = (cs_float32)outputBuffer[i * onchnls + j];
             }
         }
 
@@ -916,7 +917,7 @@ static void rtplay_(CSOUND *csound, const cs_float *outbuff_, int32_t nbytes)
         m += l;
         n -= l;
         if (n)
-            Sleep(1);
+            CSOUND_OUTPUT_WAIT(csound, Sleep(1));
     } while (n);
 }
 

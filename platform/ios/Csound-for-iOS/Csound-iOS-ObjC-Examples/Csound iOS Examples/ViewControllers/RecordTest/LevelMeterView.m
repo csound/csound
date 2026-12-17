@@ -26,8 +26,8 @@
 #import "CsoundBindingDispatch.h"
 
 @interface LevelMeterView () {
-	float channelValue;
-    float *channelPtr;
+	cs_float32 channelValue;
+    cs_float *channelPtr;
 	CGFloat lastY;
 	NSInteger ksmps, sr;
 }

@@ -791,7 +791,7 @@ static int32_t pvsceps_perf(CSOUND *csound, PVSCEPS *p) {
     int32_t i, j;
     cs_float *ceps = p->out->data;
     cs_float coefs = *p->coefs;
-    float *fin = (float *) p->fin->frame.auxp;
+    cs_float32 *fin = (cs_float32 *) p->fin->frame.auxp;
     if (UNLIKELY(!(coefs >= FL(0.0))))
       return csound->PerfError(csound, &p->h, "%s\n",
                               Str("cepstrum coefficient count must be nonnegative"));

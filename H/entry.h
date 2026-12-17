@@ -70,6 +70,7 @@
 #include "opcode.h"
 #include "array_ops.h"
 #include "struct_ops.h"
+#include "wavelets.h"
 
 #define S(x)    sizeof(x)
 
@@ -226,6 +227,8 @@ int32_t reson(CSOUND *, void *), areson(CSOUND *, void *);
 int32_t resonx(CSOUND *, void *), aresonx(CSOUND *, void *);
 int32_t rsnsetx(CSOUND *, void *), tonex(CSOUND *, void *);
 int32_t atonex(CSOUND *, void *), tonsetx(CSOUND *, void *);
+int32_t tonelaset(CSOUND *, void *), tonela(CSOUND *, void *);
+int32_t atonela(CSOUND *, void *);
 int32_t lprdset(CSOUND *, void *), lpread(CSOUND *, void *);
 int32_t lprd_deinit(CSOUND *, void *), lpitp_deinit(CSOUND *, void *);
 int32_t lpformantset(CSOUND *, void *), lpformant(CSOUND *, void*);
@@ -257,6 +260,7 @@ int32_t outq3(CSOUND *, void *), outq4(CSOUND *, void *);
 /* int32_t outh(CSOUND *, void *), outo(CSOUND *, void *); */
 /* int32_t outx(CSOUND *, void *), outX(CSOUND *, void *); */
 int32_t outch(CSOUND *, void *), outall(CSOUND *, void *);
+int32_t out_single(CSOUND *, void *);
 int32_t igoto(CSOUND *, void *), kgoto(CSOUND *, void *);
 int32_t icgoto(CSOUND *, void *), kcgoto(CSOUND *, void *);
 int32_t timset(CSOUND *, void *), timout(CSOUND *, void *);
@@ -303,9 +307,11 @@ int32_t newsndinset(CSOUND *, void *), soundinew(CSOUND *, void *);
 int32_t iout_on(CSOUND *, void *), iout_off(CSOUND *, void *);
 int32_t out_controller(CSOUND *, void *), iout_on_dur_set(CSOUND *, void *);
 int32_t iout_on_dur(CSOUND *, void *), iout_on_dur2(CSOUND *, void *);
+int32_t iout_on_dur_deinit(CSOUND *, void *), moscil_deinit(CSOUND *, void *);
 int32_t moscil_set(CSOUND *, void *), moscil(CSOUND *, void *);
 int32_t kvar_out_on_set(CSOUND *, void *), kvar_out_on_set1(CSOUND *, void *);
 int32_t kvar_out_on(CSOUND *, void *), out_controller14(CSOUND *, void *);
+int32_t kvar_out_on_deinit(CSOUND *, void *);
 int32_t out_pitch_bend(CSOUND *, void *), out_aftertouch(CSOUND *, void *);
 int32_t out_poly_aftertouch(CSOUND*, void*), out_progchange(CSOUND*, void*);
 int32_t release_set(CSOUND *, void *), release(CSOUND *, void *);
@@ -324,6 +330,7 @@ int32_t sleighset(CSOUND *, void *), sleighbells(CSOUND *, void *);
 int32_t trig_set(CSOUND *, void *), trig(CSOUND *, void *);
 int32_t numsamp(CSOUND *, void *), ftsr(CSOUND *, void *);
 int32_t kon2_set(CSOUND *, void *), kon2(CSOUND *, void *);
+int32_t kon2_deinit(CSOUND *, void *);
 int32_t nrpn(CSOUND *, void *);
 int32_t mdelay(CSOUND *, void *), mdelay_set(CSOUND *, void *);
 int32_t sum(CSOUND *, void *), product(CSOUND *, void *);
@@ -334,6 +341,7 @@ int32_t lorenzset(CSOUND *, void *), lorenz(CSOUND *, void *);
 int32_t filelen(CSOUND *, void *), filenchnls(CSOUND *, void *);
 int32_t filesr(CSOUND *, void *), filepeak(CSOUND *, void *);
 int32_t filevalid(CSOUND *, void *);
+int32_t filevalid_k_set(CSOUND *, void *), filevalid_k(CSOUND *, void *);
 int32_t filelen_S(CSOUND *, void *), filenchnls_S(CSOUND *, void *);
 int32_t filesr_S(CSOUND *, void *), filepeak_S(CSOUND *, void *);
 int32_t filevalid_S(CSOUND *, void *);

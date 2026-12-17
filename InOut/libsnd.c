@@ -21,6 +21,7 @@
 */
 
 #include "csoundCore.h"                 /*             SNDLIB.C         */
+#include "engine_clock.h"
 #include "soundfile.h"
 #include "soundio.h"
 #include <stdlib.h>
@@ -209,7 +210,7 @@ static void writesf(CSOUND *csound, const cs_float *outbuf, int32_t nbytes)
         {
           char    s[512];
           CS_SPRINTF(s, "%ld(%.3f)%n", (long) csound->nrecs,
-                  csound->icurTimeSamples/csound->esr, &n);
+                  engine_time_samples(csound)/csound->esr, &n);
           if (n > 0) {
             memset(&(s[n]), '\b', n);
             s[n + n] = '\0';
@@ -263,7 +264,7 @@ static void writesf_dither_16(CSOUND *csound, const cs_float *outbuf, int32_t nb
         {
           char    s[512];
           CS_SPRINTF(s, "%ld(%.3f)%n", (long) csound->nrecs,
-                  csound->icurTimeSamples/csound->esr, &n);
+                  engine_time_samples(csound)/csound->esr, &n);
           if (n > 0) {
             memset(&(s[n]), '\b', n);
             s[n + n] = '\0';
@@ -317,7 +318,7 @@ static void writesf_dither_8(CSOUND *csound, const cs_float *outbuf, int32_t nby
         {
           char    s[512];
           CS_SPRINTF(s, "%ld(%.3f)%n", (long) csound->nrecs,
-                  csound->icurTimeSamples/csound->esr, &n);
+                  engine_time_samples(csound)/csound->esr, &n);
           if (n > 0) {
             memset(&(s[n]), '\b', n);
             s[n + n] = '\0';
@@ -369,7 +370,7 @@ static void writesf_dither_u16(CSOUND *csound, const cs_float *outbuf, int32_t n
         {
           char    s[512];
           CS_SPRINTF(s, "%ld(%.3f)%n", (long) csound->nrecs,
-                  csound->icurTimeSamples/csound->esr, &n);
+                  engine_time_samples(csound)/csound->esr, &n);
           if (n > 0) {
             memset(&(s[n]), '\b', n);
             s[n + n] = '\0';
@@ -422,7 +423,7 @@ static void writesf_dither_u8(CSOUND *csound, const cs_float *outbuf, int32_t nb
         {
           char    s[512];
           CS_SPRINTF(s, "%ld(%.3f)%n", (long) csound->nrecs,
-                  csound->icurTimeSamples/csound->esr, &n);
+                  engine_time_samples(csound)/csound->esr, &n);
           if (n > 0) {
             memset(&(s[n]), '\b', n);
             s[n + n] = '\0';
@@ -532,10 +533,12 @@ void sf_open_in(CSOUND *csound)           /* init for continuous soundin */
         parm.bufSamp_HW   = O->oMaxLag;
         parm.nChannels    = csound->inchnls;
         parm.sampleFormat = O->informat;
-        parm.sampleRate   = (float) csound->esr;
+        parm.sampleRate   = (cs_float32) csound->esr;
         parm.ksmps = csound->ksmps;
         /* open devaudio for input */
-        if (UNLIKELY(csound->recopen_callback(csound, &parm) != 0))
+        if (UNLIKELY(csound->recopen_callback == NULL ||
+                     csound->rtrecord_callback == NULL ||
+                     csound->recopen_callback(csound, &parm) != 0))
           csoundDie(csound, Str("Failed to initialise real time audio input\n"));
         /*  & redirect audio gets  */
         csound->audrecv = csound->rtrecord_callback;
@@ -622,7 +625,7 @@ static char* copyrightcode(int32_t n)
 {
       char* a[] = {
         "All Rights Reserved\n",
-        "Creative Commons Attribution-NonCommercial-NoDerivatives\nCC BY-NC-ND\n)",
+        "Creative Commons Attribution-NonCommercial-NoDerivatives\nCC BY-NC-ND\n",
         "Creative Commons Attribution-NonCommercial-ShareAlike\nCC BY-NC-SA\n",
         "Creative Commons Attribution-NonCommercial\nCC BY-NC\n",
         "Creative Commons Attribution-NoDerivatives\nCC BY-ND\n",
@@ -750,11 +753,13 @@ void sf_open_out(CSOUND *csound)                  /* init for sound out       */
         parm.bufSamp_HW   = O->oMaxLag;
         parm.nChannels    = csound->nchnls;
         parm.sampleFormat = O->outformat;
-        parm.sampleRate   = (float) csound->esr;
+        parm.sampleRate   = (cs_float32) csound->esr;
         parm.ksmps = csound->ksmps;
         csound->spoutran  = spoutsf;
         /* open devaudio for output */
-        if (UNLIKELY(csound->playopen_callback(csound, &parm) != 0))
+        if (UNLIKELY(csound->playopen_callback == NULL ||
+                     csound->rtplay_callback == NULL ||
+                     csound->playopen_callback(csound, &parm) != 0))
           csoundDie(csound, Str("Failed to initialise real time audio output\n"));
         /*  & redirect audio puts  */
         csound->audtran = csound->rtplay_callback;
@@ -822,7 +827,7 @@ void sf_open_out(CSOUND *csound)                  /* init for sound out       */
         csoundDie(csound, Str("sfinit: cannot open fd %d\n%s\n"), osfd,
                   Str(csound->SndfileStrError(csound,NULL)));
       {
-        double quality = O->quality; /* libsndfile requires double. */
+        cs_float64 quality = O->quality; /* libsndfile requires double. */
         csound->SndfileCommand(csound,STA(outfile), SFC_SET_VBR_ENCODING_QUALITY,
                               &quality, sizeof(quality));
       }
@@ -837,7 +842,7 @@ void sf_open_out(CSOUND *csound)                  /* init for sound out       */
         csoundDie(csound, Str("sfinit: cannot open %s\n%s\n"),
                   fullName, csoundSndfileStrError (csound, NULL));
       {
-        double quality = O->quality; /* libsndfile requires double. */
+        cs_float64 quality = O->quality; /* libsndfile requires double. */
         csound->SndfileCommand(csound,STA(outfile), SFC_SET_VBR_ENCODING_QUALITY,
                               &quality, sizeof(quality));
       }
@@ -952,7 +957,8 @@ void sf_close_in(CSOUND *csound)
       return;
     if (STA(pipdevin) == 2 && (!STA(osfopen) || STA(pipdevout) != 2)) {
       /* close only if not open for output too */
-      csound->rtclose_callback(csound);
+      if (csound->rtclose_callback != NULL)
+        csound->rtclose_callback(csound);
     }
     else if (STA(pipdevin) != 2) {
       if (STA(infile) != NULL)
@@ -983,7 +989,8 @@ void sf_close_out(CSOUND *csound)
     }
     if (STA(pipdevout) == 2 && (!STA(isfopen) || STA(pipdevin) != 2)) {
       /* close only if not open for input too */
-      csound->rtclose_callback(csound);
+      if (csound->rtclose_callback != NULL)
+        csound->rtclose_callback(csound);
     }
     if (STA(pipdevout) == 2)
       goto report;

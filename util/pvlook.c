@@ -62,7 +62,7 @@ static CS_NOINLINE CS_PRINTF2 void pvlook_print(PVLOOK *p, const char *fmt, ...)
     }
 }
 
-static CS_NOINLINE void pvlook_printvalue(PVLOOK *p, float x)
+static CS_NOINLINE void pvlook_printvalue(PVLOOK *p, cs_float32 x)
 {
     if (!p->printInts)
       pvlook_print(p, " %.3f", x);
@@ -93,7 +93,7 @@ static int32_t pvlook(CSOUND *csound, int32_t argc, char *argv[])
     int32_t     i, j, k;
     int32_t     fp;
     FILE    *outfd = stdout;
-    float   *frames;
+    cs_float32   *frames;
     int32_t     numframes, framesize;
     uint32_t     firstBin, lastBin, numBins, lastFrame;
     int32_t     firstFrame = 1;
@@ -192,8 +192,8 @@ static int32_t pvlook(CSOUND *csound, int32_t argc, char *argv[])
                    (int64_t) csound->PVOC_FrameCount(csound, fp)); */
       pvlook_print(&p, "; First Frame Shown: %d\n", (int32_t) firstFrame);
       pvlook_print(&p, "; Number of Data Frames Shown: %d\n", (int32_t) numframes);
-      framesize = data.nAnalysisBins * 2 * sizeof(float);
-      frames = (float*) csound->Malloc(csound, framesize * numframes);
+      framesize = data.nAnalysisBins * 2 * sizeof(cs_float32);
+      frames = (cs_float32*) csound->Malloc(csound, framesize * numframes);
       for (j = 1; j < firstFrame; j++)
         csound->PVOC_GetFrames(csound, fp, frames, 1);  /* Skip */
       csound->PVOC_GetFrames(csound, fp, frames, numframes);
@@ -210,7 +210,7 @@ static int32_t pvlook(CSOUND *csound, int32_t argc, char *argv[])
             pvlook_printvalue(&p, frames[((j * data.nAnalysisBins) + k) * 2]);
           else
             pvlook_printvalue(&p, frames[((j * data.nAnalysisBins) + k) * 2]
-                              * (float) csound->Get0dBFS(csound));
+                              * (cs_float32) csound->Get0dBFS(csound));
         }
         if (p.linePos != 0)
           pvlook_print(&p, "\n");

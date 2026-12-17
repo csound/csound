@@ -25,6 +25,7 @@
 /*              Copyright (c) August 1994.  All rights reserved         */
 
 #pragma once
+#include "csound_smoothing.h"
 
 typedef struct  {
         OPDS            h;
@@ -39,5 +40,7 @@ typedef struct {
         OPDS    h;
         cs_float   *out, *in, *attack, *release;
         cs_float   lastatt, lastrel;
-        double  envelope, ga, gr;
+        cs_double envelope;
+        CS_SMOOTH_COEFF attack_coeff, release_coeff;
+        CS_SMOOTH_CORRECTION_FIELD
 } ENV;

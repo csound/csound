@@ -16,8 +16,9 @@ instr 1
     print j
   od
   arr:S[] = ["a","b","c","d","e"]
-  for k in [0 ... lenarray(arr)-1] do
-    printf_i("element %d = '%s'\n",k+1,k,arr[k])
+  // idx is i-rate by its name prefix, matching the i-time printf_i below
+  for idx in [0 ... lenarray(arr)-1] do
+    printf_i("element %d = '%s'\n",idx+1,idx,arr[idx])
   od
 endin
 

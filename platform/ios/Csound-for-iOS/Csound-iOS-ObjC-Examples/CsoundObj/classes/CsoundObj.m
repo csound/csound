@@ -325,7 +325,7 @@ static void messageCallback(CSOUND *cs, int attr, const char *format,
     return nil;
   }
   CSOUND *csound = [self getCsound];
-  const float *spout = csoundGetSpout(csound);
+  const cs_float *spout = csoundGetSpout(csound);
   int nchnls = csoundGetChannels(csound, 0);
   int ksmps = csoundGetKsmps(csound);
   NSData* data = [NSData dataWithBytes:spout
@@ -360,7 +360,7 @@ OSStatus  Csound_Render(void *inRefCon,
 {
   csdata *cdata = (csdata *) inRefCon;
   int ret = cdata->ret, nchnls = cdata->nchnls;
-  float coef = (float) INT_MAX / csoundGet0dBFS(cdata->cs);
+  cs_float32 coef = (cs_float32) INT_MAX / csoundGet0dBFS(cdata->cs);
   CSOUND *cs = cdata->cs;
 
   int k;

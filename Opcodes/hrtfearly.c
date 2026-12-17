@@ -230,7 +230,7 @@ typedef struct
   cs_float q;
 
   /* file pointers*/
-  float *fpbeginl, *fpbeginr;
+  cs_float32 *fpbeginl, *fpbeginr;
   void *setup, *isetup, *isetup_pad;
 
 } early;
@@ -242,7 +242,7 @@ static int32_t early_init(CSOUND *csound, early *p)
 
     /* left and right data files: spectral mag, phase format.*/
     MEMFIL *fpl=NULL, *fpr=NULL;
-    char filel[MAXNAME],filer[MAXNAME];
+    const char *filel, *filer;
 
     /* processing sizes*/
     int32_t irlength = 0, irlengthpad = 0, overlapsize = 0;
@@ -319,9 +319,9 @@ static int32_t early_init(CSOUND *csound, early *p)
       overlapsize = (irlength - 1);
     }
 
-    /* copy in string name...*/
-    strncpy(filel, (char*) p->ifilel->data, MAXNAME-1); //filel[MAXNAME-1]='\0';
-    strncpy(filer, (char*) p->ifiler->data, MAXNAME-1); //filer[MAXNAME-1]='\0';
+    /* the names as given: LoadMemoryFile refuses one too long to keep */
+    filel = p->ifilel->data;
+    filer = p->ifiler->data;
 
     /* reading files, with byte swap */
     fpl = csound->LoadMemoryFile(csound, filel, CSFTYPE_FLOATS_BINARY,
@@ -339,8 +339,8 @@ static int32_t early_init(CSOUND *csound, early *p)
                           Str("\n\n\nCannot load right data file, exiting\n\n"));
 
     /* file handles */
-    p->fpbeginl = (float *) fpl->beginp;
-    p->fpbeginr = (float *) fpr->beginp;
+    p->fpbeginl = (cs_float32 *) fpl->beginp;
+    p->fpbeginr = (cs_float32 *) fpr->beginp;
 
     /* setup structure values */
     p->irlength = irlength;
@@ -821,8 +821,8 @@ static int32_t early_process(CSOUND *csound, early *p)
     cs_float *hrtfrpadold = (cs_float *)p->hrtfrpadold.auxp;
 
     /* pointers into HRTF files: floating point data(even in 64 bit csound) */
-    float *fpindexl = (float *)p->fpbeginl;
-    float *fpindexr = (float *)p->fpbeginr;
+    cs_float32 *fpindexl = (cs_float32 *)p->fpbeginl;
+    cs_float32 *fpindexr = (cs_float32 *)p->fpbeginr;
 
     /* local copies */
     cs_float srcx = *p->srcx;

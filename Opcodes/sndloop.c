@@ -1172,8 +1172,8 @@ static int32_t pvsarp_init(CSOUND *csound, pvsarp *p)
       return csound->InitError(csound, "%s\n",
                                Str("pvsarp: sliding analysis is not supported"));
 
-    if (p->fout->frame.auxp==NULL || p->fout->frame.size<(N+2)*sizeof(float))
-      csound->AuxAlloc(csound,(N+2)*sizeof(float),&p->fout->frame);
+    if (p->fout->frame.auxp==NULL || p->fout->frame.size<(N+2)*sizeof(cs_float32))
+      csound->AuxAlloc(csound,(N+2)*sizeof(cs_float32),&p->fout->frame);
     p->fout->sliding = 0;
     p->fout->N =  N;
     p->fout->overlap = p->fin->overlap;
@@ -1196,10 +1196,10 @@ static int32_t pvsarp_init(CSOUND *csound, pvsarp *p)
 static int32_t pvsarp_process(CSOUND *csound, pvsarp *p)
 {
     int32 i,j,N = p->fout->N, bins = N/2 + 1;
-    float g = (float) *p->gain;
+    cs_float32 g = (cs_float32) *p->gain;
     cs_float kdepth = (cs_float) *(p->kdepth), cf = (cs_float) *(p->cf);
-    float *fin = (float *) p->fin->frame.auxp;
-    float *fout = (float *) p->fout->frame.auxp;
+    cs_float32 *fin = (cs_float32 *) p->fin->frame.auxp;
+    cs_float32 *fout = (cs_float32 *) p->fout->frame.auxp;
 
     if (UNLIKELY(fout==NULL)) goto err1;
 
@@ -1209,7 +1209,7 @@ static int32_t pvsarp_process(CSOUND *csound, pvsarp *p)
       kdepth = kdepth >= 0 ? (kdepth <= 1 ? kdepth : FL(1.0)): FL(0.0);
       for (i=j=0;i < N+2;i+=2, j++) {
         if (j == target) fout[i] = fin[i]*g;
-        else fout[i] = (float)(fin[i]*(1-kdepth));
+        else fout[i] = (cs_float32)(fin[i]*(1-kdepth));
         fout[i+1] = fin[i+1];
       }
       p->fout->framecount = p->lastframe = p->fin->framecount;
@@ -1236,8 +1236,8 @@ static int32_t pvsvoc_init(CSOUND *csound, pvsvoc *p)
       return csound->InitError(csound, "%s\n",
                                Str("pvsvoc: input spectra must have matching formats"));
 
-    if (p->fout->frame.auxp==NULL || p->fout->frame.size<(N+2)*sizeof(float))
-      csound->AuxAlloc(csound,(N+2)*sizeof(float),&p->fout->frame);
+    if (p->fout->frame.auxp==NULL || p->fout->frame.size<(N+2)*sizeof(cs_float32))
+      csound->AuxAlloc(csound,(N+2)*sizeof(cs_float32),&p->fout->frame);
     p->fout->sliding = 0;
     p->fout->N =  N;
     p->fout->overlap = p->fin->overlap;
@@ -1271,16 +1271,16 @@ static int32_t pvsvoc_init(CSOUND *csound, pvsvoc *p)
 static int32_t pvsvoc_process(CSOUND *csound, pvsvoc *p)
 {
     int32 i,N = p->fout->N;
-    float gain = (float) *p->gain;
+    cs_float32 gain = (cs_float32) *p->gain;
     cs_float kdepth = (cs_float) *(p->kdepth);
-    float *fin = (float *) p->fin->frame.auxp;
-    float *ffr = (float *) p->ffr->frame.auxp;
-    float *fexc = (float *) p->fexc.auxp;
-    float *fout = (float *) p->fout->frame.auxp;
+    cs_float32 *fin = (cs_float32 *) p->fin->frame.auxp;
+    cs_float32 *ffr = (cs_float32 *) p->ffr->frame.auxp;
+    cs_float32 *fexc = (cs_float32 *) p->fexc.auxp;
+    cs_float32 *fout = (cs_float32 *) p->fout->frame.auxp;
     int32_t coefs, j;
     cs_float   *fenv = (cs_float *) p->fenv.auxp;
     cs_float   *ceps = (cs_float *) p->ceps.auxp;
-    float maxe=0.f, maxa=0.f;
+    cs_float32 maxe=0.f, maxa=0.f;
 
     if (UNLIKELY(fout==NULL)) goto err1;
 
@@ -1351,7 +1351,7 @@ static int32_t pvsmorph_init(CSOUND *csound, pvsmorph *p)
 {
     int32 N = p->fin->N;
     size_t samples = p->fin->sliding ? CS_KSMPS : 1;
-    size_t itemsize = p->fin->sliding ? sizeof(cs_float) : sizeof(float);
+    size_t itemsize = p->fin->sliding ? sizeof(cs_float) : sizeof(cs_float32);
 
     if (UNLIKELY(p->fout == p->fin || p->fout == p->ffr))
       return csound->InitError(csound, "%s\n",
@@ -1395,9 +1395,9 @@ static int32_t pvsmorph_process(CSOUND *csound, pvsmorph *p)
     int32 i,N = p->fout->N;
     cs_float frint = *p->gain;
     cs_float amint = *p->kdepth;
-    float *fi1 = (float *) p->fin->frame.auxp;
-    float *fi2 = (float *) p->ffr->frame.auxp;
-    float *fout = (float *) p->fout->frame.auxp;
+    cs_float32 *fi1 = (cs_float32 *) p->fin->frame.auxp;
+    cs_float32 *fi2 = (cs_float32 *) p->ffr->frame.auxp;
+    cs_float32 *fout = (cs_float32 *) p->fout->frame.auxp;
 
     if (UNLIKELY(!PVSMORPH_MATCH(p->fout, p->fin) ||
                  !PVSMORPH_MATCH(p->fout, p->ffr)))

@@ -167,7 +167,7 @@ static void process(CSOUND *csound, MODMATRIX *m)
         __m128 acc2 = _mm_setzero_ps();
 
         for (row = 0; row < m->nummod; ++row) {
-            float *curmod = &m->mattab->ftable[(size_t)row*m->numparm+col];
+            cs_float *curmod = &m->mattab->ftable[(size_t)row*m->numparm+col];
             __m128 srcval = _mm_load1_ps(&src[row]);
             __m128 modcoef1 = _mm_loadu_ps(curmod);
             __m128 modcoef2 = _mm_loadu_ps(curmod + 4);

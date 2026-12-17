@@ -27,13 +27,14 @@
 #include "corfile.h"
 #include "score_param.h"
 #include "csound_orc_semantics.h"
+#include "csound_orc_structs.h"
 #include "new_orc_parser.h"
 #include "csound_module.h"
 #include "csound_type_system.h"
 #include "csound_standard_types.h"
 #include "csmodule.h"
 #include "filesys.h"
-void add_opcode_defs(CSOUND *csound);
+#include "opcode.h"
 
 #if defined(HAVE_DIRENT_H)
 #  include <dirent.h>
@@ -55,52 +56,34 @@ uint64_t make_location(PRE_PARM *qq)
     return loc;
 }
 
-uint64_t make_slocation(PRS_PARM *qq)
-{
-    int32_t d = qq->depth;
-    uint64_t loc = 0;
-    int32_t n = (d>8?d-7:0);
-    for (; n<=d; n++) {
-      loc = (loc<<8)+(qq->lstack[n]);
-    }
-    return loc;
-}
-
 // Code to add #includes of UDOs
 static void add_include_udo_dir(CSOUND *csound, CORFIL *xx)
 {
 #if defined(HAVE_DIRENT_H)
     char *dir = getenv("CS_UDO_DIR");
-    char buff[1024];
     if (dir) {
       DIR *udo = opendir(dir);
-      //printf(Str("** found CS_UDO_DIR=%s\n"), dir);
       if (udo) {
         struct dirent *f;
-        //printf("**and it opens\n");
-        strcpy(buff, "#line 0\n");
+        CORFIL *tmp = corfile_create_w(csound);
+        corfile_puts(csound, "#line 0\n", tmp);
         while ((f = readdir(udo)) != NULL) {
           char *fname = &(f->d_name[0]);
-          int32_t n = (int)strlen(fname);
-          //printf("**  name=%s n=%d\n", fname, n);
-          if (n>4 && (strcmp(&fname[n-4], ".udo")==0)) {
-            strlcat(buff, "#include \"", 1024);
-            strlcat(buff, dir, 1024);
-            strlcat(buff, "/", 1024);
-            strlcat(buff, fname, 1024);
-            strlcat(buff, "\"\n", 1024);
-            if (strlen(buff)>768) {
-              corfile_preputs(csound, buff, xx);
-              buff[0] ='\0';
-            }
+          int32_t n = (int32_t)strlen(fname);
+          if (n > 4 && (strcmp(&fname[n-4], ".udo") == 0)) {
+            corfile_puts(csound, "#include \"", tmp);
+            corfile_puts(csound, dir, tmp);
+            corfile_puts(csound, "/", tmp);
+            corfile_puts(csound, fname, tmp);
+            corfile_puts(csound, "\"\n", tmp);
           }
         }
         closedir(udo);
-        strlcat(buff, "###\n", 1024);
-        corfile_preputs(csound, buff, xx);
+        corfile_puts(csound, "###\n", tmp);
+        corfile_preputs(csound, corfile_body(tmp), xx);
+        corfile_rm(csound, &tmp);
       }
     }
-    //printf("Giving\n%s", corfile_body(xx));
 #endif
 }
 
@@ -110,6 +93,7 @@ static void free_preprocessor(CSOUND *csound, PRE_PARM *qq)
       csound_pre_delete_buffers(qq->yyscanner);
       csound_prelex_destroy(qq->yyscanner);
     }
+    csound->Free(csound, qq->buffers.parents);
     while (qq->ifdefStack != NULL) {
       IFDEFSTACK *entry = qq->ifdefStack;
       qq->ifdefStack = entry->prv;
@@ -147,7 +131,7 @@ static int32_t preprocess_orc(CSOUND *csound, const char *str, PRE_PARM *qq)
 {
       /* A failed live edit must not carry errors into the next request. */
       csound->synterrcnt = 0;
-      //csp_orc_sa_print_list(csound);
+      qq->csound = csound;
       csound_prelex_init(&qq->yyscanner);
       csound_preset_extra(qq, qq->yyscanner);
       qq->line = csound->orcLineOffset;
@@ -234,6 +218,7 @@ static int32_t preprocess_orc_scoped(CSOUND *csound, const char *str)
       int32_t result;
       context.csound = csound;
       context.enabled = 1;
+      context.execution = opcode_execution_current();
       csoundWasiSwapCompileJumpContext(&context);
       if (setjmp(context.target)) {
         result = CSOUND_ERROR;
@@ -250,12 +235,17 @@ static int32_t preprocess_orc_scoped(CSOUND *csound, const char *str)
     }
 #endif
     PRE_PARM *qq = csound->Calloc(csound, sizeof(*qq));
-    jmp_buf saved;
-    memcpy(saved, csound->exitjmp, sizeof(saved));
-    int32_t result = setjmp(csound->exitjmp);
-    if (result == 0) result = preprocess_orc(csound, str, qq);
-    else result = CSOUND_ERROR;
-    memcpy(csound->exitjmp, saved, sizeof(saved));
+    /* Catch failures on this thread before they skip module rollback. */
+    API_CALL call;
+    int32_t result;
+    api_call_begin(csound, &call);
+    if (setjmp(call.target)) {
+      csound->synterrcnt = 0;
+      result = CSOUND_ERROR;
+    } else {
+      result = preprocess_orc(csound, str, qq);
+    }
+    api_call_end(&call);
     free_preprocessor(csound, qq);
     csound->Free(csound, qq);
     if (result != CSOUND_SUCCESS)
@@ -291,8 +281,10 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
          We just pass a pointer, which will be allocated
          by make leaf */
       TREE* astTree = NULL;
+      TREE* origTree = NULL;
       TREE* newRoot;
       TYPE_TABLE* typeTable = NULL;
+      CONS_CELL *newStructTypes = NULL;
       int32_t hadStatements = 0;
 
       /* Parse */
@@ -302,10 +294,9 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
       csound_orc_scan_buffer(corfile_body(csound->expanded_orc),
                              corfile_tell(csound->expanded_orc), pp->yyscanner);
       err = csound_orcparse(pp, pp->yyscanner, csound, &astTree);
+      csound->Free(csound, pp->ternary_depths);
+      pp->ternary_depths = NULL;
       corfile_rm(csound, &csound->expanded_orc);
-#ifdef PARCS
-      if (UNLIKELY(csoundGetDebug(csound) > 99)) csp_orc_sa_print_list(csound);
-#endif
       if (UNLIKELY(csound->synterrcnt)) err = 3;
       if (LIKELY(err == 0)) {
         if (csoundGetDebug(csound) & DEBUG_PARSER)
@@ -330,15 +321,15 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
       }
 
       /* Names must exist before imports; layouts may use imported types. */
-      extern int32_t register_struct_placeholders(CSOUND *, TREE *);
-      extern int32_t process_struct_definitions_two_phase(CSOUND *, TREE *);
-      if (!register_struct_placeholders(csound, astTree)) {
+      if (!register_struct_placeholders(csound, astTree, &newStructTypes)) {
         err = 3;
         goto ending;
       }
 
       typeTable = csoundParserOwn(csound, csound->Calloc(csound, sizeof(TYPE_TABLE)));
       typeTable->udos = NULL;
+      typeTable->retainedStructs = NULL;
+      typeTable->retainedInstrs = NULL;
 
       MODULE_STATE *module_state = csoundGetModuleState(csound);
       typeTable->globalPool = module_state->current_module->varPool;
@@ -355,7 +346,6 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
       typeTable->instr0LocalPool = csoundParserCreateVarPool(csound);
       if (typeTable->instr0LocalPool == NULL) {
         csound->ErrorMsg(csound, Str("Failed to create instr0LocalPool in parser\n"));
-        csoundFreeVarPool(csound, typeTable->globalPool);
         csound->Free(csound, typeTable);
         typeTable = NULL;
         err = 3;
@@ -377,12 +367,15 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
         }
       }
 
-      if (!process_struct_definitions_two_phase(csound, astTree)) {
+      if (!process_struct_definitions_two_phase_tracked(csound, astTree,
+                                                        &newStructTypes)) {
+        csound->ErrorMsg(csound, Str("Error in early two-phase struct processing\n"));
         err = 3;
         goto ending;
       }
 
       typeTable->module_aliases = typeTable->module->aliases;
+      stage_instr_variables(csound, astTree, typeTable);
 
       /* Empty input parses to no statements, which is valid: the compiler is
          then given just the sentinel root carrying the TYPE_TABLE and can
@@ -393,6 +386,7 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
          as a rejected struct definition, report through ErrorMsg only and
          leave synterrcnt unchanged. */
       hadStatements = (astTree != NULL);
+      origTree = astTree;
       astTree = verify_tree(csound, astTree, typeTable);
 
       if (UNLIKELY(csound->synterrcnt || (hadStatements && astTree == NULL))) {
@@ -420,32 +414,46 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
       pp->xstrbuff = NULL;
       if (UNLIKELY(err)) {
         csound->ErrorMsg(csound, "%s", Str("Stopping on parser failure\n"));
+        rollback_struct_definitions(csound, &newStructTypes);
 #ifdef CSOUND_WASI_REALTIME
         /* The scope also owns nodes discarded by Bison or detached during
            rewriting. A tree walk cannot safely recover those allocations. */
         if (csoundWasiHasAllocScope(csound)) return NULL;
 #endif
-        csoundDeleteTree(csound, astTree);
+        TREE *cleanupTree = (astTree != NULL) ? astTree : origTree;
+        TREE *node = cleanupTree;
+        while (node != NULL) {
+          if ((node->type == INSTR_TOKEN || node->type == UDO_TOKEN ||
+               node->type == T_DECLARE) &&
+              node->markup != NULL &&
+              (typeTable == NULL ||
+               (node->markup != typeTable->localPool &&
+                node->markup != typeTable->instr0LocalPool))) {
+            csoundFreeParserVarPool(csound, node->markup);
+            node->markup = NULL;
+          }
+          node = node->next;
+        }
+        csoundDeleteTree(csound, cleanupTree);
         if (typeTable != NULL) {
-          /* Only free globalPool if it was created as a fallback
-           * (not pointing to a module's varPool) */
-          MODULE_STATE *module_state = csoundGetModuleState(csound);
-          if (module_state->current_module == NULL ||
-              typeTable->globalPool != module_state->current_module->varPool) {
-            csoundFreeVarPool(csound, typeTable->globalPool);
-          }
           if (typeTable->instr0LocalPool != NULL) {
-            csoundFreeVarPool(csound, typeTable->instr0LocalPool);
+            csoundFreeParserVarPool(csound, typeTable->instr0LocalPool);
           }
-          if (typeTable->localPool != typeTable->instr0LocalPool) {
-            csoundFreeVarPool(csound, typeTable->localPool);
+          if (typeTable->localPool != NULL &&
+              typeTable->localPool != typeTable->instr0LocalPool) {
+            csoundFreeParserVarPool(csound, typeTable->localPool);
           }
+          cs_cons_free_complete(csound, typeTable->labelList);
+          typeTable->labelList = NULL;
           csound->Free(csound, typeTable);
         }
         return NULL;
       }
 
       astTree = csound_orc_optimize(csound, astTree, typeTable);
+      retain_parsed_provisional_structs(csound, astTree, typeTable,
+                                        &newStructTypes);
+      retain_parsed_provisional_instrs(csound, astTree, typeTable);
       /* Prepend a sentinel node to the statement list to carry the
          TYPE_TABLE across to the compilation step, which receives only the
          tree root and reads the table back from root->markup. The node is
@@ -462,9 +470,18 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
 
 TREE *csoundParseOrc(CSOUND *csound, const char *str)
 {
-    if (UNLIKELY(csoundLoadRequestedPlugins(csound) != CSOUND_SUCCESS))
+    /* A host may call this first. Once the plugins are loaded and no
+       --opcode-lib is left, which is what csoundLoadRequestedPlugins()
+       tests, there is nothing to load. */
+    if (!csound->default_modules_loaded ||
+        (csound->dl_opcodes_oplibs != NULL &&
+         csound->dl_opcodes_oplibs[0] != '\0')) {
+      if (UNLIKELY(csoundCatchJump(csound, csoundLoadRequestedPlugins)
+                   != CSOUND_SUCCESS))
+        return NULL;
+    }
+    if (UNLIKELY(add_opcode_defs(csound) != OK))
       return NULL;
-    add_opcode_defs(csound);
     csoundCreateRootModule(csound);
     CS_MODULE *previous_module = csoundGetModuleState(csound)->current_module;
     CS_MODULE_UPDATE *update = csoundBeginModuleUpdate(csound);
@@ -488,6 +505,7 @@ TREE *csoundParseOrc(CSOUND *csound, const char *str)
       previous = csoundWasiSwapAllocScope(&state->allocations);
       context.csound = csound;
       context.enabled = 1;
+      context.execution = opcode_execution_current();
       csoundWasiSwapCompileJumpContext(&context);
       if (setjmp(context.target)) {
         result = NULL;
@@ -500,6 +518,7 @@ TREE *csoundParseOrc(CSOUND *csound, const char *str)
       if (state->parser.yyscanner != NULL)
         csound_orclex_destroy(state->parser.yyscanner);
       free(state->parser.xstrbuff);
+      csound->Free(csound, state->parser.ternary_depths);
       corfile_rm(csound, &csound->expanded_orc);
       /* A cached source AST outlives a rejected importing edit. */
       if (result != NULL && previous_module != NULL && previous_module->is_loading)
@@ -516,14 +535,19 @@ TREE *csoundParseOrc(CSOUND *csound, const char *str)
     }
 #endif
     PARSE_PARM *parser = csound->Calloc(csound, sizeof(*parser));
-    jmp_buf saved;
-    memcpy(saved, csound->exitjmp, sizeof(saved));
+    API_CALL call;
     TREE *result;
-    if (setjmp(csound->exitjmp)) result = NULL;
-    else result = parse_orc(csound, parser);
-    memcpy(csound->exitjmp, saved, sizeof(saved));
+    api_call_begin(csound, &call);
+    if (setjmp(call.target)) {
+      csound->synterrcnt = 0;
+      result = NULL;
+    } else {
+      result = parse_orc(csound, parser);
+    }
+    api_call_end(&call);
     if (parser->yyscanner != NULL) csound_orclex_destroy(parser->yyscanner);
     free(parser->xstrbuff);
+    csound->Free(csound, parser->ternary_depths);
     corfile_rm(csound, &csound->expanded_orc);
     csound->Free(csound, parser);
     csoundGetModuleState(csound)->current_module = previous_module;

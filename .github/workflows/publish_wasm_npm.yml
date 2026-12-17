@@ -1,0 +1,203 @@
+name: Publish WASM npm packages
+run-name: Publish WASM npm packages (${{ inputs.package }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Packages to publish
+        type: choice
+        required: true
+        default: both
+        options:
+          - both
+          - wasm-bin
+          - browser
+
+permissions: {}
+
+# Keep version selection and publishing in the same concurrency group.
+concurrency:
+  group: publish-wasm-npm
+  queue: max
+
+jobs:
+  build-wasm-bin:
+    if: >-
+      github.repository == 'csound/csound' && github.ref == 'refs/heads/develop' &&
+      (inputs.package == 'both' || inputs.package == 'wasm-bin')
+    name: Build and pack wasm-bin
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.pack.outputs.version }}
+      integrity: ${{ steps.pack.outputs.integrity }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - name: Build WASM
+        working-directory: platform/wasm-wasi
+        run: npm run build
+      - name: Set version and pack wasm-bin
+        id: pack
+        working-directory: platform/wasm-wasi
+        shell: bash
+        run: |
+          node --test scripts/npm-release-version.test.mjs
+          version=$(node scripts/npm-release-version.mjs ../../CMakeLists.txt @csound/wasm-bin)
+          npm version "$version" --no-git-tag-version --ignore-scripts --allow-same-version
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+          archive="$RUNNER_TEMP/wasm-bin.tgz"
+          mv "$RUNNER_TEMP/csound-wasm-bin-$version.tgz" "$archive"
+          tar -tf "$archive" package/lib/csound.wasm package/lib/csound-cli.wasm package/lib/csound-plugin-sdk.tar.gz
+          digest=$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)
+          printf 'version=%s\nintegrity=sha512-%s\n' "$version" "$digest" >> "$GITHUB_OUTPUT"
+      - name: Upload wasm-bin package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-wasm-bin
+          path: ${{ runner.temp }}/wasm-bin.tgz
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish-wasm-bin:
+    name: Publish @csound/wasm-bin
+    needs: build-wasm-bin
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-wasm-bin
+          path: ${{ runner.temp }}
+      - name: Publish with npm trusted publishing
+        run: npm publish "$RUNNER_TEMP/wasm-bin.tgz" --access public --ignore-scripts
+
+  build-browser:
+    name: Build and pack browser
+    needs: [build-wasm-bin, publish-wasm-bin]
+    if: >-
+      ${{ !cancelled() && github.repository == 'csound/csound' && github.ref == 'refs/heads/develop' &&
+      (inputs.package == 'browser' || (inputs.package == 'both' && needs.publish-wasm-bin.result == 'success')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: platform/wasm-wasi/browser
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - name: Build local WASM for a browser-only release
+        if: inputs.package == 'browser'
+        working-directory: platform/wasm-wasi
+        run: npm run build
+      - name: Verify the npm WASM release and update the browser lockfile
+        if: inputs.package == 'both'
+        timeout-minutes: 33
+        env:
+          WASM_VERSION: ${{ needs.build-wasm-bin.outputs.version }}
+          WASM_INTEGRITY: ${{ needs.build-wasm-bin.outputs.integrity }}
+        run: |
+          test -n "$WASM_VERSION"
+          test -n "$WASM_INTEGRITY"
+          package="@csound/wasm-bin@$WASM_VERSION"
+          deadline=$((SECONDS + 30 * 60))
+          until npm install --package-lock-only --save-dev --save-exact --ignore-scripts \
+            --no-audit --prefer-online --fetch-retries=0 --fetch-timeout=10000 "$package"; do
+            if (( SECONDS >= deadline )); then
+              echo "npm did not make $package available within 30 minutes" >&2
+              exit 1
+            fi
+            sleep 30
+          done
+          node --input-type=commonjs -e '
+            const wasm = require("./package-lock.json").packages["node_modules/@csound/wasm-bin"];
+            if (wasm?.version !== process.env.WASM_VERSION || wasm?.integrity !== process.env.WASM_INTEGRITY) {
+              throw new Error("Browser lockfile does not match the published WASM package");
+            }
+          '
+      - name: Build browser bundles
+        env:
+          PACKAGE_SELECTION: ${{ inputs.package }}
+        run: |
+          source ../scripts/nixpkgs-pin.sh
+          JAVA_HOME=$(nix-build '<nixpkgs>' -A openjdk --no-out-link)
+          export JAVA_HOME
+          export PATH="$JAVA_HOME/bin:$PATH"
+          npm ci
+          if [[ "$PACKAGE_SELECTION" == browser ]]; then
+            npm link --no-save --ignore-scripts ..
+          fi
+          npm run build:prod
+          npm run build:tools
+      - name: Set version and pack browser
+        run: |
+          node --test ../scripts/npm-release-version.test.mjs
+          version=$(node ../scripts/npm-release-version.mjs ../../../CMakeLists.txt @csound/browser)
+          npm version "$version" --no-git-tag-version --ignore-scripts --allow-same-version
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+          archive="$RUNNER_TEMP/browser.tgz"
+          mv "$RUNNER_TEMP/csound-browser-$version.tgz" "$archive"
+          tar -tf "$archive" package/dist/csound.js package/dist/csound-no-audio.js
+      - name: Upload browser package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-browser
+          path: ${{ runner.temp }}/browser.tgz
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+      - name: Upload browser manifest and lockfile
+        if: inputs.package == 'both'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-browser-lockfile
+          path: |
+            platform/wasm-wasi/browser/package.json
+            platform/wasm-wasi/browser/package-lock.json
+          if-no-files-found: error
+          overwrite: true
+
+  publish-browser:
+    name: Publish @csound/browser
+    needs: build-browser
+    if: ${{ !cancelled() && needs.build-browser.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-browser
+          path: ${{ runner.temp }}
+      - name: Publish with npm trusted publishing
+        run: npm publish "$RUNNER_TEMP/browser.tgz" --access public --ignore-scripts

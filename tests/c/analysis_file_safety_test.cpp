@@ -131,7 +131,7 @@ void appendU32(std::vector<uint8_t> &data, uint32_t value)
   data.push_back(static_cast<uint8_t>(value >> 24));
 }
 
-void appendFloat(std::vector<uint8_t> &data, float value)
+void appendFloat(std::vector<uint8_t> &data, cs_float32 value)
 {
   uint32_t bits;
   std::memcpy(&bits, &value, sizeof(bits));
@@ -155,11 +155,11 @@ void putU32(std::vector<uint8_t> &data, size_t offset, uint32_t value)
 std::vector<uint8_t> makeAtsFile()
 {
   std::vector<uint8_t> data;
-  const std::array<double, 13> values = {
+  const std::array<cs_float64, 13> values = {
     123.0, 44100.0, 512.0, 1024.0, 1.0, 1.0, 1.0,
     1000.0, 0.1, 1.0, 0.0, 0.5, 440.0
   };
-  for (double value : values)
+  for (cs_float64 value : values)
     appendNative(data, value);
   return data;
 }
@@ -222,13 +222,13 @@ TEST_F(AnalysisFileSafetyTests, ConvolveTextKeepsFinalValueWithoutNewline)
 std::vector<uint8_t> makeSinnoiFile(int type, bool swapped)
 {
   std::vector<uint8_t> data;
-  for (double value : {123.0, 48000.0, 512.0, 1024.0, 42.0, 2.0,
-                       84.0, 21000.0, 1.0, static_cast<double>(type)})
+  for (cs_float64 value : {123.0, 48000.0, 512.0, 1024.0, 42.0, 2.0,
+                       84.0, 21000.0, 1.0, static_cast<cs_float64>(type)})
     appendNative(data, value);
   for (int frame = 0; frame < 2; ++frame) {
     appendNative(data, frame * 0.5);
     for (int partial = 0; partial < 42; ++partial) {
-      appendNative(data, double((frame + 1) * (partial + 1)));
+      appendNative(data, cs_float64((frame + 1) * (partial + 1)));
       appendNative(data, 21000.0);
       if (type == 2 || type == 4)
         appendNative(data, 0.0);
@@ -238,8 +238,8 @@ std::vector<uint8_t> makeSinnoiFile(int type, bool swapped)
         appendNative(data, 1.0);
   }
   if (swapped)
-    for (size_t offset = 0; offset < data.size(); offset += sizeof(double))
-      std::reverse(data.begin() + offset, data.begin() + offset + sizeof(double));
+    for (size_t offset = 0; offset < data.size(); offset += sizeof(cs_float64))
+      std::reverse(data.begin() + offset, data.begin() + offset + sizeof(cs_float64));
   return data;
 }
 
@@ -426,8 +426,8 @@ TEST_F(AnalysisFileSafetyTests, AtsMutationsFailCleanly)
   }
 
   std::vector<uint8_t> corrupt = valid;
-  double count = static_cast<double>(INT32_MAX);
-  std::memcpy(corrupt.data() + 5 * sizeof(double), &count, sizeof(count));
+  cs_float64 count = static_cast<cs_float64>(INT32_MAX);
+  std::memcpy(corrupt.data() + 5 * sizeof(cs_float64), &count, sizeof(count));
   auto path = directory / "corrupt-count.ats";
   ASSERT_NO_FATAL_FAILURE(writeFile(path, corrupt));
   std::string statement =

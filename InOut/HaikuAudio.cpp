@@ -62,7 +62,7 @@ class AudioProducer : public BBufferProducer,
   public BMediaEventLooper
 {
 public:
-        AudioProducer(struct Generator *_gen, float sampleRate,
+        AudioProducer(struct Generator *_gen, cs_float32 sampleRate,
                       int nchans, size_t bufferSize);
         ~AudioProducer();
 
@@ -180,7 +180,7 @@ private:
 ////////////////////////////////////////////////////////////////
 
 
-AudioProducer::AudioProducer(Generator *_gen, float sampleRate,
+AudioProducer::AudioProducer(Generator *_gen, cs_float32 sampleRate,
                              int nchans, size_t bufferSize)
         :       BMediaNode("Csound"),
                 BBufferProducer(B_MEDIA_RAW_AUDIO),
@@ -335,13 +335,13 @@ AudioProducer::Connect(status_t error, const media_source& source,
         FindLatencyFor(mOutput.destination, &mLatency, &id);
 
         size_t samplesPerBuffer
-                = mOutput.format.u.raw_audio.buffer_size / (sizeof(float)*mChans);
+                = mOutput.format.u.raw_audio.buffer_size / (sizeof(cs_float32)*mChans);
 
         SetEventLatency(mLatency + gAddLatency);    // ignore internal time for now
 
         {
                 bigtime_t realtime, perftime;
-                float drift;
+                cs_float32 drift;
                 TimeSource()->GetTime(&perftime, &realtime, & drift);
         }
         bigtime_t duration
@@ -385,7 +385,7 @@ AudioProducer::LateNoticeReceived(const media_source& what, bigtime_t how_much,
                 {
                         size_t nSamples
                           = mOutput.format.u.raw_audio.buffer_size /
-                          (sizeof(float)*mChans);
+                          (sizeof(cs_float32)*mChans);
                         mSamplesSent += nSamples;
                 }
         }
@@ -489,7 +489,7 @@ AudioProducer::HandleEvent(const media_timed_event* event,
                         }
                       size_t nSamples =
                         mOutput.format.u.raw_audio.buffer_size /
-                        (sizeof(float)*mChans);
+                        (sizeof(cs_float32)*mChans);
                       mSamplesSent += nSamples;
 
                       bigtime_t nextEvent = mStartTime +
@@ -534,11 +534,11 @@ AudioProducer::FillNextBuffer(bigtime_t event_time)
 
         // number of samples (not frames) to be copied
         int32 numSamples = gen->mXferSize / gen->mSampleSize;
-        float* data = (float*) buf->Data();
+        cs_float32* data = (cs_float32*) buf->Data();
 
         if (gen->mDataBuf) {
           for (int32 indx=0; indx < numSamples; indx++)
-            *data++ = (float)gen->mDataBuf[indx];
+            *data++ = (cs_float32)gen->mDataBuf[indx];
           gen->mDataBuf = NULL;
           release_sem(gen->cs_sem);
         } else {// I guess we've finished, so clear the buffers
@@ -588,7 +588,7 @@ static void ErrorCheck(status_t err, const char* msg)
 }
 
 
-Generator::Generator(float sampleRate, int nchans, size_t bufferSize,
+Generator::Generator(cs_float32 sampleRate, int nchans, size_t bufferSize,
                      int32 sampleSize) :
         mBufSize(bufferSize),
         mFrameRate(sampleRate),

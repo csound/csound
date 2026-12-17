@@ -24,6 +24,7 @@
 */
 
 #include "csoundCore.h" /*  INSERT.C */
+#include "engine_clock.h"
 #include "csound_message_callbacks.h"
 #include "oload.h"
 #include "udo.h"
@@ -37,10 +38,18 @@
 #include "csound_orc_semantics.h"
 #include "csound_orc_compile.h"
 #include "csound_module.h"
+#include "opcode.h"
 #include <inttypes.h>
 
 static void show_allocs(CSOUND *);
 static void deact(CSOUND *, INSDS *);
+typedef enum {
+  TURNOFF_CLAIM,
+  TURNOFF_FORCE_DEACTIVATE,
+  TURNOFF_PENDING_RELEASE,
+  TURNOFF_PENDING_ALREADY_RELEASING
+} TURNOFF_MODE;
+static void xturnoff_internal(CSOUND *, INSDS *, TURNOFF_MODE);
 static void xturnoff_now_internal(CSOUND *, INSDS *, int32_t);
 static void free_unlinked_instance(CSOUND *, INSDS *);
 static void sched_off_time(CSOUND *, INSDS *);
@@ -70,7 +79,8 @@ typedef struct instance_variable {
  * to this CSOUND. Size limits match CreateGlobalVariable.
  *
  * Entries survive ties and reinit and remain available through opcode deinit.
- * The engine discards them after deactivation, before reusing the instance.
+ * The engine discards them after deactivation when no callback holds the
+ * instance, or before reuse after the last held callback finishes.
  * It retains their allocations for reuse until it frees the INSDS. Nested
  * UDOs and subinstruments have separate storage, with no parent lookup.
  *
@@ -151,8 +161,8 @@ void *csoundQueryInstanceVariable(CSOUND *csound, const INSDS *owner,
     return NULL;
 }
 
-/* Run after deinit and before publishing the INSDS for reuse. Do not call
-   during reinit, which can leave other opcodes using their existing entries. */
+/* Run after all callbacks have finished and before reusing the INSDS. Do not
+   call during reinit, which can leave other opcodes using their entries. */
 void reset_instance_variables(INSDS *owner)
 {
     INSTANCE_VARIABLE *entry;
@@ -196,25 +206,25 @@ int32_t instance_is_reclaimable(const CSOUND *csound, const INSDS *ip)
 
 static void inactive_instance_lock(CSOUND *csound)
 {
-  if (csound->realtime_locks_initialized)
+  if (csound->realtime_locks_initialized || csound->parcs_instance_lock)
     csoundSpinLock(&csound->instance_spinlock);
 }
 
 static void inactive_instance_unlock(CSOUND *csound)
 {
-  if (csound->realtime_locks_initialized)
+  if (csound->realtime_locks_initialized || csound->parcs_instance_lock)
     csoundSpinUnLock(&csound->instance_spinlock);
 }
 
 void async_instance_lock(CSOUND *csound)
 {
-  if (csound->realtime_locks_initialized)
+  if (csound->realtime_locks_initialized || csound->parcs_instance_lock)
     csoundSpinLock(&csound->async_ref_spinlock);
 }
 
 void async_instance_unlock(CSOUND *csound)
 {
-  if (csound->realtime_locks_initialized)
+  if (csound->realtime_locks_initialized || csound->parcs_instance_lock)
     csoundSpinUnLock(&csound->async_ref_spinlock);
 }
 
@@ -260,10 +270,18 @@ INSTANCE_INIT_RESULT instance_init_finish(CSOUND *csound, INSDS *ip)
   ATOMIC_SET(ip->init_running, --depth);
   if (depth == 0) {
     if (ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_REQUESTED) {
-      ATOMIC_SET(ip->init_done, 0);
-      ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_FINALIZING);
-      enqueue_init_turnoff_locked(csound, ip);
-      result = INSTANCE_INIT_TURNOFF;
+      int32_t allowRelease = ATOMIC_GET8(ip->turnoff_allow_release);
+      /* The last init callback has returned, so a native owner list can no
+         longer be in its first allocation. Close the gate before deciding
+         whether this immediate turnoff must wait for active calls. */
+      int32_t nativeBusy = !allowRelease &&
+        opcode_native_creator_begin_turnoff(csound, ip);
+      if (allowRelease || !nativeBusy) {
+        ATOMIC_SET(ip->init_done, 0);
+        ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_FINALIZING);
+        enqueue_init_turnoff_locked(csound, ip);
+        result = INSTANCE_INIT_TURNOFF;
+      }
     }
     else if (ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_NONE)
       result = INSTANCE_INIT_COMPLETE;
@@ -287,13 +305,20 @@ static void instance_publish_ready(CSOUND *csound, INSDS *ip)
 void instance_init_request_turnoff(CSOUND *csound, INSDS *ip)
 {
   int32_t state;
+  int32_t nativeBusy = 0;
+  int32_t initializing;
 
   async_instance_lock(csound);
   state = ATOMIC_GET(ip->turnoff_pending);
+  initializing = ATOMIC_GET(ip->init_running) > 0;
+  if (!initializing && state != INSTANCE_TURNOFF_FINALIZING &&
+      state != INSTANCE_TURNOFF_RECLAIM)
+    nativeBusy = opcode_native_creator_begin_turnoff(csound, ip);
+  ATOMIC_SET8(ip->turnoff_allow_release, 0);
   ATOMIC_SET(ip->init_done, 0);
   if (state != INSTANCE_TURNOFF_FINALIZING &&
       state != INSTANCE_TURNOFF_RECLAIM) {
-    if (ATOMIC_GET(ip->init_running) > 0) {
+    if (initializing || nativeBusy) {
       ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_REQUESTED);
     }
     else {
@@ -309,6 +334,7 @@ void instance_process_pending_turnoffs(CSOUND *csound)
   INSDS *pending;
   INSDS *reclaim = NULL;
   int32_t allocLocked = 0;
+  int32_t anyFinalized = 0;
 
 #if CSOUND_SPINLOCK_AVAILABLE
   if (csound->realtime_locks_initialized) {
@@ -327,6 +353,8 @@ void instance_process_pending_turnoffs(CSOUND *csound)
     INSDS *ip = pending;
     INSDS *next = ip->init_turnoff_next;
     int32_t finalize = 0;
+    int32_t release = 0;
+    int32_t alreadyReleasing = 0;
     int32_t freeNow = 0;
     int32_t waitForReaders = 0;
     int32_t state;
@@ -336,12 +364,29 @@ void instance_process_pending_turnoffs(CSOUND *csound)
     state = ATOMIC_GET(ip->turnoff_pending);
     finalize = state == INSTANCE_TURNOFF_FINALIZING &&
                ATOMIC_GET(ip->init_running) == 0;
+    if (finalize) {
+      release = ATOMIC_GET8(ip->turnoff_allow_release) &&
+        ATOMIC_GET8(ip->actflg) && (ip->relesing || ip->xtratim > 0);
+      alreadyReleasing = release && ip->relesing;
+      if (!release && opcode_native_creator_begin_turnoff(csound, ip)) {
+        /* Wait for the native calls before deactivating. */
+        ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_REQUESTED);
+        finalize = 0;
+      }
+      ATOMIC_SET8(ip->turnoff_allow_release, 0);
+    }
     async_instance_unlock(csound);
 
     if (finalize) {
       if (ATOMIC_GET8(ip->actflg) == 0)
         ATOMIC_SET8(ip->actflg, 1);
-      xturnoff_now_internal(csound, ip, 1);
+      if (release)
+        xturnoff_internal(csound, ip, alreadyReleasing ?
+                          TURNOFF_PENDING_ALREADY_RELEASING :
+                          TURNOFF_PENDING_RELEASE);
+      else
+        xturnoff_now_internal(csound, ip, 1);
+      anyFinalized = 1;
     }
 
     async_instance_lock(csound);
@@ -358,6 +403,7 @@ void instance_process_pending_turnoffs(CSOUND *csound)
         freeNow = ATOMIC_GET(ip->free_pending) && !ip->linked;
         ATOMIC_SET(ip->free_pending, 0);
         ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_NONE);
+        ATOMIC_SET8(ip->turnoff_allow_release, 0);
       }
     }
     async_instance_unlock(csound);
@@ -368,6 +414,25 @@ void instance_process_pending_turnoffs(CSOUND *csound)
     }
     pending = next;
   }
+
+#ifdef PARCS
+  if (csound->oparms->numThreads > 1 && (reclaim != NULL || anyFinalized)) {
+    if (dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS &&
+        reclaim != NULL &&
+        dag_load_active_snapshot(csound) != NULL) {
+      async_instance_lock(csound);
+      while (reclaim != NULL) {
+        INSDS *ip = reclaim;
+        reclaim = ip->init_turnoff_next;
+        ip->init_turnoff_next = NULL;
+        ATOMIC_SET(ip->free_pending, 1);
+        ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_RECLAIM);
+        enqueue_init_turnoff_locked(csound, ip);
+      }
+      async_instance_unlock(csound);
+    }
+  }
+#endif
 
   if (allocLocked)
     csoundSpinUnLock(&csound->alloc_spinlock);
@@ -407,6 +472,7 @@ static INSDS *take_inactive_instance(CSOUND *csound, INSTRTXT *tp)
      asynchronous reader released the instance. No reader remains here. */
   if (current->fdchp != NULL)
     fdchclose(csound, current);
+  reset_instance_variables(current);
   return current;
 }
 
@@ -492,12 +558,23 @@ int32_t alloc_queue_lock_init(CSOUND *csound)
   ATOMIC_SET(csound->alloc_queue_midi, 0);
   csound->midi_event_pending = 0;
   csound->alloc_queue_wp = 0;
+  csound->alloc_queue_queued = 0;
+  csound->alloc_queue_work_insno = 0;
+  csound->score_turnoff_waiting = 0;
   return realtime_spin_lock_init(&csound->alloc_queue_spinlock);
 }
 
 void alloc_queue_lock_destroy(CSOUND *csound)
 {
   realtime_spin_lock_destroy(&csound->alloc_queue_spinlock);
+}
+
+/* The producer, ring slot, and worker each own their inline storage. */
+static void copy_alloc_data(ALLOC_DATA *dst, const ALLOC_DATA *src)
+{
+  *dst = *src;
+  if (src->type == ALLOC_DATA_SCORE_EVENT && src->blk.p == src->pfields)
+    dst->blk.p = dst->pfields;
 }
 
 /* Reserve, fill, and publish a realtime allocation request. */
@@ -516,7 +593,9 @@ int32_t alloc_queue_enqueue(CSOUND *csound, const ALLOC_DATA *data)
   }
   else {
     wp = csound->alloc_queue_wp;
-    csound->alloc_queue[wp] = *data;
+    copy_alloc_data(&csound->alloc_queue[wp], data);
+    csound->alloc_queue[wp].rewinds = ATOMIC_GET(csound->score_rewinds);
+    csound->alloc_queue[wp].seq = ++csound->alloc_queue_queued;
     csound->alloc_queue_wp = wp + 1 < MAX_ALLOC_QUEUE ? wp + 1 : 0;
     ATOMIC_INCR(csound->alloc_queue_items);
     if (data->type == ALLOC_DATA_MIDI_EVENT)
@@ -526,6 +605,31 @@ int32_t alloc_queue_enqueue(CSOUND *csound, const ALLOC_DATA *data)
   return result;
 }
 
+/* The instr of the note a request inits, starting, tying or reinitializing
+   it, or 0. For a note it starts or ties, *note is 1 and *p1 its p1 as
+   queued (a MIDI note's is its instr); a reinit's has none here. */
+static int32_t request_instr(const ALLOC_DATA *data, cs_float *p1,
+                             int32_t *note)
+{
+  *note = 0;
+  switch (data->type) {
+  case ALLOC_DATA_MIDI_EVENT:
+    *p1 = (cs_float) data->insno;
+    *note = 1;
+    return data->insno;
+  case ALLOC_DATA_SCORE_EVENT:
+    if (data->blk.p != NULL && data->blk.pcnt >= 1) {
+      *p1 = data->blk.p[1];
+      *note = 1;
+    }
+    return data->insno;
+  case ALLOC_DATA_REINIT_PASS:     /* kept alive by its init_running */
+    return data->ip != NULL ? (int32_t) data->ip->insno : 0;
+  default:
+    return 0;
+  }
+}
+
 static int32_t alloc_queue_dequeue(CSOUND *csound, ALLOC_DATA *data,
                                    unsigned long *readPosition)
 {
@@ -533,11 +637,16 @@ static int32_t alloc_queue_dequeue(CSOUND *csound, ALLOC_DATA *data,
 
   alloc_queue_lock(csound);
   if (ATOMIC_GET(csound->alloc_queue_items) > 0) {
-    *data = csound->alloc_queue[*readPosition];
+    copy_alloc_data(data, &csound->alloc_queue[*readPosition]);
     *readPosition = *readPosition + 1 < MAX_ALLOC_QUEUE ?
       *readPosition + 1 : 0;
     ATOMIC_DECR(csound->alloc_queue_items);
     csound->alloc_queue_active++;
+    /* out of the ring now, and its note maybe not inserted yet */
+    csound->alloc_queue_work_insno =
+      request_instr(data, &csound->alloc_queue_work_p1,
+                    &csound->alloc_queue_work_note);
+    csound->alloc_queue_work_seq = data->seq;
     result = 1;
   }
   alloc_queue_unlock(csound);
@@ -552,6 +661,40 @@ int32_t alloc_queue_has_pending(CSOUND *csound)
   result = ATOMIC_GET(csound->alloc_queue_items) > 0 || csound->alloc_queue_active > 0;
   alloc_queue_unlock(csound);
   return result;
+}
+
+/* Whether a request queued up to a turnoff's ticket inits a note of instr
+   insno that it may turn off: one whose p1 is p1, as indef_off matches one,
+   or with any_p1, any, since an init can change p1. The request the worker
+   took counts, as one still queued. The first call takes the ticket, the
+   last request queued, so that later ones do not count. At most the
+   queue's capacity is read, oldest first, under its lock. */
+int32_t alloc_queue_holds_note(CSOUND *csound, int32_t insno, cs_float p1,
+                               int32_t any_p1, int32_t *waiting,
+                               uint64_t *ticket)
+{
+  unsigned long i, n;
+  cs_float note_p1 = FL(0.0);
+  int32_t held, note;
+
+  alloc_queue_lock(csound);
+  if (!*waiting) {
+    *ticket = csound->alloc_queue_queued;
+    *waiting = 1;
+  }
+  held = csound->alloc_queue_work_insno == insno &&
+    csound->alloc_queue_work_seq <= *ticket &&
+    (any_p1 ||
+     (csound->alloc_queue_work_note && csound->alloc_queue_work_p1 == p1));
+  n = (unsigned long) ATOMIC_GET(csound->alloc_queue_items);
+  i = (csound->alloc_queue_wp + MAX_ALLOC_QUEUE - n) % MAX_ALLOC_QUEUE;
+  for (; !held && n > 0 && csound->alloc_queue[i].seq <= *ticket; n--) {
+    held = request_instr(&csound->alloc_queue[i], &note_p1, &note) == insno &&
+      (any_p1 || (note && note_p1 == p1));
+    i = i + 1 < MAX_ALLOC_QUEUE ? i + 1 : 0;
+  }
+  alloc_queue_unlock(csound);
+  return held;
 }
 
 /* Keep MIDI parsing on the performance thread, but do not let later note-off
@@ -572,58 +715,50 @@ void alloc_queue_stop(CSOUND *csound)
   ATOMIC_SET(csound->event_insert_loop, 0);
 }
 
+/* A request queued before the last rewind of the score: the note it would
+   start or reinit, the rewind turns off. */
+static int32_t queued_before_rewind(const CSOUND *csound,
+                                    const ALLOC_DATA *data)
+{
+  return data->rewinds != ATOMIC_GET(csound->score_rewinds);
+}
+
 static void alloc_queue_complete(CSOUND *csound, int32_t type)
 {
   alloc_queue_lock(csound);
   csound->alloc_queue_active--;
+  csound->alloc_queue_work_insno = 0;
   if (type == ALLOC_DATA_MIDI_EVENT)
     ATOMIC_DECR(csound->alloc_queue_midi);
   alloc_queue_unlock(csound);
 }
 
-static size_t evtblk_strarg_size(const EVTBLK *src)
+static void free_queued_evtblk(CSOUND *csound, ALLOC_DATA *data)
 {
-  char *end = src->strarg;
-  int32_t n = src->scnt;
-
-  if (end == NULL)
-    return 0;
-
-  if (n <= 0)
-    return strlen(end) + 1;
-
-  while (n--)
-    end += strlen(end) + 1;
-  return (size_t)(end - src->strarg);
-}
-
-static void free_queued_evtblk_pfields(CSOUND *csound, EVTBLK *evt)
-{
-  if (evt->p != NULL) {
-    csound->Free(csound, evt->p);
-    evt->p = NULL;
+  if (data->blk.p != NULL && data->blk.p != data->pfields)
+    csound->Free(csound, data->blk.p);
+  data->blk.p = NULL;
+  if (data->blk.strarg != NULL) {
+    csound->Free(csound, data->blk.strarg);
+    data->blk.strarg = NULL;
   }
 }
 
-static void free_queued_evtblk(CSOUND *csound, EVTBLK *evt)
-{
-  free_queued_evtblk_pfields(csound, evt);
-  if (evt->strarg != NULL) {
-    csound->Free(csound, evt->strarg);
-    evt->strarg = NULL;
-  }
-}
-
-static int32_t copy_evtblk_for_queue(CSOUND *csound, EVTBLK *dst,
+static int32_t copy_evtblk_for_queue(CSOUND *csound, ALLOC_DATA *data,
                                      const EVTBLK *src)
 {
+  EVTBLK *dst = &data->blk;
   *dst = *src;
   dst->p = NULL;
   dst->strarg = NULL;
 
   if (src->p != NULL && src->pcnt >= 0) {
-    size_t bytes = sizeof(cs_float) * ((size_t)src->pcnt + 1U);
-    dst->p = (cs_float *) csound->Malloc(csound, bytes);
+    size_t count = (size_t)src->pcnt + 1;
+    if (UNLIKELY(count > SIZE_MAX / sizeof(cs_float)))
+      return CSOUND_MEMORY;
+    size_t bytes = count * sizeof(cs_float);
+    dst->p = count <= RT_EVENT_INLINE_PFIELDS ? data->pfields :
+      (cs_float *) csound->Malloc(csound, bytes);
     if (UNLIKELY(dst->p == NULL))
       return CSOUND_MEMORY;
     memcpy(dst->p, src->p, bytes);
@@ -633,7 +768,7 @@ static int32_t copy_evtblk_for_queue(CSOUND *csound, EVTBLK *dst,
     size_t bytes = evtblk_strarg_size(src);
     dst->strarg = (char *) csound->Malloc(csound, bytes);
     if (UNLIKELY(dst->strarg == NULL)) {
-      free_queued_evtblk(csound, dst);
+      free_queued_evtblk(csound, data);
       return CSOUND_MEMORY;
     }
     memcpy(dst->strarg, src->strarg, bytes);
@@ -814,33 +949,522 @@ void realtime_message_queue_stop(CSOUND *csound)
                      Str("%ld realtime messages dropped\n"), dropped);
 }
 
+#if defined(_MSC_VER)
+#define INIT_THREAD_LOCAL __declspec(thread)
+#elif defined(BARE_METAL)
+#define INIT_THREAD_LOCAL
+#else
+#define INIT_THREAD_LOCAL _Thread_local
+#endif
+
+/* Where a fatal jump lands on the realtime init thread. A jump to the
+   performance thread's target used to run that thread's frames on this one.
+   So each pass on this thread, an init_pass, a
+   reinit_pass or init_instr0's for global code, sets a landing, as do a
+   UDO's and a subinstrument's init (useropcdset, subinstrset_), which run
+   their opcodes themselves. The innermost
+   takes the jump: it puts back what it set, releases its level of the init
+   mutex and ends in error, and what called it unwinds as from an init error.
+   From then on, no pass on this thread runs another opcode: the performance
+   is over. The thread that performs makes the jump at the start of its next
+   control period, or as the score ends (init_thread_jump_make).
+   The passes inside a compile's API call (API_CALL) set landings too, on
+   any thread, and the call takes the jump as its error; a call that catches
+   its jumps (api_call_catch) stands aside for them. */
+static INIT_THREAD_LOCAL CSOUND *init_thread;        /* the instance whose
+                                                         init thread this is */
+static INIT_THREAD_LOCAL INIT_LANDING *init_landing; /* the innermost pass's */
+static INIT_THREAD_LOCAL int32_t init_jumped;        /* this thread took a
+                                                         jump: the first */
+static INIT_THREAD_LOCAL CSOUND *init_item;          /* the instance whose
+                                                         queued item runs */
+static INIT_THREAD_LOCAL int32_t rewind_asked;       /* that item asked for a
+                                                         rewind of the score */
+static INIT_THREAD_LOCAL long rewind_asked_at;       /* score_rewinds then */
+static INIT_THREAD_LOCAL long rewind_first_asked_at; /*   and at its first  */
+static INIT_THREAD_LOCAL EVTNODE *held_events;       /* what the item       */
+static INIT_THREAD_LOCAL EVTNODE *held_events_last;  /*   scheduled since it
+                                                         asked                */
+static INIT_THREAD_LOCAL const CSOUND *note_init_of; /* the instance a note
+                                                         of which the score
+                                                         or MIDI started is
+                                                         in its init pass,
+                                                         or in a reinit       */
+
+static INIT_THREAD_LOCAL API_CALL *api_call;          /* the innermost */
+static INIT_THREAD_LOCAL const CSOUND *exitjmp_owner; /* a call on this
+                                                         thread set this
+                                                         instance's exitjmp,
+                                                         and runs */
+
+static INIT_THREAD_LOCAL OPCODE_EXECUTION *opcode_execution;
+
+static OPCODE_EXECUTION *opcode_execution_of(CSOUND *csound)
+{
+  OPCODE_EXECUTION *current = opcode_execution;
+  return current != NULL && current->csound == csound ? current : NULL;
+}
+
+void opcode_execution_enter(CSOUND *csound, OPCODE_EXECUTION *execution,
+                            OPCODE_PHASE phase, INSDS *ip, OPDS *initOpcode)
+{
+  OPCODE_EXECUTION *outer = opcode_execution_of(csound);
+  execution->csound = csound;
+  execution->outer = opcode_execution;
+  execution->phase = phase;
+  execution->instrument = ip;
+  execution->initOpcode = initOpcode;
+  execution->auxiliary = NULL;
+  execution->files = NULL;
+  execution->ownedBase = NULL;
+  execution->ownedSize = 0;
+  execution->ownedAuxiliary = NULL;
+  execution->ownedFiles = NULL;
+  execution->reinit = outer != NULL ? outer->reinit : NULL;
+  opcode_execution = execution;
+}
+
+void opcode_execution_leave(const OPCODE_EXECUTION *execution)
+{
+  opcode_execution = execution->outer;
+}
+
+void opcode_execution_copy(CSOUND *csound, OPCODE_EXECUTION *execution,
+                           INSDS *instrument, AUXCH **auxiliary)
+{
+  OPCODE_EXECUTION *outer = opcode_execution_of(csound);
+  opcode_execution_enter(csound, execution, opcode_execution_phase(csound),
+                         instrument, outer != NULL ? outer->initOpcode : NULL);
+  execution->auxiliary = auxiliary;
+}
+
+int32_t opcode_execution_invoke(CSOUND *csound, OPDS *op, SUBR callback,
+                                OPCODE_PHASE phase)
+{
+  OPCODE_EXECUTION execution;
+  opcode_execution_enter(csound, &execution, phase, op->insdshead, op);
+  int32_t result = callback(csound, op);
+  opcode_execution_leave(&execution);
+  return result;
+}
+
+int32_t opcode_execution_init_depth(CSOUND *csound, INSTRTXT *tp)
+{
+  int32_t depth = 0;
+  for (OPCODE_EXECUTION *scope = opcode_execution_of(csound);
+       scope != NULL && scope->csound == csound; scope = scope->outer) {
+    if (scope->phase == OPCODE_INIT && scope->auxiliary == NULL &&
+        scope->instrument != NULL && scope->instrument->instr == tp)
+      depth++;
+  }
+  return depth;
+}
+
+OPCODE_PHASE opcode_execution_phase(CSOUND *csound)
+{
+  OPCODE_EXECUTION *execution = opcode_execution_of(csound);
+  return execution != NULL ? execution->phase : OPCODE_IDLE;
+}
+
+INSDS *opcode_execution_instrument(CSOUND *csound)
+{
+  OPCODE_EXECUTION *execution = opcode_execution_of(csound);
+  return execution != NULL && execution->instrument != NULL
+           ? execution->instrument : csound->curip;
+}
+
+void opcode_execution_sample_bounds(CSOUND *csound, const INSDS *ip,
+                                    uint32_t *offset, uint32_t *end)
+{
+  OPCODE_EXECUTION *execution = opcode_execution_of(csound);
+  if (execution != NULL && execution->reinit != NULL) {
+    const ALLOC_DATA *request = execution->reinit->request;
+    if (request != NULL && request->ip == ip) {
+      /* The renderer still resets the live bounds after queuing reinit. */
+      *offset = request->reinit_bounds.offset;
+      *end = request->reinit_bounds.no_end;
+      return;
+    }
+  }
+  *offset = ip->ksmps_offset;
+  *end = ip->ksmps_no_end;
+}
+
+OPDS **opcode_execution_init_cursor(CSOUND *csound)
+{
+  OPCODE_EXECUTION *execution = opcode_execution_of(csound);
+  return execution != NULL ? &execution->initOpcode : &csound->ids;
+}
+
+AUXCH **opcode_execution_auxiliary(CSOUND *csound)
+{
+  OPCODE_EXECUTION *execution = opcode_execution_of(csound);
+  if (execution != NULL && execution->auxiliary != NULL)
+    return execution->auxiliary;
+  return &opcode_execution_instrument(csound)->auxchp;
+}
+
+FDCH **opcode_execution_files(CSOUND *csound)
+{
+  OPCODE_EXECUTION *execution = opcode_execution_of(csound);
+  if (execution != NULL && execution->files != NULL)
+    return execution->files;
+  return &opcode_execution_instrument(csound)->fdchp;
+}
+
+/* Return the innermost execution frame whose owned allocation contains ptr. */
+static OPCODE_EXECUTION *opcode_execution_owning(CSOUND *csound,
+                                                 const void *ptr) {
+  OPCODE_EXECUTION *execution = opcode_execution_of(csound);
+  uintptr_t address = (uintptr_t) ptr;
+  for (; execution != NULL && execution->csound == csound;
+       execution = execution->outer) {
+    uintptr_t base = (uintptr_t) execution->ownedBase;
+    if (base != 0 && address >= base &&
+        address - base < (uintptr_t) execution->ownedSize)
+      return execution;
+  }
+  return NULL;
+}
+
+AUXCH **opcode_execution_auxiliary_for(CSOUND *csound, AUXCH *auxchp)
+{
+  OPCODE_EXECUTION *owner = opcode_execution_owning(csound, auxchp);
+  if (owner != NULL && owner->ownedAuxiliary != NULL)
+    return owner->ownedAuxiliary;
+  return opcode_execution_auxiliary(csound);
+}
+
+FDCH **opcode_execution_files_for(CSOUND *csound, FDCH *fdchp)
+{
+  OPCODE_EXECUTION *owner = opcode_execution_owning(csound, fdchp);
+  if (owner != NULL && owner->ownedFiles != NULL)
+    return owner->ownedFiles;
+  return opcode_execution_files(csound);
+}
+
+/* All execution frames for this instance have been unwound on this thread. */
+void opcode_execution_unwind(const CSOUND *csound)
+{
+  while (opcode_execution != NULL && opcode_execution->csound == csound)
+    opcode_execution = opcode_execution->outer;
+}
+
+#ifdef CSOUND_WASI_REALTIME
+OPCODE_EXECUTION *opcode_execution_current(void)
+{
+  return opcode_execution;
+}
+
+void opcode_execution_restore(OPCODE_EXECUTION *execution)
+{
+  opcode_execution = execution;
+}
+#endif
+
+/* The innermost API call on this thread, if it takes this instance's
+   jumps. */
+API_CALL *api_call_of(const CSOUND *csound)
+{
+  API_CALL *call = api_call;
+  return call != NULL && call->csound == csound ? call : NULL;
+}
+
+void api_call_begin(CSOUND *csound, API_CALL *call)
+{
+  call->csound = csound;
+  call->outer = api_call;
+  call->initThread = init_thread;
+  call->initLanding = init_landing;
+  call->execution = opcode_execution;
+  call->noteInitOf = note_init_of;
+  call->initJumped = init_jumped;
+  call->output = OUTPUT_INACTIVE;
+  call->jumped = 0;
+  call->catching = 0;
+  call->forwardJumpDepth = -1;
+  init_thread = NULL;
+  init_landing = NULL;
+  init_jumped = 0;
+  api_call = call;
+}
+
+void api_call_unwind(const API_CALL *call)
+{
+  opcode_execution = call->execution;
+  note_init_of = call->noteInitOf;
+}
+
+void api_call_end(const API_CALL *call)
+{
+  api_call = call->outer;
+  api_call_unwind(call);
+  init_landing = call->initLanding;
+  if (!call->catching) {      /* one that catches leaves these as they go */
+    init_thread = call->initThread;
+    init_jumped = call->initJumped;
+  }
+}
+
+/* A call that catches the jumps made inside it, as the frame that held
+   exitjmp for its length did. It stands aside for the passes and the
+   compile around it, as that frame did: a pass inside it sets a landing
+   where it would without it, and takes its own jump. It hides the landings
+   of the passes around it, so that any other jump comes to it. */
+void api_call_catch(CSOUND *csound, API_CALL *call)
+{
+  call->csound = csound;
+  call->outer = api_call;
+  call->initLanding = init_landing;
+  call->execution = opcode_execution;
+  call->noteInitOf = note_init_of;
+  call->output = OUTPUT_INACTIVE;
+  call->jumped = 0;
+  call->catching = 1;
+  call->forwardJumpDepth = -1;
+  init_landing = NULL;
+  api_call = call;
+}
+
+/* The innermost call on this thread, of this instance, whose passes take
+   their own jumps (a compile's), passing over the calls that catch. */
+static API_CALL *pass_call_of(const CSOUND *csound)
+{
+  API_CALL *call;
+  for (call = api_call; call != NULL && call->csound == csound;
+       call = call->outer)
+    if (!call->catching)
+      return call;
+  return NULL;
+}
+
+int32_t api_call_takes_passes(const CSOUND *csound)
+{
+  return pass_call_of(csound) != NULL;
+}
+
+/* Whether a call of this instance runs on this thread: one with a landing,
+   one that set exitjmp (api_call_nested), or the realtime init thread's
+   work. */
+int32_t api_call_running(const CSOUND *csound)
+{
+  return api_call_of(csound) != NULL || init_thread == csound ||
+    exitjmp_owner == csound;
+}
+
+/* A call that sets exitjmp and keeps it when it runs on its own: inside
+   another call on this thread (api_call_running), it catches its jumps in a
+   call of its own instead, and exitjmp stays the outer frame's. On its own,
+   it marks the thread as running a call while it does. */
+jmp_buf *api_call_nested(CSOUND *csound, API_CALL *call)
+{
+  if (api_call_running(csound)) {
+    api_call_catch(csound, call);
+    return &call->target;
+  }
+  call->csound = NULL;
+  call->ownerBefore = exitjmp_owner;
+  call->execution = opcode_execution;
+  call->noteInitOf = note_init_of;
+  exitjmp_owner = csound;
+  return &csound->exitjmp;
+}
+
+void api_call_nested_end(const API_CALL *call)
+{
+  if (call->csound != NULL)
+    api_call_end(call);
+  else {
+    exitjmp_owner = call->ownerBefore;
+    opcode_execution = call->execution;
+    note_init_of = call->noteInitOf;
+  }
+}
+
+/* Sets a pass's landing, if this thread lands this instance's jumps. */
+int32_t init_landing_push(CSOUND *csound, INIT_LANDING *landing)
+{
+  if (init_thread != csound && pass_call_of(csound) == NULL)
+    return 0;
+  landing->csound = csound;
+  landing->outer = init_landing;
+  landing->opcodeCallbackDepth = opcode_dataspace_callback_depth();
+  landing->execution = opcode_execution;
+  init_landing = landing;
+  return 1;
+}
+
+void init_landing_pop(const INIT_LANDING *landing)
+{
+  init_landing = landing->outer;
+}
+
+/* In the API call that runs the pass, or for good, on the init thread. */
+int32_t init_jump_pending(const CSOUND *csound)
+{
+  const API_CALL *call = pass_call_of(csound);
+  if (call != NULL)
+    return call->jumped != 0;
+  return init_jumped;
+}
+
+void init_pass_unwind(CSOUND *csound, int32_t n)
+{
+  INIT_LANDING *landing = init_landing;
+  if (landing != NULL && landing->csound == csound) {
+    API_CALL *call = pass_call_of(csound);
+    if (call != NULL) {
+      if (call->jumped == 0)                    /* the first is the call's */
+        call->jumped = n;
+    }
+    else if (!init_jumped) {                    /* the first is made */
+      init_jumped = 1;
+      ATOMIC_SET(csound->init_thread_jump, n);
+    }
+    opcode_dataspace_unwind_to(landing->opcodeCallbackDepth);
+    opcode_execution = landing->execution;
+    longjmp(landing->target, 1);
+  }
+}
+
+/* SUCCESS - n is the retval that gives csoundLongJmp the same n. */
+void init_thread_jump_make(CSOUND *csound)
+{
+  int32_t n;
+  if (!csound->oparms->realtime)  /* only the realtime init thread sets it */
+    return;
+  n = ATOMIC_GET(csound->init_thread_jump);
+  if (UNLIKELY(n != 0)) {
+    ATOMIC_SET(csound->init_thread_jump, 0);
+    csoundLongJmp(csound, CSOUND_EXITJMP_SUCCESS - n);
+  }
+}
+
+int32_t init_item_asks_rewind(CSOUND *csound)
+{
+  if (init_item != csound)
+    return 0;
+  /* the performance reads no line while an item has asked: a line it sent
+     is read once the performance has rewound */
+  if (!rewind_asked) {
+    ATOMIC_INCR(csound->rewind_asking);
+    rewind_first_asked_at = ATOMIC_GET(csound->score_rewinds);
+  }
+  /* asked again: the events it scheduled since the first ask come before
+     this rewind, which drops them (its lines wait in the line buffer) */
+  rt_events_drop(csound, held_events);
+  held_events = held_events_last = NULL;
+  rewind_asked = 1;
+  rewind_asked_at = ATOMIC_GET(csound->score_rewinds);
+  return 1;
+}
+
+int32_t init_item_rewinding(const CSOUND *csound)
+{
+  long rewinds;
+  if (init_item != csound || !rewind_asked)
+    return 0;
+  /* no rewind since the ask, or the one that serves it is under way */
+  rewinds = ATOMIC_GET(csound->score_rewinds);
+  return rewinds == rewind_asked_at ||
+    rewinds != ATOMIC_GET(csound->score_rewinds_done);
+}
+
+int32_t init_item_runs(const CSOUND *csound)
+{
+  return init_item == csound;
+}
+
+/* What an item held, once a rewind since its ask served it: put in from
+   that rewind's time origin, or, if a later rewind came too, dropped, as
+   that one would have dropped it. */
+static void release_served(CSOUND *csound, EVTNODE *events)
+{
+  if (ATOMIC_GET(csound->score_rewinds) == rewind_asked_at + 1)
+    rt_events_insert_held(csound, events);
+  else
+    rt_events_drop(csound, events);
+}
+
+void init_item_release_served(CSOUND *csound)
+{
+  EVTNODE *events = held_events;
+  if (init_item != csound || events == NULL || init_item_rewinding(csound))
+    return;
+  held_events = held_events_last = NULL;
+  release_served(csound, events);
+}
+
+void init_item_holds_event(EVTNODE *e)
+{
+  e->evt.pinstance = NULL;   /* the init is over when the rewind puts it in */
+  e->nxt = NULL;
+  if (held_events_last != NULL)
+    held_events_last->nxt = e;
+  else
+    held_events = e;
+  held_events_last = e;
+}
+
+const CSOUND *note_init_enter(const CSOUND *csound)
+{
+  const CSOUND *outer = note_init_of;
+  note_init_of = csound;
+  return outer;
+}
+
+void note_init_leave(const CSOUND *outer)
+{
+  note_init_of = outer;
+}
+
+int32_t note_init_runs(const CSOUND *csound)
+{
+  return note_init_of == csound;
+}
+
+void note_inits_reset(const CSOUND *csound)
+{
+  if (note_init_of == csound)
+    note_init_of = NULL;
+}
+
 /* do init pass for this instr */
 static int32_t init_pass(CSOUND *csound, INSDS *ip) {
   int32_t error = 0;
-  OPDS *ids = csound->ids;
-  INSDS *curip = csound->curip;
-  if(csound->oparms->realtime)
+  EVTBLK *initEvent = csound->init_event;
+  OPCODE_EXECUTION execution;
+  INIT_LANDING landing;
+  if (csound->oparms->realtime)
     csoundLockMutex(csound->init_pass_threadlock);
-  csound->curip = ip;
-  csound->ids = (OPDS *)ip;
+  opcode_execution_enter(csound, &execution, OPCODE_INIT, ip, (OPDS *)ip);
+  int32_t landed = init_landing_push(csound, &landing);
   ip->init_pass++;
-  while (error == 0 && (csound->ids = csound->ids->nxti) != NULL) {
-    csound->mode = 1;
-    csound->op = csound->ids->optext->t.oentry->opname;
-    if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME)) {
-      csound->Message(csound, "init %s (%p):\n", csound->op, csound->ids);
-     }
-    error = (*csound->ids->init)(csound, csound->ids);
-    csound->mode = 0;
+  if (landed && setjmp(landing.target)) {
+    csound->init_event = initEvent;
+    error = NOTOK;
   }
-  csound->ids = ids;
-  csound->curip = curip;
+  while (error == 0 && (execution.initOpcode = execution.initOpcode->nxti)) {
+    if (landed && init_jump_pending(csound)) {
+      error = NOTOK;
+      break;
+    }
+    OPDS *op = execution.initOpcode;
+    if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
+      csound->Message(csound, "init %s (%p):\n", op->optext->t.oentry->opname, op);
+    error = op->init(csound, op);
+  }
+  if (landed) {
+    if (error == 0 && init_jump_pending(csound))
+      error = NOTOK;
+    init_landing_pop(&landing);
+  }
+  opcode_execution_leave(&execution);
 
-  if (error == 0) {
+  if (error == 0)
     recycle_init_only_udo_instances(csound, ip);
-  }
 
-  if(csound->oparms->realtime)
+  if (csound->oparms->realtime)
     csoundUnlockMutex(csound->init_pass_threadlock);
 
   return error;
@@ -848,31 +1472,66 @@ static int32_t init_pass(CSOUND *csound, INSDS *ip) {
 
 int32_t rireturn(CSOUND *csound, void *p);
 
-/* do reinit pass */
-static int32_t reinit_pass(CSOUND *csound, INSDS *ip, OPDS *ids) {
+static int32_t run_reinit_pass(CSOUND *csound, INSDS *ip, OPDS *ids,
+                               const ALLOC_DATA *request)
+{
   int32_t error = 0;
-  if(csound->oparms->realtime) {
+  REINIT_EXECUTION reinit = {0, request};
+  OPCODE_EXECUTION execution;
+  INIT_LANDING landing;
+  if (csound->oparms->realtime)
     csoundLockMutex(csound->init_pass_threadlock);
-  }
-  /* Each queued pass owns a complete reinit interval. An earlier queued pass
-     may already have cleared these flags before this one starts. */
-  csound->reinitflag = ip->reinitflag = 1;
-  csound->curip = ip;
-  csound->ids = ids;
-  csound->mode = 1;
+  const CSOUND *outer = note_init_enter(csound);
+  ip->reinitflag = 1;
+  opcode_execution_enter(csound, &execution, OPCODE_INIT, ip, ids);
+  execution.reinit = &reinit;
+  int32_t landed = init_landing_push(csound, &landing);
   ip->init_pass++;
-  while (error == 0 && (csound->ids = csound->ids->nxti) != NULL &&
-         (csound->ids->init != (SUBR) rireturn)){
-    csound->op = csound->ids->optext->t.oentry->opname;
+  if (landed && setjmp(landing.target))
+    error = NOTOK;
+  while (error == 0 && (execution.initOpcode = execution.initOpcode->nxti) &&
+         execution.initOpcode->init != (SUBR)rireturn) {
+    if (landed && init_jump_pending(csound)) {
+      error = NOTOK;
+      break;
+    }
+    OPDS *op = execution.initOpcode;
     if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
-      csound->Message(csound, "reinit %s:\n", csound->op);
-    error = (*csound->ids->init)(csound, csound->ids);
+      csound->Message(csound, "reinit %s:\n", op->optext->t.oentry->opname);
+    int32_t result = op->init(csound, op);
+    if (csound->oparms->realtime)
+      error = result;
   }
-  csound->mode = 0;
+  if (landed) {
+    if (error == 0 && init_jump_pending(csound))
+      error = NOTOK;
+    init_landing_pop(&landing);
+  }
+  opcode_execution_leave(&execution);
 
-  csound->reinitflag = ip->reinitflag = 0;
-  if(csound->oparms->realtime)
+  ip->reinitflag = 0;
+  note_init_leave(outer);
+  if (csound->oparms->realtime)
     csoundUnlockMutex(csound->init_pass_threadlock);
+  return error != OK ? error : reinit.errors;
+}
+
+int32_t reinit_pass(CSOUND *csound, INSDS *ip, OPDS *ids)
+{
+  /* Restore the note's init state before propagating a fatal exit to the
+     performance landing, whether or not PARCS owns the enclosing call. */
+  API_CALL call;
+  API_CALL *owner = pass_call_of(csound);
+  if (owner == NULL) {
+    api_call_begin(csound, &call);
+    owner = &call;
+  }
+  int32_t error = run_reinit_pass(csound, ip, ids, NULL);
+  int32_t jump = owner->jumped;
+  if (owner == &call)
+    api_call_end(&call);
+  if (UNLIKELY(jump != 0))
+    csoundLongJmp(csound, CSOUND_EXITJMP_SUCCESS - jump);
   return error;
 }
 
@@ -887,13 +1546,13 @@ static int32_t realtime_init_pass(CSOUND *csound, INSDS *ip)
   return error;
 }
 
-static int32_t realtime_reinit_pass(CSOUND *csound, INSDS *ip, OPDS *ids)
+static int32_t realtime_reinit_pass(CSOUND *csound, const ALLOC_DATA *request)
 {
   int32_t error;
 
   /* Reinit has the same lock requirements as the initial pass. */
   csoundSpinUnLock(&csound->alloc_spinlock);
-  error = reinit_pass(csound, ip, ids);
+  error = run_reinit_pass(csound, request->ip, request->ids, request);
   csoundSpinLock(&csound->alloc_spinlock);
   return error;
 }
@@ -903,10 +1562,12 @@ static int32_t realtime_reinit_pass(CSOUND *csound, INSDS *ip, OPDS *ids)
  */
 uintptr_t event_insert_thread(void *p) {
   CSOUND *csound = (CSOUND *) p;
-  float wakeup = (1000*csound->ksmps/csound->esr);
+  cs_float32 wakeup = (1000*csound->ksmps/csound->esr);
   unsigned long rp = 0, rpm = 0;
   message_string_queue_t *mess = csound->message_string_queue;
 
+  if (csound->preserve_subnormals) CSOUND_PRESERVE_SUBNORMALS();
+  init_thread = csound;
   for (;;) {
     ALLOC_DATA data;
     int32_t stopping;
@@ -917,6 +1578,9 @@ uintptr_t event_insert_thread(void *p) {
       /* Keep the common lock order: init mutex, then allocation lock. */
       if (csound->init_pass_threadlock)
         csoundLockMutex(csound->init_pass_threadlock);
+      init_item = csound;
+      /* no note's init runs here now: what a jump out of one left is gone */
+      note_inits_reset(csound);
       switch (data.type) {
         case ALLOC_DATA_MERGE_STATE: {
           ENGINE_STATE *engine_state = data.engine_state;
@@ -928,16 +1592,51 @@ uintptr_t event_insert_thread(void *p) {
 
         case ALLOC_DATA_REINIT_PASS: {
           INSDS *ip = data.ip;
-          OPDS *ids = data.ids;
-          int32_t error;
+          int32_t error = NOTOK;
           INSTANCE_INIT_RESULT initResult;
           csoundSpinLock(&csound->alloc_spinlock);
-          error = realtime_reinit_pass(csound, ip, ids);
+          /* A rewind of the score turns notes off, and passes over one in
+             reinit, which is not active: one queued before the rewind, or
+             running when it comes, ends here, as a failed reinit. */
+          if (queued_before_rewind(csound, &data))
+            ip->reinitflag = 0;   /* as the pass would */
+          else {
+            error = realtime_reinit_pass(csound, &data);
+            if (queued_before_rewind(csound, &data))
+              error = NOTOK;
+          }
           initResult = instance_init_finish(csound, ip);
           if (error == 0 && initResult != INSTANCE_INIT_TURNOFF) {
+#ifdef PARCS
+            int32_t snapshotReady = 1;
+            if (initResult == INSTANCE_INIT_COMPLETE &&
+                csound->oparms->numThreads > 1 &&
+                dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS) {
+              csound->ErrorMsg(csound,
+                               Str("cannot publish active chain snapshot for instr %d: "
+                                   "out of memory\n"), ip->insno);
+              error = CSOUND_MEMORY;
+              ATOMIC_SET(ip->init_done, 0);
+              snapshotReady = 0;
+            }
+            if (snapshotReady) {
+              ATOMIC_SET8(ip->actflg, 1);
+              if (initResult == INSTANCE_INIT_COMPLETE) {
+                if (csound->oparms->numThreads > 1) {
+                  PERF_ATOMIC_ADD(csound->dag_changed, 1);
+                }
+                ATOMIC_SET(ip->init_done, 1);
+              }
+            }
+#else
             ATOMIC_SET8(ip->actflg, 1);
-            if (initResult == INSTANCE_INIT_COMPLETE)
+            if (initResult == INSTANCE_INIT_COMPLETE) {
+              if (csound->oparms->numThreads > 1) {
+                PERF_ATOMIC_ADD(csound->dag_changed, 1);
+              }
               ATOMIC_SET(ip->init_done, 1);
+            }
+#endif
           }
           else
             ATOMIC_SET(ip->init_done, 0);
@@ -951,14 +1650,36 @@ uintptr_t event_insert_thread(void *p) {
           INSDS *ip = data.ip;
           int32_t error;
           INSTANCE_INIT_RESULT initResult;
+          const CSOUND *outer;
           ATOMIC_SET(ip->init_done, 0);
           if (UNLIKELY(instance_init_begin(csound, ip) != CSOUND_SUCCESS))
             break;
           csoundSpinLock(&csound->alloc_spinlock);
+          outer = note_init_enter(csound);
           error = realtime_init_pass(csound, ip);
+          note_init_leave(outer);
           initResult = instance_init_finish(csound, ip);
-          if (initResult == INSTANCE_INIT_COMPLETE && error == 0)
+          if (initResult == INSTANCE_INIT_COMPLETE && error == 0) {
+#ifdef PARCS
+            if (csound->oparms->numThreads > 1 &&
+                dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS) {
+              csound->ErrorMsg(csound,
+                               Str("cannot publish active chain snapshot for instr %d: "
+                                   "out of memory\n"), ip->insno);
+              error = CSOUND_MEMORY;
+            } else {
+              if (csound->oparms->numThreads > 1) {
+                PERF_ATOMIC_ADD(csound->dag_changed, 1);
+              }
+              ATOMIC_SET(ip->init_done, 1);
+            }
+#else
+            if (csound->oparms->numThreads > 1) {
+              PERF_ATOMIC_ADD(csound->dag_changed, 1);
+            }
             ATOMIC_SET(ip->init_done, 1);
+#endif
+          }
           if (error != 0)
             instance_init_request_turnoff(csound, ip);
           csoundSpinUnLock(&csound->alloc_spinlock);
@@ -967,26 +1688,58 @@ uintptr_t event_insert_thread(void *p) {
 
         case ALLOC_DATA_MIDI_EVENT:
           csoundSpinLock(&csound->alloc_spinlock);
-          insert_midi(csound, data.insno, data.chn, &data.mep);
+          /* a note queued before a rewind of the score does not start */
+          if (!queued_before_rewind(csound, &data))
+            insert_midi(csound, data.insno, data.chn, &data.mep);
           csoundSpinUnLock(&csound->alloc_spinlock);
           break;
 
         case ALLOC_DATA_SCORE_EVENT:
         {
-          int32_t result;
+          int32_t result = -1;
           csoundSpinLock(&csound->alloc_spinlock);
-          result = insert(csound, data.insno, &data.blk);
+          if (!queued_before_rewind(csound, &data))
+            result = insert(csound, data.insno, &data.blk);
           csoundSpinUnLock(&csound->alloc_spinlock);
-          if (result == 0) {
-            /* insert() copies p-fields, but keeps strarg for INSDS::strarg. */
-            free_queued_evtblk_pfields(csound, &data.blk);
+          /* insert() copies p-fields and keeps strarg for INSDS::strarg. */
+          if (result == 0)
             data.blk.strarg = NULL;
-          }
-          else {
-            free_queued_evtblk(csound, &data.blk);
-          }
+          free_queued_evtblk(csound, &data);
           break;
         }
+      }
+      init_item = NULL;
+      /* A rewind this item asked for: the performance makes it now, unless
+         a rewind came since it last asked, which serves it, or between a
+         note's item being queued and its first ask, which turned the note
+         off. Under the allocation lock, which the performance holds while
+         it rewinds. */
+      if (rewind_asked) {
+        EVTNODE *events = held_events;
+        int32_t served, counted;
+        rewind_asked = 0;
+        held_events = held_events_last = NULL;
+        csoundSpinLock(&csound->alloc_spinlock);
+        served = ATOMIC_GET(csound->score_rewinds) != rewind_asked_at;
+        /* a note a rewind turned off before its first ask asks for none */
+        counted = !served && (data.type == ALLOC_DATA_MERGE_STATE ||
+                              data.rewinds == rewind_first_asked_at);
+        if (counted) {
+          /* its events go in with the rewind */
+          rt_events_keep_for_rewind(csound, events);
+          events = NULL;
+          ATOMIC_INCR(csound->score_rewind_request);
+        }
+        csoundSpinUnLock(&csound->alloc_spinlock);
+        /* a rewind since the ask served it, and its events go in from that
+           rewind; a note a rewind turned off before it asked takes them
+           with it */
+        if (served)
+          release_served(csound, events);
+        else
+          rt_events_drop(csound, events);
+        /* lines may be read again: once that rewind is made, if counted */
+        ATOMIC_DECR(csound->rewind_asking);
       }
       if (csound->init_pass_threadlock)
         csoundUnlockMutex(csound->init_pass_threadlock);
@@ -1017,6 +1770,7 @@ uintptr_t event_insert_thread(void *p) {
     if (stopping)
       break;
   }
+  init_thread = NULL;
 
   return (uintptr_t) NULL;
 }
@@ -1025,6 +1779,9 @@ uintptr_t event_insert_thread(void *p) {
 static int32_t init_instr0(CSOUND *csound, INSTRTXT *tp)
 {
   INSDS     *ip;
+  INIT_LANDING landing;
+  OPCODE_EXECUTION execution;
+  int32_t   landed, jumped = 0;
 
   CS_MODULE_INSTRUMENT *scope = csoundModuleInstrument(csound, tp);
   for (int32_t i = 0; i < scope->dependency_count; i++) {
@@ -1035,12 +1792,17 @@ static int32_t init_instr0(CSOUND *csound, INSTRTXT *tp)
     module->is_initialized = true;
   }
 
-  csound->curip = ip = allocate_or_take_instance(csound, tp, 0);
+  ip = allocate_or_take_instance(csound, tp, 0);
   if (UNLIKELY(ip == NULL))
     return csound->InitError(csound, "%s\n",
                              Str("could not allocate instrument 0"));
-  csound->ids = (OPDS*) ip;
-  tp->active++;
+  /* Host allocation APIs can run without an opcode frame. Keep the first
+     root global instrument alive through later orchestra compilations. */
+  if (csound->curip == NULL &&
+      (scope->module == NULL || scope->module == csound->module_state->root_module))
+    csound->curip = ip;
+  opcode_execution_enter(csound, &execution, OPCODE_INIT, ip, (OPDS *)ip);
+  PERF_ATOMIC_ADD(tp->active, 1);
   ip->actflg++;
   ip->esr = csound->esr;
   ip->pidsr = csound->pidsr;
@@ -1048,20 +1810,33 @@ static int32_t init_instr0(CSOUND *csound, INSTRTXT *tp)
   ip->onedsr = csound->onedsr;
   ip->ksmps = csound->ksmps;
   ip->ekr = csound->ekr;
-  ip->kcounter = csound->kcounter;
+  ip->kcounter = engine_kcounter(csound);
   ip->onedksmps = csound->onedksmps;
   ip->onedkr = csound->onedkr;
   ip->kicvt = csound->kicvt;
   csound->inerrcnt = 0;
-  csound->mode = 1;
   ip->init_pass++;
-
-  while ((csound->ids = csound->ids->nxti) != NULL) {
-    csound->op = csound->ids->optext->t.oentry->opname;
-    (*csound->ids->init)(csound, csound->ids);  /*   run all i-code     */
+  landed = init_landing_push(csound, &landing);
+  if (landed) {
+    if (setjmp(landing.target)) {
+      jumped = 1;
+    }
   }
-  csound->mode = 0;
-  return csound->inerrcnt;                        /*   return errcnt      */
+
+  while (!jumped && (execution.initOpcode = execution.initOpcode->nxti)) {
+    if (landed && init_jump_pending(csound)) {
+      jumped = 1;
+      break;
+    }
+    (*execution.initOpcode->init)(csound, execution.initOpcode);
+  }
+  if (landed) {
+    if (init_jump_pending(csound))
+      jumped = 1;
+    init_landing_pop(&landing);
+  }
+  opcode_execution_leave(&execution);
+  return csound->inerrcnt + jumped;               /*   return errcnt      */
 }
 
 static INSTRTXT *current_instr0(CSOUND *csound)
@@ -1209,17 +1984,42 @@ static void set_xtratim(CSOUND *csound, INSDS *ip)
 {
   if (UNLIKELY(ip->relesing))
     return;
-  ip->offtim = (csound->icurTimeSamples +
+  ip->offtim = (engine_time_samples(csound) +
                 ip->ksmps * (cs_double) ip->xtratim)/csound->esr;
   ip->offbet = csound->curBeat + (csound->curBeat_inc * (cs_double) ip->xtratim);
   ip->relesing = 1;
-  csound->engineState.instrtxtp[ip->insno]->pending_release++;
+  PERF_ATOMIC_ADD(csound->engineState.instrtxtp[ip->insno]->pending_release, 1);
 }
 
-static void release_cpu_power(CSOUND *csound, INSTRTXT *tp)
+static int32_t reserve_cpu_power(CSOUND *csound, const INSTRTXT *tp)
 {
-  if (tp->cpuload > FL(0.0))
-    csound->cpu_power_busy -= tp->cpuload;
+  cs_float load = tp->cpuload;
+  if (!(load > FL(0.0)))
+    return OK;
+
+  async_instance_lock(csound);
+  csound->cpu_power_busy += load;
+  int32_t result = csound->cpu_power_busy > FL(100.0) ? NOTOK : OK;
+  if (result != OK)
+    csound->cpu_power_busy -= load;
+  async_instance_unlock(csound);
+  return result;
+}
+
+static void subtract_cpu_power(CSOUND *csound, cs_float load)
+{
+  if (load != FL(0.0)) {
+    async_instance_lock(csound);
+    csound->cpu_power_busy -= load;
+    async_instance_unlock(csound);
+  }
+}
+
+static void release_cpu_power(CSOUND *csound, const INSTRTXT *tp)
+{
+  cs_float load = tp->cpuload;
+  if (load > FL(0.0))
+    subtract_cpu_power(csound, load);
 }
 
 /* insert an instr copy into active list */
@@ -1231,12 +2031,12 @@ int32_t insert_event(CSOUND *csound, int32_t insno, EVTBLK *newevtp) {
     int32_t result;
     data.insno = insno;
     data.type = ALLOC_DATA_SCORE_EVENT;
-    result = copy_evtblk_for_queue(csound, &data.blk, newevtp);
+    result = copy_evtblk_for_queue(csound, &data, newevtp);
     if (UNLIKELY(result != CSOUND_SUCCESS))
       return result;
     result = alloc_queue_enqueue(csound, &data);
     if (UNLIKELY(result != CSOUND_SUCCESS))
-      free_queued_evtblk(csound, &data.blk);
+      free_queued_evtblk(csound, &data);
     return result;
   }
   else return insert(csound, insno, newevtp);
@@ -1285,6 +2085,7 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
   CS_VAR_MEM *pfields = NULL;        /* *** was uninitialised *** */
   int32_t   tie = 0, i;
   int32_t  n, error = 0;
+  const CSOUND *outer;
   INSTANCE_INIT_RESULT initResult;
   cs_float  *flp, *fep;
 
@@ -1294,10 +2095,10 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
     char *name = csound->engineState.instrtxtp[insno]->insname;
     if (UNLIKELY(name))
       csound->Message(csound, Str("activating instr %s at %"PRIi64"\n"),
-                      name, csound->icurTimeSamples);
+                      name, engine_time_samples(csound));
     else
       csound->Message(csound, Str("activating instr %d at %"PRIi64"\n"),
-                      insno, csound->icurTimeSamples);
+                      insno, engine_time_samples(csound));
   }
   csound->inerrcnt = 0;
 
@@ -1310,19 +2111,14 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
       csound->Warning(csound, Str("Instrument %d muted\n"), insno);
     return 0;
   }
-  if (tp->cpuload > FL(0.0)) {
-    csound->cpu_power_busy += tp->cpuload;
-    /* if there is no more cpu processing time*/
-    if (UNLIKELY(csound->cpu_power_busy > FL(100.0))) {
-      csound->cpu_power_busy -= tp->cpuload;
-      csoundWarning(csound, Str("cannot allocate last note because "
-                                "it exceeds 100%% of cpu time\n"));
-      return(0);
-    }
+  if (reserve_cpu_power(csound, tp) != OK) {
+    csoundWarning(csound, Str("cannot allocate last note because "
+                              "it exceeds 100%% of cpu time\n"));
+    return 0;
   }
-  if (UNLIKELY(tp->maxalloc > 0 && tp->active >= tp->maxalloc)) {
+  if (UNLIKELY(tp->maxalloc > 0 && PERF_ATOMIC_GET(tp->active) >= tp->maxalloc)) {
     maxalloc_turnoff(csound, insno);
-    if (tp->active >= tp->maxalloc) {
+    if (PERF_ATOMIC_GET(tp->active) >= tp->maxalloc) {
       release_cpu_power(csound, tp);
       csoundWarning(csound, Str("cannot allocate last note because it exceeds "
                                 "instr maxalloc\n"));
@@ -1386,7 +2182,7 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
     ip->onedsr = csound->onedsr;
     ip->ksmps = csound->ksmps;
     ip->ekr = csound->ekr;
-    ip->kcounter = csound->kcounter;
+    ip->kcounter = engine_kcounter(csound);
     ip->onedksmps = csound->onedksmps;
     ip->onedkr = csound->onedkr;
     ip->kicvt = csound->kicvt;
@@ -1398,9 +2194,13 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
                                    "it is being turned off\n"), insno);
     }
     /* Add an active instrument */
-    tp->active++;
-    tp->instcnt++;
-    csound->dag_changed++;      /* Need to remake DAG */
+    PERF_ATOMIC_ADD(tp->active, 1);
+    PERF_ATOMIC_ADD(tp->instcnt, 1);
+    if (csound->oparms->numThreads > 1) {
+      PERF_ATOMIC_ADD(csound->dag_changed, 1);
+    } else {
+      csound->dag_changed++;      /* Need to remake DAG */
+    }
     if(order == 1) { // MODE 1 = add to end
       INSDS *prvp, *nxtp;
       nxtp = &(csound->actanchor);
@@ -1441,6 +2241,10 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
     ip->actflg++;                   /*    and mark the instr active */
     if(ip->instance_id == 0)
       ip->instance_id = csound->instance_count;
+#ifdef PARCS
+    if (csound->oparms->numThreads > 1)
+      (void)dag_publish_active_snapshot_locked(csound);
+#endif
   }
 
 
@@ -1496,7 +2300,7 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
     csound->Message(csound, "   ending at %p\n", (void*) flp);
 
   if (O->Beatmode)
-    ip->p2.value     = (cs_float) (csound->icurTimeSamples/csound->esr - csound->timeOffs);
+    ip->p2.value     = (cs_float) (engine_time_samples(csound)/csound->esr - csound->timeOffs);
   ip->offtim       = (cs_double) ip->p3.value;         /* & duplicate p3 for now */
   ip->m_chnbp      = (MCHNBLK*) NULL;
   ip->xtratim      = 0;
@@ -1532,8 +2336,10 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
 
   // current event needs to be reset here
   csound->init_event = newevtp;
+  outer = note_init_enter(csound);
   error = csound->oparms->realtime ? realtime_init_pass(csound, ip) :
     init_pass(csound, ip);
+  note_init_leave(outer);
   initResult = instance_init_finish(csound, ip);
   ATOMIC_SET(ip->init_done, 0);
   if (initResult == INSTANCE_INIT_TURNOFF) {
@@ -1562,7 +2368,7 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
     else /* normal : round */
       ip->offtim = FLOOR(ip->offtim * csound->ekr +0.5)/csound->ekr;
     if (O->Beatmode) {
-      p2 = ((p2*csound->esr - csound->icurTimeSamples) / csound->ibeatTime)
+      p2 = ((p2*csound->esr - engine_time_samples(csound)) / csound->ibeatTime)
         + csound->curBeat;
       ip->offbet = p2 + ((cs_double) ip->p3.value*csound->esr / csound->ibeatTime);
     }
@@ -1575,7 +2381,7 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
     if(csound->oparms->realtime) // compensate for possible late starts
       {
         cs_double p2 = (cs_double) ip->p2.value + csound->timeOffs;
-        ip->offtim += (csound->icurTimeSamples/csound->esr - p2);
+        ip->offtim += (engine_time_samples(csound)/csound->esr - p2);
       }
     sched_off_time(csound, ip);                  /*   put in turnoff list */
   }
@@ -1592,8 +2398,23 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
       csound->Message(csound, Str("instr %d now active:\n"), insno);
     show_allocs(csound);
   }
-  if (initResult == INSTANCE_INIT_COMPLETE && error == 0)
+  if (initResult == INSTANCE_INIT_COMPLETE && error == 0) {
+#ifdef PARCS
+    if (csound->oparms->numThreads > 1 &&
+        dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS) {
+      csound->ErrorMsg(csound,
+                       Str("cannot publish active chain snapshot for instr %d: "
+                           "out of memory\n"), insno);
+      ip->strarg = NULL;
+      if (csound->oparms->realtime)
+        instance_init_request_turnoff(csound, ip);
+      else
+        xturnoff_now(csound, ip);
+      return CSOUND_MEMORY;
+    }
+#endif
     instance_publish_ready(csound, ip);
+  }
   if (newevtp->pinstance != NULL) {
     /* place instance on output var memory */
     memcpy(newevtp->pinstance, &ip, sizeof(INSDS *));
@@ -1633,6 +2454,7 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
   CS_VAR_MEM *pfields;
   int32_t pmax = 0, error = 0;
   INSTANCE_INIT_RESULT initResult;
+  const CSOUND *outer;
 
   if (UNLIKELY(csound->advanceCnt))
     return 0;
@@ -1640,19 +2462,14 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
     return 0;     /* muted */
 
   tp = csound->engineState.instrtxtp[insno];
-  if (tp->cpuload > FL(0.0)) {
-    csound->cpu_power_busy += tp->cpuload;
-    if (UNLIKELY(csound->cpu_power_busy > FL(100.0))) {
-      /* if there is no more cpu time */
-      csound->cpu_power_busy -= tp->cpuload;
-      csoundWarning(csound, Str("cannot allocate last note because "
-                                "it exceeds 100%% of cpu time\n"));
-      return(0);
-    }
+  if (reserve_cpu_power(csound, tp) != OK) {
+    csoundWarning(csound, Str("cannot allocate last note because "
+                              "it exceeds 100%% of cpu time\n"));
+    return 0;
   }
-  if (UNLIKELY(tp->maxalloc > 0 && tp->active >= tp->maxalloc)) {
+  if (UNLIKELY(tp->maxalloc > 0 && PERF_ATOMIC_GET(tp->active) >= tp->maxalloc)) {
     maxalloc_turnoff(csound, insno);
-    if (tp->active >= tp->maxalloc) {
+    if (PERF_ATOMIC_GET(tp->active) >= tp->maxalloc) {
       release_cpu_power(csound, tp);
       csoundWarning(csound, Str("cannot allocate last note because it exceeds "
                                 "instr maxalloc\n"));
@@ -1660,9 +2477,13 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
 
     }
   }
-  tp->active++;
-  tp->instcnt++;
-  csound->dag_changed++;      /* Need to remake DAG */
+  PERF_ATOMIC_ADD(tp->active, 1);
+  PERF_ATOMIC_ADD(tp->instcnt, 1);
+  if (csound->oparms->numThreads > 1) {
+    PERF_ATOMIC_ADD(csound->dag_changed, 1);
+  } else {
+    csound->dag_changed++;      /* Need to remake DAG */
+  }
   if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME)) {
     char *name = csound->engineState.instrtxtp[insno]->insname;
     if (UNLIKELY(name))
@@ -1687,8 +2508,8 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
     ip = take_inactive_instance(csound, tp);
   }
   if (UNLIKELY(ip == NULL)) {
-    tp->active--;
-    tp->instcnt--;
+    PERF_ATOMIC_ADD(tp->active, -1);
+    PERF_ATOMIC_ADD(tp->instcnt, -1);
     release_cpu_power(csound, tp);
     return csound->InitError(csound,
                              Str("could not allocate instrument %d\n"), insno);
@@ -1697,8 +2518,8 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
   ip->insno = (int16) insno;
   /* A MIDI note-off can arrive as soon as the instance is published below. */
   if (UNLIKELY(instance_init_begin(csound, ip) != CSOUND_SUCCESS)) {
-    tp->active--;
-    tp->instcnt--;
+    PERF_ATOMIC_ADD(tp->active, -1);
+    PERF_ATOMIC_ADD(tp->instcnt, -1);
     release_cpu_power(csound, tp);
     return csound->InitError(csound,
                              Str("cannot initialize instrument %d while "
@@ -1706,7 +2527,7 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
   }
 
   if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
-    csound->Message(csound, "Now %d active instr %d\n", tp->active, insno);
+    csound->Message(csound, "Now %d active instr %d\n", PERF_ATOMIC_GET(tp->active), insno);
   if (UNLIKELY((prvp = *ipp) != NULL)) {          /*   if key currently activ */
     if(O->msglevel & 0x400)
     csoundWarning(csound,
@@ -1733,6 +2554,10 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
   ip->prvact       = prvp;
   prvp->nxtact     = ip;
   ip->actflg++;                         /* and mark the instr active */
+#ifdef PARCS
+  if (csound->oparms->numThreads > 1)
+    (void)dag_publish_active_snapshot_locked(csound);
+#endif
   ip->m_chnbp      = chn;               /* rec address of chnl ctrl blk */
   ip->m_pitch      = (unsigned char) mep->dat1;    /* rec MIDI data   */
   ip->m_veloc      = (unsigned char) mep->dat2;
@@ -1743,7 +2568,7 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
   ip->offtim       = -1.0;              /* set indef duration */
   ip->opcod_iobufs = NULL;              /* IV - Sep 8 2002:            */
   ip->p1.value     = (cs_float) insno;     /* set these required p-fields */
-  ip->p2.value     = (cs_float) (csound->icurTimeSamples/csound->esr - csound->timeOffs);
+  ip->p2.value     = (cs_float) (engine_time_samples(csound)/csound->esr - csound->timeOffs);
   ip->p3.value     = FL(-1.0);
   ip->esr          = csound->esr;
   ip->pidsr        = csound->pidsr;
@@ -1751,7 +2576,7 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
   ip->onedsr       = csound->onedsr;
   ip->ksmps        = csound->ksmps;
   ip->ekr          = csound->ekr;
-  ip->kcounter     = csound->kcounter;
+  ip->kcounter     = engine_kcounter(csound);
   ip->onedksmps    = csound->onedksmps;
   ip->onedkr       = csound->onedkr;
   ip->kicvt        = csound->kicvt;
@@ -1864,8 +2689,10 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
    }
   } else csound->init_event = NULL;
 
+  outer = note_init_enter(csound);
   error = csound->oparms->realtime ? realtime_init_pass(csound, ip) :
     init_pass(csound, ip);
+  note_init_leave(outer);
   if(evt.p) csound->Free(csound, evt.p);
   csound->init_event = NULL;
   initResult = instance_init_finish(csound, ip);
@@ -1883,8 +2710,22 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
   }
   ip->tieflag = ip->reinitflag = 0;
   csound->tieflag = csound->reinitflag = 0;
-  if (initResult == INSTANCE_INIT_COMPLETE && error == 0)
+  if (initResult == INSTANCE_INIT_COMPLETE && error == 0) {
+#ifdef PARCS
+    if (csound->oparms->numThreads > 1 &&
+        dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS) {
+      csound->ErrorMsg(csound,
+                       Str("cannot publish active chain snapshot for instr %d: "
+                           "out of memory\n"), insno);
+      if (csound->oparms->realtime)
+        instance_init_request_turnoff(csound, ip);
+      else
+        xturnoff_now(csound, ip);
+      return CSOUND_MEMORY;
+    }
+#endif
     instance_publish_ready(csound, ip);
+  }
 
   if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME)) {
     char *name = csound->engineState.instrtxtp[insno]->insname;
@@ -1936,7 +2777,7 @@ static void sched_off_time(CSOUND *csound, INSDS *ip)
 #ifdef BETA
     if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
       csound->Message(csound,"sched_off_time: %lf %lf %f\n",
-                      ip->offtim, csound->icurTimeSamples/csound->esr,
+                      ip->offtim, engine_time_samples(csound)/csound->esr,
                       csound->curTime_inc);
 
 #endif
@@ -1945,14 +2786,14 @@ static void sched_off_time(CSOUND *csound, INSDS *ip)
       if (ip->offbet <= tval) beat_expire(csound, tval);
     }
     else {
-      cs_double  tval = (csound->icurTimeSamples + (0.505 * csound->ksmps))/csound->esr;
+      cs_double  tval = (engine_time_samples(csound) + (0.505 * csound->ksmps))/csound->esr;
       if (ip->offtim <= tval) time_expire(csound, tval);
     }
 #ifdef BETA
     if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
       csound->Message(csound,"sched_off_time: %lf %lf %lf\n", ip->offtim,
-                      (csound->icurTimeSamples + (0.505 * csound->ksmps))/csound->esr,
-                      csound->ekr*((csound->icurTimeSamples +
+                      (engine_time_samples(csound) + (0.505 * csound->ksmps))/csound->esr,
+                      csound->ekr*((engine_time_samples(csound) +
                                     (0.505 * csound->ksmps))/csound->esr));
 #endif
   }
@@ -1975,7 +2816,8 @@ void deinit_pass(CSOUND *csound, INSDS *ip) {
       op = dds->optext->t.oentry->opname;
       csound->Message(csound, "deinit %s:\n", op);
     }
-    error = (*dds->deinit)(csound, dds);
+    error = opcode_execution_invoke(csound, dds, dds->deinit,
+                                    opcode_execution_phase(csound));
     if(error) {
       op = dds->optext->t.oentry->opname;
       csound->ErrorMsg(csound, Str("%s deinit error\n"), op);
@@ -1983,25 +2825,60 @@ void deinit_pass(CSOUND *csound, INSDS *ip) {
   }
 }
 
-static int32_t instance_turnoff_claim(CSOUND *csound, INSDS *ip)
+typedef enum {
+  TURNOFF_NONE,
+  TURNOFF_ALREADY_RELEASING,
+  TURNOFF_RELEASE,
+  TURNOFF_DEACTIVATE
+} TURNOFF_DECISION;
+
+static TURNOFF_DECISION instance_turnoff_claim(CSOUND *csound, INSDS *ip,
+                                               int32_t allowRelease)
 {
-  int32_t claimed = 0;
+  TURNOFF_DECISION decision = TURNOFF_NONE;
   int32_t state;
 
   async_instance_lock(csound);
   state = ATOMIC_GET(ip->turnoff_pending);
-  if (ATOMIC_GET(ip->init_running) > 0) {
-    if (state == INSTANCE_TURNOFF_NONE)
-      ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_REQUESTED);
+  if ((state == INSTANCE_TURNOFF_REQUESTED ||
+       state == INSTANCE_TURNOFF_FINALIZING) &&
+      !allowRelease && ATOMIC_GET8(ip->turnoff_allow_release)) {
+    /* A later immediate turnoff overrides a queued normal release. */
+    ATOMIC_SET8(ip->turnoff_allow_release, 0);
+    if (ATOMIC_GET(ip->init_running) == 0)
+      opcode_native_creator_begin_turnoff(csound, ip);
+    if (state == INSTANCE_TURNOFF_REQUESTED &&
+        ATOMIC_GET(ip->init_running) == 0) {
+      if (!opcode_native_creator_active(csound, ip)) {
+        ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_FINALIZING);
+        enqueue_init_turnoff_locked(csound, ip);
+      }
+    }
   }
   else if (state == INSTANCE_TURNOFF_NONE) {
+    if (ATOMIC_GET(ip->init_running) > 0) {
+      ATOMIC_SET8(ip->turnoff_allow_release, allowRelease);
+      ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_REQUESTED);
+    }
+    else if (allowRelease && ip->relesing)
+      decision = TURNOFF_ALREADY_RELEASING;
+    else if (allowRelease && ip->xtratim > 0)
+      decision = TURNOFF_RELEASE;
+    else if (opcode_native_creator_begin_turnoff(csound, ip)) {
+      ATOMIC_SET8(ip->turnoff_allow_release, 0);
+      ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_REQUESTED);
+    }
+    else
+      decision = TURNOFF_DEACTIVATE;
+  }
+  if (decision != TURNOFF_NONE) {
     /* FINALIZING quarantines the instance until this thread has completed
        every active-chain and free-list update. */
     ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_FINALIZING);
-    claimed = 1;
+    ATOMIC_SET8(ip->turnoff_allow_release, 0);
   }
   async_instance_unlock(csound);
-  return claimed;
+  return decision;
 }
 
 static void instance_turnoff_complete(CSOUND *csound, INSDS *ip,
@@ -2016,6 +2893,25 @@ static void instance_turnoff_complete(CSOUND *csound, INSDS *ip,
     }
     else
       ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_NONE);
+    if(ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_NONE)
+      ATOMIC_SET8(ip->turnoff_allow_release, 0);
+    if(!deactivated &&
+       ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_NONE)
+      opcode_native_creator_cancel_turnoff(csound, ip);
+  }
+  async_instance_unlock(csound);
+}
+
+void instance_native_callbacks_finished(CSOUND *csound, INSDS *ip)
+{
+  async_instance_lock(csound);
+  if(ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_REQUESTED &&
+     ATOMIC_GET(ip->init_running) == 0 &&
+     (ATOMIC_GET8(ip->turnoff_allow_release) ||
+      !opcode_native_creator_active(csound, ip))) {
+    ATOMIC_SET(ip->init_done, 0);
+    ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_FINALIZING);
+    enqueue_init_turnoff_locked(csound, ip);
   }
   async_instance_unlock(csound);
 }
@@ -2090,22 +2986,28 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
     case DEACT_ENTER: {
       UOPCODE *udo;
 
+      opcode_native_creator_end(csound, current);
       deinit_pass(csound, current);
-      csound->engineState.instrtxtp[current->insno]->active--;
+      PERF_ATOMIC_ADD(csound->engineState.instrtxtp[current->insno]->active, -1);
       if (current->xtratim > 0)
-        csound->engineState.instrtxtp[current->insno]->pending_release--;
-      csound->cpu_power_busy -=
-        csound->engineState.instrtxtp[current->insno]->cpuload;
+        PERF_ATOMIC_ADD(csound->engineState.instrtxtp[current->insno]->pending_release, -1);
+      subtract_cpu_power(csound,
+        csound->engineState.instrtxtp[current->insno]->cpuload);
 
       frame->stage = DEACT_AFTER_UDO;
       if (current->opcod_deact == NULL)
         continue;
 
       udo = (UOPCODE *) current->opcod_deact;
-      free_user_opcode_buffers(csound, udo);
+      /* A reinit of the UDO still queued or running on the realtime init
+         thread uses these buffers. Its caller's next init, or the reset,
+         frees them then. */
+      if (udo->ip == NULL || ATOMIC_GET(udo->ip->init_running) == 0)
+        free_user_opcode_buffers(csound, udo);
 
       if (udo->ip == NULL || ATOMIC_GET8(udo->ip->actflg) == 0 ||
-          !instance_turnoff_claim(csound, udo->ip))
+          instance_turnoff_claim(csound, udo->ip, 0) !=
+            TURNOFF_DEACTIVATE)
         continue;
       if (UNLIKELY(frameCount == capacity))
         stack = deact_grow_stack(csound, stack, localStack, frameCount,
@@ -2121,9 +3023,9 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
 
       if (current->opcod_deact != NULL) {
         UOPCODE *udo = (UOPCODE *) current->opcod_deact;
-        udo->ip = NULL;
         udo->h.perf = (SUBR) useropcd;
         current->opcod_deact = NULL;
+        udo->ip = NULL;
       }
 
       frame->stage = DEACT_AFTER_SUBINSTR;
@@ -2132,7 +3034,8 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
 
       subinstr = (SUBINST *) current->subins_deact;
       if (subinstr->ip == NULL || ATOMIC_GET8(subinstr->ip->actflg) == 0 ||
-          !instance_turnoff_claim(csound, subinstr->ip))
+          instance_turnoff_claim(csound, subinstr->ip, 0) !=
+            TURNOFF_DEACTIVATE)
         continue;
       if (UNLIKELY(frameCount == capacity))
         stack = deact_grow_stack(csound, stack, localStack, frameCount,
@@ -2148,7 +3051,10 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
       int32_t closeFiles = 0;
       INSDS *nxtp;
 
-      reset_instance_variables(current);
+      /* Native object deinit may still use this note's entries. Its owner
+         pin keeps the entries active until an inactive instance is reused. */
+      if (!instance_has_async_refs(current))
+        reset_instance_variables(current);
 
       if (current->subins_deact != NULL) {
         SUBINST *subinstr = (SUBINST *) current->subins_deact;
@@ -2203,7 +3109,11 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
       if (!current->linked && current->fdchp != NULL &&
           !instance_has_async_refs(current))
         fdchclose(csound, current);
-      csound->dag_changed++;
+      if (csound->oparms->numThreads > 1) {
+        PERF_ATOMIC_ADD(csound->dag_changed, 1);
+      } else {
+        csound->dag_changed++;
+      }
       if (frame->completeTurnoff)
         instance_turnoff_complete(csound, current, 1);
       frameCount--;
@@ -2220,7 +3130,7 @@ static void deact(CSOUND *csound, INSDS *ip)
 {
   if (ATOMIC_GET8(ip->actflg) == 0)
     return;
-  if (!instance_turnoff_claim(csound, ip))
+  if (instance_turnoff_claim(csound, ip, 0) != TURNOFF_DEACTIVATE)
     return;
   deact_internal(csound, ip);
   instance_turnoff_complete(csound, ip, 1);
@@ -2228,16 +3138,26 @@ static void deact(CSOUND *csound, INSDS *ip)
 
 /* Turn off a particular insalloc, also remove from list of active */
 /* MIDI notes. Allows for releasing if ip->xtratim > 0. */
-static void xturnoff_internal(CSOUND *csound, INSDS *ip, int32_t force)
+static void xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
 {
   MCHNBLK *chn;
+  TURNOFF_DECISION decision;
+  int32_t completeClaim = mode != TURNOFF_FORCE_DEACTIVATE;
 
-  if (!force && ATOMIC_GET8(ip->actflg) == 0)
+  if (mode == TURNOFF_CLAIM && ATOMIC_GET8(ip->actflg) == 0)
     return;
-  if (!force && !instance_turnoff_claim(csound, ip))
+  if (mode == TURNOFF_CLAIM)
+    decision = instance_turnoff_claim(csound, ip, 1);
+  else if (mode == TURNOFF_PENDING_RELEASE)
+    decision = TURNOFF_RELEASE;
+  else if (mode == TURNOFF_PENDING_ALREADY_RELEASING)
+    decision = TURNOFF_ALREADY_RELEASING;
+  else
+    decision = TURNOFF_DEACTIVATE;
+  if (decision == TURNOFF_NONE)
     return;
-  if (UNLIKELY(ip->relesing)) {
-    if (!force)
+  if (decision == TURNOFF_ALREADY_RELEASING) {
+    if (completeClaim)
       instance_turnoff_complete(csound, ip, 0);
     return;                             /* already releasing: nothing to do */
   }
@@ -2274,11 +3194,11 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, int32_t force)
     }
   }
   /* if extra time needed: schedoff at new time */
-  if (ip->xtratim > 0) {
+  if (decision == TURNOFF_RELEASE) {
     set_xtratim(csound, ip);
     /* sched_off_time can expire this note synchronously. Release ownership so
        the nested deactivation can claim and finish the turnoff. */
-    if (!force)
+    if (completeClaim)
       instance_turnoff_complete(csound, ip, 0);
 #ifdef BETA
     if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
@@ -2289,15 +3209,19 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, int32_t force)
   else {
     /* no extra time needed: deactivate immediately */
     deact_internal(csound, ip);
-    csound->dag_changed++;      /* Need to remake DAG */
-    if (!force)
+    if (csound->oparms->numThreads > 1) {
+      PERF_ATOMIC_ADD(csound->dag_changed, 1);
+    } else {
+      csound->dag_changed++;      /* Need to remake DAG */
+    }
+    if (completeClaim)
       instance_turnoff_complete(csound, ip, 1);
   }
 }
 
 void xturnoff(CSOUND *csound, INSDS *ip)  /* turnoff a particular insalloc  */
 {                                         /* called by inexclus on ctrl 111 */
-  xturnoff_internal(csound, ip, 0);
+  xturnoff_internal(csound, ip, TURNOFF_CLAIM);
 }
 
 /* Turn off instrument instance immediately, without releasing. */
@@ -2306,13 +3230,14 @@ static void xturnoff_now_internal(CSOUND *csound, INSDS *ip, int32_t force)
 {
   if (!force && ATOMIC_GET8(ip->actflg) == 0)
     return;
-  if (!force && !instance_turnoff_claim(csound, ip))
+  if (!force && instance_turnoff_claim(csound, ip, 0) !=
+                  TURNOFF_DEACTIVATE)
     return;
   if (ip->xtratim > 0 && ip->relesing)
-    csound->engineState.instrtxtp[ip->insno]->pending_release--;
+    PERF_ATOMIC_ADD(csound->engineState.instrtxtp[ip->insno]->pending_release, -1);
   ip->xtratim = 0;
   ip->relesing = 0;
-  xturnoff_internal(csound, ip, 1);
+  xturnoff_internal(csound, ip, TURNOFF_FORCE_DEACTIVATE);
   if (!force)
     instance_turnoff_complete(csound, ip, 1);
 }
@@ -2392,6 +3317,12 @@ void free_inactive_instances(CSOUND *csound)
   /* Detach reclaimable instances while holding the instance-list lock, then
      release files and memory after that lock is released. A caller may still
      serialize the surrounding section transition with alloc_spinlock. */
+#ifdef PARCS
+  if (csound->oparms->numThreads > 1 &&
+      dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS &&
+      dag_load_active_snapshot(csound) != NULL)
+    return;
+#endif
   inactive_instance_lock(csound);
   for (txtp = &(csound->engineState.instxtanchor);
        txtp != NULL;  txtp = txtp->nxtinstxt) {
@@ -2482,23 +3413,53 @@ void free_inactive_instances(CSOUND *csound)
   }
 }
 
+/* Publish the context and its error together when callbacks run in parallel. */
+static void opcode_error_message(CSOUND *csound, const char *header,
+                                 const char *format, va_list args)
+{
+  char message[MAX_MESSAGE_STR];
+  size_t prefix = strlen(header);
+  va_list copy;
+  memcpy(message, header, prefix);
+  va_copy(copy, args);
+  int32_t length = vsnprintf(message + prefix, sizeof(message) - prefix,
+                             format, copy);
+  va_end(copy);
+  if (UNLIKELY(length >= 0 && (size_t)length >= sizeof(message) - prefix)) {
+    size_t size = prefix + (size_t)length + 1;
+    char *complete = csound->Malloc(csound, size);
+    memcpy(complete, header, prefix);
+    vsnprintf(complete + prefix, size - prefix, format, args);
+    csound->MessageS(csound, CSOUNDMSG_ERROR, "%s", complete);
+    csound->Free(csound, complete);
+  }
+  else {
+    if (UNLIKELY(length < 0))
+      message[prefix] = '\0';
+    csound->MessageS(csound, CSOUNDMSG_ERROR, "%s", message);
+  }
+}
+
 int32_t csoundInitError(CSOUND *csound, const char *s, ...)
 {
   va_list args;
   INSDS   *ip;
   char    buf[512];
 
-  /* RWD: need this! */
-  if (UNLIKELY(csound->ids == NULL)) {
+  OPCODE_EXECUTION *execution = opcode_execution_of(csound);
+  OPDS *ids = CSOUND_INIT_OP(csound);
+  OPCODE_PHASE phase = opcode_execution_phase(csound);
+
+  if (UNLIKELY(ids == NULL || ids->optext == NULL)) {
     va_start(args, s);
-    csoundErrMsgV(csound, Str("\nINIT ERROR: "), s, args);
+    opcode_error_message(csound, Str("\nINIT ERROR: "), s, args);
     va_end(args);
     csound->LongJmp(csound, 1);
   }
-  if (csound->mode != 1)
-    csoundErrorMsg(csound, Str("InitError in wrong mode %d\n"), csound->mode);
+  if (phase != OPCODE_INIT)
+    csoundErrorMsg(csound, Str("InitError in wrong mode %d\n"), phase);
   /* IV - Oct 16 2002: check for subinstr and user opcode */
-  ip = csound->ids->insdshead;
+  ip = ids->insdshead;
   if (ip->opcod_iobufs) {
     OPCODINFO *op = ((OPCOD_IOBUFS*) ip->opcod_iobufs)->opcode_info;
     /* find top level instrument instance */
@@ -2507,32 +3468,43 @@ int32_t csoundInitError(CSOUND *csound, const char *s, ...)
     } while (ip->opcod_iobufs);
     if (op)
       snprintf(buf, 512, Str("\nINIT ERROR in instr %d (opcode %s) line %d: "),
-               ip->insno, op->name, csound->ids->optext->t.linenum);
+               ip->insno, op->name, ids->optext->t.linenum);
     else
       snprintf(buf, 512, Str("\nINIT ERROR in instr %d (subinstr %d) line %d: "),
-               ip->insno, csound->ids->insdshead->insno,
-               csound->ids->optext->t.linenum);
+               ip->insno, ids->insdshead->insno,
+               ids->optext->t.linenum);
   }
   else
     snprintf(buf, 512, Str("\nINIT ERROR in instr %d (opcode %s) line %d: "),
-             ip->insno, csound->op, csound->ids->optext->t.linenum);
+             ip->insno, ids->optext->t.oentry->opname, ids->optext->t.linenum);
   va_start(args, s);
-  csoundErrMsgV(csound, buf, s, args);
+  opcode_error_message(csound, buf, s, args);
   va_end(args);
-  do_baktrace(csound, csound->ids->optext->t.locn);
-  print_opcall(csound, &(csound->ids->optext->t));
-  return ++(csound->inerrcnt);
+  do_baktrace(csound, ids->optext->t.locn);
+  if (ids->optext->t.opcod != NULL)
+    print_opcall(csound, &(ids->optext->t));
+  return execution != NULL && execution->reinit != NULL
+           ? ++execution->reinit->errors : ++csound->inerrcnt;
 }
 
 int32_t csoundPerfError(CSOUND *csound, OPDS *h, const char *s, ...)
 {
   va_list args;
   char    buf[512];
-  INSDS *ip = h->insdshead;
-  TEXT t = h->optext->t;
-  if (csound->mode != 2)
-    csoundErrorMsg(csound, Str("PerfError in wrong mode %d\n"), csound->mode);
+  INSDS *ip = h != NULL ? h->insdshead : NULL;
+  TEXT *t = h != NULL && h->optext != NULL ? &h->optext->t : NULL;
+  OPCODE_PHASE phase = opcode_execution_phase(csound);
+  if (phase != OPCODE_PERF)
+    csoundErrorMsg(csound, Str("PerfError in wrong mode %d\n"), phase);
+  if (ip == NULL || t == NULL) {
+    va_start(args, s);
+    opcode_error_message(csound, Str("PERF ERROR: "), s, args);
+    va_end(args);
+    PERF_ATOMIC_ADD(csound->perferrcnt, 1);
+    return PERF_ATOMIC_GET(csound->perferrcnt);
+  }
   if (ip->opcod_iobufs) {
+    int32_t child = ip->insno;
     OPCODINFO *op = ((OPCOD_IOBUFS*) ip->opcod_iobufs)->opcode_info;
 
     /* find top level instrument instance */
@@ -2541,28 +3513,36 @@ int32_t csoundPerfError(CSOUND *csound, OPDS *h, const char *s, ...)
     } while (ip->opcod_iobufs);
     if (op) {
       snprintf(buf, 512, Str("PERF ERROR in instr %d (opcode %s) line %d: "),
-               ip->insno, op->name, t.linenum);
+               ip->insno, op->name, t->linenum);
     }
     else
       snprintf(buf, 512, Str("PERF ERROR in instr %d (subinstr %d) line %d: "),
-               ip->insno, ip->insno, t.linenum);
+               ip->insno, child, t->linenum);
   }
   else{
-    char *name = strip_extension(csound, csound->op);
+    const char *opname = t->opcod != NULL ? t->opcod : t->oentry != NULL
+                                                 ? t->oentry->opname : "?";
+    char *name = strip_extension(csound, opname);
     snprintf(buf, 512, Str("PERF ERROR in instr %d (opcode %s) line %d: "),
-             ip->insno, name, t.linenum);
+             ip->insno, name, t->linenum);
    csound->Free(csound, name);
   }
   va_start(args, s);
-  csoundErrMsgV(csound, buf, s, args);
+  opcode_error_message(csound, buf, s, args);
   va_end(args);
-  if (ip->pds) {
-    print_opcall(csound, &(ip->pds->optext->t));
-  }
+  if (t->opcod != NULL)
+    print_opcall(csound, t);
   csoundErrorMsg(csound, "%s",  Str("...event aborted\n"));
-  csound->perferrcnt++;
-  xturnoff_now((CSOUND*) csound, ip);       /* rm ins fr actlist */
-  return csound->perferrcnt;                /* contin from there */
+  PERF_ATOMIC_ADD(csound->perferrcnt, 1);
+#ifdef PARCS
+  if (csound->multiThreadedThreadInfo != NULL) {
+    /* Keep the active and turnoff lists out of worker callbacks. */
+    instance_init_request_turnoff(csound, ip);
+    PERF_ATOMIC_SET(csound->parcs_perf_error, 1);
+  } else
+#endif
+    xturnoff_now(csound, ip);
+  return PERF_ATOMIC_GET(csound->perferrcnt);                /* contin from there */
 }
 
 /* unlink expired notes from activ chain */
@@ -2845,12 +3825,10 @@ static void csoundReinitInstrumentArgpp(CSOUND *csound, INSDS *ip)
     }
 }
 
-static CS_VAR_MEM *instance_local_memory(CS_VARIABLE *var, cs_float *lclbas)
+static CS_VAR_MEM *instance_local_memory(const CS_VARIABLE *var, cs_float *lclbas)
 {
   char *value = (char *)(lclbas + var->memBlockIndex);
-
-  var->memBlock = (CS_VAR_MEM *)(value - CS_VAR_TYPE_OFFSET);
-  return var->memBlock;
+  return (CS_VAR_MEM *)(value - CS_VAR_TYPE_OFFSET);
 }
 
 static void initialize_instance_reserved_variables(CSOUND *csound, INSDS *ip,
@@ -2968,7 +3946,6 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
                             (size_t) pextent + varPoolSize +
                             (varPoolCount *
                              CS_FLOAT_ALIGN(CS_VAR_TYPE_OFFSET)) +
-                            (varPoolCount * sizeof(CS_VARIABLE*)) +
                             tp->opdstot);
   if (UNLIKELY(ip == NULL))
     return NULL;
@@ -2983,7 +3960,7 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
     OPCODINFO* info = tp->opcode_info;
     size_t pcnt = sizeof(OPCOD_IOBUFS) +
       sizeof(cs_float*) * (info->inchns + info->outchns);
-    ip->opcod_iobufs = (void*) csound->Malloc(csound, pcnt);
+    ip->opcod_iobufs = (void*) csound->Calloc(csound, pcnt);
   }
 
   /* gbloffbas = csound->globalVarPool; */
@@ -3147,7 +4124,7 @@ INSDS *create_instance(CSOUND *csound, int32_t insno)
     ip->onedsr = csound->onedsr;
     ip->ksmps = csound->ksmps;
     ip->ekr = csound->ekr;
-    ip->kcounter = csound->kcounter;
+    ip->kcounter = engine_kcounter(csound);
     ip->onedksmps = csound->onedksmps;
     ip->onedkr = csound->onedkr;
     ip->kicvt = csound->kicvt;
@@ -3208,9 +4185,9 @@ static void free_unlinked_instance(CSOUND *csound, INSDS *ip)
     free_user_opcode_buffers(csound, p);
 
     deact(csound, p->ip);     /* deactivate */
-    p->ip = NULL;
     p->h.perf = (SUBR) useropcd;
     ip->opcod_deact = NULL;
+    p->ip = NULL;
   }
   // same for any subinstrs - these behave like UDOS
   if (ip->subins_deact) {
@@ -3284,6 +4261,9 @@ int32_t init_instance(CSOUND *csound, INSDS *ip,
 
   fep = &newevtp->p[0];
   n = newevtp->pcnt;
+  /* the instance holds its instrument's p-fields, up to pmax, as
+     insert_new copies them */
+  if (n > tp->pmax) n = tp->pmax;
   for (i = 1; i < n + 1; i++) {
     CS_VAR_MEM* pfield = pfields + i;
     pfield->varType = &CS_VAR_TYPE_P;

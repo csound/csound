@@ -44,7 +44,8 @@ struct cs_module_state {
     uint64_t next_publication;
     CS_HASH_TABLE *pool_bindings;
     CS_HASH_TABLE *instruments;
-    CS_HASH_TABLE *type_names, *type_signatures, *public_opcodes, *compiler_opcodes;
+    CS_HASH_TABLE *type_names, *type_signatures, *type_owners;
+    CS_HASH_TABLE *public_opcodes, *compiler_opcodes;
 };
 
 CS_HASH_TABLE *csoundModuleBindings(CSOUND *, const CS_VAR_POOL *, int create);
@@ -101,6 +102,8 @@ static inline CS_MODULE *csoundModuleOwner(CS_MODULE *module) {
 
 const char *csoundModuleTypeSignature(CSOUND *, const CS_TYPE *);
 int csoundRegisterModuleType(CSOUND *, CS_MODULE *, const char *, const CS_TYPE *);
+CS_MODULE *csoundModuleTypeOwner(CSOUND *, const CS_TYPE *);
+void csoundUnregisterModuleType(CSOUND *, const CS_TYPE *);
 void csoundPublishModuleTypes(CSOUND *, CS_MODULE *);
 typedef enum {
     CS_SIGNATURE_COMPILER,

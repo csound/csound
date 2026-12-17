@@ -99,8 +99,8 @@ typedef struct pvoc_data {   /* 32 bytes */
                                 /*   NB may be != FFT size                   */
     uint32_t    dwOverlap;      /* samples                                   */
     uint32_t    dwFrameAlign;   /* usually nAnalysisBins * 2 * sizeof(float) */
-    float       fAnalysisRate;
-    float       fWindowParam;   /* default 0.0f unless needed                */
+    cs_float32       fAnalysisRate;
+    cs_float32       fWindowParam;   /* default 0.0f unless needed                */
 } PVOCDATA;
 
 typedef struct {
@@ -148,14 +148,14 @@ int32_t     init_pvsys(CSOUND *);
 int32_t     csoundPVOC_CreateFile(CSOUND *, const char *,
                         uint32, uint32, uint32,
                         uint32, int32, int32_t, int32_t,
-                        float, float *, uint32);
+                        cs_float32, cs_float32 *, uint32);
 int32_t     csoundPVOC_OpenFile(CSOUND *,
                       const char *filename, void *data_, void *fmt_);
 int32_t     csoundPVOC_Closefile(CSOUND *, int32_t);
 int32_t     csoundPVOC_PutFrames(CSOUND *,
-                       int32_t ofd, const float *frame, int32 numframes);
+                       int32_t ofd, const cs_float32 *frame, int32 numframes);
 int32_t     csoundPVOC_GetFrames(CSOUND *,
-                       int32_t ifd, float *frames, uint32 nframes);
+                       int32_t ifd, cs_float32 *frames, uint32 nframes);
 int32_t     csoundPVOC_FrameCount(CSOUND *, int32_t ifd);
 int32_t     csoundPVOC_fseek(CSOUND *, int32_t ifd, int32_t offset);
 int32_t     pvsys_release(CSOUND *);

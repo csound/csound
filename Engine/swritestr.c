@@ -92,7 +92,7 @@ void swritestr(CSOUND *csound, CORFIL *sco, int32_t first)
     isntAfunc = 1;
     switch ((int32_t) c) {
     case 'z':
-      printf("skip z\n");
+      csound->DebugMsg(csound, "skip z\n");
       //corfile_putc('\n', sco);
       break;
     case 'f':
@@ -103,7 +103,9 @@ void swritestr(CSOUND *csound, CORFIL *sco, int32_t first)
     case 'd':
     case 'a':
       corfile_putc(csound, c, sco);
-      corfile_putc(csound, *p++, sco);
+      corfile_putc(csound, *p, sco);
+      if (*p++ == LF)                                /* no p-field   */
+        break;
       while ((c = *p++) != SP && c != LF)
         corfile_putc(csound, c, sco);                /* put p1       */
       corfile_putc(csound, c, sco);
@@ -117,6 +119,7 @@ void swritestr(CSOUND *csound, CORFIL *sco, int32_t first)
       corfile_putc(csound, c, sco);                /*   and delim  */
       if (c == LF)
         break;
+      pcnt = 3;
       if (isntAfunc) {
         fltout(csound, bp->p3val, sco);                      /* put p3val,   */
         corfile_putc(csound, SP, sco);
@@ -136,7 +139,6 @@ void swritestr(CSOUND *csound, CORFIL *sco, int32_t first)
         while ((c = *p++) != SP && c != LF)
           ;
       }
-      pcnt = 3;
       while (c != LF) {
         pcnt++;
         corfile_putc(csound, SP, sco);
@@ -166,7 +168,11 @@ void swritestr(CSOUND *csound, CORFIL *sco, int32_t first)
         CS_SPRINTF(buffer, "f 0  %f %f\n", bp->p2val, bp->newp2);
         corfile_puts(csound, buffer, sco);
       }
-      else corfile_putc(csound, c, sco);
+      /* Before the start, the score of an async compile after the first
+         one is queued as realtime events, where an e ends the performance
+         at once. */
+      else if (first || (csound->engineStatus & CS_STATE_COMP))
+        corfile_putc(csound, c, sco);
       corfile_putc(csound, LF, sco);
       break;
     case 'w':
@@ -264,8 +270,9 @@ static char *nextp(CSOUND *csound, SRTBLK *bp, char *p,
 
     q = p;
     p++;                                    /* 1st char     */
-    if (UNLIKELY(*p++ != 'p'))              /* 2nd char     */
+    if (UNLIKELY(*p != 'p'))                /* 2nd char     */
       goto error;
+    p++;
     n = 999;
     if (isdigit(*p))
       n = *p++ - '0';
@@ -275,11 +282,15 @@ static char *nextp(CSOUND *csound, SRTBLK *bp, char *p,
       goto error;
     if (LIKELY((bp = nxtins(bp)) != NULL   /* for nxtins, same p1  */
                && n <= bp->pcnt)) {
-      q = bp->text;
+      char *field = bp->text;
       while (n--)
-        while (*q++ != SP)                 /*   go find the pfield */
+        while (*field++ != SP)             /*   go find the pfield */
           ;
-      pfout(csound,bp,q,lincnt,pcnt,sco);  /*   and put it out     */
+      if (UNLIKELY(*field == '?'))         /* one being followed: a cycle */
+        goto error;
+      *q = '?';
+      pfout(csound,bp,field,lincnt,pcnt,sco); /* and put it out    */
+      *q = 'n';
     }
     else {
     error:
@@ -304,8 +315,9 @@ static char *prevp(CSOUND *csound, SRTBLK *bp, char *p,
 
     q = p;
     p++;                                    /* 1st char     */
-    if (UNLIKELY(*p++ != 'p'))              /* 2nd char     */
+    if (UNLIKELY(*p != 'p'))                /* 2nd char     */
       goto error;
+    p++;
     n = 999;
     if (isdigit(*p))
       n = *p++ - '0';
@@ -315,11 +327,15 @@ static char *prevp(CSOUND *csound, SRTBLK *bp, char *p,
       goto error;
     if (LIKELY((bp = prvins(bp)) != NULL   /* for prvins, same p1, */
                && n <= bp->pcnt)) {
-      q = bp->text;
+      char *field = bp->text;
       while (n--)
-        while (*q++ != SP)          /*   go find the pfield */
+        while (*field++ != SP)      /*   go find the pfield */
           ;
-      pfout(csound,bp,q,lincnt,pcnt, sco); /*   and put it out */
+      if (UNLIKELY(*field == '?'))  /* one being followed: a cycle */
+        goto error;
+      *q = '?';
+      pfout(csound,bp,field,lincnt,pcnt, sco); /* and put it out */
+      *q = 'p';
     }
     else {
     error:
@@ -357,6 +373,8 @@ static char *ramp(CSOUND *csound, SRTBLK *bp, char *p,
     prvbp = bp;
  backup:
     if (LIKELY((prvbp = prvins(prvbp)) != NULL)) {
+      if (UNLIKELY(pnum > prvbp->pcnt))
+        goto error2;
       p = prvbp->text;
       n = pnum;
       while (n--)
@@ -369,6 +387,8 @@ static char *ramp(CSOUND *csound, SRTBLK *bp, char *p,
     nxtbp = bp;
  forwrd:
     if (LIKELY((nxtbp = nxtins(nxtbp)) != NULL)) {
+      if (UNLIKELY(pnum > nxtbp->pcnt))
+        goto error2;
       q = nxtbp->text;
       n = pnum;
       while (n--)
@@ -422,6 +442,8 @@ static char *expramp(CSOUND *csound, SRTBLK *bp, char *p,
     prvbp = bp;
  backup:
     if (LIKELY((prvbp = prvins(prvbp)) != NULL)) {
+      if (UNLIKELY(pnum > prvbp->pcnt))
+        goto error2;
       p = prvbp->text;
       n = pnum;
       while (n--)
@@ -434,6 +456,8 @@ static char *expramp(CSOUND *csound, SRTBLK *bp, char *p,
     nxtbp = bp;
  forwrd:
     if (LIKELY((nxtbp = nxtins(nxtbp)) != NULL)) {
+      if (UNLIKELY(pnum > nxtbp->pcnt))
+        goto error2;
       q = nxtbp->text;
       n = pnum;
       while (n--)
@@ -446,6 +470,8 @@ static char *expramp(CSOUND *csound, SRTBLK *bp, char *p,
     pval = stof(csound, p);     /* the error msgs generated by stof     */
     qval = stof(csound, q);                         /*   are misleading */
     p2span = (cs_double)(nxtbp->newp2 - prvbp->newp2);
+    if (UNLIKELY(p2span <= 0.0 || pval == FL(0.0) || (qval / pval) <= FL(0.0)))
+      goto error2;
 /*  printf("pval=%f qval=%f span = %f\n", pval, qval, p2span); */
     rval = pval * (cs_float)pow((cs_double)(qval/pval),
                              (cs_double)(bp->newp2 - prvbp->newp2) / p2span);
@@ -489,6 +515,8 @@ static char *randramp(CSOUND *csound, SRTBLK *bp, char *p,
     prvbp = bp;
  backup:
     if (LIKELY((prvbp = prvins(prvbp)) != NULL)) {
+      if (UNLIKELY(pnum > prvbp->pcnt))
+        goto error2;
       p = prvbp->text;
       n = pnum;
       while (n--)
@@ -501,6 +529,8 @@ static char *randramp(CSOUND *csound, SRTBLK *bp, char *p,
     nxtbp = bp;
  forwrd:
     if (LIKELY((nxtbp = nxtins(nxtbp)) != NULL)) {
+      if (UNLIKELY(pnum > nxtbp->pcnt))
+        goto error2;
       q = nxtbp->text;
       n = pnum;
       while (n--)
@@ -520,11 +550,11 @@ static char *randramp(CSOUND *csound, SRTBLK *bp, char *p,
 
  error1:
     csound->Message(csound,Str("swrite: output, sect%d line%d p%d has illegal"
-                   " expramp symbol\n"),
+                   " randramp symbol\n"),
                csound->sectcnt,lincnt,pcnt);
     goto put0;
  error2:
-    csound->Message(csound,Str("swrite: output, sect%d line%d p%d expramp has"
+    csound->Message(csound,Str("swrite: output, sect%d line%d p%d randramp has"
                                " illegal forward or backward ref\n"),
                csound->sectcnt,lincnt,pcnt);
  put0:

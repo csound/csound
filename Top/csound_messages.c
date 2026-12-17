@@ -23,6 +23,7 @@
 #include "csound_message_callbacks.h"
 
 extern void (*msgcallback_)(CSOUND *, int32_t, const char *, va_list);
+void score_read_unwind(CSOUND *csound);
 void csoundDefaultMessageCallback(CSOUND *csound, int32_t attr,
                                          const char *format, va_list args) {
 #if defined(WIN32)
@@ -139,7 +140,8 @@ void csoundDie(CSOUND *csound, const char *msg, ...) {
   va_start(args, msg);
   csound->ErrMsgV(csound, (char *)0, msg, args);
   va_end(args);
-  csound->perferrcnt++;
+  score_read_unwind(csound); /* a refused score is no performance error */
+  PERF_ATOMIC_ADD(csound->perferrcnt, 1);
   csound->LongJmp(csound, 1);
 }
 

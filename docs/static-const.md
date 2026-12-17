@@ -11,7 +11,7 @@ parameter passed by value does not make the caller's data safer.
 
 ## Run the checks
 
-The `Static and const correctness` workflow fails on violations. It uses
+The static and const job in the `Lint` workflow fails on violations. It uses
 clang-tidy for read-only pointer parameters and C++ internal linkage. A small
 libclang check covers C functions and checks references across the repository.
 clang-format cannot check these rules.

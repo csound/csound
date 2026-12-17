@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include "csound_type_system.h"
 #include "csound_standard_types.h"
+#include "csound_orc_semantics.h"
 #include "csound_orc_structs.h"
 #include "arrays_internal.h"
 #include "csoundCore.h"
@@ -289,19 +290,6 @@ CS_VARIABLE* csoundFindVariableWithName(CSOUND* csound, CS_VAR_POOL* pool,
     return returnValue;
 }
 
-CS_VARIABLE* csoundGetVariable(CS_VAR_POOL* pool, int32_t index) {
-
-    CS_VARIABLE* current = pool->head;
-    int32_t i;
-
-    for(i = 0; i < index || current != NULL; i++) {
-      /* THIS WAS WRONG!! && or || meant foR , ?? */
-      current = current->next;
-    }
-
-    return current;
-}
-
 int32_t csoundAddVariable(CSOUND* csound, CS_VAR_POOL* pool, CS_VARIABLE* var) {
   // Check for null or corrupted pool to prevent segfault
   if (pool == NULL || (uintptr_t)pool < 0x1000) {  // Detect corrupted small addresses
@@ -402,17 +390,35 @@ void csoundReallocateVarPoolMemory(CSOUND* csound, CS_VAR_POOL* pool) {
 }
 
 void csoundDeleteVarPoolMemory(CSOUND* csound, CS_VAR_POOL* pool) {
-    CS_VARIABLE* current = pool->head, *tmp;
-    const CS_TYPE* type;
+    CS_VARIABLE* current, *next;
+    if (pool == NULL) return;
+    /* The variables go with their memory, and the pool is left empty: its
+       list and its table must not keep pointing at them, or freeing the
+       pool frees them twice. */
+    current = pool->head;
+    pool->head = NULL;
+    pool->tail = NULL;
+    pool->poolSize = 0;
+    pool->varCount = 0;
     while (current != NULL) {
-      tmp = current;
-      type = current->subType;
-      if (type->freeVariableMemory != NULL) {
-        type->freeVariableMemory(csound, current->memBlock);
+      const CS_TYPE* type = current->varType;
+      next = current->next;
+      if (type != NULL && type->freeVariableMemory != NULL) {
+        /* As everywhere else, the callback is given the value, not the
+           CS_VAR_MEM header in front of it. */
+        type->freeVariableMemory(csound,
+                                 current->memBlock != NULL ?
+                                   &current->memBlock->value : NULL);
       }
       csound->Free(csound, current->memBlock);
-      current = current->next;
-      csound->Free(csound, tmp);
+      if (pool->table != NULL) {
+        char *key = cs_hash_table_get_key(csound, pool->table, current->varName);
+        cs_hash_table_remove(csound, pool->table, current->varName);
+        csound->Free(csound, key);
+      }
+      csound->Free(csound, current->varName);
+      csound->Free(csound, current);
+      current = next;
     }
 }
 
@@ -432,20 +438,6 @@ void csoundInitializeVarPool(CSOUND* csound, cs_float* memBlock, CS_VAR_POOL* po
                                           memBlock + current->memBlockIndex);
       }
       current = current->next;
-    }
-}
-
-void debug_print_varpool(CSOUND* csound, CS_VAR_POOL* pool) {
-    if (pool == NULL) {
-        csound->Warning(csound, "Warning: debug_print_varpool called with NULL pool\n");
-        return;
-    }
-    CS_VARIABLE* gVar = pool->head;
-    int32_t count = 0;
-    while(gVar != NULL) {
-      csound->Message(csound, "  %d) %s:%s\n", count++,
-                      gVar->varName, gVar->varType->varTypeName);
-      gVar = gVar->next;
     }
 }
 
@@ -544,51 +536,6 @@ char *csoundFormatTypeList(CSOUND *csound, const char *signature)
   return result;
 }
 
-/**
- * Helper function to normalize type names for comparison.
- * Converts both ":TypeName;" and "TypeName" to the same format for comparison.
- * Returns a newly allocated string that must be freed by the caller.
- */
-static char* normalize_type_name_for_comparison(CSOUND *csound, const char* typeName) {
-  if (!typeName) return NULL;
-
-  // If it's already in internal format (:TypeName;), extract the core name
-  if (typeName[0] == ':' && typeName[strlen(typeName) - 1] == ';') {
-    size_t len = strlen(typeName) - 2; // Remove : and ;
-    char* result = csound->Malloc(csound, len + 1);
-    memcpy(result, typeName + 1, len);
-    result[len] = '\0';
-    return result;
-  }
-
-  // Otherwise, return a copy of the original name
-  return csoundStrdup(csound, typeName);
-}
-
-/**
- * Check if two type names represent the same type, handling both
- * internal format (:TypeName;) and external format (TypeName).
- */
-static int types_are_equivalent(CSOUND *csound, const char* type1, const char* type2) {
-  if (!type1 || !type2) return 0;
-
-  // Quick check for exact match
-  if (strcmp(type1, type2) == 0) return 1;
-
-  // Normalize both type names and compare
-  char* norm1 = normalize_type_name_for_comparison(csound, type1);
-  char* norm2 = normalize_type_name_for_comparison(csound, type2);
-
-  int result = (norm1 && norm2) ? (strcmp(norm1, norm2) == 0) : 0;
-
-  if (norm1) csound->Free(csound, norm1);
-  if (norm2) csound->Free(csound, norm2);
-
-  return result;
-}
-
-
-
 /* GENERIC VARIABLE COPYING */
 static int32_t copy_var_generic_impl(CSOUND *csound, void *p,
                                      CSOUND_STRUCT_COPY_MODE structCopyMode,
@@ -597,10 +544,12 @@ static int32_t copy_var_generic_impl(CSOUND *csound, void *p,
     const CS_TYPE* typeR = csoundGetTypeForArg(assign->r);
     const CS_TYPE* typeA = csoundGetTypeForArg(assign->a);
 
-    // Check for type equivalence, handling both internal (:Type;) and external (Type) formats
-    int types_different = (typeR != typeA) && !types_are_equivalent(csound, csoundModuleTypeSignature(csound, typeR),
-                                                        csoundModuleTypeSignature(csound, typeA));
+    int types_different = (typeR != typeA) &&
+      !type_names_equal(csoundModuleTypeSignature(csound, typeR),
+                        csoundModuleTypeSignature(csound, typeA));
 
+    /* check_generic_assign (csound_orc_semantics.c) refuses any other pair
+       when an = compiles: keep the two in step */
     if(types_different) {
       /* Allow numeric constant 'c' and p-field 'p' to be assigned to numeric variables (i/k).
          Underlying storage is cs_float-compatible, so a direct copy is valid. */
@@ -682,6 +631,20 @@ static int32_t copy_var_generic_impl(CSOUND *csound, void *p,
 
 
 
+    if (typeR == &CS_VAR_TYPE_ARRAY && typeA == &CS_VAR_TYPE_ARRAY &&
+        ((ARRAYDAT *) assign->a)->arrayType == &CS_VAR_TYPE_OPCODEOBJ) {
+      if (UNLIKELY(csound_array_copy_independent(
+                     csound, (ARRAYDAT *) assign->r,
+                     (ARRAYDAT *) assign->a, assign->h.insdshead,
+                     initializing ? CSOUND_ARRAY_COPY_ALLOW_ALLOCATION
+                                  : CSOUND_ARRAY_COPY_NO_ALLOCATION) != OK)) {
+        return initializing
+          ? csound->InitError(csound, Str("could not copy opcode object array\n"))
+          : csound->PerfError(csound, &assign->h,
+                              Str("could not copy opcode object array\n"));
+      }
+      return OK;
+    }
     if (typeR->userDefinedType) {
       if (UNLIKELY(csound_copy_struct_value(
                      csound, typeR, assign->r, assign->a,
@@ -748,7 +711,11 @@ int32_t copy_var_generic_init(CSOUND *csound, void *p)
             return OK;
         }
         // If the destination really is an array, make it like the source.
-        if (csoundGetTypeForArg(dstArr) == &CS_VAR_TYPE_ARRAY) {
+        // A view destination is rebound by the assignment itself, so leave its
+        // extent alone here: it may be shorter than the new source.
+        if ((dstArr->storage == NULL ||
+             !csound_array_is_view(csound, dstArr)) &&
+            csoundGetTypeForArg(dstArr) == &CS_VAR_TYPE_ARRAY) {
             if (UNLIKELY(tabinit_like(csound, dstArr, srcArr) != OK)) {
                 return csound->InitError(
                   csound, "%s\n",

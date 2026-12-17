@@ -23,13 +23,13 @@ namespace {
 constexpr int fftSize = 64;
 constexpr int hop = 16;
 constexpr int sampleRate = 8192;
-constexpr double twoPi = 6.2831853071795864769;
+constexpr cs_float64 twoPi = 6.2831853071795864769;
 
 class PvsTanalTests : public ::testing::Test {
 protected:
     CSOUND *csound = nullptr;
     std::filesystem::path directory;
-    std::vector<float> samples;
+    std::vector<cs_float32> samples;
     int channels = 1;
 
     void SetUp() override
@@ -106,12 +106,12 @@ protected:
 
     // Keep the reference DFT in double precision in every build mode.
     // Apply Hann to the source, then compare the opcode with this reference.
-    std::complex<double> referenceBin(int bin, int channel, int firstSample)
+    std::complex<cs_float64> referenceBin(int bin, int channel, int firstSample)
     {
-        std::complex<double> result = 0;
+        std::complex<cs_float64> result = 0;
         for (int n = 0; n < fftSize; ++n) {
-            const double value = samples[(firstSample + n) * channels + channel];
-            const double window = (1 - std::cos(twoPi * n / fftSize)) * 2 / fftSize;
+            const cs_float64 value = samples[(firstSample + n) * channels + channel];
+            const cs_float64 window = (1 - std::cos(twoPi * n / fftSize)) * 2 / fftSize;
             result += value * window * std::polar(1.0, -twoPi * bin * n / fftSize);
         }
         return result;
@@ -124,7 +124,7 @@ protected:
         ASSERT_FALSE(frame->sliding);
         ASSERT_EQ(frame->format, PVS_AMP_FREQ);
         ASSERT_EQ(frame->N, fftSize);
-        const auto *data = static_cast<const float *>(frame->frame.auxp);
+        const auto *data = static_cast<const cs_float32 *>(frame->frame.auxp);
         for (int bin = 0; bin <= fftSize / 2; ++bin) {
             const auto front = referenceBin(bin, channel, 1024);
             EXPECT_NEAR(data[2 * bin], std::abs(front), 2e-6) << "bin " << bin;
@@ -132,10 +132,10 @@ protected:
                 EXPECT_EQ(data[2 * bin + 1], bin * sampleRate / fftSize);
             } else if (std::abs(front) > .001) {
                 const auto back = referenceBin(bin, channel, 1024 - hop);
-                const double difference = std::remainder(
+                const cs_float64 difference = std::remainder(
                     std::arg(front) - std::arg(back) - twoPi * hop * bin / fftSize,
                     twoPi);
-                const double frequency = difference * sampleRate / (twoPi * hop) +
+                const cs_float64 frequency = difference * sampleRate / (twoPi * hop) +
                                          bin * sampleRate / fftSize;
                 EXPECT_NEAR(data[2 * bin + 1], frequency, .01) << "bin " << bin;
             }

@@ -3942,8 +3942,8 @@ void pffft_setup(CSOUND *csound, int32_t FFTsize, int32_t M){
        csound->setup[M] = pffft_new_setup(FFTsize,PFFFT_REAL);
     if(csound->FFT_max_size < FFTsize) {
       pffft_aligned_free(csound->vdsp_buffer);
-      csound->vdsp_buffer = (cs_float *) pffft_aligned_malloc(FFTsize*(sizeof(float)));
-      memset(csound->vdsp_buffer,0, FFTsize*(sizeof(float)));
+      csound->vdsp_buffer = (cs_float *) pffft_aligned_malloc(FFTsize*(sizeof(cs_float32)));
+      memset(csound->vdsp_buffer,0, FFTsize*(sizeof(cs_float32)));
       csound->FFT_max_size = FFTsize;
     }
   }
@@ -3954,11 +3954,11 @@ void pffft_RealFFT(CSOUND *csound,
                    int32_t FFTsize,cs_float *sig,
                    int32_t d){
   int32_t i;
-  float s, *buf;
+  cs_float32 s, *buf;
   int32_t M = ConvertFFTSize(csound, FFTsize);
   pffft_setup(csound, FFTsize, M);
 #ifdef USE_DOUBLE
-  buf = (float *)csound->vdsp_buffer;
+  buf = (cs_float32 *)csound->vdsp_buffer;
   for(i=0;i<FFTsize;i++)
     buf[i] = sig[i];
 #else

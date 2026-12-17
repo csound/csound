@@ -1,5 +1,6 @@
 #!/bin/sh
-export RELEASE_DIR="csound-android-${CSOUND_VERSION:-7.0.0}"
+release_version=${CSOUND_VERSION:-$(cmake -P ../../cmake/CsoundVersion.cmake)} || exit 1
+export RELEASE_DIR="csound-android-${release_version}"
 
 #remove backup files ending with ~
 find . -name "*~" -exec rm {} \;
@@ -20,6 +21,7 @@ cd $RELEASE_DIR
 # Copy and Clean CsoundForAndroid
 cp -R ../CsoundForAndroid .
 cd CsoundForAndroid
+printf '\nversion=%s\n' "$release_version" >> gradle.properties
 ./gradlew clean
 rm -r .gradle
 cd ../..

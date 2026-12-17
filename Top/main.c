@@ -23,12 +23,11 @@
 #include "corfile.h"
 #include "soundfile.h"
 #include "csound_orc.h"
+#include "sread.h"
 
 #include "cs_par_base.h"
-#include "cs_par_orc_semantics.h"
 // #include "cs_par_dispatch.h"
 
-extern const uint32_t csPlayScoMask;
 #if defined(CSOUND_WASI_REALTIME) && defined(CSOUND_WASI_BROWSER)
 extern int csoundSupportsRealtime(void);
 #endif
@@ -233,7 +232,32 @@ const char *csoundGetCommandLineArg(CSOUND *csound, int32_t index)
   return csound->commandLineArgs[index];
 }
 
+static int32_t compile_args(CSOUND *csound, int32_t argc, const char **argv);
+
  int32_t csoundCompile(CSOUND *csound, int32_t argc, const char **argv) {
+  API_CALL call;
+  jmp_buf *landing;
+  int32_t n;
+
+  /* Refuse a second compile before changing a started engine. */
+  if (UNLIKELY(csound->engineStatus & CS_STATE_COMP)) {
+    csound->Message(csound,
+                    Str("Csound is already started, call csoundReset()\n"
+                        "before starting again.\n"));
+    return CSOUND_ERROR;
+  }
+
+  /* exitjmp, or, inside another call on this thread, a landing of its own */
+  landing = api_call_nested(csound, &call);
+  if ((n = setjmp(*landing)) != 0)
+    n = ((n - CSOUND_EXITJMP_SUCCESS) | CSOUND_EXITJMP_SUCCESS);
+  else
+    n = compile_args(csound, argc, argv);
+  api_call_nested_end(&call);
+  return n;
+}
+
+static int32_t compile_args(CSOUND *csound, int32_t argc, const char **argv) {
   OPARMS *O = csound->oparms;
   char *s;
   FILE *xfile = NULL;
@@ -243,17 +267,7 @@ const char *csoundGetCommandLineArg(CSOUND *csound, int32_t index)
   char *fileDir;
   volatile int32_t compiledOk = 0;
 
-  if ((n = setjmp(csound->exitjmp)) != 0) {
-    return ((n - CSOUND_EXITJMP_SUCCESS) | CSOUND_EXITJMP_SUCCESS);
-  }
-
   argc = ac;
-  if (UNLIKELY(csound->engineStatus & CS_STATE_COMP)) {
-    csound->Message(csound,
-                    Str("Csound is already started, call csoundReset()\n"
-                        "before starting again.\n"));
-    return CSOUND_ERROR;
-  }
 
   if (UNLIKELY(--argc <= 0)) {
     dieu(csound, Str("insufficient arguments\n"));
@@ -314,8 +328,8 @@ const char *csoundGetCommandLineArg(CSOUND *csound, int32_t index)
         }
         corfile_rewind(cf);
         if (UNLIKELY(!read_unified_file4(csound, cf))) {
-          csound->Die(csound, Str("Reading CSD failed (%s)... stopping\n"),
-                      strerror(errno));
+          /* It has said why: errno is left from something else. */
+          csound->Die(csound, Str("Reading CSD failed... stopping\n"));
         }
         /* cf is deleted in read_unified_file4 */
       }
@@ -331,6 +345,15 @@ const char *csoundGetCommandLineArg(CSOUND *csound, int32_t index)
   list_if_requested(csound); /* requested in <CsOptions> */
   if(csound->print_version == 1) {
      print_csound_version(csound);
+  }
+  /* Neither <CsInstruments> nor <CsOptions> gave an orchestra. The CSD is
+     not one itself, and only daemon mode starts without one. */
+  if (csdFound && csound->orchstr == NULL &&
+      (csound->orchname == NULL || csound->orchname == csound->csdname)) {
+    if (UNLIKELY(!O->daemon))
+      csound->Die(csound, Str("No orchestra: CSD file %s has no "
+                              "<CsInstruments>\n"), csound->csdname);
+    csound->orchname = NULL;
   }
   
   /* some error checking */
@@ -348,7 +371,7 @@ const char *csoundGetCommandLineArg(CSOUND *csound, int32_t index)
 
   if (csound->scorename == NULL && csound->scorestr == NULL) {
     /* No scorename yet */
-    if(csound->playscore == NULL) // if score not given in --events=
+    if (csound->scstr == NULL) // if score not given in --events=
       csound->Message(csound, Str("scoreless operation\n"));
     csound->scorestr = corfile_create_r(csound, "\n\n\ne\n#exit\n");
     corfile_flush(csound, csound->scorestr);
@@ -435,9 +458,10 @@ const char *csoundGetCommandLineArg(CSOUND *csound, int32_t index)
       (!strcmp(csound->scorename + (n - 4), ".srt") ||
        !strcmp(csound->scorename + (n - 4), ".xtr"))) {
     csound->Message(csound, Str("using previous %s\n"), csound->scorename);
-    // playscore = sortedscore = csound->scorename;   /*  use that one */
-    csound->scorestr = NULL;
-    csound->scorestr = copy_to_corefile(csound, csound->scorename, NULL, 1);
+    corfile_rm(csound, &csound->scstr);
+    csound->scstr = copy_to_corefile(csound, csound->scorename, NULL, 0);
+    if (UNLIKELY(csound->scstr == NULL))
+      csoundDie(csound, Str("cannot open scorefile %s\n"), csound->scorename);
   } else {
     // sortedscore = NULL;
     if (csound->scorestr == NULL) {
@@ -450,15 +474,21 @@ const char *csoundGetCommandLineArg(CSOUND *csound, int32_t index)
       csound->Message(csound, Str("Sorting score ...\n"));
     }
     // printf("score:\n%s", corfile_current(csound->scorestr));
+    /* after --events= or an earlier compile, this score joins that one */
     scsortstr(csound, csound->scorestr);
+    scsortstr_merge(csound);
     // printf("*** keep_tmp = %d\n", csound->keep_tmp);
     if (csound->keep_tmp) {
       FILE *ff = fopen("score.srt", "w");
-      if (csound->keep_tmp == 1)
-        fputs(corfile_body(csound->scstr), ff);
-      else
-        put_sorted_score(csound, corfile_body(csound->scstr), ff);
-      fclose(ff);
+      if (UNLIKELY(ff == NULL)) {
+        csound->Warning(csound, Str("cannot open score.srt for writing\n"));
+      } else {
+        if (csound->keep_tmp == 1)
+          fputs(corfile_body(csound->scstr), ff);
+        else
+          put_sorted_score(csound, corfile_body(csound->scstr), ff);
+        fclose(ff);
+      }
     }
   }
   if (csound->xfilename != NULL) { /* optionally extract */
@@ -470,13 +500,10 @@ const char *csoundGetCommandLineArg(CSOUND *csound, int32_t index)
       csound->Message(csound, Str("  ... extracting ...\n"));
     scxtract(csound, csound->scstr, xfile);
     fclose(xfile);
-    csound->tempStatus &= ~csPlayScoMask;
   }
   if (O->odebug) {
     csound->Message(csound, Str("\t... done\n"));
   }
-  /* copy sorted score name */
-  csound->playscore = csound->scstr;
   if (O->odebug)
     print_benchmark_info(csound, Str("end of score sort"));
   if (O->syntaxCheckOnly) {
@@ -502,31 +529,45 @@ static int32_t compile_csd_txt(CSOUND *csound, const char *csd_text,
     csound->csdname = name;
     /* Ensure any stale orchname from a previous compile is not used */
     csound->orchname = NULL;
+    if (UNLIKELY(csound->orchstr == NULL)) {
+      csoundErrorMsg(csound, Str("No orchestra: CSD file %s has no "
+                                 "<CsInstruments>\n"), name);
+      if (csound->scorestr != NULL)
+        corfile_rm(csound, &csound->scorestr);
+      return CSOUND_ERROR;
+    }
 
     res = csound_compile_orc(csound, NULL, async);
     if (res == CSOUND_SUCCESS) {
-      if ((csound->engineStatus & CS_STATE_COMP) != 0) {
-          char *sc;
+      /* Before the start, the first score sorted is the one played, and a
+         later one joins it. An async compile's orchestra waits in the queue
+         for the performance, and its score follows it there as realtime
+         events, as a started engine's does: in the score played, its notes
+         would come before their instruments. */
+      if ((csound->engineStatus & CS_STATE_COMP) != 0 ||
+          (csound->scstr != NULL && async)) {
+          char *sorted = NULL;
           scoreErrCnt = csound->inerrcnt;
-          if (csound->scorestr == NULL)
-            sc = "#exit";
-          else {
-            csound->scorestr->body[+csound->scorestr->len - 9] = ' ';
-            sc = scsortstr(csound, csound->scorestr);
-          }
+          if (csound->scorestr != NULL) /* with no score, nothing is queued */
+            sorted = scsortstr_events(csound, csound->scorestr);
           if (UNLIKELY(csound->inerrcnt > scoreErrCnt)) {
+            csound->Free(csound, sorted);
             return CSOUND_ERROR;
           }
-          if (sc) {
+          if (sorted) {
             if (csound->oparms->odebug)
               csound->Message(
                   csound, Str("Real-time score events (engineStatus: %d).\n"),
                   csound->engineStatus);
             if(async)
-            input_message_async(csound, (const char *) sc);
-            else csoundInputMessage(csound, (const char *) sc);
+            input_message_async(csound, (const char *) sorted);
+            else csoundInputMessage(csound, (const char *) sorted);
           }
+          /* Here scsortstr_events returns a copy of its own, and both of
+             those take theirs. */
+          csound->Free(csound, sorted);
       } else {
+        const int32_t later = csound->scstr != NULL;
         if (csound->scorestr == NULL) {
           csound->scorestr = corfile_create_w(csound);
           corfile_puts(csound, "\n\n\ne\n#exit\n", csound->scorestr);
@@ -534,6 +575,8 @@ static int32_t compile_csd_txt(CSOUND *csound, const char *csd_text,
         scoreErrCnt = csound->inerrcnt;
         scsortstr(csound, csound->scorestr);
         if (UNLIKELY(csound->inerrcnt > scoreErrCnt)) {
+          if (later) /* a later score with an error is refused */
+            scsortstr_forget(csound);
           return CSOUND_ERROR;
         }
         if (csound->oparms->odebug)
@@ -542,6 +585,8 @@ static int32_t compile_csd_txt(CSOUND *csound, const char *csd_text,
                               "(engineStatus: %d).\n"),
                           csound->engineStatus);
       }
+    } else if (csound->scorestr != NULL) {
+      corfile_rm(csound, &csound->scorestr);
     }
     return res;
   } else
@@ -549,13 +594,14 @@ static int32_t compile_csd_txt(CSOUND *csound, const char *csd_text,
 }
 
 int32_t csoundCompileCSD(CSOUND *csound, const char *str, int32_t mode, int32_t async) {
-  jmp_buf savedExitJmp;
   CORFIL *volatile input = NULL;
   int32_t result;
+  API_CALL call;
+  api_call_begin(csound, &call);
 
   /* Score errors must return to this active API call, not an earlier one. */
-  memcpy(savedExitJmp, csound->exitjmp, sizeof(jmp_buf));
-  if ((result = setjmp(csound->exitjmp)) != 0) {
+  if ((result = setjmp(call.target)) != 0) {
+    sread_abandon(csound);
     result = (result - CSOUND_EXITJMP_SUCCESS) | CSOUND_EXITJMP_SUCCESS;
   } else if (mode == 0) {
     input = copy_to_corefile(csound, str, NULL, 0);
@@ -568,7 +614,7 @@ int32_t csoundCompileCSD(CSOUND *csound, const char *str, int32_t mode, int32_t 
     CORFIL *file = input;
     corfile_rm(csound, &file);
   }
-  memcpy(csound->exitjmp, savedExitJmp, sizeof(jmp_buf));
+  api_call_end(&call);
   return result;
 }
 
@@ -589,7 +635,38 @@ extern int32_t DummyMidiOutOpen(CSOUND *csound, void **userData,
 extern int32_t DummyMidiWrite(CSOUND *csound, void *userData,
                               const unsigned char *buf, int32_t nbytes);
 
+static int32_t start_csound(CSOUND *csound);
+
  int32_t csoundStart(CSOUND *csound) // DEBUG
+{
+  API_CALL call;
+  jmp_buf *landing;
+  int32_t n;
+
+  /* Refuse a started engine before reading its rc file or changing options. */
+  if (UNLIKELY(csound->engineStatus & CS_STATE_COMP)) {
+    csound->Message(csound,
+                    Str("Csound is already started, call csoundReset()\n"
+                        "before starting again.\n"));
+    return CSOUND_ERROR;
+  }
+
+  /* The rc file and the plugins below can stop Csound, which jumps to
+     exitjmp: this call owns it from here, or, inside another call on this
+     thread, a landing of its own does. */
+  landing = api_call_nested(csound, &call);
+  if ((n = setjmp(*landing)) == 0) {
+    n = start_csound(csound);
+    api_call_nested_end(&call);
+    return n;
+  }
+  api_call_nested_end(&call);
+  if (csound->engineStatus & CS_STATE_COMP) /* in the engine's start */
+    csound->engineStatus |= CS_STATE_START_FAILED;
+  return ((n - CSOUND_EXITJMP_SUCCESS) | CSOUND_EXITJMP_SUCCESS);
+}
+
+static int32_t start_csound(CSOUND *csound)
 {
   OPARMS *O = csound->oparms;
   int32_t n;
@@ -606,6 +683,7 @@ extern int32_t DummyMidiWrite(CSOUND *csound, void *userData,
   if (csound->csdname == NULL && !csound->options_checked) {
     check_options(csound);
   }
+  if (csound->preserve_subnormals) CSOUND_PRESERVE_SUBNORMALS();
 
 #if defined(CSOUND_WASI_REALTIME) && defined(CSOUND_WASI_BROWSER)
   /* Enforce the host limit even when options were set through native state. */
@@ -616,13 +694,6 @@ extern int32_t DummyMidiWrite(CSOUND *csound, void *userData,
     O->realtime = 0;
   }
 #endif
-
-  if (UNLIKELY(csound->engineStatus & CS_STATE_COMP)) {
-    csound->Message(csound,
-                    Str("Csound is already started, call csoundReset()\n"
-                        "before starting again.\n"));
-    return CSOUND_ERROR;
-  }
 
   { /* test for dummy module request */
     char *s;
@@ -676,10 +747,6 @@ extern int32_t DummyMidiWrite(CSOUND *csound, void *userData,
     }
   }
 
-  if ((n = setjmp(csound->exitjmp)) != 0) {
-    return ((n - CSOUND_EXITJMP_SUCCESS) | CSOUND_EXITJMP_SUCCESS);
-  }
-
   /* if sound file type is still not known, check SFOUTYP */
   if (O->filetyp <= 0) {
     const char *envoutyp;
@@ -731,18 +798,30 @@ extern int32_t DummyMidiWrite(CSOUND *csound, void *userData,
 #ifdef PARCS_USE_LOCK_BARRIER
     csp_barrier_alloc(csound, &(csound->barrier1), O->numThreads);
 #else
-    ATOMIC_SET(csound->parflag, 0);
+    PERF_ATOMIC_SET(csound->parflag, 0);
     csound->taskflag = (int32_t *) csound->Calloc(csound,
                                                  sizeof(int32_t)
                                                   *O->numThreads);
 #endif
     csp_barrier_alloc(csound, &(csound->barrier2), O->numThreads);
-    csound->multiThreadedComplete = 0;
+    PERF_ATOMIC_SET(csound->multiThreadedComplete, 0);
 
     for (i = 1; i < O->numThreads; i++) {
       THREADINFO *t = csound->Malloc(csound, sizeof(THREADINFO));
+      PARCS_WORKER_ARG *arg =
+          csound->Malloc(csound, sizeof(PARCS_WORKER_ARG));
+      if (UNLIKELY(t == NULL || arg == NULL)) {
+        if (t != NULL) csound->Free(csound, t);
+        if (arg != NULL) csound->Free(csound, arg);
+        csound->Die(csound, Str("Failed to allocate PARCS thread info\n"));
+      }
+      arg->csound = csound;
+      arg->index = i;
 
-      t->threadId = csound->CreateThread(&kperf_thread, (void *)csound);
+      t->threadId = csound->CreateThread(&kperf_thread, (void *)arg);
+      if (UNLIKELY(t->threadId == NULL)) {
+        csound->Free(csound, arg);
+      }
       t->next = NULL;
 
       if (current == NULL) {
@@ -755,11 +834,15 @@ extern int32_t DummyMidiWrite(CSOUND *csound, void *userData,
     csound->WaitBarrier(csound->barrier2);
   }
 #endif
+  scsortstr_merge(csound); /* the scores sorted after the first join it */
   csound->engineStatus |= CS_STATE_COMP;
   if (csound->oparms->daemon > 1)
     csoundUDPServerStart(csound, csound->oparms->daemon);
 
   allocate_message_queue(csound); /* if de-alloc by reset */
 
-  return start_engine(csound);
+  n = start_engine(csound);
+  if (UNLIKELY(n != CSOUND_SUCCESS))
+    csound->engineStatus |= CS_STATE_START_FAILED;
+  return n;
 }

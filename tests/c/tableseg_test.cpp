@@ -162,7 +162,7 @@ TEST_P(TablesegTests, RejectsUnrepresentableDurations)
 
 int32_t loadTestPvx(CSOUND *, const char *, PVOCEX_MEMFILE *file)
 {
-    static float frame[130] = {};
+    static cs_float32 frame[130] = {};
     *file = PVOCEX_MEMFILE{};
     file->fftsize = 128;
     file->overlap = 16;

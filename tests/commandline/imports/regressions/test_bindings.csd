@@ -24,6 +24,10 @@ instr 1
  iB=second.GetValue(0)
  iRenamed=Renamed(1)
  iSingle first.Over 3
+ iNegative first.Over -3
+ chnset first.giValue - 3, "difference"
+ iDifference chnget "difference"
+ assert iNegative==-2 && iDifference==8
  iDouble=first.Over(3,4)
  assert iA==11 && iB==22 && iRenamed==12
  assert iSingle==4 && iDouble==7

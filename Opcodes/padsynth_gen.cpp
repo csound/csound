@@ -296,7 +296,7 @@ FUNC(stretchsine)
         a *= 2;
     }
     a = powf(3.0f, a);
-    float b = powf(fabs(x), a);
+    cs_float32 b = powf(fabs(x), a);
     if(x < 0) {
         b = -b;
     }
@@ -319,7 +319,7 @@ FUNC(absstretchsine)
     x = fmod(x + 0.5f, 1) * 2.0f - 1.0f;
     a = (a - 0.5f) * 9;
     a = powf(3.0f, a);
-    float b = powf(fabs(x), a);
+    cs_float32 b = powf(fabs(x), a);
     if(x < 0) {
         b = -b;
     }
@@ -340,7 +340,7 @@ FUNC(sqr)
 
 FUNC(spike)
 {
-    float b = a * 0.66666; // the width of the range: if a == 0.5, b == 0.33333
+    cs_float32 b = a * 0.66666; // the width of the range: if a == 0.5, b == 0.33333
 
     if(x < 0.5) {
         if(x < (0.5 - (b / 2.0))) {
@@ -362,7 +362,7 @@ FUNC(spike)
 FUNC(circle)
 {
     // a is parameter: 0 -> 0.5 -> 1 // O.5 = circle
-    float b, y;
+    cs_float32 b, y;
 
     b = 2 - (a * 2); // b goes from 2 to 0
     x = x * 4;

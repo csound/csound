@@ -13,6 +13,7 @@ ksmps = 1
 nchnls = 1
 0dbfs = 1
 gkChecks init 0
+gkOneStepChecks init 0
 
 instr CheckRange
   iStart = 10^p4
@@ -38,9 +39,27 @@ instr CheckRange
   endif
 endin
 
+instr CheckOneStep
+  iStart = p6 * 10^p4
+  iEnd = p6 * 10^p5
+  kCurve expon iStart, 1/sr, iEnd
+  aCurve expon iStart, 1/sr, iEnd
+  kAudio downsamp aCurve
+  kStep init 0
+  if kStep == 1 then
+    ; The multiplier itself can exceed the sample type's range.
+    if !(abs(kCurve/iEnd-1) < .00001 && abs(kAudio/iEnd-1) < .00001) then
+      printks "expon one-step endpoint: expected %g, got %g/%g\n", 0, iEnd, kCurve, kAudio
+      exitnowk -1
+    endif
+    gkOneStepChecks += 1
+  endif
+  kStep += 1
+endin
+
 instr CheckCompletion
-  if i(gkChecks) < 8 then
-    prints "The four float-range cases must complete\n"
+  if i(gkChecks) < 8 || i(gkOneStepChecks) != 4 then
+    prints "The float-range cases must complete\n"
     exitnow -1
   endif
 endin
@@ -59,6 +78,10 @@ i "CheckRange" 0 [33/32] 200 -200 -1
 ; Multiplying these same-sign endpoints underflows to zero.
 i "CheckRange" 0 [33/32] -200 -180 1
 i "CheckRange" 0 [33/32] -200 -180 -1
+i "CheckOneStep" 0 [2/32] -30 30 1
+i "CheckOneStep" 0 [2/32] 30 -30 1
+i "CheckOneStep" 0 [2/32] -30 30 -1
+i "CheckOneStep" 0 [2/32] 30 -30 -1
 i "CheckCompletion" 1.1 .03125
 e
 </CsScore>

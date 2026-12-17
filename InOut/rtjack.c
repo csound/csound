@@ -34,6 +34,7 @@
 #include <pthread.h>
 #endif
 #include "csdl.h"
+#include "rt_audio_wait.h"
 #include "soundio.h"
 #ifdef LINUX
 #include <sched.h>
@@ -721,7 +722,7 @@ static void rtJack_CopyDevParams(RtJackGlobals *p,
       }
     }
     p->sampleRate = (int32_t) parm->sampleRate;
-    if (UNLIKELY((float) p->sampleRate != parm->sampleRate))
+    if (UNLIKELY((cs_float32) p->sampleRate != parm->sampleRate))
       rtJack_Error(csound, -1, Str("sample rate must be an integer"));
     if (isOutput) p->nChannels = parm->nChannels;
     else p->nChannels_i = parm->nChannels;
@@ -971,7 +972,8 @@ static void rtplay_(CSOUND *csound, const cs_float *outbuf_, int32_t bytes_)
         /* wait until there is enough free space in ring buffer */
         if (!p->inputEnabled)
           /* **** COVERITY: claims this is a double lock **** */
-          rtJack_Lock(csound, &(p->bufs[p->csndBufCnt]->csndLock));
+          CSOUND_OUTPUT_WAIT(csound,
+              rtJack_Lock(csound, &(p->bufs[p->csndBufCnt]->csndLock)));
       }
       /* copy audio data */
       for (k = 0; k < p->nChannels; k++)
@@ -1248,10 +1250,12 @@ typedef struct RtJackMIDIGlobals_ {
     strcpy(&(pm->clientName[0]), "csound7-midi");
     strcpy(&(pm->inputPortName[0]), "port");
     strcpy(&(pm->outputPortName[0]), "port");
-    /*   client name */
+    /*   client name: reserve room for the "_in"/"_out" suffix appended
+         when the MIDI clients are opened */
     i = jack_client_name_size();
-    if (i > MAX_NAME_LEN)
-      i = MAX_NAME_LEN;
+    if (i > (MAX_NAME_LEN + 1))
+      i = (MAX_NAME_LEN + 1);
+    i -= 4;   /* "_out" and the terminating NUL character */
     csound->CreateConfigurationVariable(csound, "jack_midi_client",
                                         (void*) &(pm->clientName[0]),
                                         CSOUNDCFG_STRING, 0, NULL, &i,

@@ -96,15 +96,15 @@ typedef struct pvocex_ch {
                 flag,           /* end-of-input flag */
                 X;              /* flag for magnitude output */
 
-        float   srate;          /* sample rate from header on stdin */
-        float   timecheckf;
+        cs_float32   srate;          /* sample rate from header on stdin */
+        cs_float32   timecheckf;
         int64_t    isr,            /* sampling rate */
                 Nchans;         /* no of chans */
 
         /* my vars */
 /*      pvocmode m_mode; */
         int64_t  bin_index;     /* index into oldOutPhase to do fast norm_phase */
-        float *synWindow_base;
+        cs_float32 *synWindow_base;
         cs_float *analWindow_base;
   void *setup;
 
@@ -118,7 +118,7 @@ static  int32_t pvxanal(CSOUND *csound, SOUNDIN *p, SNDFILE *fd,
                         int64_t overlap, int64_t winsize,
                         pv_wtype wintype,
                         cs_double beta, int32_t displays);
-static  int64_t    generate_frame(CSOUND*, PVX *pvx, cs_float *fbuf, float *outanal,
+static  int64_t    generate_frame(CSOUND*, PVX *pvx, cs_float *fbuf, cs_float32 *outanal,
                                         int64_t samps, int32_t frametype);
 static  void    chan_split(CSOUND*, const cs_float *inbuf, cs_float **chbuf,
                                     int64_t insize, int64_t chans);
@@ -369,7 +369,7 @@ static void PVDisplay_Init(CSOUND *csound, PVDISPLAY *p,
       p->dispBufs[i] = (cs_float*) csound->Calloc(csound, p->npts * sizeof(cs_float));
 }
 
-static void PVDisplay_Update(PVDISPLAY *p, const float *buf)
+static void PVDisplay_Update(PVDISPLAY *p, const cs_float32 *buf)
 {
     int32_t     i;
 
@@ -414,9 +414,9 @@ static int32_t pvxanal(CSOUND *csound, SOUNDIN *p, SNDFILE *fd, const char *fnam
     int64_t        blocks_written = 0;     /* m/c framecount for user */
     PVX         *pvx[MAXPVXCHANS];
     cs_float       *inbuf_c[MAXPVXCHANS];
-    float       *frame_c[MAXPVXCHANS];  /* RWD : MUST be 32bit  */
+    cs_float32       *frame_c[MAXPVXCHANS];  /* RWD : MUST be 32bit  */
     cs_float       *inbuf = NULL;
-    float       *frame;                 /* RWD : MUST be 32bit  */
+    cs_float32       *frame;                 /* RWD : MUST be 32bit  */
     cs_float       *chanbuf;
     int64_t        total_sampsread = 0;
     PVDISPLAY   disp;
@@ -454,8 +454,8 @@ static int32_t pvxanal(CSOUND *csound, SOUNDIN *p, SNDFILE *fd, const char *fnam
     inbuf = (cs_float *) csound->Malloc(csound, buflen_samps * sizeof(cs_float));
     for (i=0;i < chans;i++) {
       inbuf_c[i] = (cs_float *) csound->Malloc(csound, buflen * sizeof(cs_float));
-      frame_c[i] = (float*) csound->Malloc(csound,      /* RWD 32bit */
-                                           (fftsize + 2) * sizeof(float));
+      frame_c[i] = (cs_float32*) csound->Malloc(csound,      /* RWD 32bit */
+                                           (fftsize + 2) * sizeof(cs_float32));
     }
 
     pvfile  = csound->PVOC_CreateFile(csound, fname, (int32_t) fftsize, (int32_t) overlap, (int32_t) chans,
@@ -706,14 +706,14 @@ static int32_t init(CSOUND *csound,
 /* RWD outanal MUST be 32bit */
 
 static int64_t generate_frame(CSOUND *csound, PVX *pvx,
-                                           cs_float *fbuf, float *outanal,
+                                           cs_float *fbuf, cs_float32 *outanal,
                                            int64_t samps, int32_t frametype)
 {
     int32_t     got, tocp, i, j, k;
     int64_t    N = pvx->N;
     cs_float   *fp, *oi, *i0, *i1, real, imag, *anal, angleDif;
     cs_double  rratio, phase;
-    float   *ofp;           /* RWD MUST be 32bit */
+    cs_float32   *ofp;           /* RWD MUST be 32bit */
 
     anal = pvx->anal;
 
@@ -813,7 +813,7 @@ static int64_t generate_frame(CSOUND *csound, PVX *pvx,
     fp = anal;
     ofp = outanal;
     for (i=0;i < N+2;i++)
-      *ofp++ = (float) *fp++;  /* RWD need 32bit cast incase cs_float is double */
+      *ofp++ = (cs_float32) *fp++;  /* RWD need 32bit cast incase cs_float is double */
 
     pvx->nI += pvx->D;                          /* increment time */
     pvx->Dd = MIN(pvx->D,                       /* CARL */

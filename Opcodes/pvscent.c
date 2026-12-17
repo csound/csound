@@ -63,7 +63,7 @@ static int32_t pvscent(CSOUND *csound, PVSCENT *p)
       *p->ans = (d==FL(0.0) ? FL(0.0) : c/d);
     }
     else {
-      float *fin = (float *) p->fin->frame.auxp;
+      cs_float32 *fin = (cs_float32 *) p->fin->frame.auxp;
       /* Reinitializing a producer can restart its frame counter. */
       if (p->lastframe != p->fin->framecount) {
         for (i=0,j=FL(0.0); i<N+2; i+=2, j += binsize) {
@@ -115,7 +115,7 @@ static int32_t pvsscent(CSOUND *csound, PVSCENT *p)
       cs_float c = FL(0.0);
       cs_float d = FL(0.0);
       cs_float j, binsize = CS_ESR/(cs_float)N;
-      float *fin = (float *) p->fin->frame.auxp;
+      cs_float32 *fin = (cs_float32 *) p->fin->frame.auxp;
       if (UNLIKELY(offset)) memset(a, '\0', offset*sizeof(cs_float));
       if (UNLIKELY(early)) {
         nsmps -= early;
@@ -158,7 +158,7 @@ static int32_t pvsbandw(CSOUND *csound, PVSCENT *p)
       *p->ans = (d==FL(0.0) ? FL(0.0) : SQRT(c/d));
     }
     else {
-      float *fin = (float *) p->fin->frame.auxp;
+      cs_float32 *fin = (cs_float32 *) p->fin->frame.auxp;
       if (p->lastframe != p->fin->framecount) {
         // compute centroid
         cs_float cd;
@@ -339,7 +339,7 @@ static int32_t pvspitch_init(CSOUND *csound, PVSPITCH *p)
 static int32_t pvspitch_process(CSOUND *csound, PVSPITCH *p)
 {
     /* Initialised inputs */
-    float *Frame            = (float *) p->fin->frame.auxp;
+    cs_float32 *Frame            = (cs_float32 *) p->fin->frame.auxp;
     cs_float *PeakFreq         = (cs_float *) p->peakfreq.auxp;
     cs_float *inharmonic       = (cs_float *) p->inharmonic.auxp;
     cs_float Threshold         = (cs_float) *p->ithreshold;

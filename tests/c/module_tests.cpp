@@ -379,12 +379,20 @@ TEST_F(ModuleSystemTests, SynchronousEditDoesNotPublishQueuedUdos)
     ASSERT_EQ(csoundStart(csound), 0);
     ASSERT_EQ(csoundCompileOrc(csound,
         "opcode ReadValue,i,0\n xout 22\nendop\n", 1), 0);
-    INSTRTXT *pending = csound->opcodeInfo->ip;
+    // The queued definition is bound to its template only at publication.
+    OPCODINFO *pending = csound->opcodeInfo;
     ASSERT_NE(pending, nullptr);
+    ASSERT_EQ(pending->ip, nullptr);
     ASSERT_EQ(compile("chnset 1,\"unrelated\"\n"), 0);
-    for (int number = 1; number <= csound->engineState.maxopcno; number++)
-        EXPECT_NE(csound->engineState.instrtxtp[number], pending);
+    EXPECT_EQ(pending->ip, nullptr);
+    EXPECT_EQ(pending->publication, 0u);
+    for (int number = 1; number <= csound->engineState.maxopcno; number++) {
+        INSTRTXT *instrument = csound->engineState.instrtxtp[number];
+        if (instrument != nullptr) EXPECT_NE(instrument->opcode_info, pending);
+    }
     ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    ASSERT_NE(pending->ip, nullptr);
+    EXPECT_NE(pending->publication, 0u);
     ASSERT_EQ(compile("iValue=ReadValue()\nchnset iValue,\"result\"\n"), 0);
     EXPECT_EQ(channel("result"), 22);
 }

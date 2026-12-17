@@ -108,7 +108,7 @@ TEST_F(OscrawTests, DecodesBoundedScalarsStringsAndBlobs)
     appendString(packet, "/x");
     appendString(packet, ",ifsbAaGTFIN");
     appendU32(packet, 42);
-    float number = 1.5f;
+    cs_float32 number = 1.5f;
     uint32_t bits;
     memcpy(&bits, &number, sizeof(bits));
     appendU32(packet, bits);

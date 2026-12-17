@@ -66,6 +66,7 @@
 #include "ugnorman.h"
 #include <ctype.h>
 #include "interlocks.h"
+#include "strarg2name.h"
 
 #define ATSA_NOISE_VARIANCE 0.04
 
@@ -106,9 +107,9 @@ static int32_t atsbufread_deinit(CSOUND *csound, ATSBUFREAD *p)
 
 /* byte swaps a cs_double */
 
-static CS_PURE double bswap(const double *swap_me)
+static CS_PURE cs_float64 bswap(const cs_float64 *swap_me)
 {
-  double        d;
+  cs_float64        d;
   const unsigned char *p1 = (const unsigned char *) swap_me;
   unsigned char *p2 = (unsigned char *) &d;
 
@@ -129,8 +130,8 @@ static int32_t validate_atsfile(CSOUND *csound, MEMFIL *mfp,
                                 int32_t swapped)
 {
   ATSSTRUCT *atsh;
-  double npartials, nframes, duration, sample_rate;
-  double frame_size, window_size, ats_type;
+  cs_float64 npartials, nframes, duration, sample_rate;
+  cs_float64 frame_size, window_size, ats_type;
   uint64_t partial_count, frame_count, frame_values, available_values;
   int32_t type;
 
@@ -151,10 +152,10 @@ static int32_t validate_atsfile(CSOUND *csound, MEMFIL *mfp,
   ats_type = swapped ? bswap(&atsh->type) : atsh->type;
 
   if (UNLIKELY(!isfinite(npartials) || npartials < 0.0 ||
-               npartials > (double) INT32_MAX ||
+               npartials > (cs_float64) INT32_MAX ||
                npartials != floor(npartials) ||
                !isfinite(nframes) || nframes < 1.0 ||
-               nframes > (double) INT32_MAX ||
+               nframes > (cs_float64) INT32_MAX ||
                nframes != floor(nframes) ||
                !isfinite(ats_type) || ats_type < 1.0 || ats_type > 4.0 ||
                ats_type != floor(ats_type) ||
@@ -173,7 +174,7 @@ static int32_t validate_atsfile(CSOUND *csound, MEMFIL *mfp,
   frame_values = 1U + partial_count * (type == 2 || type == 4 ? 3U : 2U)
                    + (type >= 3 ? 25U : 0U);
   available_values =
-    ((uint64_t) mfp->length - sizeof(ATSSTRUCT)) / sizeof(double);
+    ((uint64_t) mfp->length - sizeof(ATSSTRUCT)) / sizeof(cs_float64);
   if (UNLIKELY(frame_values > available_values ||
                frame_count > available_values / frame_values)) {
     return csound->InitError(csound,
@@ -200,11 +201,11 @@ static int32_t load_atsfile(CSOUND *csound, void *p, MEMFIL **mfp, char *fname,
     opname[i] = toupper(opname[i]);           /* converted to upper case */
 
   /* copy in ats file name */
-  if (istring) strncpy(fname, ((STRINGDAT*)name_arg)->data,MAXNAME-1) ;
+  if (istring) strname_bounded(csound, fname, MAXNAME, ((STRINGDAT*)name_arg)->data);
   else {
     if (IsStringCode(*((cs_float*)name_arg)))
-      strncpy(fname,csound->GetArgString(csound, *((cs_float*)name_arg)),MAXNAME-1);
-    else csound->StringArg2Name(csound, fname, name_arg, "ats.",0);
+      strname_bounded(csound, fname, MAXNAME, csound->GetArgString(csound, *((cs_float*)name_arg)));
+    else strarg2name_bounded(csound, fname, MAXNAME, name_arg, "ats.",0);
   }
   /* load memfile */
   if (UNLIKELY((*mfp = csound->LoadMemoryFile(csound, fname,
@@ -257,7 +258,7 @@ static int32_t atsinfo_S(CSOUND *csound, ATSINFO *p)
   char      atsfilname[MAXNAME];
   ATSSTRUCT *atsh;
   MEMFIL    *memfile = NULL;
-  double    *ret_data;    /* data to return */
+  cs_float64    *ret_data;    /* data to return */
   int32_t       swapped = 0;  /* flag to indicate if data needs to be swapped */
 
   /* load memfile */
@@ -296,7 +297,7 @@ static int32_t atsinfo(CSOUND *csound, ATSINFO *p)
   char      atsfilname[MAXNAME];
   ATSSTRUCT *atsh;
   MEMFIL    *memfile = NULL;
-  double    *ret_data;    /* data to return */
+  cs_float64    *ret_data;    /* data to return */
   int32_t       swapped = 0;  /* flag to indicate if data needs to be swapped */
 
   /* load memfile */
@@ -338,7 +339,7 @@ static void FetchPartial(ATSREAD *p, cs_float *buf, cs_float position)
 {
   cs_float   frac;           /* the distance in time we are between frames */
   int32_t frame;          /* the number of the first frame */
-  double  *frm_1, *frm_2; /* a pointer to frame 1 and frame 2 */
+  cs_float64  *frm_1, *frm_2; /* a pointer to frame 1 and frame 2 */
   cs_double  frm1amp, frm1freq, frm2amp, frm2freq;
 
   frame = (int32_t) position;
@@ -414,7 +415,7 @@ static int32_t atsreadset(CSOUND *csound, ATSREAD *p)
   }
 
   /* point the data pointer to the correct partial */
-  p->datastart = (double *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
+  p->datastart = (cs_float64 *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
 
   switch (type) {
   case 1:
@@ -481,7 +482,7 @@ static int32_t atsreadset_S(CSOUND *csound, ATSREAD *p)
   }
 
   /* point the data pointer to the correct partial */
-  p->datastart = (double *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
+  p->datastart = (cs_float64 *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
 
   switch (type) {
   case 1:
@@ -553,7 +554,7 @@ static cs_float FetchNzBand(ATSREADNZ *p, cs_float position)
 {
   cs_float   frac;               /* the distance in time we are between frames */
   int32_t frame;              /* the time of the first frame */
-  double  *frm_1, *frm_2;
+  cs_float64  *frm_1, *frm_2;
   cs_double  frm1val, frm2val;
 
   frame = (int32_t) position;
@@ -601,7 +602,7 @@ static int32_t atsreadnzset(CSOUND *csound, ATSREADNZ *p)
   }
 
   /* point the data pointer to the correct partial */
-  p->datastart = (double *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
+  p->datastart = (cs_float64 *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
 
   /* check to see if band is valid */
   if (UNLIKELY((int32_t) (*p->inzbin) > 25 || (int32_t) (*p->inzbin) <= 0)) {
@@ -661,7 +662,7 @@ static int32_t atsreadnzset_S(CSOUND *csound, ATSREADNZ *p)
   }
 
   /* point the data pointer to the correct partial */
-  p->datastart = (double *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
+  p->datastart = (cs_float64 *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
 
   /* check to see if band is valid */
   if (UNLIKELY((int32_t) (*p->inzbin) > 25 || (int32_t) (*p->inzbin) <= 0)) {
@@ -801,7 +802,7 @@ static int32_t atsaddset(CSOUND *csound, ATSADD *p)
                              n_partials);
   }
   /* get a pointer to the beginning of the data */
-  p->datastart = (double *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
+  p->datastart = (cs_float64 *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
 
   /* get increments for the partials */
   switch (type) {
@@ -912,7 +913,7 @@ static int32_t atsaddset_S(CSOUND *csound, ATSADD *p)
                              n_partials);
   }
   /* get a pointer to the beginning of the data */
-  p->datastart = (double *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
+  p->datastart = (cs_float64 *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
 
   /* get increments for the partials */
   switch (type) {
@@ -1046,7 +1047,7 @@ static int32_t atsadd(CSOUND *csound, ATSADD *p)
 static void FetchADDPartials(ATSADD *p, ATS_DATA_LOC *buf, cs_float position)
 {
   cs_float   frac;               /* the distance in time we are between frames */
-  double  *frm_0, *frm_1;
+  cs_float64  *frm_0, *frm_1;
   cs_double  temp0amp, temp1amp;
   cs_double  temp0freq, temp1freq;
   int32_t frame;
@@ -1153,12 +1154,12 @@ static cs_float randiats(CSOUND *csound, RANDIATS *radat)
 
 /* ------------------------------------------------------------------ */
 
-static void FetchADDNZbands(int32_t ptls, int32_t firstband, double *datastart,
+static void FetchADDNZbands(int32_t ptls, int32_t firstband, cs_float64 *datastart,
                             int32_t frmInc, int32_t maxFr, int32_t swapped,
                             cs_double *buf, cs_float position)
 {
   cs_double  frac;               /* the distance in time we are between frames */
-  double  *frm_0, *frm_1;
+  cs_float64  *frm_0, *frm_1;
   cs_double  frm0val, frm1val;
   int32_t frame;
   int32_t i;                  /* for the for loop */
@@ -1235,7 +1236,7 @@ static int32_t atsaddnzset(CSOUND *csound, ATSADDNZ *p)
                                    "implemented in this code yet."));
   }
 
-  p->datastart = (double *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
+  p->datastart = (cs_float64 *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
   /* byte swap if necessary */
   if (p->swapped == 1) {
     p->maxFr = (int32_t) bswap(&atsh->nfrms) - 1;
@@ -1405,7 +1406,7 @@ static int32_t atsaddnzset_S(CSOUND *csound, ATSADDNZ *p)
                                    "implemented in this code yet."));
   }
 
-  p->datastart = (double *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
+  p->datastart = (cs_float64 *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
   /* byte swap if necessary */
   if (p->swapped == 1) {
     p->maxFr = (int32_t) bswap(&atsh->nfrms) - 1;
@@ -1673,7 +1674,7 @@ static int32_t atssinnoiset_common(CSOUND *csound, ATSSINNOI *p,
   memset(p->oscphase, 0, slots * sizeof(cs_double));
   p->partials = count;
 
-  p->datastart = (double *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
+  p->datastart = (cs_float64 *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
   width = (type == 2 || type == 4) ? 3 : 2;
   p->firstpartial = 1 + width * first;
   p->partialinc = width * step;
@@ -1849,8 +1850,8 @@ static void fetchSINNOIpartials(ATSSINNOI *p, cs_float position)
 {
   int32_t frame = (int32_t) position;
   cs_double frac = (cs_double) position - frame;
-  double *frm0 = p->datastart + (size_t) frame * p->frmInc;
-  double *nextFrame = frame == p->maxFr ? frm0 : frm0 + p->frmInc;
+  cs_float64 *frm0 = p->datastart + (size_t) frame * p->frmInc;
+  cs_float64 *nextFrame = frame == p->maxFr ? frm0 : frm0 + p->frmInc;
   int32_t i;
 
   for (i = 0; i < p->partials; i++) {
@@ -1898,7 +1899,7 @@ static int32_t atsbufreadset_common(CSOUND *csound, ATSBUFREAD *p,
   atsh = (ATSSTRUCT*) mfp->beginp;
 
   /* get past the header to the data, point frptr at time 0 */
-  p->datastart = (double *) atsh + 10;
+  p->datastart = (cs_float64 *) atsh + 10;
   p->prFlg = 1;               /* true */
 
   /* is swapped? */
@@ -2013,7 +2014,7 @@ static void FetchBUFPartials(ATSBUFREAD *p,
                              cs_float position)
 {
   cs_float   frac;               /* the distance in time we are between frames */
-  double  *frm_0, *frm_1;
+  cs_float64  *frm_0, *frm_1;
   cs_double  frm0amp, frm0freq, frm1amp, frm1freq;
   int32_t frame;
   int32_t i;                  /* for the for loop */
@@ -2283,7 +2284,7 @@ static int32_t atscrossset(CSOUND *csound, ATSCROSS *p)
                              n_partials);
   }
   /* get a pointer to the beginning of the data */
-  p->datastart = (double *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
+  p->datastart = (cs_float64 *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
 
   /* get increments for the partials */
   switch (type) {
@@ -2380,7 +2381,7 @@ static int32_t atscrossset_S(CSOUND *csound, ATSCROSS *p)
                              n_partials);
   }
   /* get a pointer to the beginning of the data */
-  p->datastart = (double *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
+  p->datastart = (cs_float64 *) (p->atsmemfile->beginp + sizeof(ATSSTRUCT));
 
   /* get increments for the partials */
   switch (type) {
@@ -2423,7 +2424,7 @@ static int32_t atscrossset_S(CSOUND *csound, ATSCROSS *p)
 static void FetchCROSSPartials(ATSCROSS *p, ATS_DATA_LOC *buf, cs_float position)
 {
   cs_float   frac;               /* the distance in time we are between frames */
-  double  *frm_0, *frm_1;
+  cs_float64  *frm_0, *frm_1;
   cs_double  frm0amp, frm0freq, frm1amp, frm1freq;
   int32_t     frame;
   int32_t     i;                  /* for the for loop */

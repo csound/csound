@@ -33,6 +33,7 @@ nchnls = 1
 #define TOL # 0.0001 #
 
 #define MODE_LINEAR  # 0 #
+#define MODE_CUBIC   # 4 #
 #define BOUNDS_CLAMP # 1 #
 
 instr 1
@@ -46,6 +47,14 @@ instr 1
   if err > $TOL then
     printf("remap FAIL test 930: identity table drifted by %f\n", 1, err)
     schedulek(99, 0, 0.01)
+  endif
+
+  iCubic[] fillarray -1, -.375, .5, 1
+  aCubic remap drive, iCubic, iCubic, $MODE_CUBIC, $BOUNDS_CLAMP
+  kCubicError max_k abs(aCubic - drive), 1, 1
+  if kCubicError > $TOL then
+    printf("Cubic remap drifted by %f in a sample-accurate block\n", 1, kCubicError)
+    schedulek(99, 0, .01)
   endif
 endin
 

@@ -1,0 +1,41 @@
+name: Set up the Wasmtime test toolchain
+description: Install the pinned Linux x86-64 WASI SDK and Wasmtime C API.
+inputs:
+  install-wasi-sdk:
+    description: Install the compiler needed by the Wasmtime fixture.
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    - name: Download WASI SDK
+      id: wasi-sdk
+      if: inputs.install-wasi-sdk == 'true'
+      uses: ./.github/actions/fetch-archive
+      with:
+        url: https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz
+        sha256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+
+    - name: Install WASI SDK
+      if: inputs.install-wasi-sdk == 'true'
+      shell: bash
+      env:
+        ARCHIVE_PATH: ${{ steps.wasi-sdk.outputs.path }}
+      run: |
+        tar -xzf "$ARCHIVE_PATH" -C "$RUNNER_TEMP"
+        echo "WASI_SDK_PATH=$RUNNER_TEMP/wasi-sdk-34.0-x86_64-linux" >> "$GITHUB_ENV"
+
+    # Stay on the supported 48 LTS line and take its patch updates.
+    - name: Download Wasmtime C API
+      id: wasmtime
+      uses: ./.github/actions/fetch-archive
+      with:
+        url: https://github.com/bytecodealliance/wasmtime/releases/download/v48.0.5/wasmtime-v48.0.5-x86_64-linux-c-api.tar.xz
+        sha256: 81fffe5fe895c7f8f84a744f4d4d165dda28793d00ee943ee71fcfb6ab5ed923
+
+    - name: Install Wasmtime C API
+      shell: bash
+      env:
+        ARCHIVE_PATH: ${{ steps.wasmtime.outputs.path }}
+      run: |
+        tar -xJf "$ARCHIVE_PATH" -C "$RUNNER_TEMP"
+        echo "CSOUND_WASMTIME_ROOT=$RUNNER_TEMP/wasmtime-v48.0.5-x86_64-linux-c-api" >> "$GITHUB_ENV"

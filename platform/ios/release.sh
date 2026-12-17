@@ -1,4 +1,4 @@
 #!/bin/sh
-set -x
-VERSION=7.0.0
-zip -r Csound-For-iOS-$VERSION.zip Csound-For-iOS
+set -ex
+version=${CSOUND_VERSION:-$(cmake -P ../../cmake/CsoundVersion.cmake)}
+zip -r "Csound-For-iOS-$version.zip" Csound-For-iOS

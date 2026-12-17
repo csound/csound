@@ -85,7 +85,7 @@ static int32_t ifd_setup(CSOUND *csound, IFD *p, cs_double requested_fft,
   frames = streaming ? fftsize / hopsize : 1;
   if (UNLIKELY(frames > INT32_MAX / fftsize ||
                (size_t)fftsize > SIZE_MAX / sizeof(cs_float) / frames ||
-               (size_t)fftsize+2 > SIZE_MAX / sizeof(float)))
+               (size_t)fftsize+2 > SIZE_MAX / sizeof(cs_float32)))
     return csound->InitError(csound, "%s\n", Str("IFD: frame buffers too large"));
   p->fftsize = fftsize;
   p->hopsize = hopsize;
@@ -108,7 +108,7 @@ static int32_t ifd_setup(CSOUND *csound, IFD *p, cs_double requested_fft,
   if (p->win.auxp == NULL || p->win.size < bytes)
     csound->AuxAlloc(csound, bytes, &p->win);
 
-  bytes = ((size_t)fftsize+2) * sizeof(float);
+  bytes = ((size_t)fftsize+2) * sizeof(cs_float32);
   for (i = 0; i < 2; i++) {
     PVSDAT *out = outputs[i];
     if (out->frame.auxp == NULL || out->frame.size < bytes)
@@ -167,8 +167,8 @@ static void IFAnalysis(CSOUND * csound, IFD * p, cs_float * signal)
   cs_float *diffwin = (cs_float *) p->diffwin.auxp;
   cs_float  *win = (cs_float *) p->win.auxp;
   cs_float  *diffsig = (cs_float *) p->diffsig.auxp;
-  float  *output = (float *) p->fout1->frame.auxp;
-  float  *outphases = (float *) p->fout2->frame.auxp;
+  cs_float32  *output = (cs_float32 *) p->fout1->frame.auxp;
+  cs_float32  *outphases = (cs_float32 *) p->fout2->frame.auxp;
 
   for (i = 0; i < fftsize; i++) {
     diffsig[i] = signal[i] * diffwin[i];
@@ -199,15 +199,15 @@ static void IFAnalysis(CSOUND * csound, IFD * p, cs_float * signal)
     db = diffsig[i + 1] * scl;
     powerspec = a * a + b * b;
 
-    if ((outphases[i] = output[i] = (float) sqrt(powerspec)) != 0.0f) {
+    if ((outphases[i] = output[i] = (cs_float32) sqrt(powerspec)) != 0.0f) {
       output[i + 1] = ((a * db - b * da) / powerspec) * factor + i2 * fund;
-      ph = (float) ATAN2(b, a);
+      ph = (cs_float32) ATAN2(b, a);
       /*cs_double d = ph - outphases[i + 1];
         while (d > PI)
         d -= TWOPI;
         while (d < -PI)
         d += TWOPI; */
-      outphases[i + 1] = (float)ph;
+      outphases[i + 1] = (cs_float32)ph;
     }
     else {
       output[i + 1] = i2 * fund;
@@ -217,10 +217,10 @@ static void IFAnalysis(CSOUND * csound, IFD * p, cs_float * signal)
   /* DC and Nyquist are real coefficients: their sign belongs in the phase. */
   tmp1 = signal[0] * scl;
   tmp2 = signal[1] * scl;
-  output[0] = outphases[0] = (float)FABS(tmp1);
-  output[fftsize] = outphases[fftsize] = (float)FABS(tmp2);
-  outphases[1] = tmp1 < FL(0.0) ? (float)PI : 0.0f;
-  outphases[fftsize + 1] = tmp2 < FL(0.0) ? (float)PI : 0.0f;
+  output[0] = outphases[0] = (cs_float32)FABS(tmp1);
+  output[fftsize] = outphases[fftsize] = (cs_float32)FABS(tmp2);
+  outphases[1] = tmp1 < FL(0.0) ? (cs_float32)PI : 0.0f;
+  outphases[fftsize + 1] = tmp2 < FL(0.0) ? (cs_float32)PI : 0.0f;
   output[1] = 0.0f;
   output[fftsize + 1] = CS_ESR * FL(0.5);
   p->fout1->framecount++;

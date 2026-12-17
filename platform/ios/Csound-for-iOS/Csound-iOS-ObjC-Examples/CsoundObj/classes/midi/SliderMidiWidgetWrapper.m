@@ -23,6 +23,7 @@
  
  */
 #import "SliderMidiWidgetWrapper.h"
+#import "csound_types.h"
 
 @implementation SliderMidiWidgetWrapper
 
@@ -42,9 +43,9 @@
 
 -(void)setMIDIValue:(int)midiValue {
     NSLog(@"SetMIDIValue: %d", midiValue);
-    float percent = midiValue / 127.0f;
-    float sliderRange = mSlider.maximumValue - mSlider.minimumValue;
-    float newValue = (percent * sliderRange) + mSlider.minimumValue;;
+    cs_float32 percent = midiValue / 127.0f;
+    cs_float32 sliderRange = mSlider.maximumValue - mSlider.minimumValue;
+    cs_float32 newValue = (percent * sliderRange) + mSlider.minimumValue;;
     [self performSelectorOnMainThread:@selector(setValueSelector:) withObject:[NSNumber numberWithFloat:newValue] waitUntilDone:NO];
 }
 

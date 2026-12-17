@@ -214,7 +214,7 @@ typedef struct
         DWORD dwEndloop;
         DWORD dwSampleRate;
         BYTE byOriginalKey;
-        CHAR chCorrection;
+        SBYTE chCorrection;  /* signed cents (char is unsigned on some ABIs) */
         WORD wSampleLink;
   /*SFSampleLink sfSampleType; */
         WORD sfSampleType;

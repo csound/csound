@@ -27,6 +27,7 @@
 
 #include "pvoc.h"
 #include <math.h>
+#include "strarg2name.h"
 
 /*RWD 10:9:2000 read pvocex file format */
 #include "pvfileio.h"
@@ -36,14 +37,14 @@ static int32_t pvocex_loadfile(CSOUND *, const char *fname, PVREAD *p);
 #define OPWLEN (2*WLN*ksmps)    /* manifest used for final time wdw */
 
 static void FetchInOne(
-                       float   *inp,       /* pointer to input data */
+                       cs_float32   *inp,       /* pointer to input data */
                        cs_float   *buf,       /* where to put our nice mag/pha pairs */
                        int32    fsize,      /* frame size we're working with */
                        cs_float   pos,        /* fractional frame we want */
                        int32    mybin)
 {
-  float   *frame0;
-  float   *frame1;
+  cs_float32   *frame0;
+  cs_float32   *frame1;
   int32    base;
   cs_float   frac;
   int32    twmybin = mybin+mybin;  /* Always used thus */
@@ -76,7 +77,7 @@ static int32_t pvreadset_(CSOUND *csound, PVREAD *p, int32_t stringname)
     if (IsStringCode(*p->ifilno))
       pvfilnam = csound->GetArgString(csound, *p->ifilno);
     else {
-      csound->StringArg2Name(csound, generated_name, p->ifilno, "pvoc.", 0);
+      strarg2name_bounded(csound, generated_name, sizeof(generated_name), p->ifilno, "pvoc.", 0);
       pvfilnam = generated_name;
     }
   }
@@ -133,7 +134,7 @@ static int32_t pvocex_loadfile(CSOUND *csound, const char *fname, PVREAD *p)
   }
   /* ignore the window spec until we can use it! */
   p->frSiz    = pp.fftsize;
-  p->frPtr    = (float*) pp.data;
+  p->frPtr    = (cs_float32*) pp.data;
   p->baseFr   = 0;  /* point to first data frame */
   p->maxFr    = pp.nframes - 1;
   p->asr      = pp.srate;

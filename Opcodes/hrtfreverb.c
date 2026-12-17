@@ -231,9 +231,9 @@ static int32_t hrtfreverb_init(CSOUND *csound, hrtfreverb *p)
 {
   /* left and right data files: spectral mag, phase format */
   MEMFIL *fpl = NULL, *fpr = NULL;
-  char filel[MAXNAME],filer[MAXNAME];
+  const char *filel, *filer;
   /* files contain floats */
-  float *fpindexl, *fpindexr;
+  cs_float32 *fpindexl, *fpindexr;
 
   /* processing sizes */
   int32_t irlength=0, irlengthpad=0, overlapsize=0;
@@ -316,9 +316,9 @@ static int32_t hrtfreverb_init(CSOUND *csound, hrtfreverb *p)
       overlapsize = (irlength - 1);
     }
 
-  /* copy in string name... */
-  strncpy(filel, (char*) p->ifilel->data, MAXNAME-1);
-  strncpy(filer, (char*) p->ifiler->data, MAXNAME-1);
+  /* the names as given: LoadMemoryFile refuses one too long to keep */
+  filel = p->ifilel->data;
+  filer = p->ifiler->data;
 
   /* reading files, with byte swap */
   fpl = csound->LoadMemoryFile(csound, filel,
@@ -335,8 +335,8 @@ static int32_t hrtfreverb_init(CSOUND *csound, hrtfreverb *p)
                         Str("\n\n\nCannot load right data file, exiting\n\n"));
 
   /* do not need to be in p, as only used in init */
-  fpindexl = (float *)fpl->beginp;
-  fpindexr = (float *)fpr->beginp;
+  fpindexl = (cs_float32 *)fpl->beginp;
+  fpindexr = (cs_float32 *)fpr->beginp;
 
   /* setup structure values */
   p->irlength = irlength;
@@ -700,8 +700,8 @@ static int32_t hrtfreverb_init(CSOUND *csound, hrtfreverb *p)
   for(i = 0; i < irlength; i++)
     HRTFavep[i] = SQRT(powerp[i] / FL(710.0));
 
-  fpindexl = (float *)fpl->beginp;
-  fpindexr = (float *)fpr->beginp;
+  fpindexl = (cs_float32 *)fpl->beginp;
+  fpindexr = (cs_float32 *)fpr->beginp;
   skip = 0;
 
   /* coherence values */

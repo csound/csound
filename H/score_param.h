@@ -23,38 +23,18 @@
 #ifndef __SCORE_PARAM_H
 #define __SCORE_PARAM_H
 
-
-typedef struct ListItem {
-  cs_double           val;
-  struct ListItem *args;
-} ListItem;
-
-typedef struct ScoreTree {
-  int              op;
-  ListItem         *args;
-  struct ScoreTree *next;
-  int              line;
-  int              locn;
-} ScoreTree;
-
-#ifndef __PARSE_PARAM_H
+#include "scanner_buffers.h"
+#include "csound_pre_shared.h"
 
 #define MAX_INCLUDE_DEPTH 100
 
-typedef struct IFDEFSTACK_ {
-    struct IFDEFSTACK_  *prv;
-    unsigned char   isDef;      /* non-zero if #ifdef is true, or #ifndef   */
-                                /*   is false                               */
-    unsigned char   isElse;     /* non-zero between #else and #endif        */
-    unsigned char   isSkip;     /* sum of: 1: skipping code due to this     */
-                                /*   #ifdef, 2: skipping due to parent      */
-} IFDEFSTACK;
-
-
-#endif
-
 typedef struct prs_parm_s {
     void            *yyscanner;
+    SCANNER_BUFFERS buffers;
+    CSOUND          *csound;
+    int             past_end;       /* reads past the current buffer's end */
+    int             end_pending;
+    MACRO           *defining;      /* a macro being read, until it is linked */
     CORFIL          *cf;
     MACRO           *macros;
     MACRON          *alt_stack; //[MAX_INCLUDE_DEPTH];
@@ -65,11 +45,7 @@ typedef struct prs_parm_s {
     unsigned char   isString;
     unsigned char   isinclude;
     char            *path;
-    uint16_t        line;
-    uint64_t        locn;
-    uint64_t        llocn;
     uint16_t        depth;
-    uint16_t        lstack[1024];
          /* Variable for nested repeat loops */
 #define NAMELEN 40              /* array size of repeat macro names */
 #define RPTDEPTH 40             /* size of repeat_n arrays (39 loop levels) */
@@ -82,31 +58,12 @@ typedef struct prs_parm_s {
     int     repeat_index;
          /* Variables for section repeat */
     int     in_repeat_sect;
+    int     repeat_sect_depth;      /* repeat_index at its r */
+    int     repeat_crossed;         /* repeat an s or e ended a section in */
     int     repeat_sect_cnt;
     int     repeat_sect_index;
     int     repeat_sect_line;
     CORFIL  *repeat_sect_cf;
     MACRO   *repeat_sect_mm;
 } PRS_PARM;
-
-typedef struct scotoken_s {
-    int             type;
-    int             ival;
-    cs_float           fval;
-    char            *strbuff;
-} SCOTOKEN;
-
-typedef struct score_parm_s {
-    void            *yyscanner;
-    int             locn;
-    MACRO           *macros;
-    char            *xstrbuff;
-    int             xstrptr,xstrmax;
-    int             ival;
-    cs_float           fval;
-    SCOTOKEN        *arglist;
-} SCORE_PARM;
-
-  uint64_t make_slocation(PRS_PARM *);
-  uint8_t file_to_int(CSOUND*, const char*);
 #endif

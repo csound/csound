@@ -43,6 +43,7 @@
 #include <setjmp.h>
 #include "csound_type_system.h"
 #include "csound.h"
+#include "swtdat.h"
 #include "csound_files.h"
 #include "csound_graph_display.h"
 #include "csound_circular_buffer.h"
@@ -494,6 +495,9 @@ typedef struct {
     struct insds * nxtolap;
     /* Instrument number */
     int16   insno;
+    /* A queued normal turnoff may keep xtratim. This byte uses the gap
+       before instr so existing INSDS offsets stay fixed. */
+    volatile char turnoff_allow_release;
     /* Instrument def address */
     INSTRTXT *instr;
     /* non-zero for sustaining MIDI note */
@@ -554,9 +558,10 @@ typedef struct {
     int32_t  linked;  /* linked to instrtxt->act_instance */
     uint64_t instance_id; /* instance id number */
     /* Background users that must finish before this instance is reused or
-       reclaimed. Increment only while a lock proves the INSDS is alive. Every
-       reuse and free path must reject a nonzero count, and a borrower must not
-       access the INSDS after its final decrement. */
+       reclaimed. A new hold needs either a lock that proves the INSDS is
+       alive or an active init/perf call on that instance, protected by
+       init_running or the render epoch. Every reuse and free path must reject
+       a nonzero count; a borrower must not use the INSDS after its final drop. */
     volatile int32_t async_ref_count;
     /* Private named storage. Use Create/QueryInstanceVariable to access it. */
     void *instance_variables;
@@ -755,7 +760,7 @@ typedef struct {
 typedef struct pvx_memfile_ {
   char *filename;
   struct pvx_memfile_ *nxt;
-  float *data;
+  cs_float32 *data;
   uint32 nframes;
   int32_t format;
   int32_t fftsize;
@@ -806,7 +811,7 @@ typedef struct _FFT_SETUP {
 #define ORTXT h.optext->t
 #define INOCOUNT ORTXT.inArgCount
 #define OUTOCOUNT ORTXT.outArgCount
-#define CURTIME (((cs_double)csound->icurTimeSamples) / ((cs_double)csound->esr))
+#define CURTIME (((cs_double)csound->GetCurrentTimeSamples(csound)) / ((cs_double)csound->esr))
 #define CURTIME_inc (((cs_double)csound->ksmps) / ((cs_double)csound->esr))
 
 /**@}*/
@@ -878,7 +883,7 @@ static inline int32_t byte_order(void) {
     return ((z.i[sel]&0x7ff80000)==0x7ff80000); // was 0x7ff00000 - failing on clang 17!
 #else
   union {
-    float f;
+    cs_float32 f;
     int32_t j;
   } z;
   z.f = xx;
@@ -894,6 +899,51 @@ static inline int32_t byte_order(void) {
  */
 static inline int32_t IsStringCode(cs_float f) {
   return isstrcod(f);
+}
+
+/**
+ * Encodes string argument index into a NaN-boxed SSTRCOD p-field value.
+ */
+static inline cs_float csound_encode_sstrcod(int32_t index) {
+#ifdef USE_DOUBLE
+  int32_t sel = (byte_order() + 1) & 1;
+  union {
+    cs_float d;
+    int32 i[2];
+  } ch;
+  ch.d = SSTRCOD;
+  ch.i[sel] += (index & 0xffff);
+  return ch.d;
+#else
+  union {
+    cs_float d;
+    int32 i;
+  } ch;
+  ch.d = SSTRCOD;
+  ch.i += (index & 0xffff);
+  return ch.d;
+#endif
+}
+
+/**
+ * Decodes the string argument index from an SSTRCOD p-field value.
+ */
+static inline int32_t csound_decode_sstrcod(cs_float p) {
+#ifdef USE_DOUBLE
+  union {
+    cs_float d;
+    int32 i[2];
+  } ch;
+  ch.d = p;
+  return (byte_order() == 0) ? (ch.i[1] & 0xffff) : (ch.i[0] & 0xffff);
+#else
+  union {
+    cs_float d;
+    int32 j;
+  } ch;
+  ch.d = p;
+  return ch.j & 0xffff;
+#endif
 }
 
 /**
@@ -1076,6 +1126,150 @@ static inline int32_t GetEventType(OPDS *p) {
 
 /**@}*/
 
+/** @name SWT data accessors
+ *  Inline accessors for plugins; hosts call the PUBLIC csoundSwtData* functions.
+ */
+/**@{ */
+
+/** @brief Get the SWT frame size.
+ *  @param swtdat frame to inspect, may be NULL
+ *  @return frame size, or 0 if swtdat is NULL
+ */
+static inline int32_t SwtDataFrameSize(const SWTDAT *swtdat) {
+  return swtdat != NULL ? swtdat->framesize : 0;
+}
+
+/** @brief Get the SWT hop size.
+ *  @param swtdat frame to inspect, may be NULL
+ *  @return hop size, or 0 if swtdat is NULL
+ */
+static inline int32_t SwtDataHopSize(const SWTDAT *swtdat) {
+  return swtdat != NULL ? swtdat->hopsize : 0;
+}
+
+/** @brief Get the number of decomposition levels.
+ *  @param swtdat frame to inspect, may be NULL
+ *  @return level count, or 0 if swtdat is NULL
+ */
+static inline int32_t SwtDataLevels(const SWTDAT *swtdat) {
+  return swtdat != NULL ? swtdat->levels : 0;
+}
+
+/** @brief Get the wavelet family.
+ *  @param swtdat frame to inspect, may be NULL
+ *  @return wavelet family, or 0 if swtdat is NULL
+ */
+static inline int32_t SwtDataWaveletFamily(const SWTDAT *swtdat) {
+  return swtdat != NULL ? swtdat->waveletFamily : 0;
+}
+
+/** @brief Get the wavelet order.
+ *  @param swtdat frame to inspect, may be NULL
+ *  @return wavelet order, or 0 if swtdat is NULL
+ */
+static inline int32_t SwtDataWaveletOrder(const SWTDAT *swtdat) {
+  return swtdat != NULL ? swtdat->waveletOrder : 0;
+}
+
+/** @brief Get the boundary mode.
+ *  @param swtdat frame to inspect, may be NULL
+ *  @return boundary mode, or 0 if swtdat is NULL
+ */
+static inline int32_t SwtDataBoundaryMode(const SWTDAT *swtdat) {
+  return swtdat != NULL ? swtdat->boundaryMode : 0;
+}
+
+/** @brief Get the window-pair mode.
+ *  @param swtdat frame to inspect, may be NULL
+ *  @return window-pair mode, or 0 if swtdat is NULL
+ */
+static inline int32_t SwtDataWindowPair(const SWTDAT *swtdat) {
+  return swtdat != NULL ? swtdat->windowPair : 0;
+}
+
+/** @brief Get the overlap-add mode.
+ *  @param swtdat frame to inspect, may be NULL
+ *  @return overlap-add mode, or 0 if swtdat is NULL
+ */
+static inline int32_t SwtDataOlaMode(const SWTDAT *swtdat) {
+  return swtdat != NULL ? swtdat->olaMode : 0;
+}
+
+/** @brief Get the transform latency.
+ *  @param swtdat frame to inspect, may be NULL
+ *  @return latency, or 0 if swtdat is NULL
+ */
+static inline int32_t SwtDataLatency(const SWTDAT *swtdat) {
+  return swtdat != NULL ? swtdat->latency : 0;
+}
+
+/** @brief Get the coefficient capacity.
+ *  @param swtdat frame to inspect, may be NULL
+ *  @return coefficient capacity, or 0 if swtdat is NULL
+ */
+static inline int32_t SwtDataCapacity(const SWTDAT *swtdat) {
+  return swtdat != NULL ? swtdat->capacity : 0;
+}
+
+/** @brief Get the frame sample rate.
+ *  @param swtdat frame to inspect, may be NULL
+ *  @return sample rate, or 0.0 if swtdat is NULL
+ */
+static inline cs_float64 SwtDataSampleRate(const SWTDAT *swtdat) {
+  return swtdat != NULL ? swtdat->sampleRate : 0.0;
+}
+
+/** @brief Get the processed frame count.
+ *  @param swtdat frame to inspect, may be NULL
+ *  @return frame count, or 0 if swtdat is NULL
+ */
+static inline uint64_t SwtDataFramecount(const SWTDAT *swtdat) {
+  return swtdat != NULL ? swtdat->framecount : 0;
+}
+
+/** @brief Get the frame revision.
+ *  @param swtdat frame to inspect, may be NULL
+ *  @return revision, or 0 if swtdat is NULL
+ */
+static inline uint64_t SwtDataRevision(const SWTDAT *swtdat) {
+  return swtdat != NULL ? swtdat->revision : 0;
+}
+
+/** @brief Get the byte-independent offset of a coefficient band.
+ *  @param swtdat frame to inspect, may be NULL
+ *  @param band band index, negative for the whole frame
+ *  @return band offset, 0 for a negative band, -1 for NULL or out of range
+ */
+static inline int32_t SwtDataBandOffset(const SWTDAT *swtdat, int32_t band) {
+  return swtdat == NULL ? -1
+       : band < 0 ? 0
+       : band > swtdat->levels ? -1
+       : band * swtdat->framesize;
+}
+
+/** @brief Get the size of a coefficient band.
+ *  @param swtdat frame to inspect, may be NULL
+ *  @param band band index, negative for the whole frame
+ *  @return band size, capacity for a negative band, 0 for NULL or out of range
+ */
+static inline int32_t SwtDataBandSize(const SWTDAT *swtdat, int32_t band) {
+  return swtdat == NULL ? 0
+       : band < 0 ? swtdat->capacity
+       : band > swtdat->levels ? 0
+       : swtdat->framesize;
+}
+
+/** @brief Get the frame coefficient data.
+ *  @param swtdat frame to inspect, may be NULL
+ *  @return coefficient data, or NULL if unavailable
+ */
+static inline const cs_float *GetSwtData(const SWTDAT *swtdat) {
+  return swtdat != NULL && swtdat->frame.auxp != NULL
+             ? (const cs_float *) swtdat->frame.auxp : NULL;
+}
+
+/**@}*/
+
 static inline char le_test() {
   union _le {
     char c[2];
@@ -1123,6 +1317,29 @@ typedef struct _CSOUND_UTIL {
 */
 #ifdef __BUILDING_LIBCSOUND
 #include "cs_internal.h"
+
+typedef struct dag_active_snapshot {
+  int32_t count;
+  long retired_epoch;
+  struct dag_active_snapshot *next_retired;
+  INSDS *items[1];
+} DAG_ACTIVE_SNAPSHOT;
+
+#ifdef PARCS
+const DAG_ACTIVE_SNAPSHOT *dag_load_active_snapshot(CSOUND *csound);
+int32_t dag_publish_active_snapshot_locked(CSOUND *csound);
+void dag_cleanup_active_snapshots(CSOUND *csound);
+void dag_set_snapshot_alloc_for_test(void *(*alloc_fn)(size_t));
+#endif
+#endif
+
+#if defined(__BUILDING_LIBCSOUND) && !defined(MSVC) && \
+    defined(HAVE_ATOMIC_BUILTIN) && __GCC_ATOMIC_INT_LOCK_FREE == 2 && \
+    (__GCC_ATOMIC_LLONG_LOCK_FREE != 2 || defined(__i386__))
+#define CSOUND_SPLIT_ENGINE_CLOCK
+typedef struct {
+  uint32_t sequence, low, high;
+} ENGINE_CLOCK_WORDS;
 #endif
 
 /**
@@ -1311,12 +1528,12 @@ struct CSOUND_ {
   /** @name PVOC-EX system */
   /**@{ */
   int32_t (*PVOC_CreateFile)(CSOUND *, const char *, uint32, uint32, uint32,
-                             uint32, int32, int32_t, int32_t, float, float *,
+                             uint32, int32, int32_t, int32_t, cs_float32, cs_float32 *,
                              uint32);
   int32_t (*PVOC_OpenFile)(CSOUND *, const char *, void *, void *);
   int32_t (*PVOC_CloseFile)(CSOUND *, int32_t);
-  int32_t (*PVOC_PutFrames)(CSOUND *, int32_t, const float *, int32);
-  int32_t (*PVOC_GetFrames)(CSOUND *, int32_t, float *, uint32);
+  int32_t (*PVOC_PutFrames)(CSOUND *, int32_t, const cs_float32 *, int32);
+  int32_t (*PVOC_GetFrames)(CSOUND *, int32_t, cs_float32 *, uint32);
   int32_t (*PVOC_FrameCount)(CSOUND *, int32_t);
   int32_t (*PVOC_fseek)(CSOUND *, int32_t, int32_t);
   const char *(*PVOC_ErrorString)(CSOUND *);
@@ -1582,24 +1799,35 @@ struct CSOUND_ {
                                     const CSOUND_STRUCT_MEMBER *, size_t);
   /**@}*/
 
+  /** Output drivers only. Pass 1 immediately before a blocking device wait.
+      A nonzero result requires a matching 0 on the same thread before any
+      other engine access. Never invoke host or opcode code during a wait. */
+  int32_t (*SetOutputWait)(CSOUND *, int32_t);
+
   /** @name Placeholders
       To allow the API to grow while maintaining backward binary compatibility.
    */
   /**@{ */
-  SUBR dummyfn_2[45];
+  SUBR dummyfn_2[44];
   /**@}*/
 #ifdef __BUILDING_LIBCSOUND
   /* ------- private data (not to be used by hosts or externals) ------- */
   /** @name Private Data
       Private Data in the CSOUND struct to be used internally by the Csound
       library and should be hidden from plugins.
-      If a new variable member is needed by the library, add it below, as a
-      private data member. If access is required solely by plugins (and not
-      internally by the library), use the CreateGlobalVariable() etc. interface,
-      instead of adding to CSOUND.
+      Within a released major version, preserve the type, size, alignment,
+      order, and offset of every existing private member. Rearranging these
+      fields breaks the ABI even though plugins should not access them.
+      Append new private members only at the end of the entire private data
+      section, after all existing fields, not at the end of a topic group.
+      See docs/ABI_API_COMPATIBILITY.md for the compatibility rules.
+
+      If access is required solely by plugins (and not internally by the
+      library), use the CreateGlobalVariable() etc. interface, instead of
+      adding to CSOUND.
 
       If you find that a plugin needs to access existing private data,
-      first check above for an existing interface; if none is available,
+      first check above for an existing interface. If none is available,
       add one. Please avoid giving full access, or allowing plugins to
       change the values of private members, by using one of the two methods
       below:
@@ -1749,8 +1977,8 @@ struct CSOUND_ {
   CORFIL *scstr;                                             /* score reader corfile */
   CORFIL *expanded_orc;                                      /* preprocessed orchestra source */
   CORFIL *expanded_sco;                                      /* preprocessed score source */
-  CORFIL *playscore;                                         /* realtime score playback corfile */
-  FILE *scoreout;                                            /* score output file */
+  void *reserved_playscore;                                  /* reserved for ABI layout compatibility */
+  FILE *reserved_scoreout;                                   /* reserved for ABI layout compatibility */
   EVTBLK *currevent;                                         /* current event block */
   EVTBLK evt;                                                /* working event block */
   EVTBLK *init_event;                                        /* event used during initialisation */
@@ -1764,7 +1992,7 @@ struct CSOUND_ {
   int32_t perferrcnt;                                        /* performance error count */
   int32_t total_assert_cnt;                                  /* total number of unit-test assertions */
   int32_t warped;                                            /* score warping active flag */
-  int32_t jumpset;                                           /* setjmp target is active */
+  int32_t unused_jumpset;                                    /* unused; preserves the private CSOUND layout */
   int32_t inZero;                                            /* compiling or running global instrument 0 */
   int32_t orcLineOffset;                                     /* lines before the orchestra in the CSD */
   int32_t scoLineOffset;                                     /* lines before the score in the CSD */
@@ -1772,13 +2000,13 @@ struct CSOUND_ {
   char *xfilename;                                           /* CSD file name */
   int32_t score_parser;                                      /* selected score parser */
   char *score_srt;                                           /* sorted score text */
-  char *op;                                                  /* current command-line option */
-  int32_t mode;                                              /* current operating mode */
+  char *op;                                                  /* reserved for ABI layout compatibility */
+  int32_t mode;                                              /* reserved for ABI layout compatibility */
   int32_t print_version;                                     /* print version on startup flag */
   char *opcodedir;                                           /* opcode search directory */
   int32_t aftouch;                                           /* default MIDI touch value */
   int32_t keep_tmp;                                          /* keep temporary files */
-  uint32_t tempStatus;                                       /* temporary-file tracking status */
+  uint32_t reserved_tempStatus;                              /* reserved for ABI layout compatibility */
   void *evtFuncChain;                                        /* realtime event function chain */
   EVTNODE *OrcTrigEvts;                                      /* events triggered by the orchestra awaiting start */
   EVTNODE *freeEvtNodes;                                     /* free list of event nodes */
@@ -1808,8 +2036,6 @@ struct CSOUND_ {
   int32_t inChar_;                                           /* next input character */
   int32_t enableMsgAttr;                                     /* message attributes enabled */
   int32_t info_message_request;                              /* information messages requested */
-  int32_t list_structs_request;                              /* --list-structs requested */
-  int32_t list_opcodes_request;                              /* --list-opcodesN or -zN requested: N + 1 */
 
   /* -------- Realtime audio I/O and buffers -------- */
   cs_float *spin;                                            /* input channel buffer */
@@ -1887,8 +2113,6 @@ struct CSOUND_ {
   spin_lock_t rt_event_spinlock;                             /* realtime event registry spinlock */
   spin_lock_t diskin2_async_lock;                            /* diskin2 asynchronous read lock */
   spin_lock_t osc_spinlock;                                  /* OSC message spinlock */
-  spin_lock_t channel_spinlock;                              /* channel registry spinlock */
-  spin_lock_t line_event_spinlock;                           /* line-event buffer spinlock */
   int32_t realtime_locks_initialized;                        /* realtime locks initialised flag */
 
   /* -------- Threads, parallel execution and DAG -------- */
@@ -1900,9 +2124,9 @@ struct CSOUND_ {
   struct dag_t *multiThreadedDag;                            /* parallel execution graph */
   void *barrier1;                                            /* parallel execution barrier 1 */
   void *barrier2;                                            /* parallel execution barrier 2 */
-  struct instr_semantics_t *instCurr;                        /* instrument currently under semantic analysis */
-  struct instr_semantics_t *instRoot;                        /* root of the instrument semantic tree */
-  int32_t inInstr;                                           /* inside an instrument during semantic analysis */
+  void *reserved_instCurr;                                   /* reserved for ABI layout compatibility */
+  void *reserved_instRoot;                                   /* reserved for ABI layout compatibility */
+  int32_t reserved_inInstr;                                  /* reserved for ABI layout compatibility */
   int32_t dag_changed;                                       /* execution graph changed flag */
   int32_t dag_num_active;                                    /* number of active graph nodes */
   INSDS **dag_task_map;                                      /* graph node to instrument instance map */
@@ -1980,6 +2204,51 @@ struct CSOUND_ {
   volatile long msg_queue_status;                           /* the last async request's, csoundGetAsyncStatus */
   INSTRTXT **instr0_waiting;                                /* managed queue of globals awaiting init, oldest first */
   int32_t instr0_waiting_count;                             /* pending entries in instr0_waiting */
+  uint64_t csoundCallbackSerial;                            /* serial of the last callback registered */
+  spin_lock_t channel_spinlock;                              /* channel registry spinlock */
+  spin_lock_t line_event_spinlock;                           /* line-event buffer spinlock */
+  MARKED_SECTIONS marked_sections[1024];                     /* the score's marks, 1024 at most */
+  char *line_event_work;                                     /* the lines sense_line takes, its alone */
+  int32_t line_event_work_size;                              /* allocated size of line_event_work */
+  int32_t list_structs_request;                              /* --list-structs requested */
+  int32_t list_opcodes_request;                              /* --list-opcodesN or -zN requested: N + 1 */
+  int32_t init_thread_jump;                                  /* a jump the realtime init thread took: the performance makes it */
+  void *failed_modules;                                      /* libraries whose csoundModuleCreate failed, closed by csoundDestroy */
+  volatile long score_rewinds;                               /* rewinds of the score: a realtime init queued before the last is dropped */
+  volatile long score_rewind_request;                        /* rewinds the realtime init thread asked for, counted as the asking inits end */
+  volatile long score_rewind_served;                         /* score_rewind_request when a rewind was last made: the performance makes one while they differ */
+  EVTNODE *rewind_events;                                    /* what the asking inits scheduled after they asked: the rewind puts it in */
+  volatile long rewind_asking;                               /* realtime init items that asked for a rewind and run: no line is read */
+  volatile long score_rewinds_done;                          /* score_rewinds when the last rewind was done: one runs while they differ */
+  uint64_t alloc_queue_queued;                               /* realtime allocation requests queued: the last one's seq */
+  uint64_t alloc_queue_work_seq;                             /* the seq of the request the worker took */
+  uint64_t score_turnoff_ticket;                             /* alloc_queue_queued when the score's turnoff first waited */
+  int32_t score_turnoff_waiting;                             /* the score's turnoff waits, with its ticket */
+  int32_t alloc_queue_work_insno;                            /* the instr of the note that request inits, until it completes, or 0 */
+  cs_float alloc_queue_work_p1;                              /* and that note's p1 */
+  int32_t alloc_queue_work_note;                             /* that request has a p1: it starts or ties a note, it is no reinit */
+  int32_t preserve_subnormals;                              /* preserve subnormal inputs and results on x86 */
+  volatile long opcode_active_callbacks;                    /* opcode object callbacks that may read setp slots */
+  void *opcode_retired_head;                                 /* opcode storage awaiting reclamation */
+  void *opcode_retired_backlog;                              /* retired nodes left by a bounded pass */
+  uint32_t opcode_reclaim_busy;                              /* one consumer per Csound instance */
+  /* Append new private fields at the very end to preserve CSOUND ABI offsets. */
+  ORC_DELIMITER_SCAN orcScan;                                /* stateful scanner for live orchestra blocks */
+  int32_t lineventDiscardLine;                               /* discarding remainder of oversized -L line */
+  struct provisional_struct_entry *provisionalStructs;       /* uncommitted parsed struct types */
+  struct dag_active_snapshot *dag_active_snapshot;           /* published active-chain snapshot for busy-lock PARCS fallback */
+  struct dag_active_snapshot *dag_active_retired;            /* retired active-chain snapshots awaiting epoch reclamation */
+  struct provisional_instr_entry *provisionalInstrs;         /* uncommitted parsed named instruments */
+  volatile long opcode_def_generation;                       /* registry and shadowing changes */
+  volatile long opcode_def_scanned_generation;               /* completed OpcodeDef scan */
+  OENTRIES *published_init_entries;                          /* latest exposed constructor snapshot */
+  const OENTRY *builtin_variadic_out;                        /* original out.a registration */
+  long parcs_jump;                                           /* fatal exit waiting for the PARCS barrier */
+  int32_t parcs_perf_error;                                  /* note turnoff pending after a partition */
+  int32_t parcs_instance_lock;                               /* instance lifecycle lock in non-realtime PARCS */
+#ifdef CSOUND_SPLIT_ENGINE_CLOCK
+  ENGINE_CLOCK_WORDS kcounter_words, global_kcounter_words, icurTimeSamples_words;
+#endif
   /*struct CSOUND_ **self;*/
   /**@}*/
 #endif /* __BUILDING_LIBCSOUND */

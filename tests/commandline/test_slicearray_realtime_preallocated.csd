@@ -33,7 +33,9 @@ instr 1
   aSource[1] = 20
   aSource[2] = 30
 
-  kCycle timeinstk
+  ; Realtime init and the first performance pass can share a clock tick.
+  kCycle init 0
+  kCycle += 1
   kLength lenarray aSlice
   kLastIndex init 2
   if kCycle == 1 && kLength != 1 then

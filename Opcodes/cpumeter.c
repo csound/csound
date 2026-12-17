@@ -46,6 +46,7 @@
 #include <mach/mach_host.h>
 #endif
 
+#if !defined(CSOUND_WASI_BROWSER)
 #define MAXCPUOUTPUTS 32
 
 typedef struct {
@@ -218,6 +219,13 @@ static int32_t cpupercent(CSOUND *csound, CPUMETER *p)
     }
     return OK;
 }
+#endif
+
+#if defined(CSOUND_WASI_BROWSER)
+cs_float64 csoundWasiJsMonotonicTime(void)
+    __attribute__((__import_module__("env"),
+                   __import_name__("csoundWasiJsMonotonicTime")));
+#endif
 
 typedef struct {
     OPDS   h;
@@ -227,7 +235,9 @@ typedef struct {
 static int32_t
 systime(CSOUND *csound, SYST *p){
     IGN(csound);
-#if HAVE_CLOCK_GETTIME
+#if defined(CSOUND_WASI_BROWSER)
+    *p->ti = (cs_float) round(csoundWasiJsMonotonicTime());
+#elif HAVE_CLOCK_GETTIME
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     *p->ti = round((ts.tv_sec + ts.tv_nsec/1.e9)*1000);
@@ -238,8 +248,10 @@ systime(CSOUND *csound, SYST *p){
 }
 
 static OENTRY cpumeter_localops[] = {
+#if !defined(CSOUND_WASI_BROWSER)
   { "cpumeter",   sizeof(CPUMETER),   0, "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "i",
     (SUBR)cpupercent_init, (SUBR)cpupercent, (SUBR)deinit_cpupercent },
+#endif
 { "systime", sizeof(SYST),0,  "k",    "", (SUBR)systime, (SUBR)systime},
 { "systime", sizeof(SYST),0,  "i",    "", (SUBR)systime}
 };

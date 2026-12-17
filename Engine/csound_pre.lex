@@ -29,6 +29,7 @@
 #include <float.h>
 #include "csoundCore.h"
 #include "corfile.h"
+#include "csound_pre_shared.h"
 #include <inttypes.h>
 
 #ifdef USE_DOUBLE
@@ -48,25 +49,27 @@ static int macro_input(yyscan_t);
 static void do_macro_arg(CSOUND *, char *, yyscan_t);
 static void do_macro(CSOUND *, char *, yyscan_t);
 static void do_umacro(CSOUND *, char *, yyscan_t);
-static void do_umacroq(CSOUND *, char *, yyscan_t);
 static void do_ifdef(CSOUND *, char *, yyscan_t);
 static void do_ifdef_skip_code(CSOUND *, yyscan_t);
 static void do_function(CSOUND*, char *, CORFIL*, int32_t);
-//static void print_csound_predata(CSOUND *,char *,yyscan_t);
+static void pre_push_buffer(CSOUND *, yyscan_t);
+static void pre_scan_string(const char *, yyscan_t);
+static void pre_pop_buffer(yyscan_t);
 static void csound_pre_line(CSOUND *, CORFIL*, yyscan_t);
-//static void delete_macros(CSOUND*, yyscan_t);
 #include "parse_param.h"
 
 #define YY_EXTRA_TYPE  PRE_PARM *
 #define PARM    yyget_extra(yyscanner)
+#define YY_INPUT(buf, result, max_size) ((result) = 0)
+static void pre_fatal(yyscan_t, const char *);
+#define YY_FATAL_ERROR(msg) pre_fatal(yyscanner, msg)
 
-#define YY_USER_INIT {csound_pre_scan_string(csound->orchstr->body, yyscanner); \
+#define YY_USER_INIT {pre_scan_string(csound->orchstr->body, yyscanner); \
     csound_preset_lineno(PARM->line, yyscanner);                        \
-    yyg->yy_flex_debug_r=1; PARM->macro_stack_size = 0;                 \
+    PARM->macro_stack_size = 0;                                         \
     PARM->alt_stack = NULL; PARM->macro_stack_ptr = 0;                  \
-    PARM->path = (char *)PARM->initial_path;                                   \
+    PARM->path = (char *)PARM->initial_path;                           \
   }
-static MACRO *find_definition(MACRO *, char *);
 
 #define S_INC (10)
 /* The longest #include or #includestr name, with its NUL: a longer one is
@@ -178,6 +181,7 @@ QNAN            "qnan"[ \t]*\(
 %x macro
 %x umacro
 %x ifdef
+%x rstr
 
 %%
 
@@ -238,6 +242,69 @@ QNAN            "qnan"[ \t]*\(
                     PARM->isinclude = 0;
                   }
                 }
+"R{"            {
+                  corfile_puts(csound, yytext, csound->expanded_orc);
+                  if (PARM->isString != 1) {
+                    PARM->rstr_depth = 0;
+                    BEGIN(rstr);
+                  }
+                }
+<rstr>{
+  "R{"          {
+                  PARM->rstr_depth++;
+                  corfile_puts(csound, yytext, csound->expanded_orc);
+                }
+  "}R"          {
+                  corfile_puts(csound, yytext, csound->expanded_orc);
+                  if (PARM->rstr_depth > 0)
+                    PARM->rstr_depth--;
+                  else
+                    BEGIN(INITIAL);
+                }
+  {NEWLINE}     {
+                  corfile_putc(csound, '\n', csound->expanded_orc);
+                  csound_preset_lineno(1+csound_preget_lineno(yyscanner),
+                                       yyscanner);
+                }
+  .             {
+                  corfile_putc(csound, yytext[0], csound->expanded_orc);
+                }
+  <<EOF>>       {
+                  if (PARM->buffers.count > 0) {
+                    pre_pop_buffer(yyscanner);
+                    PARM->depth--;
+                    if (UNLIKELY(PARM->depth > 1024))
+                      csound->Die(csound, Str("unexpected EOF!\n"));
+                    PARM->llocn = PARM->locn; PARM->locn = make_location(PARM);
+                    if (!PARM->buffers.current) {
+                      corfile_putc(csound, '\0', csound->expanded_orc);
+                      corfile_putc(csound, '\0', csound->expanded_orc);
+                      BEGIN(INITIAL);
+                      return 0;
+                    }
+                    PARM->macro_stack_ptr--;
+                    if (PARM->alt_stack[PARM->macro_stack_ptr].path) {
+                      free(PARM->path);
+                      PARM->path = PARM->alt_stack[PARM->macro_stack_ptr].path;
+                    }
+                    if (PARM->alt_stack[PARM->macro_stack_ptr].n != 0) {
+                      csound_pre_free_macro_args(
+                          csound, PARM->alt_stack[PARM->macro_stack_ptr].s,
+                          PARM->alt_stack[PARM->macro_stack_ptr].n);
+                    }
+                    csound_preset_lineno(
+                        PARM->alt_stack[PARM->macro_stack_ptr].line,
+                        yyscanner);
+                    csound_pre_line(csound, csound->expanded_orc, yyscanner);
+                    BEGIN(INITIAL);
+                  } else {
+                    corfile_putc(csound, '\0', csound->expanded_orc);
+                    corfile_putc(csound, '\0', csound->expanded_orc);
+                    BEGIN(INITIAL);
+                    return 0;
+                  }
+                }
+}
 {XSTR}          {
                   char c, *str = yytext;
                   if (PARM->isString == 1)
@@ -257,7 +324,7 @@ QNAN            "qnan"[ \t]*\(
 {MACRONAME}|{MACRONAMED}     {
                    MACRO     *mm = csound->orc_macros;
                    //printf("macro name >>%s<<\n", yytext);
-                   mm = find_definition(mm, yytext+1);
+                   mm = csound_pre_find_definition(mm, yytext+1);
                    if (UNLIKELY(mm == NULL)) {
                      csound->Message(csound,Str("Undefined macro: '%s'"), yytext);
                      //csound->LongJmp(csound, 1);
@@ -283,16 +350,16 @@ QNAN            "qnan"[ \t]*\(
                      PARM->alt_stack[PARM->macro_stack_ptr].path = NULL;
                      PARM->alt_stack[PARM->macro_stack_ptr].included = 0;
                      PARM->alt_stack[PARM->macro_stack_ptr++].s = NULL;
-                     yypush_buffer_state(YY_CURRENT_BUFFER, yyscanner);
+                     pre_push_buffer(csound, yyscanner);
                      csound_preset_lineno(1, yyscanner);
                      if (UNLIKELY(PARM->depth>1022)) {
-                       csound->Message(csound,
-                                       Str("macros/include nested too deep: "));
+                       csound->ErrorMsg(csound,
+                                        Str("macros/include nested too deep: "));
                        csound->LongJmp(csound, 1);
                      }
                      PARM->lstack[++PARM->depth] =
                        (strchr(mm->body,'\n') ?file_to_int(csound, yytext) : 63);
-                     yy_scan_string(mm->body, yyscanner);
+                     pre_scan_string(mm->body, yyscanner);
                      /* csound->DebugMsg(csound,"%p\n", YY_CURRENT_BUFFER); */
                    }
                 }
@@ -304,7 +371,7 @@ QNAN            "qnan"[ \t]*\(
                    //csound->DebugMsg(csound,"Macro with arguments call %s\n",
                    //                 yytext);
                    yytext[yyleng-1] = '\0';
-                   mm = find_definition(mm, yytext+1);
+                   mm = csound_pre_find_definition(mm, yytext+1);
                    if (UNLIKELY(mm == NULL)) {
                      csound->Message(csound,Str("Undefined macro: '%s'"), yytext);
                      corfile_puts(csound, "$error", csound->expanded_orc);
@@ -331,8 +398,8 @@ QNAN            "qnan"[ \t]*\(
                        }
                        csound->DebugMsg(csound,"Arg %d: %s\n", j+1, mm->arg[j]);
                        strcpy(nn->name, mm->arg[j]);
-                       csound->Message(csound, "defining argument %s ",
-                                       nn->name);
+                       csound->DebugMsg(csound, "defining argument %s ",
+                                          nn->name);
                        i = 0;
                        nn->body = (char*) csound->Malloc(csound, 100);
                        if (UNLIKELY(nn->body == NULL)) {
@@ -342,6 +409,15 @@ QNAN            "qnan"[ \t]*\(
                        while (1) {
                          c = macro_input(yyscanner);
                          if (cnt==0 && ( c==term || c==trm1)) break;
+                         if (UNLIKELY(c == EOF || c == '\0')) {
+                           nn->body[i] = '\0';
+                           csound->Message(csound,
+                                           Str("Missing argument "
+                                               "terminator\n%.98s"),
+                                           nn->body);
+                           corfile_puts(csound, "$error", csound->expanded_orc);
+                           err = 1; break;
+                         }
                          if (UNLIKELY(cnt==0 && c == ')')) {
                            csound->Message(csound,
                                            Str("Too few arguments to macro\n"));
@@ -350,32 +426,33 @@ QNAN            "qnan"[ \t]*\(
                          }
                          if (c=='(') cnt++;
                          if (c==')') cnt--;
-                         if (c == '\\') {
-                           int newc = macro_input(yyscanner);
-                           if (newc == ')')
-                             nn->body[i++] = c;
-                           c = newc;
-                         }
-                         if (UNLIKELY(i > 98)) {
-                           csound->Message(csound,
-                                           Str("Missing argument "
-                                               "terminator\n%.98s"),
-                                           nn->body);
-                           corfile_puts(csound, "$error", csound->expanded_orc);
-                           err = 1; break;
-                         }
-                         nn->body[i++] = c;
-                         if (UNLIKELY(i >= size)) {
+                         if (UNLIKELY(i + 2 >= size)) {
                            nn->body = csound->ReAlloc(csound, nn->body,
-                                                      size += 100);
+                                                      size *= 2);
                            if (UNLIKELY(nn->body == NULL)) {
                              csound->Message(csound, Str("Memory exhausted"));
                              csound->LongJmp(csound, 1);
                            }
                          }
+                         if (c == '\\') {
+                           int newc = macro_input(yyscanner);
+                           if (UNLIKELY(newc == EOF || newc == '\0')) {
+                             nn->body[i] = '\0';
+                             csound->Message(csound,
+                                             Str("Missing argument "
+                                                 "terminator\n%.98s"),
+                                             nn->body);
+                             corfile_puts(csound, "$error", csound->expanded_orc);
+                             err = 1; break;
+                           }
+                           if (newc == ')')
+                             nn->body[i++] = c;
+                           c = newc;
+                         }
+                         nn->body[i++] = c;
                        }
                        nn->body[i] = '\0';
-                       csound->Message(csound, "as...#%s#\n", nn->body);
+                       csound->DebugMsg(csound, "as...#%s#\n", nn->body);
                        nn->acnt = 0;       /* No arguments for arguments */
                        nn->next = csound->orc_macros;
                        csound->orc_macros = nn;
@@ -420,11 +497,11 @@ QNAN            "qnan"[ \t]*\(
                        PARM->alt_stack[PARM->macro_stack_ptr].s = NULL;
                        //csound->DebugMsg(csound,"Push %p macro stack\n",
                        //                 csound->orc_macros);
-                       yypush_buffer_state(YY_CURRENT_BUFFER, yyscanner);
+                       pre_push_buffer(csound, yyscanner);
                        csound_preset_lineno(1, yyscanner);
                        if (UNLIKELY(PARM->depth>1022)) {
-                         csound->Message(csound,
-                                         Str("macros/include nested too deep: "));
+                         csound->ErrorMsg(csound,
+                                          Str("macros/include nested too deep: "));
                          corfile_puts(csound, "$error", csound->expanded_orc);
                          err = 1;
                        }
@@ -432,7 +509,7 @@ QNAN            "qnan"[ \t]*\(
                      if (!err) {
                        PARM->lstack[++PARM->depth] =
                          (strchr(mm->body,'\n') ?file_to_int(csound, mname) : 63);
-                       yy_scan_string(mm->body, yyscanner);
+                       pre_scan_string(mm->body, yyscanner);
                        csound_preset_lineno(0, yyscanner); /* for Valgrind */
                      }
                      if (PARM->pending_arguments != NULL) {
@@ -475,7 +552,7 @@ QNAN            "qnan"[ \t]*\(
                   int n;
                   /* csound->DebugMsg(csound,"*********Leaving buffer %p\n", */
                   /*                  YY_CURRENT_BUFFER); */
-                  yypop_buffer_state(yyscanner);
+                  pre_pop_buffer(yyscanner);
                   PARM->depth--;
                   if (UNLIKELY(PARM->depth > 1024))
                     csound->Die(csound, Str("unexpected EOF!\n"));
@@ -483,9 +560,9 @@ QNAN            "qnan"[ \t]*\(
                   /* csound->DebugMsg(csound,"%s(%d): loc=%Ld; lastloc=%Ld\n", */
                   /*                  __FILE__, __LINE__, */
                   /*        PARM->llocn, PARM->locn); */
-                  if ( !YY_CURRENT_BUFFER ) yyterminate();
+                  if ( !PARM->buffers.current ) yyterminate();
                   csound->DebugMsg(csound,"End of input; popping to %p\n",
-                          YY_CURRENT_BUFFER);
+                          PARM->buffers.current);
                   n = PARM->alt_stack[--PARM->macro_stack_ptr].n;
                   if (PARM->alt_stack[PARM->macro_stack_ptr].path) {
                     //printf("restoring path from %s to %s\n",
@@ -535,7 +612,8 @@ QNAN            "qnan"[ \t]*\(
                                       yytext);
                   /* print_csound_predata(csound, "Before do_macro_arg",
                                           yyscanner); */
-                  do_umacroq(csound, yytext, yyscanner);
+                  csound_pre_undef_macro_quiet(csound, &csound->orc_macros,
+                                               yytext);
                   do_macro_arg(csound, yytext, yyscanner);
                   //print_csound_predata(csound,"After do_macro_arg", yyscanner);
                   BEGIN(INITIAL);
@@ -543,7 +621,8 @@ QNAN            "qnan"[ \t]*\(
 <macro>{MACRO} {
                   csound->DebugMsg(csound,"Define macro %s\n", yytext);
                   /* print_csound_predata(csound,"Before do_macro", yyscanner); */
-                  do_umacroq(csound, yytext, yyscanner);
+                  csound_pre_undef_macro_quiet(csound, &csound->orc_macros,
+                                               yytext);
                   do_macro(csound, yytext, yyscanner);
                   //print_csound_predata(csound,"After do_macro", yyscanner);
                   BEGIN(INITIAL);
@@ -699,6 +778,41 @@ QNAN            "qnan"[ \t]*\(
 .               { corfile_putc(csound, yytext[0], csound->expanded_orc); }
 
 %%
+static void pre_fatal(yyscan_t yyscanner, const char *msg)
+{
+    PRE_PARM *parm = yyscanner ? yyget_extra(yyscanner) : NULL;
+    if (parm != NULL && parm->csound != NULL) {
+      parm->csound->ErrorMsg(parm->csound, "%s\n", msg);
+      parm->csound->LongJmp(parm->csound, 1);
+    }
+    abort();
+}
+
+static void pre_push_buffer(CSOUND *csound, yyscan_t yyscanner)
+{
+    scanner_buffers_push(csound, &PARM->buffers);
+}
+
+static void pre_scan_string(const char *text, yyscan_t yyscanner)
+{
+    PARM->buffers.current = yy_scan_string(text, yyscanner);
+}
+
+static void pre_pop_buffer(yyscan_t yyscanner)
+{
+    SCANNER_BUFFERS *buffers = &PARM->buffers;
+    YY_BUFFER_STATE current = buffers->current;
+    YY_BUFFER_STATE parent =
+      buffers->count ? buffers->parents[--buffers->count] : NULL;
+    if (current != parent) {
+      if (current != NULL)
+        yy_delete_buffer(current, yyscanner);
+      if (parent != NULL)
+        yy_switch_to_buffer(parent, yyscanner);
+    }
+    buffers->current = parent;
+}
+
 void comment(yyscan_t yyscanner)              /* Skip until nextline */
 {
     char c;
@@ -706,8 +820,6 @@ void comment(yyscan_t yyscanner)              /* Skip until nextline */
     while ((c = input(yyscanner)) != '\n' && c != '\r') { /* skip */
       int cc = (int) c;
       if (UNLIKELY(cc == EOF || c == '\0')) {
-        YY_CURRENT_BUFFER_LVALUE->yy_buffer_status =
-          YY_BUFFER_EOF_PENDING;
         return;
       }
     }
@@ -715,9 +827,6 @@ void comment(yyscan_t yyscanner)              /* Skip until nextline */
       int cc = (int) c;
       if (LIKELY(cc != EOF && c != '\0'))
         unput(c);
-      else
-        YY_CURRENT_BUFFER_LVALUE->yy_buffer_status =
-          YY_BUFFER_EOF_PENDING;
     }
     csound_preset_lineno(1+csound_preget_lineno(yyscanner),yyscanner);
 }
@@ -725,7 +834,6 @@ void comment(yyscan_t yyscanner)              /* Skip until nextline */
 void do_comment(yyscan_t yyscanner)              /* Skip until * and / chars */
 {
     int c;
-    struct yyguts_t *yyg = (struct yyguts_t*)yyscanner;
  TOP:
     c = input(yyscanner);
     switch (c) {
@@ -751,23 +859,11 @@ void do_comment(yyscan_t yyscanner)              /* Skip until * and / chars */
       }
     case EOF:
     ERR:
-      YY_CURRENT_BUFFER_LVALUE->yy_buffer_status =
-        YY_BUFFER_EOF_PENDING;
       return;
     default:
       goto TOP;
     }
 }
-#ifndef WIN32
-int isDir(char *path) {
-   struct stat statbuf;
-   if (stat(path, &statbuf) != 0)
-       return 0;
-   return S_ISDIR(statbuf.st_mode);
-}
-#else
-int isDir(char *path) { return 0;}
-#endif
 
 /* The rest of a directive's line: to its newline, or to the end of the
    text, where waiting for a newline alone never ended. */
@@ -783,7 +879,6 @@ void do_include(CSOUND *csound, int term, yyscan_t yyscanner)
     int p=0;
     int c;
     CORFIL *cf;
-    struct yyguts_t *yyg = (struct yyguts_t*)yyscanner;
     while ((c=input(yyscanner))!=term) {
       if (c=='\n' || c==EOF || c=='\0') {
         csound->Warning(csound, Str("Ill formed #include ignored\n"));
@@ -809,7 +904,7 @@ void do_include(CSOUND *csound, int term, yyscan_t yyscanner)
     csound->DebugMsg(csound,"line %d at end of #include line\n",
                      csound_preget_lineno(yyscanner));
     csound->DebugMsg(csound,"reading included file \"%s\"\n", buffer);
-    if (UNLIKELY(isDir(buffer)))
+    if (UNLIKELY(csound_pre_is_dir(buffer)))
       csound->Warning(csound, Str("%s is a directory; not including\n"), buffer);
     if (PARM->path && buffer[0]!= DIRSEP) { // if nested included directories
       char tmp[2*INCLUDE_NAME_SIZE];
@@ -866,8 +961,8 @@ void do_include(CSOUND *csound, int term, yyscan_t yyscanner)
     else PARM->alt_stack[PARM->macro_stack_ptr].path = NULL;
     PARM->alt_stack[PARM->macro_stack_ptr].included = 1;
     PARM->alt_stack[PARM->macro_stack_ptr++].s = NULL;
-    csound_prepush_buffer_state(YY_CURRENT_BUFFER, yyscanner);
-    csound_pre_scan_string(cf->body, yyscanner);
+    pre_push_buffer(csound, yyscanner);
+    pre_scan_string(cf->body, yyscanner);
     corfile_rm(csound, &cf);
     csound->DebugMsg(csound,"Set line number to 1\n");
     csound_preset_lineno(1, yyscanner);
@@ -878,7 +973,6 @@ void  do_new_include(CSOUND *csound, yyscan_t yyscanner)
     char buffer[INCLUDE_NAME_SIZE];
     CORFIL *cf = csound->expanded_orc;
     int p = cf->p-2;
-    struct yyguts_t *yyg = (struct yyguts_t*)yyscanner;
 
     //printf("*** in do_new_include\n");
     cf->body[p+1] = '\0';
@@ -903,12 +997,13 @@ void  do_new_include(CSOUND *csound, yyscan_t yyscanner)
     csound->DebugMsg(csound,"line %d at end of #include line\n",
                      csound_preget_lineno(yyscanner));
     csound->DebugMsg(csound,"reading included file \"%s\"\n", buffer);
-    if (UNLIKELY(isDir(buffer)))
+    if (UNLIKELY(csound_pre_is_dir(buffer)))
       csound->Warning(csound, Str("%s is a directory; not including\n"), buffer);
     if (PARM->path && buffer[0]!=DIRSEP) {
       char tmp[2*INCLUDE_NAME_SIZE];
       snprintf(tmp, sizeof(tmp), "%s/%s", PARM->path, buffer);
-      cf = copy_to_corefile(csound, tmp, "INCDIR", 0);
+      if ((cf = copy_to_corefile(csound, tmp, "INCDIR", 0))==NULL)
+        cf = copy_to_corefile(csound, buffer, "INCDIR", 0);
     }
     else cf = copy_to_corefile(csound, buffer, "INCDIR", 0);
     if (UNLIKELY(cf == NULL)) {
@@ -956,8 +1051,8 @@ void  do_new_include(CSOUND *csound, yyscan_t yyscanner)
     else PARM->alt_stack[PARM->macro_stack_ptr].path = NULL;
     PARM->alt_stack[PARM->macro_stack_ptr].included = 1;
     PARM->alt_stack[PARM->macro_stack_ptr++].s = NULL;
-    csound_prepush_buffer_state(YY_CURRENT_BUFFER, yyscanner);
-    csound_pre_scan_string(cf->body, yyscanner);
+    pre_push_buffer(csound, yyscanner);
+    pre_scan_string(cf->body, yyscanner);
     corfile_rm(csound, &cf);
     csound->DebugMsg(csound,"Set line number to 1\n");
     csound_preset_lineno(1, yyscanner);
@@ -1252,81 +1347,30 @@ static void do_macro(CSOUND *csound, char *name0, yyscan_t yyscanner)
 
 static void do_umacro(CSOUND *csound, char *name0, yyscan_t yyscanner)
 {
-    int i,c;
+    int c;
     if (UNLIKELY(csound->oparms->msglevel))
       csound->Message(csound,Str("macro %s undefined\n"), name0);
     csound->DebugMsg(csound, "macro %s undefined\n", name0);
-    if (strcmp(name0, csound->orc_macros->name)==0) {
-      MACRO *mm=csound->orc_macros->next;
-      csoundFree(csound, csound->orc_macros->name); csoundFree(csound, csound->orc_macros->body);
-      for (i=0; i<csound->orc_macros->acnt; i++)
-        csoundFree(csound, csound->orc_macros->arg[i]);
-      csoundFree(csound, csound->orc_macros); csound->orc_macros = mm;
-    }
-    else {
-      MACRO *mm = csound->orc_macros;
-      MACRO *nn = mm->next;
-      while (strcmp(name0, nn->name) != 0) {
-        mm = nn; nn = nn->next;
-        if (UNLIKELY(nn == NULL)) {
-          csound->Message(csound, Str("Undefining undefined macro"));
-          csound->LongJmp(csound, 1);
-        }
-      }
-      csoundFree(csound, nn->name); csoundFree(csound, nn->body);
-      for (i=0; i<nn->acnt; i++)
-        csoundFree(csound, nn->arg[i]);
-      mm->next = nn->next; csoundFree(csound, nn);
+    if (!csound_pre_undef_macro_quiet(csound, &csound->orc_macros, name0)) {
+      csound->Message(csound, Str("Undefining undefined macro"));
+      csound->LongJmp(csound, 1);
     }
     while ((c=input(yyscanner)) != '\n' &&
-           c != EOF && c != '\r'); /* ignore rest of line */
+           c != EOF && c != '\0' && c != '\r'); /* ignore rest of line */
     csound_preset_lineno(1+csound_preget_lineno(yyscanner),yyscanner);
-}
-
-static void do_umacroq(CSOUND *csound, char *name0, yyscan_t yyscanner)
-{
-    int i;
-    MACRO *mm = csound->orc_macros, *last = NULL;
-    while (mm) {
-      if (strcmp(name0, mm->name)==0) {
-        MACRO *nn=mm->next;
-        csoundFree(csound, mm->name); csoundFree(csound, mm->body);
-        for (i=0; i<mm->acnt; i++)
-          csoundFree(csound, mm->arg[i]);
-        csoundFree(csound, mm);
-        if (last) last->next = nn;
-        else csound->orc_macros = nn;
-        return;
-      }
-      last = mm; mm = last->next;
-    }
-    return;
 }
 
 static void do_ifdef(CSOUND *csound, char *name0, yyscan_t yyscanner)
 {
     int c;
-    MACRO *mm;
-    IFDEFSTACK *pp;
-    pp = (IFDEFSTACK*) csound->Calloc(csound, sizeof(IFDEFSTACK));
-    if (UNLIKELY(pp == NULL)) {
-      csound->Message(csound, Str("Memory exhausted"));
-      csound->LongJmp(csound, 1);
-    }
-    pp->prv = PARM->ifdefStack;
-    pp->isDef = PARM->isIfndef;
-    for (mm = csound->orc_macros; mm != NULL; mm = mm->next) {
-      if (strcmp(name0, mm->name) == 0) {
-        pp->isDef ^= (unsigned char) 1;
-        break;
-      }
-    }
-    PARM->ifdefStack = pp;
-    pp->isSkip = pp->isDef ^ (unsigned char) 1;
+    IFDEFSTACK *pp = csound_pre_push_ifdef(csound, &PARM->ifdefStack,
+                                           csound->orc_macros, name0,
+                                           PARM->isIfndef);
     if (pp->isSkip)
       do_ifdef_skip_code(csound, yyscanner);
     else
-      while ((c = input(yyscanner)) != '\n' && c != '\r' && c != EOF);
+      while ((c = input(yyscanner)) != '\n' && c != '\r' &&
+             c != EOF && c != '\0');
 }
 
 static void do_ifdef_skip_code(CSOUND *csound, yyscan_t yyscanner)
@@ -1379,25 +1423,9 @@ static void do_ifdef_skip_code(CSOUND *csound, yyscan_t yyscanner)
         }
       }
     }
-    while (c != '\n' && c != EOF && c != '\r') c = input(yyscanner);
+    while (c != '\n' && c != EOF && c != '\0' && c != '\r')
+      c = input(yyscanner);
 }
-
-#if 0
-static void delete_macros(CSOUND *csound, yyscan_t yyscanner)
-{
-    MACRO * qq = csound->orc_macros;
-    if (qq) {
-      MACRO *mm = qq;
-      while (mm) {
-        csound->Free(csound, mm->body);
-        csound->Free(csound, mm->name);
-        qq = mm->next;
-        csound->Free(csound, mm);
-        mm = qq;
-       }
-    }
-}
-#endif
 
 static void add_math_const_macro(CSOUND *csound, char * name, char *body)
 {
@@ -1447,56 +1475,7 @@ void cs_init_math_constants_macros(CSOUND *csound)
 
 void cs_init_omacros(CSOUND *csound, NAMES *nn)
 {
-    while (nn) {
-      char  *s = nn->mac;
-      char  *p = strchr(s, '=');
-      char  *mname;
-      MACRO *mm;
-
-      if (p == NULL)
-        p = s + strlen(s);
-      if (csound->oparms->msglevel & 7)
-        csound->Message(csound, Str("Macro definition for %*s\n"), (int)(p - s), s);
-      s = strchr(s, ':') + 1;                   /* skip arg bit */
-      if (UNLIKELY(s == NULL || s >= p)) {
-        csound->Die(csound, Str("Invalid macro name for --omacro\n"));
-      }
-      mname = (char*) csound->Malloc(csound, (p - s) + 1);
-      if (UNLIKELY(mname == NULL)) {
-        csound->Message(csound, Str("Memory exhausted"));
-        csound->LongJmp(csound, 1);
-      }
-      strncpy(mname, s, p - s);
-      mname[p - s] = '\0';
-      /* check if macro is already defined */
-      for (mm = csound->orc_macros; mm != NULL; mm = mm->next) {
-        if (strcmp(mm->name, mname) == 0)
-          break;
-      }
-      if (mm == NULL) {
-        mm = (MACRO*) csound->Calloc(csound, sizeof(MACRO));
-        if (UNLIKELY(mm  == NULL)) {
-          csound->Message(csound, Str("Memory exhausted"));
-          csound->LongJmp(csound, 1);
-        }
-        mm->name = mname;
-        mm->next = csound->orc_macros;
-        csound->orc_macros = mm;
-      }
-      else
-        csoundFree(csound, mname);
-      mm->margs = MARGS;    /* Initial size */
-      mm->acnt = 0;
-      if (*p != '\0')
-        p++;
-      mm->body = (char*) csound->Malloc(csound, strlen(p) + 1);
-      if (UNLIKELY(mm->body == NULL)) {
-        csound->Message(csound, Str("Memory exhausted"));
-        csound->LongJmp(csound, 1);
-      }
-      strcpy(mm->body, p);
-      nn = nn->next;
-    }
+    csound_pre_init_cli_macros(csound, &csound->orc_macros, nn, "--omacro");
 }
 
 /* int csound_prewrap(void *yyscanner)  */
@@ -1540,95 +1519,11 @@ static void do_function(CSOUND *csound, char *text, CORFIL *cf,
     return;
 }
 
-static MACRO *find_definition(MACRO *mmo, char *s)
-{
-    MACRO *mm = mmo;
-    if (s[strlen(s)-1]=='.') s[strlen(s)-1]='\0';
-    else if (s[strlen(s)-2]=='.' && s[strlen(s)-1]=='(') {
-      s[strlen(s)-2] = '('; s[strlen(s)-1] = '\0'; }
-    // printf("****Looking for %s strlen=%d\n", s, strlen(s), s[strlen(s)-1]);
-    while (mm != NULL) {  /* Find the definition */
-      //printf("looking at %p(%s) body #%s#\n", mm, mm->name, mm->body);
-      if (!(strcmp(s, mm->name))) break;
-      mm = mm->next;
-    }
-    if (mm == NULL) {
-      mm = mmo;
-      s++;                      /* skip _ */
-    looking:
-      while (*s++!='`') { if (*s=='\0') return NULL; }
-      if (*s++!='`') { s--; goto looking; }
-      //printf("now try looking for %s\n", s);
-      while (mm != NULL) {  /* Find the definition */
-        //printf("looking at %p(%s) body #%s#\n", mm, mm->name, mm->body);
-        if (!(strcmp(s, mm->name))) break;
-        mm = mm->next;
-      }
-    }
-    //if (mm) printf("found body #%s#\n****\n", mm->body);
-    return mm;
-}
 
-
-#if 0
-static void print_csound_predata(CSOUND *csound, char *mesg, void *yyscanner)
-{
-    struct yyguts_t *yyg =(struct yyguts_t*)yyscanner;
-    csound->DebugMsg(csound,"********* %s extra data ************\n", mesg);
-    csound->DebugMsg(csound,"yyscanner = %p\n", yyscanner);
-    csound->DebugMsg(csound,"yyextra_r = %p, yyin_r = %p, yyout_r = %p,"
-                     " yy_buffer_stack_top = %d\n",
-           yyg->yyextra_r, yyg->yyin_r,yyg->yyout_r, yyg->yy_buffer_stack_top);
-    csound->DebugMsg(csound,"yy_buffer_stack_max = %d1, yy_buffer_stack = %p, "
-                     "yy_hold_char = %d '%c'\n",
-           yyg->yy_buffer_stack_max, yyg->yy_buffer_stack, yyg->yy_hold_char,
-           yyg->yy_hold_char);
-    csound->DebugMsg(csound,"yy_n_chars = %d, yyleng_r = %d, yy_c_buf_p = %p %c\n",
-           yyg->yy_n_chars, yyg->yyleng_r, yyg->yy_c_buf_p, *yyg->yy_c_buf_p);
-    csound->DebugMsg(csound,"yy_init = %d, yy_start = %d, "
-                     "yy_did_buffer_switch_on_eof = %d\n",
-           yyg->yy_init, yyg->yy_start, yyg->yy_did_buffer_switch_on_eof);
-    csound->DebugMsg(csound,"yy_start_stack_ptr = %d,"
-                     " yy_start_stack_depth = %d, yy_start_stack = %p\n",
-           yyg->yy_start_stack_ptr, yyg->yy_start_stack_depth, yyg->yy_start_stack);
-
-    csound->DebugMsg(csound,"yy_last_accepting_state = %d, "
-                     "yy_last_accepting_cpos = %p %c\n",
-           yyg->yy_last_accepting_state, yyg->yy_last_accepting_cpos,
-                     *yyg->yy_last_accepting_cpos);
-    csound->DebugMsg(csound,"yylineno_r = %d, yy_flex_debug_r = %d, "
-                     "yytext_r = %p \"%s\", yy_more_flag = %d, yy_more_len = %d\n",
-           yyg->yylineno_r, yyg->yy_flex_debug_r, yyg->yytext_r, yyg->yytext_r,
-                     yyg->yy_more_flag, yyg->yy_more_len);
-    {
-      PRE_PARM* pp = yyg->yyextra_r;
-      printf("macros = %p, isIfndef = %d, isString = %d, line - %d loc = %d\n",
-             pp->macros, pp->isIfndef, pp->isString, pp->line, pp->locn);
-      printf
-        ("llocn = %d dept=%d\n", pp->llocn, pp->depth);
-    }
-    csound->DebugMsg(csound,"*********\n");
-}
-#endif
-
-/* flex's generated destroy clears the current slot before popping it. Clear
-   the buffers here so an error inside nested macro/include buffers frees all
-   of them, including the original source buffer. */
 void csound_pre_delete_buffers(void *yyscanner)
 {
-    struct yyguts_t *yyg = (struct yyguts_t *) yyscanner;
-    YY_BUFFER_STATE previous = NULL;
-    if (yyg->yy_buffer_stack == NULL)
-      return;
-    for (size_t i = yyg->yy_buffer_stack_top + 1; i > 0; --i) {
-      YY_BUFFER_STATE buffer = yyg->yy_buffer_stack[i - 1];
-      yyg->yy_buffer_stack[i - 1] = NULL;
-      /* A failed push/scan can leave the previous buffer in both slots. */
-      if (buffer != NULL && buffer != previous)
-        yy_delete_buffer(buffer, yyscanner);
-      previous = buffer;
-    }
-    yyg->yy_buffer_stack_top = 0;
+    while (PARM->buffers.current != NULL || PARM->buffers.count != 0)
+      pre_pop_buffer(yyscanner);
 }
 
 /* Argument macros are local to one expansion even though lookup uses the

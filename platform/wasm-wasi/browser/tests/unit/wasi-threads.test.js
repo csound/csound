@@ -11,10 +11,28 @@ import {
 } from "../../src/utils/wasi-threads.js";
 import {
   createWasiClockImports,
+  createWasiThreadEnvironment,
   createWasiThreadImports,
 } from "../../src/utils/wasi-threads-imports.js";
 
 const memory = () => new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true });
+function withClockGlobals(overrides, run) {
+  const previous = Object.keys(overrides).map((name) => [
+    name,
+    Object.getOwnPropertyDescriptor(globalThis, name),
+  ]);
+  try {
+    for (const [name, value] of Object.entries(overrides)) {
+      Object.defineProperty(globalThis, name, { value, configurable: true });
+    }
+    return run();
+  } finally {
+    for (const [name, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  }
+}
 const string = (value) => [value.length, ...new TextEncoder().encode(value)];
 const section = (id, bytes) => [id, bytes.length, ...bytes];
 // A real worker instance stores its assigned tid at the shared argument pointer.
@@ -67,6 +85,25 @@ class FakeWorker extends EventTarget {
 }
 
 describe("WASI thread host", () => {
+  it("starts workers when the parent has no performance time origin", async () => {
+    const worker = new FakeWorker();
+    const host = withClockGlobals({ performance: undefined }, () =>
+      createWasiThreadHost({
+        module: threadModule(),
+        memory: memory(),
+        poolSize: 1,
+        createWorker: () => worker,
+      }),
+    );
+    try {
+      worker.ready();
+      await host.ready;
+      assert.equal(worker.data.clockOrigin, undefined);
+    } finally {
+      host.dispose();
+    }
+  });
+
   it("does not admit threads before every worker is ready or above pool capacity", async () => {
     const workers = [];
     const shared = memory();
@@ -244,22 +281,118 @@ describe("WASI thread imports", () => {
     assert.equal(clocks.poll_oneoff(64, 128, 0, 32), 28);
   });
 
-  it("uses the AudioWorklet sample clock when performance is absent", () => {
-    const previousPerformance = Object.getOwnPropertyDescriptor(globalThis, "performance");
-    const previousTime = Object.getOwnPropertyDescriptor(globalThis, "currentTime");
+  it("uses the supplied audio clock for reads and absolute polls", () => {
     const shared = memory();
-    try {
-      delete globalThis.performance;
-      Object.defineProperty(globalThis, "currentTime", { value: 1.5, configurable: true });
-      const clocks = createWasiClockImports({ memory: shared });
-      assert.equal(clocks.clock_time_get(1, BigInt(0), 16), 0);
-      assert.equal(new DataView(shared.buffer).getBigUint64(16, true), BigInt(1500000000));
-    } finally {
-      Object.defineProperty(globalThis, "performance", previousPerformance);
-      if (previousTime) Object.defineProperty(globalThis, "currentTime", previousTime);
-      else delete globalThis.currentTime;
+    const view = new DataView(shared.buffer);
+    for (const performance of [undefined, { now: () => 10 }, { now: () => 10, timeOrigin: 1000 }]) {
+      withClockGlobals({ performance, currentTime: 1.5, Date: { now: () => 1_700_000_000_000 } }, () => {
+        const clocks = createWasiClockImports({
+          memory: shared,
+          monotonicNow: () => globalThis.currentTime * 1000,
+        });
+        const environment = createWasiThreadEnvironment({ memory: shared, postMessage: () => {} });
+        assert.equal(environment.csoundWasiJsMonotonicTime(), performance ? 10 : 0);
+        assert.equal(clocks.clock_time_get(1, 0n, 16), 0);
+        assert.equal(view.getBigUint64(16, true), 1_500_000_000n);
+
+        view.setUint32(80, 1, true);
+        view.setBigUint64(88, 1_499_000_000n, true);
+        view.setUint16(104, 1, true);
+        assert.equal(clocks.poll_oneoff(64, 128, 1, 32), 0);
+        assert.equal(view.getUint32(32, true), 1);
+      });
     }
   });
+
+  it("keeps the host clock nondecreasing when Date.now moves backward", () => {
+    let wallTime = 1_700_000_000_000;
+    withClockGlobals({ performance: undefined, Date: { now: () => wallTime } }, () => {
+      const { csoundWasiJsMonotonicTime: read } = createWasiThreadEnvironment({
+        memory: memory(),
+        postMessage: () => {},
+      });
+      assert.equal(read(), 0);
+      wallTime += 15;
+      assert.equal(read(), 15);
+      wallTime -= 10;
+      assert.equal(read(), 15);
+      wallTime += 15;
+      assert.equal(read(), 20);
+    });
+  });
+
+  it("uses local performance.now when no time origin is available", () => {
+    const shared = memory();
+    const view = new DataView(shared.buffer);
+    let milliseconds = 12.5;
+    const performance = {
+      now() {
+        assert.equal(this, performance);
+        return milliseconds;
+      },
+    };
+    withClockGlobals({ performance, currentTime: 1.5 }, () => {
+      for (const clockOrigin of [undefined, 1000]) {
+        milliseconds = 12.5;
+        const clocks = createWasiClockImports({ memory: shared, clockOrigin });
+        assert.equal(clocks.clock_time_get(1, 0n, 16), 0);
+        const deadline = view.getBigUint64(16, true);
+        assert.equal(deadline, 12_500_000n);
+
+        milliseconds = 13;
+        assert.equal(clocks.clock_time_get(1, 0n, 16), 0);
+        assert.equal(view.getBigUint64(16, true), 13_000_000n);
+        view.setUint32(80, 1, true);
+        view.setBigUint64(88, deadline, true);
+        view.setUint16(104, 1, true);
+        assert.equal(clocks.poll_oneoff(64, 128, 1, 32), 0);
+        assert.equal(view.getUint32(32, true), 1);
+      }
+    });
+  });
+
+  it("uses a finite local time origin to rebase worker clock readings", () => {
+    const shared = memory();
+    const view = new DataView(shared.buffer);
+    const timeOrigin = 1_700_000_000_250;
+    const performance = { timeOrigin, now: () => 12.5 };
+    withClockGlobals({ performance }, () => {
+      for (const [clockOrigin, expected] of [
+        [undefined, 12_500_000n],
+        [timeOrigin - 250, 262_500_000n],
+      ]) {
+        const clocks = createWasiClockImports({ memory: shared, clockOrigin });
+        assert.equal(clocks.clock_time_get(1, 0n, 16), 0);
+        assert.equal(view.getBigUint64(16, true), expected);
+      }
+    });
+  });
+
+  it("provides a parent-aligned f64 host clock to Wasm workers", () => {
+    const module = new WebAssembly.Module(
+      new Uint8Array([
+        0, 97, 115, 109, 1, 0, 0, 0,
+        ...section(1, [1, 0x60, 0, 1, 0x7c]),
+        ...section(2, [1, ...string("env"), ...string("csoundWasiJsMonotonicTime"), 0, 0]),
+        ...section(7, [1, ...string("read"), 0, 0]),
+      ]),
+    );
+    const timeOrigin = 1_700_000_000_250;
+    const performance = { timeOrigin, now: () => 12.5 };
+    withClockGlobals({ performance }, () => {
+      const imports = createWasiThreadImports({
+        module,
+        memory: memory(),
+        control: new Int32Array(new SharedArrayBuffer(16)),
+        index: 0,
+        clockOrigin: timeOrigin - 250,
+        postMessage: () => {},
+      });
+      const instance = new WebAssembly.Instance(module, imports);
+      assert.equal(instance.exports.read(), 262.5);
+    });
+  });
+
   it("implements nanosleep clock events and rejects filesystem polling", () => {
     const shared = memory();
     const control = new Int32Array(new SharedArrayBuffer(16));

@@ -47,6 +47,20 @@ extern "C" {
     char fullName[1];
   } CSFILE;
 
+  typedef struct orc_delimiter_scan {
+    int32_t mode;
+    int32_t rawDepth;
+    int32_t macroStep;
+    char previous;
+    uint16_t condDepth;      /* #ifdef and #ifndef groups open */
+    unsigned char resync;    /* a conditional directive line closes what a
+                                string, comment or macro body left open */
+    unsigned char lineStart; /* nothing but blanks so far on this line */
+    unsigned char condMatch; /* where the look for such a line is */
+    signed char condPending; /* its keyword's step, then what its directive
+                                does to condDepth */
+  } ORC_DELIMITER_SCAN;
+
   typedef struct CORFIL {
     char    *body;
     uint32_t     len;
@@ -106,11 +120,18 @@ extern "C" {
     int16         chan;
   } MIDIMESSAGE;
 
+  /* How far a MIDI source has got with its next message. A device and a MIDI
+     file each have their own: either can stop in the middle of a message. */
+  typedef struct {
+    MEVENT  event;
+    int32_t sexp;
+    int16   datreq, datcnt;
+  } MIDIPARSER;
+
   /* MIDI globals */
 
   typedef struct midiglobals {
     MEVENT  *Midevtblk;
-    int32_t     sexp;
     int32_t     MIDIoutDONE;
     int32_t     MIDIINbufIndex;
     MIDIMESSAGE MIDIINbuffer2[MIDIINBUFMAX];
@@ -128,8 +149,9 @@ extern "C" {
     int32_t     rawControllerMode;
     char    muteTrackList[256];
     unsigned char mbuf[MBUFSIZ];
-    unsigned char *bufp, *endatp;
-    int16   datreq, datcnt;
+    unsigned char *bufp, *filep, *endatp;
+    MIDIPARSER device, file;
+    int32_t devbytes;     /* what the device has given this k-cycle */
   } MGLOBAL;
 
   typedef struct osc_mess {
@@ -141,10 +163,28 @@ extern "C" {
     struct osc_mess *nxt;
   } OSC_MESS;
 
+/* Common numeric events fit here, including the unused p[0] element. */
+#define RT_EVENT_INLINE_PFIELDS 8
+
+  static inline size_t evtblk_strarg_size(const EVTBLK *evt)
+  {
+    const char *end = evt->strarg;
+    if (end == NULL)
+      return 0;
+
+    for (int32_t i = evt->scnt; i > 1; --i)
+      end += strlen(end) + 1;
+    return (size_t)(end - evt->strarg) + strlen(end) + 1;
+  }
+
   typedef struct eventnode {
     struct eventnode  *nxt;
     uint32     start_kcnt;
     EVTBLK            evt;
+    uint64_t          turnoff_ticket;  /* a waiting turnoff's, see       */
+    int32_t           turnoff_waiting; /*   alloc_queue_turnoff_waits()  */
+    size_t            pfield_capacity;
+    cs_float          pfields[RT_EVENT_INLINE_PFIELDS];
   } EVTNODE;
 
   typedef struct {
@@ -202,6 +242,7 @@ extern "C" {
     PBR_REWIRE_ENTRY *perf_entries;
     PBR_SEED_ENTRY   *seed_entries;
     PBR_ALIAS_ENTRY  *aliases;
+    unsigned char    *input_written;   /* per input: the body writes it */
   } PBR_REWIRE_PLAN;
 
   typedef struct opcodinfo {
@@ -219,6 +260,7 @@ extern "C" {
     OENTRY *oentry;
     PBR_REWIRE_PLAN *pbr_plan;
     struct opcodinfo *prv;
+    struct opcodinfo *latest;
   } OPCODINFO;
 
 
@@ -260,11 +302,20 @@ extern "C" {
     int32_t insno;
     EVTBLK blk;
     MCHNBLK *chn;
-    MEVENT mep;
+    union {
+      MEVENT mep;
+      struct {
+        uint32_t offset;
+        uint32_t no_end;
+      } reinit_bounds;
+    };
     INSDS *ip;
     OPDS *ids;
     ENGINE_STATE *engine_state;
     struct type_table *type_table;
+    long rewinds;               /* score_rewinds when it was queued */
+    uint64_t seq;               /* its place among those queued, from 1 */
+    cs_float pfields[RT_EVENT_INLINE_PFIELDS];
   } ALLOC_DATA;
 
 #define MAX_MESSAGE_STR 1024
@@ -293,14 +344,16 @@ extern "C" {
       cs_float   warp_factor /* = FL(1.0) */;
       char    *curmem;
       char    *memend;                /* end of cur memblk                    */
-      MACRO   *unused_ptr2;
+      void    *prs;                   /* the preprocessor's PRS_PARM, while
+                                         it reads                             */
       int32_t  last_name /* = -1 */;
       IN_STACK *inputs, *str;
       int32_t  input_size, input_cnt;
       int32_t  unused_int3;
       int32_t  unused_int2;
-      int32_t  linepos /* = -1 */;
-      MARKED_SECTIONS names[30];
+      int32_t  linepos;                /* unused: a place is counted in the text */
+      MARKED_SECTIONS unused_names[30]; /* kept for the layout: the marks
+                                           are CSOUND's marked_sections       */
       char    unused_char0[RPTDEPTH][NAMELEN];
       int32_t unused_int4[RPTDEPTH];
       int32   unused_int7[RPTDEPTH];
@@ -312,7 +365,7 @@ extern "C" {
       int32_t unused_int8;
       int32   unused_int9;
       int32_t unused_intA;
-      MACRO   *unused_ptr1;
+      CORFIL  *sorted;                /* scsortstr's output, until returned   */
       int32_t  nocarry;
    };
 
@@ -331,8 +384,6 @@ extern "C" {
       EVTBLK    prve;
       char      *Linebuf;
       int32_t   linebufsiz;
-      char      *work;        /* the lines sense_line takes, its alone */
-      int32_t   worksiz;
       char      *orchestra, *orchestrab;
       int32_t   oflag;
       cs_float     *pfields;
@@ -396,6 +447,7 @@ extern "C" {
     CSOUND *csound;
     jmp_buf target;
     int32_t enabled;
+    struct opcode_execution_s *execution;
   } CSOUND_WASI_COMPILE_JUMP;
   CSOUND_WASI_COMPILE_JUMP *csoundWasiCompileJumpContext(CSOUND *csound);
   CSOUND_WASI_COMPILE_JUMP *csoundWasiSwapCompileJumpContext(

@@ -125,23 +125,23 @@ typedef cs_float mus_sample_t;
 typedef struct {
     /* args[0] is infile, args[1] is outfile */
     char    *args[2];
-    float   start;
-    float   duration;
-    float   lowest_freq;
-    float   highest_freq;
-    float   freq_dev;
+    cs_float32   start;
+    cs_float32   duration;
+    cs_float32   lowest_freq;
+    cs_float32   highest_freq;
+    cs_float32   freq_dev;
     int32_t     win_cycles;
     int32_t     win_type;
     int32_t     win_size;
-    float   hop_size;
-    float   lowest_mag;
+    cs_float32   hop_size;
+    cs_float32   lowest_mag;
     int32_t     track_len;
     int32_t     min_seg_len;
     int32_t     min_gap_len;
-    float   last_peak_cont;
-    float   SMR_cont;
-    float   SMR_thres;
-    float   min_seg_SMR;
+    cs_float32   last_peak_cont;
+    cs_float32   SMR_cont;
+    cs_float32   SMR_thres;
+    cs_float32   min_seg_SMR;
     /* parameters computed from command line */
     int32_t     first_smp;
     int32_t     cycle_smp;
@@ -149,7 +149,7 @@ typedef struct {
     int32_t     total_samps;
     int32_t     srate;
     int32_t     fft_size;
-    float   fft_mag;
+    cs_float32   fft_mag;
     int32_t     lowest_bin;
     int32_t     highest_bin;
     int32_t     frames;
@@ -195,30 +195,30 @@ typedef struct {
  */
 typedef struct {
     /* Magic Number for ID of file, must be 123.00 */
-    double  mag;
+    cs_float64  mag;
     /* sampling rate */
-    double  sr;
+    cs_float64  sr;
     /* Frame size (samples) */
-    double  fs;
+    cs_float64  fs;
     /* Window size (samples) */
-    double  ws;
+    cs_float64  ws;
     /* number of partials per frame */
-    double  par;
+    cs_float64  par;
     /* number of frames present */
-    double  fra;
+    cs_float64  fra;
     /* max. amplitude */
-    double  ma;
+    cs_float64  ma;
     /* max. frequency */
-    double  mf;
+    cs_float64  mf;
     /* duration (secs) */
-    double  dur;
+    cs_float64  dur;
     /* type (1,2 3 or 4)
      * 1 =only amp. and freq.
      * 2 =amp., freq. and phase
      * 3 =amp., freq. and noise
      * 4 =amp., freq., phase, and noise
      */
-    double  typ;
+    cs_float64  typ;
 } ATS_HEADER;
 
 /* ATS_SOUND
@@ -292,7 +292,7 @@ static void evaluate_smr(ATS_PEAK *peaks, int32_t peaks_size);
  * win: pointer to a window
  * size: window size
  */
-static float window_norm(const float *win, int32_t size);
+static cs_float32 window_norm(const cs_float32 *win, int32_t size);
 
 /* make_window
  * ===========
@@ -301,7 +301,7 @@ static float window_norm(const float *win, int32_t size);
  * BLACKMAN, BLACKMAN_H, HAMMING and VONHANN
  * win_size: window size
  */
-static float *make_window(CSOUND *csound, int32_t win_type, int32_t win_size);
+static cs_float32 *make_window(CSOUND *csound, int32_t win_type, int32_t win_size);
 
 /* push_peak
  * =========
@@ -353,7 +353,7 @@ static int32_t peak_smr_dec(void const *a, void const *b);
  */
 static ATS_PEAK *peak_detection(CSOUND *csound, ATS_FFT *ats_fft,
                                 int32_t lowest_bin, int32_t highest_bin,
-                                float lowest_mag, cs_double norm,
+                                cs_float32 lowest_mag, cs_double norm,
                                 int32_t *peaks_size);
 
 /* peak-tracking.c */
@@ -372,8 +372,8 @@ static ATS_PEAK *peak_detection(CSOUND *csound, ATS_FFT *ats_fft,
  */
 static ATS_FRAME *peak_tracking(CSOUND *csound, ATS_PEAK *tracks,
                                 const int32_t *tracks_size, ATS_PEAK *peaks,
-                                const int32_t *peaks_size, float frq_dev,
-                                float SMR_cont, int32_t *n_partials);
+                                const int32_t *peaks_size, cs_float32 frq_dev,
+                                cs_float32 SMR_cont, int32_t *n_partials);
 
 /* update_tracks
  * =============
@@ -388,7 +388,7 @@ static ATS_FRAME *peak_tracking(CSOUND *csound, ATS_PEAK *tracks,
  */
 static ATS_PEAK *update_tracks(CSOUND *csound, ATS_PEAK *tracks,
                                int32_t *tracks_size, int32_t track_len, int32_t frame_n,
-                               ATS_FRAME *ana_frames, float last_peak_cont);
+                               ATS_FRAME *ana_frames, cs_float32 last_peak_cont);
 
 /* save-load-sound.c */
 
@@ -405,7 +405,7 @@ static ATS_PEAK *update_tracks(CSOUND *csound, ATS_PEAK *tracks,
  * before calling this function
  */
 static void ats_save(CSOUND *csound, ATS_SOUND *sound, FILE *outfile,
-                     float SMR_thres, int32_t type);
+                     cs_float32 SMR_thres, int32_t type);
 
 /* tracker.c */
 
@@ -659,19 +659,19 @@ static int32_t atsa_main(CSOUND *csound, int32_t argc, char **argv)
         usage(csound);
       switch (cur_opt) {
       case 'b':
-        anargs->start = (float) atof(s);
+        anargs->start = (cs_float32) atof(s);
         break;
       case 'e':
-        anargs->duration = (float) atof(s);
+        anargs->duration = (cs_float32) atof(s);
         break;
       case 'l':
-        anargs->lowest_freq = (float) atof(s);
+        anargs->lowest_freq = (cs_float32) atof(s);
         break;
       case 'H':
-        anargs->highest_freq = (float) atof(s);
+        anargs->highest_freq = (cs_float32) atof(s);
         break;
       case 'd':
-        anargs->freq_dev = (float) atof(s);
+        anargs->freq_dev = (cs_float32) atof(s);
         break;
       case 'c':
         anargs->win_cycles = (int) atoi(s);
@@ -680,10 +680,10 @@ static int32_t atsa_main(CSOUND *csound, int32_t argc, char **argv)
         anargs->win_type = (int) atoi(s);
         break;
       case 'h':
-        anargs->hop_size = (float) atof(s);
+        anargs->hop_size = (cs_float32) atof(s);
         break;
       case 'm':
-        anargs->lowest_mag = (float) atof(s);
+        anargs->lowest_mag = (cs_float32) atof(s);
         break;
       case 't':
         anargs->track_len = (int) atoi(s);
@@ -695,16 +695,16 @@ static int32_t atsa_main(CSOUND *csound, int32_t argc, char **argv)
         anargs->min_gap_len = (int) atoi(s);
         break;
       case 'T':
-        anargs->SMR_thres = (float) atof(s);
+        anargs->SMR_thres = (cs_float32) atof(s);
         break;
       case 'S':
-        anargs->min_seg_SMR = (float) atof(s);
+        anargs->min_seg_SMR = (cs_float32) atof(s);
         break;
       case 'P':
-        anargs->last_peak_cont = (float) atof(s);
+        anargs->last_peak_cont = (cs_float32) atof(s);
         break;
       case 'M':
-        anargs->SMR_cont = (float) atof(s);
+        anargs->SMR_cont = (cs_float32) atof(s);
         break;
       case 'F':
         anargs->type = (int) atoi(s);
@@ -851,29 +851,29 @@ static void evaluate_smr(ATS_PEAK *peaks, int32_t peaks_size)
  * BLACKMAN, BLACKMAN_H, HAMMING and VONHANN
  * win_size: window size
  */
-static float *make_window(CSOUND *csound, int32_t win_type, int32_t win_size)
+static cs_float32 *make_window(CSOUND *csound, int32_t win_type, int32_t win_size)
 {
-    float   *buffer;
+    cs_float32   *buffer;
     int32_t     i;
-    float   arg = TWOPI / (float) (win_size - 1);
+    cs_float32   arg = TWOPI / (cs_float32) (win_size - 1);
 
-    buffer = (float *) csound->Malloc(csound, win_size * sizeof(float));
+    buffer = (cs_float32 *) csound->Malloc(csound, win_size * sizeof(cs_float32));
 
     for (i = 0; i < win_size; i++) {
       switch (win_type) {
       case BLACKMAN:           /* Blackman (3 term) */
-        buffer[i] = (float)(0.42 - 0.5 * cos(arg * i) + 0.08 * cos(arg * (i+i)));
+        buffer[i] = (cs_float32)(0.42 - 0.5 * cos(arg * i) + 0.08 * cos(arg * (i+i)));
         break;
       case BLACKMAN_H:         /* Blackman-Harris (4 term) */
-        buffer[i] =(float)(
+        buffer[i] =(cs_float32)(
             0.35875 - 0.48829 * cos(arg * i) + 0.14128 * cos(arg * (i+i)) -
             0.01168 * cos(arg * (i+i+i)));
         break;
       case HAMMING:           /* Hamming */
-        buffer[i] = (float)(0.54 - 0.46 * cos(arg * i));
+        buffer[i] = (cs_float32)(0.54 - 0.46 * cos(arg * i));
         break;
       case VONHANN:           /* Von Hann ("hanning") */
-        buffer[i] = (float)(0.5 - 0.5 * cos(arg * i));
+        buffer[i] = (cs_float32)(0.5 - 0.5 * cos(arg * i));
         break;
       }
     }
@@ -887,9 +887,9 @@ static float *make_window(CSOUND *csound, int32_t win_type, int32_t win_size)
  * win: pointer to a window
  * size: window size
  */
-static float window_norm(const float *win, int32_t size)
+static cs_float32 window_norm(const cs_float32 *win, int32_t size)
 {
-    float   acc = 0.0f;
+    cs_float32   acc = 0.0f;
     int32_t     i;
 
     for (i = 0; i < size; i++) {
@@ -1023,7 +1023,7 @@ static void to_polar(ATS_FFT *ats_fft, cs_double *mags, cs_double *phase, int32_
  */
 static ATS_PEAK *peak_detection(CSOUND *csound, ATS_FFT *ats_fft,
                                 int32_t lowest_bin, int32_t highest_bin,
-                                float lowest_mag, cs_double norm,
+                                cs_float32 lowest_mag, cs_double norm,
                                 int32_t *peaks_size)
 {
     int32_t     k, N = (highest_bin ? highest_bin : ats_fft->size / 2);
@@ -1033,7 +1033,7 @@ static ATS_PEAK *peak_detection(CSOUND *csound, ATS_FFT *ats_fft,
     cs_double  right_bin, left_bin, central_bin, offset;
     ATS_PEAK ats_peak, *peaks = NULL;
 
-    lowest_mag = (float) db2amp(lowest_mag);
+    lowest_mag = (cs_float32) db2amp(lowest_mag);
 
     /* init peak */
     ats_peak.amp = 0.0;
@@ -1136,7 +1136,7 @@ typedef struct {
 static ATS_PEAK *find_candidates(CSOUND *csound, ATS_PEAK *peaks,
                                  int32_t peaks_size, cs_double lo, cs_double hi,
                                  int32_t *cand_size);
-static void sort_candidates(ATS_CANDS *cands, ATS_PEAK peak, float SMR_cont);
+static void sort_candidates(ATS_CANDS *cands, ATS_PEAK peak, cs_float32 SMR_cont);
 
 /* peak_tracking
  * =============
@@ -1152,8 +1152,8 @@ static void sort_candidates(ATS_CANDS *cands, ATS_PEAK peak, float SMR_cont);
  */
 static ATS_FRAME *peak_tracking(CSOUND *csound, ATS_PEAK *tracks,
                                 const int32_t *tracks_size, ATS_PEAK *peaks,
-                                const int32_t *peaks_size, float frq_dev,
-                                float SMR_cont, int32_t *n_partials)
+                                const int32_t *peaks_size, cs_float32 frq_dev,
+                                cs_float32 SMR_cont, int32_t *n_partials)
 {
     ATS_CANDS *track_candidates =
         (ATS_CANDS *) csound->Malloc(csound, *peaks_size * sizeof(ATS_CANDS));
@@ -1275,7 +1275,7 @@ static ATS_PEAK *find_candidates(CSOUND *csound, ATS_PEAK *peaks,
  * peak: the peak we are matching
  * SMR_cont: contribution of SMR to the matching
  */
-static void sort_candidates(ATS_CANDS *cands, ATS_PEAK peak, float SMR_cont)
+static void sort_candidates(ATS_CANDS *cands, ATS_PEAK peak, cs_float32 SMR_cont)
 {
     int32_t     i;
 
@@ -1303,7 +1303,7 @@ static void sort_candidates(ATS_CANDS *cands, ATS_PEAK peak, float SMR_cont)
  */
 static ATS_PEAK *update_tracks(CSOUND *csound, ATS_PEAK *tracks,
                                int32_t *tracks_size, int32_t track_len, int32_t frame_n,
-                               ATS_FRAME *ana_frames, float last_peak_cont)
+                               ATS_FRAME *ana_frames, cs_float32 last_peak_cont)
 {
     int32_t     frames, first_frame, track, g, i, k;
     cs_double  frq_acc, last_frq, amp_acc, last_amp, smr_acc, last_smr;
@@ -1905,10 +1905,10 @@ static void compute_residual(CSOUND *csound, mus_sample_t **fil,
  * before calling this function
  */
 static void ats_save(CSOUND *csound, ATS_SOUND *sound, FILE *outfile,
-                     float SMR_thres, int32_t type)
+                     cs_float32 SMR_thres, int32_t type)
 {
     int32_t     frm, i, par, dead = 0;
-    double  daux; /* ATS stores 64-bit values, even with USE_FLOAT. */
+    cs_float64  daux; /* ATS stores 64-bit values, even with USE_FLOAT. */
     ATS_HEADER header;
 
     if (UNLIKELY(sound->optimized == NIL)) {
@@ -1944,7 +1944,7 @@ static void ats_save(CSOUND *csound, ATS_SOUND *sound, FILE *outfile,
     /* write frame data */
     for (frm = 0; frm < sound->frames; frm++) {
       daux = sound->time[0][frm];
-      if (UNLIKELY(1!=fwrite(&daux, sizeof(double), 1, outfile)))
+      if (UNLIKELY(1!=fwrite(&daux, sizeof(cs_float64), 1, outfile)))
         fprintf(stderr, "%s", Str("Write failure\n"));
       for (i = 0; i < sound->partials; i++) {
         /* we ouput data in increasing frequency order
@@ -1955,14 +1955,14 @@ static void ats_save(CSOUND *csound, ATS_SOUND *sound, FILE *outfile,
           par = sound->av[i].track;
           /* output data to file */
           daux = sound->amp[par][frm];
-          if (UNLIKELY(1!=fwrite(&daux, sizeof(double), 1, outfile)))
+          if (UNLIKELY(1!=fwrite(&daux, sizeof(cs_float64), 1, outfile)))
             fprintf(stderr, "%s", Str("Write failure\n"));
           daux = sound->frq[par][frm];
-          if (UNLIKELY(1!=fwrite(&daux, sizeof(double), 1, outfile)))
+          if (UNLIKELY(1!=fwrite(&daux, sizeof(cs_float64), 1, outfile)))
             fprintf(stderr, "%s", Str("Write failure\n"));
           if (type == 2 || type == 4) {
             daux = sound->pha[par][frm];
-            if (UNLIKELY(1!=fwrite(&daux, sizeof(double), 1, outfile)))
+            if (UNLIKELY(1!=fwrite(&daux, sizeof(cs_float64), 1, outfile)))
               fprintf(stderr, "%s", Str("Write failure\n"));
           }
         }
@@ -1971,7 +1971,7 @@ static void ats_save(CSOUND *csound, ATS_SOUND *sound, FILE *outfile,
       if (type == 3 || type == 4) {
         for (i = 0; i < ATSA_CRITICAL_BANDS; i++) {
           daux = sound->band_energy[i][frm];
-          if (UNLIKELY(1!=fwrite(&daux, sizeof(double), 1, outfile)))
+          if (UNLIKELY(1!=fwrite(&daux, sizeof(cs_float64), 1, outfile)))
             fprintf(stderr, "%s", Str("Write failure\n"));
         }
       }
@@ -1995,7 +1995,7 @@ static ATS_SOUND *tracker(CSOUND *csound, ANARGS *anargs, char *soundfile,
     int32_t     M_2, first_point, filptr, n_partials = 0;
     int32_t     frame_n, k, sflen, *win_samps, peaks_size, tracks_size = 0;
     int32_t     i, frame, i_tmp;
-    float   *window, norm, sfdur, f_tmp;
+    cs_float32   *window, norm, sfdur, f_tmp;
 
     /* declare structures and buffers */
     ATS_SOUND *sound = NULL;
@@ -2030,7 +2030,7 @@ static ATS_SOUND *tracker(CSOUND *csound, ANARGS *anargs, char *soundfile,
     anargs->srate = sfinfo.samplerate;
     anargs->chn = sfinfo.channels;
     sflen = (int) sfinfo.frames;
-    sfdur = (float) sflen / anargs->srate;
+    sfdur = (cs_float32) sflen / anargs->srate;
     /* check analysis parameters */
     /* check start time */
     if (UNLIKELY(!(anargs->start >= 0.0 && anargs->start < sfdur))) {
@@ -2113,8 +2113,8 @@ static ATS_SOUND *tracker(CSOUND *csound, ANARGS *anargs, char *soundfile,
       anargs->lowest_mag = ATSA_LMAG;
     }
     /* set some values before checking next set of parameters */
-    anargs->first_smp = (int) floor(anargs->start * (float) anargs->srate);
-    anargs->total_samps = (int) floor(anargs->duration * (float) anargs->srate);
+    anargs->first_smp = (int) floor(anargs->start * (cs_float32) anargs->srate);
+    anargs->total_samps = (int) floor(anargs->duration * (cs_float32) anargs->srate);
     /* fundamental cycles */
     anargs->cycle_smp =
         (int) floor((cs_double) anargs->win_cycles * (cs_double) anargs->srate /
@@ -2124,7 +2124,7 @@ static ATS_SOUND *tracker(CSOUND *csound, ANARGS *anargs, char *soundfile,
         (anargs->cycle_smp % 2 ==
          0) ? anargs->cycle_smp + 1 : anargs->cycle_smp;
     /* calculate hop samples */
-    anargs->hop_smp = (int)floor((float) anargs->win_size * anargs->hop_size);
+    anargs->hop_smp = (int)floor((cs_float32) anargs->win_size * anargs->hop_size);
     /* compute total number of frames */
     anargs->frames = compute_frames(anargs);
     /* check that we have enough frames for the analysis */
@@ -2411,7 +2411,7 @@ static ATS_SOUND *tracker(CSOUND *csound, ANARGS *anargs, char *soundfile,
 static int32_t compute_frames(ANARGS *anargs)
 {
     int32_t     n_frames =
-        (int) floor((float) anargs->total_samps / (float) anargs->hop_smp);
+        (int) floor((cs_float32) anargs->total_samps / (cs_float32) anargs->hop_smp);
 
     while ((n_frames++ * anargs->hop_smp - anargs->hop_smp +
             anargs->first_smp) < (anargs->first_smp + anargs->total_samps));
@@ -2426,7 +2426,7 @@ static int32_t find_next_zero_arr(const cs_double *arr, int32_t beg, int32_t siz
 static int32_t find_prev_val_arr(const cs_double *arr, int32_t beg);
 static void fill_sound_gaps(CSOUND *csound, ATS_SOUND *sound, int32_t min_gap_len);
 static void trim_partials(CSOUND *csound, ATS_SOUND *sound, int32_t min_seg_len,
-                          float min_seg_smr);
+                          cs_float32 min_seg_smr);
 static void set_av(CSOUND *csound, ATS_SOUND *sound);
 
 /* various conversion functions
@@ -2593,7 +2593,7 @@ static void fill_sound_gaps(CSOUND *csound, ATS_SOUND *sound, int32_t min_gap_le
  * should have an average SMR below this value to be trimmed
  */
 static void trim_partials(CSOUND *csound, ATS_SOUND *sound, int32_t min_seg_len,
-                          float min_seg_smr)
+                          cs_float32 min_seg_smr)
 {
     int32_t     i, j, k, seg_beg, seg_end, seg_size, count = 0;
     cs_double  val = 0.0, smr_av = 0.0;

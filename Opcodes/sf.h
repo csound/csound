@@ -46,6 +46,7 @@ struct _splitType {
         int64_t startLoopOffset;
         int64_t endLoopOffset;
         /*char*/ SBYTE overridingRootKey;
+        SBYTE keynum;           /* key the zone plays as, -1 if unset */
         /*char*/ SBYTE coarseTune;
         /*char*/ SBYTE fineTune;
         SHORT scaleTuning;

@@ -30,6 +30,8 @@
 
 #include "csoundCore.h"
 #include "csound_module.h"
+#include "engine_clock.h"
+#include "opcode.h"
 #include "csmodule.h"
 #include "csound_orc_optimize.h"
 #include "corfile.h"
@@ -57,7 +59,6 @@
 #include "fftlib.h"
 #include "lpred.h"
 #include "cs_par_base.h"
-#include "cs_par_orc_semantics.h"
 #include "arrays_internal.h"
 #include "namedins.h"
 #include "find_opcode.h"
@@ -76,6 +77,7 @@
 int32_t init0(CSOUND *csound);
 int32_t init0_pending(CSOUND *csound);
 int32_t kperf(CSOUND *csound);
+static int32_t set_output_wait(CSOUND *csound, int32_t waiting);
 void csound_close_audio(CSOUND *);
 int32_t csound_cleanup(CSOUND *);
 int32_t get_time_resolution(void);
@@ -124,6 +126,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async);
 int32_t csound_compile_orc(CSOUND *csound, const char *str,
                                  int32_t async);
 int32_t csoundReadScore(CSOUND *csound, const char *message);
+void score_read_unwind(CSOUND *csound);
 void csoundDefaultMessageCallback(CSOUND *, int32_t, const char *,
                                          va_list);
 static INSTRTXT **csoundGetInstrumentList(CSOUND *csound);
@@ -291,6 +294,9 @@ static void create_opcode_table(CSOUND *csound) {
 
   if (UNLIKELY(err))
     csoundDie(csound, Str("Error allocating opcode list\n"));
+
+  /* Record the built-in before external modules can override out. */
+  csound->builtin_variadic_out = find_opcode_exact(csound, "out", "", "y");
 }
 
 #define MAX_MODULES 64
@@ -327,11 +333,17 @@ static int32_t csoundGetDitherMode(CSOUND *csound) {
 }
 
 static int32_t csoundGetReinitFlag(CSOUND *csound) {
-  return csound->reinitflag;
+  if (opcode_execution_phase(csound) != OPCODE_INIT)
+    return 0;
+  INSDS *ip = opcode_execution_instrument(csound);
+  return ip != NULL ? ip->reinitflag : 0;
 }
 
 static int32_t csoundGetTieFlag(CSOUND *csound) {
-  return csound->tieflag;
+  if (opcode_execution_phase(csound) != OPCODE_INIT)
+    return 0;
+  INSDS *ip = opcode_execution_instrument(csound);
+  return ip != NULL ? ip->tieflag : 0;
 }
 
 cs_float csoundSystemSr(CSOUND *csound, cs_float val) {
@@ -622,12 +634,13 @@ static const CSOUND cenviron_ = {
     csound_array_prepare_opcode_write_impl,
     csound_array_ensure_capacity_impl,
     csoundRegisterStruct,
-    /* space for API expansion: 45 slots */
+    set_output_wait,
+    /* space for API expansion: 44 slots */
     {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
      NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
      NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
      NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-     NULL, NULL, NULL, NULL, NULL},
+     NULL, NULL, NULL, NULL},
     /* ------- private data (not to be used by hosts or externals) ------- */
 
     /* -------- Callback pointers preserved by csoundReset() (between the two markers) -------- */
@@ -796,8 +809,6 @@ static const CSOUND cenviron_ = {
     .scstr = (CORFIL*)NULL,
     .expanded_orc = NULL,
     .expanded_sco = NULL,
-    .playscore = NULL,
-    .scoreout = NULL,
     .currevent = (EVTBLK*) NULL,
     .evt = { 0, NULL, NULL, 0, '\0', 0, FL(0.0),
       FL(0.0), NULL},
@@ -812,7 +823,7 @@ static const CSOUND cenviron_ = {
     .perferrcnt = 0,
     .total_assert_cnt = 0,
     .warped = 0,
-    .jumpset = 0,
+    .unused_jumpset = 0,
     .inZero = 1,
     .orcLineOffset = 1,
     .scoLineOffset = 0,
@@ -826,7 +837,6 @@ static const CSOUND cenviron_ = {
     .opcodedir = NULL,
     .aftouch = 127,
     .keep_tmp = 0,
-    .tempStatus = 0,
     .evtFuncChain = NULL,
     .OrcTrigEvts = NULL,
     .freeEvtNodes = NULL,
@@ -900,6 +910,7 @@ static const CSOUND cenviron_ = {
     .info_message_request = 0,
     .list_structs_request = 0,
     .list_opcodes_request = 0,
+    .init_thread_jump = 0,
     /* -------- Realtime audio I/O and buffers -------- */
     .spin = NULL,
     .spout = NULL,
@@ -956,6 +967,7 @@ static const CSOUND cenviron_ = {
     .searchPathCache = NULL,
     .reset_list = NULL,
     .csoundCallbacks_ = NULL,
+    .csoundCallbackSerial = 0,
     /* -------- Locks and synchronisation -------- */
     .API_lock = NULL,
     .array_storage_lock = NULL,
@@ -984,9 +996,6 @@ static const CSOUND cenviron_ = {
     .multiThreadedDag = NULL,
     .barrier1 = NULL,
     .barrier2 = NULL,
-    .instCurr = NULL,
-    .instRoot = NULL,
-    .inInstr = 0,
     .dag_changed = 1,
     .dag_num_active = 0,
     .dag_task_map = NULL,
@@ -1042,26 +1051,18 @@ static const CSOUND cenviron_ = {
     .SF_id_date = (char*) NULL,
     /* -------- Sub-module static state and API bookkeeping -------- */
     .sread = {
-        NULL, NULL, NULL, NULL,
-        0, 0, 0, 0,
-        -FL(1.0), FL(0.0), FL(1.0),
-        NULL,
-        NULL,
-        NULL,
-        -1,
-        NULL, NULL,
-        0,0,0,
-        1,
-        -1,
-        {{NULL, 0, 0}},
-        {""},
-        {0},
-        {0},
-        1, {NULL}, 0,
-        "",
-        0,0,1,
-        NULL,
-        0
+        .bp = NULL, .prvibp = NULL,
+        .sp = NULL, .nxp = NULL,
+        .op = 0, .warpin = 0, .linpos = 0, .lincnt = 0,
+        .prvp2 = -FL(1.0), .clock_base = FL(0.0), .warp_factor = FL(1.0),
+        .curmem = NULL,
+        .memend = NULL,
+        .prs = NULL,
+        .last_name = -1,
+        .inputs = NULL, .str = NULL,
+        .input_size = 0, .input_cnt = 0,
+        .sorted = NULL,
+        .nocarry = 0
       },
     .onefileStatics = {
         NULL,
@@ -1076,7 +1077,6 @@ static const CSOUND cenviron_ = {
         },
         NULL,
         0,
-        NULL, 0,
         NULL, NULL,
         0, NULL, 0
       },
@@ -1124,16 +1124,62 @@ static const CSOUND cenviron_ = {
     .msg_queue_status = CSOUND_SUCCESS,
     .instr0_waiting = NULL,
     .instr0_waiting_count = 0,
+    .marked_sections = {{NULL, 0, 0}},
+    .line_event_work = NULL,
+    .line_event_work_size = 0,
+    .orcScan = {0},
+    .lineventDiscardLine = 0,
+    .provisionalStructs = NULL,
+    .dag_active_snapshot = NULL,
+    .dag_active_retired = NULL,
+    .provisionalInstrs = NULL,
 
 };
 
+static CS_NORETURN void jump_to_landing(CSOUND *csound, int32_t n);
+
+static CS_NORETURN void api_call_jump(API_CALL *call, int32_t n)
+{
+  api_call_unwind(call);
+  if (call->forwardJumpDepth >= 0) {
+    CSOUND *csound = call->csound;
+    opcode_dataspace_unwind_to(call->forwardJumpDepth);
+    api_call_end(call);
+    csoundLongJmp(csound, CSOUND_EXITJMP_SUCCESS - (n != 0 ? n : 1));
+  }
+  longjmp(call->target, n);
+}
+
+/* The top API frame belongs to this thread and instance. Keep the render
+   epoch active while a device waits, so a second performance is rejected. */
+static int32_t set_output_wait(CSOUND *csound, int32_t waiting)
+{
+  API_CALL *call = api_call_of(csound);
+  if (call == NULL) return 0;
+  if (waiting && call->output == OUTPUT_DELIVERING) {
+    call->output = OUTPUT_WAITING;
+    csoundUnlockMutex(csound->API_lock);
+    return 1;
+  }
+  if (!waiting && call->output == OUTPUT_WAITING) {
+    csoundLockMutex(csound->API_lock);
+    call->output = OUTPUT_DELIVERING;
+    return 1;
+  }
+  return 0;
+}
+
 void csoundLongJmp(CSOUND *csound, int32_t retval) {
+  set_output_wait(csound, 0);
+  score_read_unwind(csound);
 #ifdef CSOUND_WASI_REALTIME
   CSOUND_WASI_COMPILE_JUMP *compile = csoundWasiCompileJumpContext(csound);
-  if (compile != NULL && compile->enabled)
+  if (compile != NULL && compile->enabled) {
+    opcode_execution_restore(compile->execution);
     longjmp(compile->target, retval == 0 ? 1 : retval);
-  /* exitjmp belongs to the control/render caller. A worker cannot unwind that
-     stack or safely recover a partly initialized opcode. P1 proc_exit stops
+  }
+  /* A worker cannot unwind the control caller's stack or safely recover a
+     partly initialized opcode. P1 proc_exit stops
      all threads; avoid callbacks and cleanup that could wait on held locks. */
   if (csoundWasiIsWorkerThread())
     _Exit(EXIT_FAILURE);
@@ -1144,6 +1190,21 @@ void csoundLongJmp(CSOUND *csound, int32_t retval) {
   // printf("**** n = %d\n", n);
   if (!n)
     n = CSOUND_EXITJMP_SUCCESS;
+  jump_to_landing(csound, n);
+}
+
+static void jump_to_landing(CSOUND *csound, int32_t n) {
+  API_CALL *call;
+  opcode_dataspace_unwind_reclaim(csound);
+  init_pass_unwind(csound, n);
+  /* An API call on this thread takes the jump as its error, and the init
+     pass that made the call, if one did, goes on: its context stays. So
+     does a call that catches its jumps inside a compile's call, as the frame
+     that held exitjmp did then; outside one, it is reset below, as for
+     exitjmp. */
+  call = api_call_of(csound);
+  if (call != NULL && (!call->catching || api_call_takes_passes(csound)))
+    api_call_jump(call, n);
 
   /* Realtime init owns these fields on the event thread. A performance-time
      exit may arrive while that thread is inside an opcode, so cleanup defers
@@ -1153,12 +1214,26 @@ void csoundLongJmp(CSOUND *csound, int32_t retval) {
     csound->ids = NULL;
     csound->reinitflag = 0;
     csound->tieflag = 0;
-    csound->perferrcnt += csound->inerrcnt;
+    PERF_ATOMIC_ADD(csound->perferrcnt, csound->inerrcnt);
     csound->inerrcnt = 0;
   }
-  csound->engineStatus |= CS_STATE_JMP;
+  else {
+    /* tells the cleanup that it owes the reset */
+    csound->engineStatus |= CS_STATE_JMP;
+  }
   // printf("**** longjmp with %d\n", n);
 
+  if (call != NULL)
+    api_call_jump(call, n);
+  opcode_execution_unwind(csound);
+  longjmp(csound->exitjmp, n);
+}
+
+void jump_on(CSOUND *csound, int32_t n) {
+  API_CALL *call = api_call_of(csound);
+  if (call != NULL)
+    api_call_jump(call, n);
+  opcode_execution_unwind(csound);
   longjmp(csound->exitjmp, n);
 }
 
@@ -1460,7 +1535,7 @@ static void install_signal_handler(void) {
  CSOUND *csoundCreate(void *hostdata, const char *opcodedir) {
   CSOUND *csound;
   csInstance_t *p;
-  _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+  CSOUND_DEFAULT_SUBNORMAL_MODE();
 
   if (init_done != 1) {
     if (csoundInitialize(0) < 0)
@@ -1503,11 +1578,14 @@ static void install_signal_handler(void) {
 }
 
 typedef struct CsoundCallbackEntry_s CsoundCallbackEntry_t;
+/* csoundDoCallback_ depends on entries being inserted only at the head of
+   the list, each with a serial higher than any before it. */
 struct CsoundCallbackEntry_s {
   uint32_t typeMask;
   CsoundCallbackEntry_t *nxt;
   void *userData;
   int32_t (*func)(void *, void *, uint32_t);
+  uint64_t serial; /* higher than that of every entry registered before it */
 };
 
  void csoundDestroy(CSOUND *csound) {
@@ -1541,6 +1619,8 @@ struct CsoundCallbackEntry_s {
       pp = nxt;
     } while (pp != (CsoundCallbackEntry_t *)NULL);
   }
+  /* no callback is left to call into them */
+  csoundCloseFailedModules(csound);
   if (csound->API_lock != NULL) {
     // csoundLockMutex(csound->API_lock);
     csoundDestroyMutex(csound->API_lock);
@@ -1568,8 +1648,27 @@ struct CsoundCallbackEntry_s {
 }
 
 
-int32_t csoundCompileTree(CSOUND *csound, TREE *root, int32_t async) {
+/* csound_compile_tree, taking the jumps made inside it at the call's
+   target: this frame's, and the API_CALL its caller's, as for
+   csound_compile_orc. */
+static CS_NOINLINE int32_t compile_tree_own_jumps(CSOUND *csound,
+                                                  API_CALL *call, TREE *root,
+                                                  int32_t async)
+{
+  int32_t retVal;
+  if ((retVal = setjmp(call->target)))
+    return retVal;
   return csound_compile_tree(csound, root, async);
+}
+
+int32_t csoundCompileTree(CSOUND *csound, TREE *root, int32_t async) {
+  API_CALL call;
+  int32_t retVal;
+  api_call_begin(csound, &call);
+  retVal = compile_tree_own_jumps(csound, &call, root, async);
+  api_call_end(&call);
+  /* the first jump that an init pass of the global code took */
+  return call.jumped ? call.jumped : retVal;
 }
 
  int32_t csoundCompileOrc(CSOUND *csound, const char *str,
@@ -1577,20 +1676,49 @@ int32_t csoundCompileTree(CSOUND *csound, TREE *root, int32_t async) {
   return csound_compile_orc(csound, str, async);
 }
 
+static CS_NOINLINE cs_float eval_code_body(CSOUND *csound, const char *str)
+{
+  if (str == NULL || csound_compile_orc(csound, str, 0) != CSOUND_SUCCESS)
+    return FL(0.0);
+  /* The block evaluated: before the start its global code runs below, and
+     a compilestr in it puts another global instrument in instr 0's place. */
+  if (csound->API_lock != NULL)
+    csoundLockMutex(csound->API_lock);
+  INSTRTXT *evaluated = csound->instr0;
+  if (csound->API_lock != NULL)
+    csoundUnlockMutex(csound->API_lock);
+  if (!(csound->engineStatus & CS_STATE_COMP)) {
+    init0_pending(csound);
+  }
+  if (csound->API_lock != NULL)
+    csoundLockMutex(csound->API_lock);
+  cs_float retval = (evaluated != NULL && evaluated->instance != NULL)
+                    ? evaluated->instance[0].retval
+                    : FL(0.0);
+  if (csound->API_lock != NULL)
+    csoundUnlockMutex(csound->API_lock);
+  return retval;
+}
+
+static CS_NOINLINE cs_float eval_code_own_jumps(CSOUND *csound, API_CALL *call,
+                                               const char *str)
+{
+  if (setjmp(call->target) != 0)
+    return FL(0.0);
+  return eval_code_body(csound, str);
+}
+
 cs_float csoundEvalCode(CSOUND *csound, const char *str)
 {
-  int32_t async = 0;
-  if (str && csound_compile_orc(csound,str,async)
-      == CSOUND_SUCCESS){
-    /* The block evaluated: before the start its global code runs below, and
-       a compilestr in it puts another global instrument in instr 0's place. */
-    INSTRTXT *evaluated = csound->instr0;
-    if(!(csound->engineStatus & CS_STATE_COMP)) {
-      init0_pending(csound);
-    }
-    return evaluated->instance != NULL ? evaluated->instance[0].retval : FL(0.0);
-    }
-  else return 0; // always return 0 on failure
+  if (!api_call_running(csound)) {
+    API_CALL call;
+    cs_float retval;
+    api_call_begin(csound, &call);
+    retval = eval_code_own_jumps(csound, &call, str);
+    api_call_end(&call);
+    return retval;
+  }
+  return eval_code_body(csound, str);
 }
 
 
@@ -1603,7 +1731,7 @@ cs_float csoundEvalCode(CSOUND *csound, const char *str)
 
  int64_t csoundGetCurrentTimeSamples(CSOUND *csound) {
   // icurTimeSamples is frames updated in ksmps-blocks
-  return csound->icurTimeSamples;
+  return engine_time_samples(csound);
 }
 
  cs_float csoundGetSr(CSOUND *csound) {
@@ -1623,7 +1751,7 @@ cs_float csoundEvalCode(CSOUND *csound, const char *str)
 }
 
 uint64_t csoundGetKcounter(CSOUND *csound) {
-  return csound->kcounter;
+  return engine_kcounter(csound);
 }
 
  cs_float csoundGetA4(CSOUND *csound) {
@@ -1631,7 +1759,7 @@ uint64_t csoundGetKcounter(CSOUND *csound) {
 }
 
  int32_t csoundErrCnt(CSOUND *csound) {
-  return csound->perferrcnt;
+  return PERF_ATOMIC_GET(csound->perferrcnt);
 }
 
  cs_float *csoundGetSpin(CSOUND *csound) {
@@ -1699,22 +1827,50 @@ csoundSetOutputChannelCallback(CSOUND *csound,
 /*
  * OPCODES
  */
+static OENTRY *find_shared_udo_entry(CONS_CELL *head, const OENTRY *prototype,
+                                     const char *name,
+                                     const CS_MODULE *module) {
+  for (CONS_CELL *cell = head; cell != NULL; cell = cell->next) {
+    OENTRY *entry = cell->value;
+    const OPCODINFO *info = entry->useropinfo;
+    if ((info == NULL || info->module == module) &&
+        entry->init == prototype->init && entry->perf == prototype->perf &&
+        entry->deinit == prototype->deinit &&
+        strcmp(entry->opname, name) == 0 &&
+        entry->outypes != NULL && entry->intypes != NULL &&
+        strcmp(entry->outypes, prototype->outypes) == 0 &&
+        strcmp(entry->intypes, prototype->intypes) == 0)
+      return entry;
+  }
+  return NULL;
+}
+
 static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
                                                   const OENTRY *ep,
-                                                  int32_t prepend) {
+                                                  int32_t prepend,
+                                                  OPCODINFO *udo) {
   CONS_CELL *head;
   OENTRY *entryCopy;
   char *shortName;
-  int32_t ret = 0;
-
   if (UNLIKELY(ep->opname == NULL || csound->opcodes == NULL))
     return CSOUND_ERROR;
 
   shortName = get_opcode_short_name(csound, ep->opname);
   head = cs_hash_table_get(csound, csound->opcodes, shortName);
+  const OENTRY *prototype = NULL;
+  OENTRY *shared = NULL;
+  if (udo != NULL && !prepend && head != NULL &&
+      (udo->module == NULL ||
+       udo->module == csoundGetModuleState(csound)->root_module)) {
+    prototype = find_opcode(csound, "##userOpcode");
+    /* Ordinary overloads can bind first to an earlier void entry. Keep the
+       appended placeholder and the shared callback used by both bodies. */
+    shared = find_shared_udo_entry(head, prototype, ep->opname, udo->module);
+  }
   entryCopy = csound->Malloc(csound, sizeof(OENTRY));
-  memcpy(entryCopy, ep, sizeof(OENTRY));
-  entryCopy->useropinfo = NULL;
+  memcpy(entryCopy, shared == NULL ? ep : prototype, sizeof(OENTRY));
+  entryCopy->opname = ep->opname;
+  entryCopy->useropinfo = shared == NULL ? udo : NULL;
 
   if (head != NULL) {
     if (prepend) {
@@ -1730,11 +1886,62 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
     cs_hash_table_put(csound, csound->opcodes, shortName, head);
   }
 
+  ATOMIC_INCR(csound->opcode_def_generation);
   if (shortName != ep->opname) {
     csound->Free(csound, shortName);
   }
 
-  return ret;
+  if (udo != NULL) {
+    if (shared != NULL) {
+      shared->useropinfo = udo;
+      shared->dsblksiz = ep->dsblksiz;
+      shared->outypes = ep->outypes;
+      shared->intypes = ep->intypes;
+      shared->flags |= ep->flags;
+    }
+    OENTRY *entry = shared != NULL ? shared : entryCopy;
+    udo->oentry = entry;
+    udo->prv = csound->opcodeInfo;
+    csound->opcodeInfo = udo;
+    /* Only root UDO definitions publish OpcodeDef variables. */
+    if (udo->module == NULL ||
+        udo->module == csoundGetModuleState(csound)->root_module)
+      return add_opcode_def(csound, entry);
+  }
+  return CSOUND_SUCCESS;
+}
+
+typedef struct {
+  const OENTRY *entries;
+  int32_t count;
+  int32_t prepend;
+  OPCODINFO *udo;
+} OPCODE_REGISTRATION;
+
+static int32_t register_opcode_entries(CSOUND *csound, void *data) {
+  const OPCODE_REGISTRATION *registration = data;
+  const OENTRY *entry = registration->entries;
+  int32_t result = CSOUND_SUCCESS;
+  for (int32_t i = 0; i < registration->count && entry->opname != NULL;
+       i++, entry++) {
+    int32_t error = opcode_list_new_oentry(csound, entry, registration->prepend,
+                                           registration->udo);
+    if (UNLIKELY(error != CSOUND_SUCCESS)) {
+      csoundErrorMsg(csound, registration->prepend
+                    ? Str("Failed to prepend opcode entry for %s.\n")
+                    : Str("Failed to allocate opcode entry for %s.\n"),
+                     entry->opname);
+      result = error;
+    }
+  }
+  return result;
+}
+
+int32_t register_udo_entry(CSOUND *csound, const OENTRY *entry, int32_t prepend,
+                           OPCODINFO *info) {
+  OPCODE_REGISTRATION registration = {entry, 1, prepend, info};
+  return with_opcode_registry_lock(csound, register_opcode_entries,
+                                   &registration);
 }
 
  int32_t csoundAppendOpcode(CSOUND *csound,
@@ -1745,7 +1952,8 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
                               int32_t (*deinit)(CSOUND *, void *))
 {
   OENTRY  tmpEntry = {0};
-  int32_t     err;
+  if (UNLIKELY(opname == NULL))
+    return CSOUND_ERROR;
   tmpEntry.opname     = (char*) opname;
   tmpEntry.dsblksiz   =  dsblksiz;
   tmpEntry.flags      =  flags;
@@ -1754,11 +1962,7 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
   tmpEntry.init     = init;
   tmpEntry.perf     = perf;
   tmpEntry.deinit     = deinit;
-  err = opcode_list_new_oentry(csound, &tmpEntry, 0);
-  // add_to_symbtab(csound, &tmpEntry);
-  if (UNLIKELY(err))
-    csoundErrorMsg(csound, Str("Failed to allocate new opcode entry for %s\n"), opname);
-  return err;
+  return csoundAppendOpcodes(csound, &tmpEntry, 1);
 }
 
 /**
@@ -1770,24 +1974,11 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
 
 int32_t csoundAppendOpcodes(CSOUND *csound, const OENTRY *opcodeList,
                             int32_t n) {
-  OENTRY *ep = (OENTRY *)opcodeList;
-  int32_t err, retval = 0;
-
   if (UNLIKELY(opcodeList == NULL))
     return -1;
-  if (UNLIKELY(n <= 0))
-    n = 0x7FFFFFFF;
-  while (n && ep->opname != NULL) {
-    if (UNLIKELY((err = opcode_list_new_oentry(csound, ep, 0)) != 0)) {
-      csoundErrorMsg(csound,
-                        Str("Failed to allocate opcode entry for %s.\n"),
-                     ep->opname);
-      retval = err;
-    }
-
-    n--, ep++;
-  }
-  return retval;
+  OPCODE_REGISTRATION registration = {opcodeList, n > 0 ? n : INT32_MAX, 0, NULL};
+  return with_opcode_registry_lock(csound, register_opcode_entries,
+                                   &registration);
 }
 
 /**
@@ -1797,24 +1988,11 @@ int32_t csoundAppendOpcodes(CSOUND *csound, const OENTRY *opcodeList,
  */
 int32_t csoundPrependOpcodes(CSOUND *csound, const OENTRY *opcodeList,
                              int32_t n) {
-  OENTRY *ep = (OENTRY *)opcodeList;
-  int32_t err, retval = 0;
-
   if (UNLIKELY(opcodeList == NULL))
     return -1;
-  if (UNLIKELY(n <= 0))
-    n = 0x7FFFFFFF;
-  while (n && ep->opname != NULL) {
-    if (UNLIKELY((err = opcode_list_new_oentry(csound, ep, 1)) != 0)) {
-      csoundErrorMsg(csound,
-                        Str("Failed to prepend opcode entry for %s.\n"),
-                     ep->opname);
-      retval = err;
-    }
-
-    n--, ep++;
-  }
-  return retval;
+  OPCODE_REGISTRATION registration = {opcodeList, n > 0 ? n : INT32_MAX, 1, NULL};
+  return with_opcode_registry_lock(csound, register_opcode_entries,
+                                   &registration);
 }
 
 static int32_t csoundDeprecate(CSOUND *csound, char *name,
@@ -1830,8 +2008,12 @@ static int32_t csoundDeprecate(CSOUND *csound, char *name,
  int32_t csoundGetModule(CSOUND *csound, int32_t no, char **module,
                                char **type) {
   MODULE_INFO **modules;
-  /* Module enumeration implies the default directories have been scanned. */
-  if (UNLIKELY(csoundLoadDefaultModules(csound) != CSOUND_SUCCESS))
+  /* Module enumeration implies the default directories have been scanned.
+     A host may call this first. Once they have been, nothing is loaded
+     again. */
+  if (UNLIKELY(!csound->default_modules_loaded &&
+               csoundCatchJump(csound, csoundLoadDefaultModules)
+                   != CSOUND_SUCCESS))
     return CSOUND_ERROR;
   modules =
       (MODULE_INFO **)csoundQueryGlobalVariable(csound, "_MODULES");
@@ -1896,18 +2078,50 @@ static void reset(CSOUND *csound) {
      this idempotent operation for direct cleanup callers. */
   csound_close_audio(csound);
 
-  // stop multicore threads if still running
+#ifdef PARCS
+  // stop multicore threads, join workers, and release barriers/DAG state
   if (csound->oparms->numThreads > 1 &&
-      csound->multiThreadedThreadInfo != NULL &&
-      ATOMIC_GET(csound->multiThreadedComplete) == 0) {
-    ATOMIC_SET(csound->multiThreadedComplete, 1);
+      csound->multiThreadedThreadInfo != NULL) {
+    if (PERF_ATOMIC_GET(csound->multiThreadedComplete) == 0) {
+      PERF_ATOMIC_SET(csound->multiThreadedComplete, 1);
 #ifdef PARCS_USE_LOCK_BARRIER
-    csound->WaitBarrier(csound->barrier1);
+      if (csound->barrier1 != NULL)
+        csound->WaitBarrier(csound->barrier1);
 #else
-    ATOMIC_SET(csound->parflag, !ATOMIC_GET(csound->parflag));
+      PERF_ATOMIC_SET(csound->parflag, !PERF_ATOMIC_GET(csound->parflag));
 #endif
+    }
+    THREADINFO *t = csound->multiThreadedThreadInfo;
+    while (t != NULL) {
+      if (t->threadId != NULL) {
+        csound->JoinThread(t->threadId);
+      }
+      t = t->next;
+    }
+    t = csound->multiThreadedThreadInfo;
+    while (t != NULL) {
+      THREADINFO *next = t->next;
+      csound->Free(csound, t);
+      t = next;
+    }
+    csound->multiThreadedThreadInfo = NULL;
   }
+#ifdef PARCS_USE_LOCK_BARRIER
+  if (csound->barrier1 != NULL)
+    csp_barrier_dealloc(csound, &(csound->barrier1));
+#endif
+  if (csound->barrier2 != NULL)
+    csp_barrier_dealloc(csound, &(csound->barrier2));
+  if (csound->taskflag != NULL) {
+    csound->Free(csound, csound->taskflag);
+    csound->taskflag = NULL;
+  }
+  dag_cleanup(csound);
+#endif
   csound_cleanup(csound);
+#ifdef PARCS
+  dag_cleanup_active_snapshots(csound);
+#endif
   /* call registered reset callbacks */
   while (csound->reset_list != NULL) {
     resetCallback_t *p = (resetCallback_t *)csound->reset_list;
@@ -1943,6 +2157,7 @@ static void reset(CSOUND *csound) {
   while (csound->filedir[n]) /* Clear source directory */
     csound->Free(csound, csound->filedir[n++]);
 
+  opcode_dataspace_drain(csound);
   memreset(csound);
 
   /**
@@ -1969,6 +2184,7 @@ static void reset(CSOUND *csound) {
   length = (uintptr_t)p2 - (uintptr_t)p1;
   memcpy(p1, (void *)&(saved_env->first_callback_), (size_t)length);
   csound->csoundCallbacks_ = saved_env->csoundCallbacks_;
+  csound->csoundCallbackSerial = saved_env->csoundCallbackSerial;
   csound->readlineCallback = saved_env->readlineCallback;
   csound->readlineUserData = saved_env->readlineUserData;
   csound->readlineRequestId = saved_env->readlineRequestId;
@@ -1985,8 +2201,11 @@ static void reset(CSOUND *csound) {
   csound->line_event_spinlock = saved_env->line_event_spinlock;
 #endif
   csound->enableHostImplementedMIDIIO = saved_env->enableHostImplementedMIDIIO;
+  csound->preserve_subnormals = saved_env->preserve_subnormals;
   memcpy(&(csound->exitjmp), &(saved_env->exitjmp), sizeof(jmp_buf));
   csound->memalloc_db = saved_env->memalloc_db;
+  /* what a failed module left behind may outlive the reset */
+  csound->failed_modules = saved_env->failed_modules;
   csound->message_buffer =
       saved_env->message_buffer; /*VL 19.06.21 keep msg buffer */
   csound->default_modules_loaded = 0;
@@ -2004,7 +2223,7 @@ static void reset(CSOUND *csound) {
     csound->Message(csound, Str("resetting Csound instance\n"));
     reset(csound);
     /* clear compiled flag */
-    csound->engineStatus |= ~(CS_STATE_COMP);
+    csound->engineStatus &= ~(CS_STATE_COMP);
   } else {
     csoundSpinLockInit(&csound->spoutlock);
     csoundSpinLockInit(&csound->spinlock);
@@ -2125,6 +2344,7 @@ static void reset(CSOUND *csound) {
   /* initialise real time MIDI */
   csound->midiGlobals = (MGLOBAL *)csound->Calloc(csound, sizeof(MGLOBAL));
   csound->midiGlobals->bufp = &(csound->midiGlobals->mbuf[0]);
+  csound->midiGlobals->filep = csound->midiGlobals->bufp;
   csound->midiGlobals->endatp = csound->midiGlobals->bufp;
   csoundCreateGlobalVariable(csound, "_RTMIDI", (size_t)max_len);
   csound->SetMIDIDeviceListCallback(csound, midi_dev_list_dummy);
@@ -2252,20 +2472,35 @@ static void reset(CSOUND *csound) {
   csound->oparms_.odebug = debug;
 }
 
+/* Returns the first error, which ends the walk, else CSOUND_SUCCESS if a
+   callback answered, else 1: none is set for type, or each ignored the call.
+   sensekey reads stdin only on 1. */
 static int32_t csoundDoCallback_(CSOUND *csound, void *p, uint32_t type) {
+  int32_t result = 1;
   if (csound->csoundCallbacks_ != NULL) {
     CsoundCallbackEntry_t *pp;
     pp = (CsoundCallbackEntry_t *)csound->csoundCallbacks_;
     do {
       if (pp->typeMask & type) {
+        uint64_t serial = pp->serial;
         int32_t retval = pp->func(pp->userData, p, type);
-        if (retval != CSOUND_SUCCESS)
+        if (retval < 0)
           return retval;
+        if (retval == CSOUND_SUCCESS)
+          result = CSOUND_SUCCESS;
+        /* The call may have removed this entry or any other, so hold on to
+           nothing across it. The list is newest first: go on to the first
+           entry older than the one just called. */
+        /* O(n) per call, O(n^2) per round, deliberately: callbacks are few. */
+        pp = (CsoundCallbackEntry_t *)csound->csoundCallbacks_;
+        while (pp != (CsoundCallbackEntry_t *)NULL && pp->serial >= serial)
+          pp = pp->nxt;
+      } else {
+        pp = pp->nxt;
       }
-      pp = pp->nxt;
     } while (pp != (CsoundCallbackEntry_t *)NULL);
   }
-  return 1;
+  return result;
 }
 
 /**
@@ -2302,7 +2537,16 @@ static int32_t csoundDoCallback_(CSOUND *csound, void *p, uint32_t type) {
  *         actual text that is typed.
  * The return value should be zero on success, negative on error, and
  * positive if the callback was ignored (for example because the type is
- * not known).
+ * not known). The callbacks for the type are called in turn until one
+ * returns an error, and sensekey then has no key. Otherwise, if one or
+ * more returned zero, sensekey takes the key they left; if none did, it
+ * reads the key set by csoundKeyPress() or, if none has been set, stdin
+ * (the console on Windows).
+ * This function is not thread-safe. Call it when the performance is not
+ * running or, if it is, only on the thread performing, which includes from
+ * inside a keyboard callback; never from another thread. With -j, callbacks
+ * can run on several threads at once, so from inside one this holds only if
+ * no other thread can be calling callbacks at that moment.
  */
 
  int32_t csoundRegisterKeyboardCallback(
@@ -2322,13 +2566,19 @@ static int32_t csoundDoCallback_(CSOUND *csound, void *p, uint32_t type) {
   pp->nxt = (CsoundCallbackEntry_t *)csound->csoundCallbacks_;
   pp->userData = userData;
   pp->func = func;
+  pp->serial = ++csound->csoundCallbackSerial;
   csound->csoundCallbacks_ = (void *)pp;
 
   return CSOUND_SUCCESS;
 }
 
 /**
- * Removes a callback previously set with csoundSetCallback().
+ * Removes a callback previously set with csoundRegisterKeyboardCallback().
+ * This function is not thread-safe. Call it when the performance is not
+ * running or, if it is, only on the thread performing, which includes from
+ * inside a keyboard callback; never from another thread. With -j, callbacks
+ * can run on several threads at once, so from inside one this holds only if
+ * no other thread can be calling callbacks at that moment.
  */
 
  void csoundRemoveKeyboardCallback(CSOUND *csound,

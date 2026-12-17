@@ -558,7 +558,7 @@ static int32_t loscilx_opcode_perf(CSOUND *csound, LOSCILX_OPCODE *p)
   cs_float   frac, ampScale, winFact = p->winFact;
   int32   ndx;
   int32_t     winSmps;
-  float   winBuf[LOSCILX_MAX_INTERP_SIZE];
+  cs_float32   winBuf[LOSCILX_MAX_INTERP_SIZE];
 
   if (UNLIKELY(p->dataPtr == NULL)) goto err1;
 
@@ -627,8 +627,8 @@ static int32_t loscilx_opcode_perf(CSOUND *csound, LOSCILX_OPCODE *p)
       winBuf[0] = 1.0f;
       break;
     case 2:                                   /* linear interpolation */
-      winBuf[0] = (float) (FL(1.0) - frac);
-      winBuf[1] = (float) frac;
+      winBuf[0] = (cs_float32) (FL(1.0) - frac);
+      winBuf[1] = (cs_float32) frac;
       break;
     case 4:                                   /* cubic interpolation */
       {
@@ -638,10 +638,10 @@ static int32_t loscilx_opcode_perf(CSOUND *csound, LOSCILX_OPCODE *p)
         a3 = frac * frac; a3 -= FL(1.0); a3 *= (FL(1.0) / FL(6.0));
         a2 = frac; a2 += FL(1.0); a0 = (a2 *= FL(0.5)); a0 -= FL(1.0);
         a1 = FL(3.0) * a3; a2 -= a1; a0 -= a3; a1 -= frac;
-        winBuf[0] = (float) (a0 * frac);
-        winBuf[1] = (float) (a1 * frac + FL(1.0));
-        winBuf[2] = (float) (a2 * frac);
-        winBuf[3] = (float) (a3 * frac);
+        winBuf[0] = (cs_float32) (a0 * frac);
+        winBuf[1] = (cs_float32) (a1 * frac + FL(1.0));
+        winBuf[2] = (cs_float32) (a2 * frac);
+        winBuf[3] = (cs_float32) (a3 * frac);
       }
       break;
     default:                                  /* sinc interpolation */
@@ -659,7 +659,7 @@ static int32_t loscilx_opcode_perf(CSOUND *csound, LOSCILX_OPCODE *p)
           do {
             a1 = (cs_float) d; a1 = FL(1.0) - a1 * a1 * winFact;
             a1 = (cs_float) x * a1 * a1 / (cs_float) d;
-            winBuf[j++] = (float) a1;
+            winBuf[j++] = (cs_float32) a1;
             d += 1.0; v += c * x; x += v;
           } while (j < (wsized2 - 1));
           /* sample 0 */
@@ -671,7 +671,7 @@ static int32_t loscilx_opcode_perf(CSOUND *csound, LOSCILX_OPCODE *p)
             a1 = (cs_float) d; a1 = FL(1.0) - a1 * a1 * winFact;
             a1 = (cs_float) x * a1 * a1 / (cs_float) d;
           }
-          winBuf[j++] = (float) a1;
+          winBuf[j++] = (cs_float32) a1;
           d += 1.0; v += c * x; x += v;
           /* sample 1 */
           /* avoid division by zero */
@@ -682,13 +682,13 @@ static int32_t loscilx_opcode_perf(CSOUND *csound, LOSCILX_OPCODE *p)
             a1 = (cs_float) d; a1 = FL(1.0) - a1 * a1 * winFact;
             a1 = (cs_float) x * a1 * a1 / (cs_float) d;
           }
-          winBuf[j++] = (float) a1;
+          winBuf[j++] = (cs_float32) a1;
           d += 1.0; v += c * x; x += v;
           /* samples 2 to (window size / 2) */
           do {
             a1 = (cs_float) d; a1 = FL(1.0) - a1 * a1 * winFact;
             a1 = (cs_float) x * a1 * a1 / (cs_float) d;
-            winBuf[j++] = (float) a1;
+            winBuf[j++] = (cs_float32) a1;
             d += 1.0; v += c * x; x += v;
           } while (j < p->winSize);
         }
@@ -704,11 +704,11 @@ static int32_t loscilx_opcode_perf(CSOUND *csound, LOSCILX_OPCODE *p)
             do {
               a1 = (cs_float) d; a1 = FL(1.0) - a1 * a1 * winFact;
               a1 = a0 * a1 * a1 / (cs_float) d;
-              winBuf[j++] = (float) a1;
+              winBuf[j++] = (cs_float32) a1;
               d += 1.0;
               a1 = (cs_float) d; a1 = FL(1.0) - a1 * a1 * winFact;
               a1 = -(a0 * a1 * a1 / (cs_float) d);
-              winBuf[j++] = (float) a1;
+              winBuf[j++] = (cs_float32) a1;
               d += 1.0;
             } while (j < p->winSize);
           }
@@ -894,7 +894,7 @@ static int32_t loscilxa_opcode_perf(CSOUND *csound, LOSCILXA_OPCODE *p)
   cs_float   frac, ampScale, winFact = p->winFact;
   int32   ndx;
   int32_t     winSmps;
-  float   winBuf[LOSCILX_MAX_INTERP_SIZE];
+  cs_float32   winBuf[LOSCILX_MAX_INTERP_SIZE];
 
   if (UNLIKELY(p->dataPtr == NULL)) goto err1;
 
@@ -958,8 +958,8 @@ static int32_t loscilxa_opcode_perf(CSOUND *csound, LOSCILXA_OPCODE *p)
       winBuf[0] = 1.0f;
       break;
     case 2:                                   /* linear interpolation */
-      winBuf[0] = (float) (FL(1.0) - frac);
-      winBuf[1] = (float) frac;
+      winBuf[0] = (cs_float32) (FL(1.0) - frac);
+      winBuf[1] = (cs_float32) frac;
       break;
     case 4:                                   /* cubic interpolation */
       {
@@ -969,10 +969,10 @@ static int32_t loscilxa_opcode_perf(CSOUND *csound, LOSCILXA_OPCODE *p)
         a3 = frac * frac; a3 -= FL(1.0); a3 *= (FL(1.0) / FL(6.0));
         a2 = frac; a2 += FL(1.0); a0 = (a2 *= FL(0.5)); a0 -= FL(1.0);
         a1 = FL(3.0) * a3; a2 -= a1; a0 -= a3; a1 -= frac;
-        winBuf[0] = (float) (a0 * frac);
-        winBuf[1] = (float) (a1 * frac + FL(1.0));
-        winBuf[2] = (float) (a2 * frac);
-        winBuf[3] = (float) (a3 * frac);
+        winBuf[0] = (cs_float32) (a0 * frac);
+        winBuf[1] = (cs_float32) (a1 * frac + FL(1.0));
+        winBuf[2] = (cs_float32) (a2 * frac);
+        winBuf[3] = (cs_float32) (a3 * frac);
       }
       break;
     default:                                  /* sinc interpolation */
@@ -990,7 +990,7 @@ static int32_t loscilxa_opcode_perf(CSOUND *csound, LOSCILXA_OPCODE *p)
           do {
             a1 = (cs_float) d; a1 = FL(1.0) - a1 * a1 * winFact;
             a1 = (cs_float) x * a1 * a1 / (cs_float) d;
-            winBuf[j++] = (float) a1;
+            winBuf[j++] = (cs_float32) a1;
             d += 1.0; v += c * x; x += v;
           } while (j < (wsized2 - 1));
           /* sample 0 */
@@ -1002,7 +1002,7 @@ static int32_t loscilxa_opcode_perf(CSOUND *csound, LOSCILXA_OPCODE *p)
             a1 = (cs_float) d; a1 = FL(1.0) - a1 * a1 * winFact;
             a1 = (cs_float) x * a1 * a1 / (cs_float) d;
           }
-          winBuf[j++] = (float) a1;
+          winBuf[j++] = (cs_float32) a1;
           d += 1.0; v += c * x; x += v;
           /* sample 1 */
           /* avoid division by zero */
@@ -1013,13 +1013,13 @@ static int32_t loscilxa_opcode_perf(CSOUND *csound, LOSCILXA_OPCODE *p)
             a1 = (cs_float) d; a1 = FL(1.0) - a1 * a1 * winFact;
             a1 = (cs_float) x * a1 * a1 / (cs_float) d;
           }
-          winBuf[j++] = (float) a1;
+          winBuf[j++] = (cs_float32) a1;
           d += 1.0; v += c * x; x += v;
           /* samples 2 to (window size / 2) */
           do {
             a1 = (cs_float) d; a1 = FL(1.0) - a1 * a1 * winFact;
             a1 = (cs_float) x * a1 * a1 / (cs_float) d;
-            winBuf[j++] = (float) a1;
+            winBuf[j++] = (cs_float32) a1;
             d += 1.0; v += c * x; x += v;
           } while (j < p->winSize);
         }
@@ -1035,11 +1035,11 @@ static int32_t loscilxa_opcode_perf(CSOUND *csound, LOSCILXA_OPCODE *p)
             do {
               a1 = (cs_float) d; a1 = FL(1.0) - a1 * a1 * winFact;
               a1 = a0 * a1 * a1 / (cs_float) d;
-              winBuf[j++] = (float) a1;
+              winBuf[j++] = (cs_float32) a1;
               d += 1.0;
               a1 = (cs_float) d; a1 = FL(1.0) - a1 * a1 * winFact;
               a1 = -(a0 * a1 * a1 / (cs_float) d);
-              winBuf[j++] = (float) a1;
+              winBuf[j++] = (cs_float32) a1;
               d += 1.0;
             } while (j < p->winSize);
           }

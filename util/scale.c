@@ -124,7 +124,7 @@ typedef struct {
 static void  InitScaleTable(CSOUND *,SCALE *, cs_double, char *);
 static SNDFILE *SCsndgetset(CSOUND *, SCALE *, char *);
 static void  ScaleSound(CSOUND *, SCALE *, SNDFILE *, SNDFILE *, OPARMS *);
-static float FindAndReportMax(CSOUND *, SCALE *, SNDFILE *, OPARMS *);
+static cs_float32 FindAndReportMax(CSOUND *, SCALE *, SNDFILE *, OPARMS *);
 
 static int32_t scale(CSOUND *csound, int32_t argc, char **argv)
 {
@@ -307,7 +307,7 @@ static int32_t scale(CSOUND *csound, int32_t argc, char **argv)
       ScaleSound(csound, &sc, infile, outfile, O);
     }
     else if (maximum != 0.0) {
-      float mm = FindAndReportMax(csound, &sc, infile, O) ;
+      cs_float32 mm = FindAndReportMax(csound, &sc, infile, O) ;
       factor = maximum / mm;
       goto retry;
     }
@@ -461,7 +461,7 @@ ScaleSound(CSOUND *csound, SCALE *thissc, SNDFILE *infile,
                                                                  max:-min));
 }
 
-static float FindAndReportMax(CSOUND *csound, SCALE *thissc,
+static cs_float32 FindAndReportMax(CSOUND *csound, SCALE *thissc,
                               SNDFILE *infile, OPARMS *oparms)
 {
     cs_float   buffer[BUFFER_LEN];
@@ -505,7 +505,7 @@ static float FindAndReportMax(CSOUND *csound, SCALE *thissc,
     csound->Message(csound, Str("Max scale factor = %.3f\n"),
                             (cs_double) csound->Get0dBFS(csound)/ (max > -min ?
                                                                 max:-min));
-    return (float) (max > -min ? max : -min);
+    return (cs_float32) (max > -min ? max : -min);
 }
 
 /* module interface */

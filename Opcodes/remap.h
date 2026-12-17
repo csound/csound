@@ -75,21 +75,42 @@ typedef enum {
 } INTERVAL_BOUNDS_MODE;
 
 typedef struct{
-   double x0;
-   double x1;
-   double y0;
-   double y1;
+   cs_float x0;
+   cs_float x1;
+   cs_float y0;
+   cs_float y1;
    int32_t index;
    INTERVAL_BOUNDS_MODE bmode;
 } LERP_INTERVAL;
 
+#ifdef USE_FLOAT
+typedef struct {
+    cs_float hi, lo;
+    int exponent;
+} REMAP_WIDE;
+#endif
+
 /* cubic Hermite coefficients of a single PCHIP segment, relative to x0 */
 typedef struct {
-    double x0;
-    double a;
-    double b;
-    double c;
-    double d;
+#ifdef USE_FLOAT
+    cs_float x0, x1, y0, y1, midpoint;
+    cs_float native_x, native_y, inverse_width, b0, c0, d;
+    cs_float far_y, span, join, left, right, center;
+    const cs_float *xdata, *ydata;
+    int32_t count, index;
+    REMAP_WIDE width, wide_b0, wide_b1, wide_c0, wide_c1, wide_d;
+    REMAP_WIDE wide_xmid, wide_ymid, wide_bmid, wide_cmid;
+    cs_float left_join, right_join;
+    enum { PCHIP_NATIVE, PCHIP_SCALED, PCHIP_IEEE, PCHIP_LINE, PCHIP_LINE_SCALED } mode;
+    enum { PCHIP_HORNER, PCHIP_SHALLOW, PCHIP_STEEP } shape;
+    bool wide_ready, wide_linear, descending;
+#else
+    cs_float64 x0;
+    cs_float64 a;
+    cs_float64 b;
+    cs_float64 c;
+    cs_float64 d;
+#endif
 } PCHIP_SEGMENT;
 
 typedef struct {
@@ -104,7 +125,7 @@ typedef struct {
     cs_float *bounds;
     cs_float *fill;
     // private
-    double fill_value;
+    cs_float fill_value;
     int32_t imode;
     int32_t ibounds;
 } REMAP_VALUE;
@@ -121,7 +142,7 @@ typedef struct {
     cs_float *bounds;
     cs_float *fill;
     // private
-    double fill_value;
+    cs_float fill_value;
     int32_t imode;
     int32_t ibounds;
     /* set when the output is also xdata or ydata: results go to the scratch

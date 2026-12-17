@@ -22,70 +22,62 @@
 
 #include "csoundCore.h"                         /*      AUXFD.C         */
 
-static CS_NOINLINE void auxchprint(CSOUND *, INSDS *);
-static CS_NOINLINE void fdchprint(CSOUND *, INSDS *);
+static CS_NOINLINE void auxchprint(CSOUND *, INSDS *, AUXCH *);
+static CS_NOINLINE void fdchprint(CSOUND *, INSDS *, FDCH *);
 
 /* allocate an auxds, or expand an old one */
 /*    call only from init (xxxset) modules */
 
-void csoundAuxAlloc(CSOUND *csound, size_t nbytes, AUXCH *auxchp)
+/* AUXCH is plugin-visible. Keep size and endp equal to the logical extent,
+   even when the backing block has room for a later expansion. */
+static int32_t reuse_aux(CSOUND *csound, AUXCH *aux, size_t nbytes)
 {
-  if (auxchp->auxp != NULL) {
-    /* if allocd with same size, just clear to zero */
-    if (nbytes == (size_t)auxchp->size) {
-      memset(auxchp->auxp, 0, nbytes);
-      return;
-    }
-    else {
-      void  *tmp = auxchp->auxp;
-      /* if size change only, free the old space and re-allocate */
-      auxchp->auxp = NULL;
-      csound->Free(csound, tmp);
-    }
-  }
-  else {                                  /* else link in new auxch blk */
-    auxchp->nxtchp = csound->curip->auxchp;
-    csound->curip->auxchp = auxchp;
-  }
-  /* now alloc the space and update the internal data */
-  auxchp->size = nbytes;
-  auxchp->auxp = csound->Calloc(csound, nbytes);
-  auxchp->endp = (char*)auxchp->auxp + nbytes;
-  if (UNLIKELY(csoundGetDebug(csound) & 0x01))
-    auxchprint(csound, csound->curip);
+  if (aux->auxp == NULL) return 0;
+  if (nbytes > aux->size &&
+      (csound->Free != csoundFree || nbytes > csound_allocated_bytes(aux->auxp)))
+    return 0;
+  memset(aux->auxp, 0, nbytes);
+  aux->size = nbytes;
+  aux->endp = (char *)aux->auxp + nbytes;
+  return 1;
 }
 
+/* Allocate first so an error leaves the old buffer and its chain intact. */
+static void install_aux(CSOUND *csound, AUXCH *auxchp, size_t nbytes,
+                        void *replacement)
+{
+  if (replacement == NULL) return;
+  if (auxchp->auxp != NULL)
+    csound->Free(csound, auxchp->auxp);
+  else {
+    AUXCH **chain = opcode_execution_auxiliary_for(csound, auxchp);
+    auxchp->nxtchp = *chain;
+    *chain = auxchp;
+  }
+  auxchp->size = nbytes;
+  auxchp->auxp = replacement;
+  auxchp->endp = (char *)replacement + nbytes;
+  if (UNLIKELY(csoundGetDebug(csound) & 0x01)) {
+    INSDS *ip = opcode_execution_instrument(csound);
+    if (ip != NULL)
+      auxchprint(csound, ip, *opcode_execution_auxiliary_for(csound, auxchp));
+  }
+}
+
+void csoundAuxAlloc(CSOUND *csound, size_t nbytes, AUXCH *auxchp)
+{
+  if (reuse_aux(csound, auxchp, nbytes)) return;
+  install_aux(csound, auxchp, nbytes, csound->Calloc(csound, nbytes));
+}
 
 void csoundAuxAllocAligned(CSOUND *csound, size_t nbytes, size_t align,
                            AUXCH *auxchp)
 {
-  void *replacement;
-
-  /* A same-sized buffer can still need a stricter alignment. */
-  if (auxchp->auxp != NULL && nbytes == (size_t)auxchp->size && align != 0 &&
-      (align & (align - 1)) == 0 &&
-      (uintptr_t)auxchp->auxp % align == 0) {
-    memset(auxchp->auxp, 0, nbytes);
-    return;
-  }
-
-  /* Validate and allocate before changing the buffer or its chain. A fatal
-     allocation error must leave the old buffer and its metadata intact. */
-  replacement = csoundCallocAligned(csound, nbytes, align);
-  if (auxchp->auxp != NULL)
-    csound->Free(csound, auxchp->auxp);
-  else {                                  /* else link in new auxch blk */
-    auxchp->nxtchp = csound->curip->auxchp;
-    csound->curip->auxchp = auxchp;
-  }
-  /* Install the replacement only after allocation succeeds. */
-  auxchp->size = nbytes;
-  auxchp->auxp = replacement;
-  auxchp->endp = replacement == NULL ? NULL : (char*)replacement + nbytes;
-  if (UNLIKELY(csoundGetDebug(csound) & 0x01))
-    auxchprint(csound, csound->curip);
+  if (align != 0 && (align & (align - 1)) == 0 &&
+      (uintptr_t)auxchp->auxp % align == 0 &&
+      reuse_aux(csound, auxchp, nbytes)) return;
+  install_aux(csound, auxchp, nbytes, csoundCallocAligned(csound, nbytes, align));
 }
-
 
 static uintptr_t alloc_thread(void *p) {
   AUXASYNC *pp = (AUXASYNC *) p;
@@ -138,10 +130,12 @@ int32_t csoundAuxAllocAsync(CSOUND *csound, size_t nbytes, AUXCH *auxchp,
 
 void csoundFDRecord(CSOUND *csound, FDCH *fdchp)
 {
-  fdchp->nxtchp = csound->curip->fdchp;
-  csound->curip->fdchp = fdchp;
+  INSDS *ip = opcode_execution_instrument(csound);
+  FDCH **chain = opcode_execution_files_for(csound, fdchp);
+  fdchp->nxtchp = *chain;
+  *chain = fdchp;
   if (UNLIKELY(csoundGetDebug(csound) & 0x01))
-    fdchprint(csound, csound->curip);
+    fdchprint(csound, ip, *chain);
 }
 
 /* close a file and remove from fd chain */
@@ -149,8 +143,10 @@ void csoundFDRecord(CSOUND *csound, FDCH *fdchp)
 void csoundFDClose(CSOUND *csound, FDCH *fdchp)
 {
   FDCH    *prvchp = NULL, *nxtchp;
+  INSDS *ip = opcode_execution_instrument(csound);
 
-  nxtchp = csound->curip->fdchp;              /* from current insds,  */
+  FDCH **chain = opcode_execution_files_for(csound, fdchp);
+  nxtchp = *chain;              /* from current insds,  */
   while (LIKELY(nxtchp != NULL)) {            /* chain through fdlocs */
     if (UNLIKELY(nxtchp == fdchp)) {          /*   till find this one */
       void  *fd = fdchp->fd;
@@ -162,65 +158,70 @@ void csoundFDClose(CSOUND *csound, FDCH *fdchp)
       if (prvchp)
 	prvchp->nxtchp = fdchp->nxtchp;       /* unlnk from fdchain   */
       else
-	csound->curip->fdchp = fdchp->nxtchp;
+	*chain = fdchp->nxtchp;
       if (UNLIKELY(csoundGetDebug(csound) & 0x01))
-	fdchprint(csound, csound->curip);
+	fdchprint(csound, ip, *chain);
       return;
     }
     prvchp = nxtchp;
     nxtchp = nxtchp->nxtchp;
   }
-  fdchprint(csound, csound->curip);
+  fdchprint(csound, ip, *chain);
   csound->Die(csound, Str("csoundFDClose: no record of fd %p\n"), fdchp->fd);
 }
 
 /* release all xds in instr auxp chain */
 /*   called by insert at free_inactive_instances     */
 
+void auxchfree_chain(CSOUND *csound, AUXCH **chain)
+{
+  while (*chain != NULL) {
+    AUXCH *aux = *chain;
+    *chain = aux->nxtchp;
+    void *data = aux->auxp;
+    memset(aux, 0, sizeof(*aux));
+    csound->Free(csound, data);
+  }
+}
+
 void auxchfree(CSOUND *csound, INSDS *ip)
 {
   if (UNLIKELY(csoundGetDebug(csound) & 0x01))
-    auxchprint(csound, ip);
-  while (LIKELY(ip->auxchp != NULL)) {        /* for all auxp's in chain: */
-    void  *auxp = (void*) ip->auxchp->auxp;
-    AUXCH *nxt = ip->auxchp->nxtchp;
-    memset((void*) ip->auxchp, 0, sizeof(AUXCH)); /*  delete the pntr     */
-    if (auxp != NULL) {                           /*  only free if not NULL */
-      csound->Free(csound, auxp);                 /*  & free the space    */
-    }
-    ip->auxchp = nxt;
-  }
+    auxchprint(csound, ip, ip->auxchp);
+  auxchfree_chain(csound, &ip->auxchp);
   if (UNLIKELY(csoundGetDebug(csound) & 0x01))
-    auxchprint(csound, ip);
+    auxchprint(csound, ip, ip->auxchp);
 }
 
-/* close all files in instr fd chain        */
-/* called by insert on deact & expire       */
-/* (also musmon on s-code, & fgens for gen01) */
+/* Do not wait for an active asynchronous file-worker borrow. */
+void fdchclose_chain(CSOUND *csound, FDCH **chain)
+{
+  while (*chain != NULL) {
+    FDCH *entry = *chain;
+    void *fd = entry->fd;
+    *chain = entry->nxtchp;
+    if (fd != NULL) {
+      entry->fd = NULL;
+      csoundFileClose(csound, fd, CSFILE_CLOSE_DEFER);
+    }
+  }
+}
 
 void fdchclose(CSOUND *csound, INSDS *ip)
 {
   if (UNLIKELY(csoundGetDebug(csound) & 0x01))
-    fdchprint(csound, ip);
-  /* for all fd's in chain: */
-  for ( ; ip->fdchp != NULL; ip->fdchp = ip->fdchp->nxtchp) {
-    void  *fd = ip->fdchp->fd;
-    if (LIKELY(fd)) {
-      ip->fdchp->fd = NULL;           /*    delete the fd     */
-      /* Deactivation must not wait for the asynchronous file worker. */
-      csoundFileClose(csound, fd, CSFILE_CLOSE_DEFER);
-    }
-  }
+    fdchprint(csound, ip, ip->fdchp);
+  fdchclose_chain(csound, &ip->fdchp);
   if (UNLIKELY(csoundGetDebug(csound) & 0x01))
-    fdchprint(csound, ip);
+    fdchprint(csound, ip, ip->fdchp);
 }
 
 /* print the xp chain for this insds blk */
 
-static CS_NOINLINE void auxchprint(CSOUND *csound, INSDS *ip)
+static CS_NOINLINE void auxchprint(CSOUND *csound, INSDS *ip, AUXCH *chain)
 {
   AUXCH *curchp;
-  char *name = csound->engineState.instrtxtp[ip->insno]->insname;
+  char *name = ip->instr != NULL ? ip->instr->insname : NULL;
 
   if (name)
     csoundMessage(csound, Str("auxlist for instr %s [%d] (%p):\n"),
@@ -229,7 +230,7 @@ static CS_NOINLINE void auxchprint(CSOUND *csound, INSDS *ip)
     csoundMessage(csound, Str("auxlist for instr %d (%p):\n"),
 		  ip->insno, ip);
   /* chain through auxlocs */
-  for (curchp = ip->auxchp; curchp != NULL; curchp = curchp->nxtchp)
+  for (curchp = chain; curchp != NULL; curchp = curchp->nxtchp)
     csoundMessage(csound,
 		  Str("\tauxch at %p: size %zu, auxp %p, endp %p\n"),
 		  curchp, curchp->size, curchp->auxp, curchp->endp);
@@ -237,10 +238,10 @@ static CS_NOINLINE void auxchprint(CSOUND *csound, INSDS *ip)
 
 /* print the fd chain for this insds blk */
 
-static CS_NOINLINE void fdchprint(CSOUND *csound, INSDS *ip)
+static CS_NOINLINE void fdchprint(CSOUND *csound, INSDS *ip, FDCH *chain)
 {
   FDCH *curchp;
-  char *name = csound->engineState.instrtxtp[ip->insno]->insname;
+  char *name = ip->instr != NULL ? ip->instr->insname : NULL;
 
   if (name)
     csoundMessage(csound, Str("fdlist for instr %s [%d] (%p):"),
@@ -248,7 +249,7 @@ static CS_NOINLINE void fdchprint(CSOUND *csound, INSDS *ip)
   else
     csoundMessage(csound, Str("fdlist for instr %d (%p):"), ip->insno, ip);
   /* chain through fdlocs */
-  for (curchp = ip->fdchp; curchp != NULL; curchp = curchp->nxtchp)
+  for (curchp = chain; curchp != NULL; curchp = curchp->nxtchp)
     csoundMessage(csound, Str("  fd %p in %p"), curchp->fd, curchp);
   csoundMessage(csound, "\n");
 }

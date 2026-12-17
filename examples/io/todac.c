@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <portaudio.h>
 #include <math.h>
+#include "csound_types.h"
 
 void usage();
 int main(int argc, char** argv){
@@ -22,7 +23,7 @@ int main(int argc, char** argv){
   PaStreamParameters outparam;
   PaStream *handle = NULL;
   int i, chn=1,bufsize=4096,sr=44100, dev;
-  float *buf, out = 0.f;
+  cs_float32 *buf, out = 0.f;
 
   if(argc > 1)
     sr = atoi(argv[1]);
@@ -34,8 +35,8 @@ int main(int argc, char** argv){
   err = Pa_Initialize();
   if(err == paNoError){
     dev = Pa_GetDefaultOutputDevice();
-    buf =  (float *) malloc(sizeof(float)*bufsize); 
-    memset(buf, 0, sizeof(float)*bufsize);
+    buf = (cs_float32 *) malloc(sizeof(cs_float32)*bufsize);
+    memset(buf, 0, sizeof(cs_float32)*bufsize);
     memset(&outparam, 0, sizeof(PaStreamParameters));
     outparam.device = (PaDeviceIndex) dev;
     outparam.channelCount = chn;

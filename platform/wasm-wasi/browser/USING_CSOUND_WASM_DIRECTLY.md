@@ -588,6 +588,10 @@ async function loadRawCsound(config, port) {
       });
     },
 
+    csoundWasiJsMonotonicTime() {
+      return performance.now();
+    },
+
     csoundWasiJsDebugCallback() {},
 
     printDebugCallback(pointer, length) {

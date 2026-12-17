@@ -59,7 +59,7 @@ protected:
     {
         return signal->sliding
             ? static_cast<cs_float *>(signal->frame.auxp)[index]
-            : static_cast<float *>(signal->frame.auxp)[index];
+            : static_cast<cs_float32 *>(signal->frame.auxp)[index];
     }
 
     void PrepareInputs(int size, int hop, int format = PVS_AMP_FREQ)
@@ -89,7 +89,7 @@ protected:
                         frame[index + 1] = second;
                     }
                     else {
-                        auto *frame = static_cast<float *>(signal->frame.auxp);
+                        auto *frame = static_cast<cs_float32 *>(signal->frame.auxp);
                         frame[index] = amplitude;
                         frame[index + 1] = second;
                     }
@@ -120,7 +120,7 @@ protected:
         ASSERT_EQ(result->wintype, first->wintype);
         const int samples = first->sliding ? 16 : 1;
         ASSERT_GE(result->frame.size, samples * (first->N + 2) *
-                  (first->sliding ? sizeof(cs_float) : sizeof(float)));
+                  (first->sliding ? sizeof(cs_float) : sizeof(cs_float32)));
         for (int sample = 0; sample < samples; ++sample) {
             for (int slot = 0; slot < first->N + 2; ++slot) {
                 const size_t index = sample * (first->N + 2) + slot;

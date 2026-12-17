@@ -37,6 +37,7 @@ ORCTOKEN *make_label(CSOUND *, char *, void *);
 
 static TREE *create_boolean_expression(CSOUND*, TREE*, int32_t,  uint64_t,
                                        TYPE_TABLE*, int32_t);
+static int32_t boolean_expression_is_init_rate(CSOUND*, TREE*, TYPE_TABLE*);
 static TREE *create_expression(CSOUND *, TREE *, int32_t,  uint64_t,
                                TYPE_TABLE*, int32_t);
 static int32_t struct_expr_has_array_root(TREE* structExpr);
@@ -156,21 +157,46 @@ static char *create_out_arg(CSOUND *csound, const char* outype, int32_t argCount
      // we need to remove these for the type system to recognise the type
     char *type = remove_type_quoting(csound, outype);
     if (find_brace(type)) {
-      if(*type == '[') { // [type]
+      int32_t dims = 0;
+      char *baseType = NULL;
+      if (*type == '[') { // [type] or [[type] (internal array encoding)
+        const char *p = type;
+        while (*p == '[') {
+          dims++;
+          p++;
+        }
+        size_t baseLen = strlen(p);
+        int32_t closing = 0;
+        while (baseLen > 0 && closing < dims && p[baseLen - 1] == ']') {
+          baseLen--;
+          closing++;
+        }
+        baseType = (baseLen > 0) ? cs_strndup(csound, p, baseLen)
+                                 : csoundParserStrdup(csound, type);
+      } else { // type[] or type[][] (external array encoding)
         size_t typeLen = strlen(type);
-        char *baseType = (typeLen >= 3) ? cs_strndup(csound, type + 1, typeLen - 2)
-                                        : csoundParserStrdup(csound, type);
-        snprintf(s, 256, "#%s%d[]", baseType, argCount);
-        add_array_arg(csound, s, baseType, 1, typeTable);
-        csound->Free(csound, baseType);
-      } else { // type[]
-        size_t typeLen = strlen(type);
-        char *baseType = (typeLen >= 2) ? cs_strndup(csound, type, typeLen - 2)
-                                        : csoundParserStrdup(csound, type);
-        snprintf(s, 256, "#%s%d[]", baseType, argCount);
-        add_array_arg(csound, s,  baseType, 1, typeTable);
-        csound->Free(csound, baseType);
+        while (typeLen >= 2 && type[typeLen - 2] == '[' &&
+               type[typeLen - 1] == ']') {
+          dims++;
+          typeLen -= 2;
+        }
+        baseType = (typeLen > 0) ? cs_strndup(csound, type, typeLen)
+                                 : csoundParserStrdup(csound, type);
       }
+      if (dims <= 0) {
+        dims = 1;
+      }
+      int written = snprintf(s, 256, "#%s%d", baseType, argCount);
+      if (written > 0 && written < 256) {
+        size_t pos = (size_t)written;
+        for (int32_t d = 0; d < dims && pos + 2 < 256; d++) {
+          s[pos++] = '[';
+          s[pos++] = ']';
+        }
+        s[pos] = '\0';
+      }
+      add_array_arg(csound, s, baseType, dims, typeTable);
+      csound->Free(csound, baseType);
     }
     else {
       snprintf(s, 256, "#%s%d", type, argCount);
@@ -197,8 +223,9 @@ static TREE *create_empty_token(CSOUND *csound)
   TREE *ans;
   ans = (TREE*)csoundParserOwn(csound, csound->Malloc(csound, sizeof(TREE)));
   if (UNLIKELY(ans==NULL)) {
-    /* fprintf(stderr, "Out of memory\n"); */
-    exit(1);
+    csound->ErrorMsg(csound, "%s\n", Str("Out of memory"));
+    csound->LongJmp(csound, 1);
+    return NULL;
   }
   ans->type = -1;
   ans->left = NULL;
@@ -218,9 +245,9 @@ static TREE *create_unary_token(CSOUND *csound, char *sym)
   TREE *ans;
   ans = (TREE*)csoundParserOwn(csound, csound->Malloc(csound, sizeof(TREE)));
   if (UNLIKELY(ans==NULL)) {
-   if(csoundGetDebug(csound) & DEBUG_EXPRESSIONS)
-    csoundMessage(csound, Str("Out of memory\n"));
-   exit(1);
+    csound->ErrorMsg(csound, "%s\n", Str("Out of memory"));
+    csound->LongJmp(csound, 1);
+    return NULL;
   }
   ans->type = INTEGER_TOKEN;
   ans->left = NULL;
@@ -254,7 +281,7 @@ static TREE * create_ans_token(CSOUND *csound, char* var)
 }
 
 static TREE * create_goto_token(CSOUND *csound, char * booleanVar,
-                                TREE * gotoNode, int32_t type)
+                                TREE * gotoNode, int32_t type, int32_t inZero)
 {
   char* op = (char *)csound->Malloc(csound, 8); /* Unchecked */
   TREE *opTree, *bVar;
@@ -273,7 +300,7 @@ static TREE * create_goto_token(CSOUND *csound, char * booleanVar,
     break;
   case THEN_TOKEN:
     // *** yi ***
-    if (csound->inZero) goto icase;
+    if (inZero) goto icase;
     /* fall through */
   case KTHEN_TOKEN:
     strNcpy(op, "cngoto", 8);
@@ -285,7 +312,7 @@ static TREE * create_goto_token(CSOUND *csound, char * booleanVar,
     case 0: strNcpy(op, "cggoto", 8); break;
     case 0x8000:
       // *** yi ***
-      strNcpy(op,csound->inZero? "cingoto":"cngoto", 8);
+      strNcpy(op, inZero ? "cingoto" : "cngoto", 8);
       break;
     default: printf("Whooops %d\n", type);
     }
@@ -306,12 +333,13 @@ static TREE * create_goto_token(CSOUND *csound, char * booleanVar,
 
 /* THIS PROBABLY NEEDS TO CHANGE TO RETURN DIFFERENT GOTO
    TYPES LIKE IGOTO, ETC */
-static TREE *create_simple_goto_token(CSOUND *csound, TREE *label, int32_t type)
+static TREE *create_simple_goto_token(CSOUND *csound, TREE *label, int32_t type,
+                                      int32_t inZero)
 {
   char* op = (char *)csound->Calloc(csound, 6);
   TREE * opTree;
   char *gt[3] = {"kgoto", "igoto", "goto"};
-  if (csound->inZero && type==2) type = 1;
+  if (inZero && type == 2) type = 1;
   strNcpy(op, gt[type],6);       /* kgoto, igoto, goto ?? */
   opTree = create_opcode_token(csound, op);
   opTree->left = NULL;
@@ -372,12 +400,39 @@ int32_t is_boolean_expression_node(TREE *node)
   return 0;
 }
 
+/* Puts a condition's statements on the chain at *anchor, and returns the
+   boolean they leave. create_boolean_expression returns a name, true or
+   false as it is: that is the boolean, and not a statement, so it stays off
+   the chain. */
+static TREE *append_condition(TREE **anchor, TREE *nodes)
+{
+  if (nodes->type == T_IDENT) {
+    return nodes;
+  }
+  *anchor = tree_append(*anchor, nodes);
+  return tree_tail(nodes)->left;
+}
+
+/* Whether the jumps on a condition run at performance, as its type says: a b
+   is read at init, and a B, or the #k a boolean ternary leaves when it
+   selects at performance, is not. A name in global code, which has no
+   performance, takes init jumps. */
+static int32_t condition_is_perf_rate(CSOUND *csound, TREE *nodes,
+                                      TREE *condition, TYPE_TABLE *typeTable)
+{
+  if (nodes->type == T_IDENT) {
+    return typeTable->localPool != typeTable->instr0LocalPool &&
+      !boolean_expression_is_init_rate(csound, condition, typeTable);
+  }
+  return !boolean_expression_is_init_rate(csound, condition, typeTable);
+}
+
 static TREE *create_cond_expression(CSOUND *csound,
                                     TREE *root, int32_t line, uint64_t locn,
                                     TYPE_TABLE* typeTable,
                                     int32_t initContext)
 {
-  TREE *last = NULL;
+  TREE *anchor = NULL, *last = NULL, *condition;
   int32 ln1 = csound->genlabs++, ln2 = csound->genlabs++;
   TREE *L1 = create_synthetic_label(csound, ln1);
   TREE *L2 = create_synthetic_label(csound, ln2);
@@ -385,7 +440,7 @@ static TREE *create_cond_expression(CSOUND *csound,
                                       typeTable, initContext);
   TREE *c = root->right->left, *d = root->right->right;
   char *left, *right;
-  int32_t type;
+  int32_t type, perfRate, perfValues;
   TREE *xx;
   char *eq;
 
@@ -408,17 +463,27 @@ static TREE *create_cond_expression(CSOUND *csound,
   }
   if (left[0]=='c') left[0] = 'i';
   if (right[0]=='c') right[0] = 'i';
-  last = tree_tail(b);
+  condition = append_condition(&anchor, b);
 
-  if(last->left == NULL) {
+  if(condition == NULL) {
     csound->Message(csound,
                     Str("missing boolean expression in "
                     "conditional expression, line %d\n"), root->line-1);
+    csound->Free(csound, left);
+    csound->Free(csound, right);
     return NULL;
   }
+  perfRate = condition_is_perf_rate(csound, b, condition, typeTable);
+  /* a value that changes at performance, a B or an array read at a k index,
+     selects there, as a k does, but global code has no performance, and
+     selects at init. The values are read before they are expanded. */
+  perfValues = typeTable->localPool != typeTable->instr0LocalPool &&
+    (left[0]=='B' || right[0]=='B' ||
+     tree_has_k_rate_array_index(csound, c, typeTable) ||
+     tree_has_k_rate_array_index(csound, d, typeTable));
 
   if (left[0]=='S' || right[0]=='S') {
-    type = (last->left->value->lexeme[1]=='B') ?2 : 1;
+    type = (perfRate || perfValues) ? 2 : 1;
     /* Init-time selection must not put string copies in the perf chain. */
     eq = type == 2 ? "#=.S" : "strcpy";
   }
@@ -428,60 +493,81 @@ static TREE *create_cond_expression(CSOUND *csound,
   }
   else if (left[0]=='a' || right[0]=='a') {
     csound->Warning(csound, Str("Unbanced rates in conditional expression\n"));
+    csound->Free(csound, left);
+    csound->Free(csound, right);
     return NULL;
   }
   else {
     type =
-      (left[0]=='k' || right[0]=='k' || last->left->value->lexeme[1]=='B') ?2 :   1;
+      (left[0]=='k' || right[0]=='k' || perfRate || perfValues) ?2 :   1;
     if (type==2) left[0] = right[0] = 'k';
     eq = "=";
   }
 
-  last->next = create_opcode_token(csound, type==1?"cigoto":"ckgoto");
+  last = create_opcode_token(csound, type==1?"cigoto":"ckgoto");
+  anchor = tree_append(anchor, last);
   xx = create_empty_token(csound);
   xx->type = T_IDENT;
-  xx->value = make_token(csound, last->left->value->lexeme, NULL);
+  xx->value = make_token(csound, condition->value->lexeme, NULL);
   xx->value->type = T_IDENT;
-  last = last->next;
   last->left = NULL;
   last->right = xx;
   last->right->next = L1;
   last->line = line; root->locn = locn;
   // Need to get type of expression for newvariable
-  right = create_out_arg(csound,left,
-                         typeTable->localPool->synthArgCount++, typeTable);
   {
-    TREE *C = create_opcode_token(csound, csoundParserStrdup(csound, eq));
-    C->left = create_ans_token(csound, right); C->right = c;
-    c = C;
+    char *outArg = create_out_arg(csound, left,
+                                  typeTable->localPool->synthArgCount++,
+                                  typeTable);
+    int32_t inZero = typeTable->localPool == typeTable->instr0LocalPool;
+    csound->Free(csound, left);
+    csound->Free(csound, right);
+    {
+      TREE *C = create_opcode_token(csound, eq);
+      C->left = create_ans_token(csound, outArg); C->right = c;
+      c = C;
+    }
+    {
+      TREE *D = create_opcode_token(csound, eq);
+      D->left = create_ans_token(csound, outArg); D->right = d;
+      d = D;
+    }
+    /* last is the tail of the chain here; chain via tree_append_at so no
+       node is walked twice */
+    last = tree_append_at(last, d);
+    last = tree_append_at(last, create_simple_goto_token(csound, L2,
+                                                         type==2?0:type,
+                                                         inZero));
+    last = tree_append_at(last, create_synthetic_label(csound, ln1));
+    last = tree_append_at(last, c);
+    last = tree_append_at(last, create_synthetic_label(csound, ln2));
+    last = tree_append_at(last, create_opcode_token(csound, eq));
+    last->left = create_ans_token(csound, outArg);
+    last->right = create_ans_token(csound, outArg);
+    csound->Free(csound, outArg);
   }
-  {
-    TREE *D = create_opcode_token(csound, csoundParserStrdup(csound, eq));
-    D->left = create_ans_token(csound, right); D->right = d;
-    d = D;
-  }
-  /* last is the tail of b here; chain via tree_append_at so no node is
-     walked twice */
-  last = tree_append_at(last, d);
-  last = tree_append_at(last, create_simple_goto_token(csound, L2, type==2?0:type));
-  last = tree_append_at(last, create_synthetic_label(csound, ln1));
-  last = tree_append_at(last, c);
-  last = tree_append_at(last, create_synthetic_label(csound, ln2));
-  last = tree_append_at(last, create_opcode_token(csound, csoundParserStrdup(csound, eq)));
-  last->left = create_ans_token(csound, right);
-  last->right = create_ans_token(csound, right);
-  return b;
+  return anchor;
 }
 
 static char* create_out_arg_for_expression(CSOUND* csound, char* op, TREE* left,
                                            TREE* right, TYPE_TABLE* typeTable) {
   char* outType;
+  char* outTypeInternal;
+  char* outArg;
 
   OENTRIES* opentries = find_opcode2(csound, op);
 
   char* leftArgType = get_arg_string_from_tree(csound, left, typeTable);
   char* rightArgType = get_arg_string_from_tree(csound, right, typeTable);
   char* argString = csound->Calloc(csound, 80);
+
+  if (leftArgType == NULL || rightArgType == NULL) {
+    csound->Free(csound, argString);
+    csound->Free(csound, leftArgType);
+    csound->Free(csound, rightArgType);
+    csound->Free(csound, opentries);
+    return NULL;
+  }
 
   strNcpy(argString, leftArgType, 80);
   strlcat(argString, rightArgType, 80);
@@ -495,9 +581,13 @@ static char* create_out_arg_for_expression(CSOUND* csound, char* op, TREE* left,
 
   if (outType == NULL) return NULL;
 
-  outType = convert_external_to_internal(csound, outType);
-  return create_out_arg(csound, outType,
-                        typeTable->localPool->synthArgCount++, typeTable);
+  outTypeInternal = convert_external_to_internal(csound, outType);
+  outArg = create_out_arg(csound, outTypeInternal,
+                          typeTable->localPool->synthArgCount++, typeTable);
+  if (outTypeInternal != outType) {
+    csound->Free(csound, outTypeInternal);
+  }
+  return outArg;
 }
 
 static TREE *expand_expression_arg_list(CSOUND *csound, TREE *current,
@@ -555,6 +645,50 @@ static TREE *expand_expression_arg_list(CSOUND *csound, TREE *current,
   return newArgList;
 }
 
+/* An array member of a struct array's element read at a k index,
+   fs[kIndex].flags, has no value at init, so an element of it is read in
+   performance only: each i index is copied into a k, and the read takes
+   its entry for k indices, as fs[kIndex].on does. */
+static TREE *k_rate_indices(CSOUND *csound, TREE *indices, TREE **anchor,
+                            int32_t line, uint64_t locn,
+                            TYPE_TABLE *typeTable)
+{
+  TREE *list = NULL, *tail = NULL;
+
+  while (indices != NULL) {
+    TREE *index = indices;
+    char *type = get_arg_type2(csound, index, typeTable);
+
+    indices = indices->next;
+    index->next = NULL;
+    if (type == NULL) {
+      return NULL;
+    }
+    if (type[0] != '\0' && type[1] == '\0' && strchr("icp", *type) != NULL) {
+      char *name = create_out_arg(csound, "k",
+                                  typeTable->localPool->synthArgCount++,
+                                  typeTable);
+      TREE *copy = create_opcode_token(csound, "=");
+      copy->left = create_ans_token(csound, name);
+      copy->right = index;
+      copy->line = line;
+      copy->locn = locn;
+      *anchor = tree_append(*anchor, copy);
+      index = create_ans_token(csound, name);
+      csound->Free(csound, name);
+    }
+    csound->Free(csound, type);
+    if (tail == NULL) {
+      list = index;
+    }
+    else {
+      tail->next = index;
+    }
+    tail = index;
+  }
+  return list;
+}
+
 /**
  * Create a chain of Opcode (OPTXT) text from the AST node given. Called from
  * create_opcode when an expression node has been found as an argument
@@ -572,6 +706,9 @@ static TREE *create_expression(CSOUND *csound, TREE *root, int32_t line,
   CS_VARIABLE* var;
   int32_t childContext = initContext;
   OENTRY *indexEntry = NULL;
+  int32_t memberReadAtKIndex = root->type == T_ARRAY &&
+    root->left != NULL && root->left->type == STRUCT_EXPR &&
+    tree_has_k_rate_array_index(csound, root->left, typeTable);
 
   /* HANDLE SUB EXPRESSIONS */
   if (root->type=='?') return create_cond_expression(csound, root, line,
@@ -621,6 +758,19 @@ static TREE *create_expression(CSOUND *csound, TREE *root, int32_t line,
       return NULL;
     }
     root->right = expandedArgs;
+  }
+  /* a built-in array: a type with its own [] chooses its entries itself */
+  if (memberReadAtKIndex && root->right != NULL &&
+      root->left->value != NULL &&
+      (var = find_var_from_pools(csound, root->left->value->lexeme,
+                                 root->left->value->lexeme,
+                                 typeTable)) != NULL &&
+      (var->dimensions > 0 || var->varType == &CS_VAR_TYPE_ARRAY)) {
+    root->right = k_rate_indices(csound, root->right, &anchor, line, locn,
+                                 typeTable);
+    if (root->right == NULL) {
+      return NULL;
+    }
   }
 
   switch(root->type) {
@@ -673,6 +823,10 @@ static TREE *create_expression(CSOUND *csound, TREE *root, int32_t line,
       else {
         char* inArgTypes =
           get_arg_string_from_tree(csound, root->right, typeTable);
+        if (root->right != NULL && inArgTypes == NULL) {
+          csound->Free(csound, opentries);
+          return NULL;
+        }
         if (root->value->optype != NULL)
           outtype =
             check_annotated_type(csound, opentries, root->value->optype);
@@ -695,6 +849,9 @@ static TREE *create_expression(CSOUND *csound, TREE *root, int32_t line,
       outtype_internal = convert_external_to_internal(csound, outtype);
       outarg = create_out_arg(csound, outtype_internal,
                               typeTable->localPool->synthArgCount++, typeTable);
+      if (outtype_internal != outtype) {
+        csound->Free(csound, outtype_internal);
+      }
 
     }
     break;
@@ -749,6 +906,7 @@ static TREE *create_expression(CSOUND *csound, TREE *root, int32_t line,
                                                     typeTable);
 
       if (rightArgType == NULL) {
+        csound->Free(csound, opentries);
         return NULL;
       }
 
@@ -781,6 +939,8 @@ static TREE *create_expression(CSOUND *csound, TREE *root, int32_t line,
         if (elementType == NULL) {
           return NULL;
         }
+        /* a b element read at a k index is a B, as below */
+        if (hasKRateIndex && !strcmp(elementType, "b")) elementType[0] = 'B';
 
         elementCsType =
           csoundResolveModuleType(csound, elementType);
@@ -824,21 +984,17 @@ static TREE *create_expression(CSOUND *csound, TREE *root, int32_t line,
 	  /* VL: 9.2.22 pulled code from 6.x to check for array index type
              to provide the correct outype. Works with explicit types
 	  */
-         if (outype[0]== 'i') {
-          TREE* inds = root->right;
-          while (inds) {
-            char *xx = get_arg_string_from_tree(csound, inds, typeTable);
-            if (xx[0]=='k') {
-              outype[0] = 'k';
-              break;
-            }
-            inds = inds->next;
-          }
-        }
+          /* an i or b element read at a k index is a k or a B */
+          if (hasKRateIndex && (outype[0] == 'i' || outype[0] == 'b') &&
+              outype[1] == '\0')
+            outype[0] = outype[0] == 'i' ? 'k' : 'B';
         } else if (var->dimensions > 0 || var->varType == &CS_VAR_TYPE_ARRAY) {
           // Generic array with dimensions (but no subType set yet)
-          strNcpy(op, initArrayRead ? "##array_get_init" : "##array_get", 80);
-          outype = strdup(csoundModuleTypeSignature(csound, var->subType));
+          synterr(csound,
+                  Str("create_expression: unable to find array sub-type "
+                      "for var %s line %d\n"),
+                  varBaseName, line);
+          return NULL;
         } else if (var->varType == &CS_VAR_TYPE_A) {
           strNcpy(op, initArrayRead ? "##array_get_init" : "##array_get", 80);
           outype = strdup("k");
@@ -873,6 +1029,9 @@ static TREE *create_expression(CSOUND *csound, TREE *root, int32_t line,
     break;
    default:
     /* it should not get here, but if it does, return NULL */
+    return NULL;
+  }
+  if (outarg == NULL) {
     return NULL;
   }
   opTree = create_opcode_token(csound, op);
@@ -946,6 +1105,11 @@ static TREE *create_boolean_expression(CSOUND *csound, TREE *root,
     opTree->locn = locn;
     csound->Free(csound, outarg);
     return tree_append(anchor, opTree);
+  }
+  /* A call, a ternary or an array element is a value too: create_expression
+     computes its arguments before it, as below would not */
+  if (root->type == T_FUNCTION || root->type == '?' || root->type == T_ARRAY) {
+    return create_expression(csound, root, line, locn, typeTable, initContext);
   }
   /* HANDLE SUB EXPRESSIONS */
   if (is_boolean_expression_node(root->left)) {
@@ -1038,12 +1202,6 @@ static TREE *create_boolean_expression(CSOUND *csound, TREE *root,
     return create_ans_token(csound, "falsek");
 
 
-  if(root->type == T_FUNCTION) {
-    return create_expression(csound, root, line,
-                             locn, typeTable, initContext);
-  }
-
-
   op = csound->Calloc(csound, 80);
   switch(root->type) {
   case S_UNOT:
@@ -1075,29 +1233,35 @@ static TREE *create_boolean_expression(CSOUND *csound, TREE *root,
     break;
   }
 
+  char *leftType = get_arg_type2(csound, root->left, typeTable);
+  char *rightType = (root->type == S_UNOT)
+    ? NULL
+    : get_arg_type2(csound, root->right, typeTable);
+  if (leftType == NULL || (root->type != S_UNOT && rightType == NULL)) {
+    csound->Free(csound, leftType);
+    csound->Free(csound, rightType);
+    csound->Free(csound, op);
+    return NULL;
+  }
+
   if (UNLIKELY(csoundGetDebug(csound) & DEBUG_EXPRESSIONS)) {
     if (root->type == S_UNOT)
-      csound->Message(csound, "Operator Found: %s (%s)\n", op,
-                      get_arg_type2(csound, root->left, typeTable));
+      csound->Message(csound, "Operator Found: %s (%s)\n", op, leftType);
     else
       csound->Message(csound, "Operator Found: %s (%s %s)\n", op,
-                      get_arg_type2(csound, root->left, typeTable),
-                      get_arg_type2(csound, root->right, typeTable));
+                      leftType, rightType);
   }
 
 
   if (root->type == S_UNOT)
-    outarg = get_boolean_arg(csound,
-                             typeTable,
-                             *get_arg_type2(csound, root->left, typeTable) =='k' ||
-                             *get_arg_type2(csound, root->left, typeTable) =='B');
+    outarg = get_boolean_arg(csound, typeTable,
+                             leftType[0] == 'k' || leftType[0] == 'B');
   else
-    outarg = get_boolean_arg(csound,
-                             typeTable,
-                             *get_arg_type2(csound, root->left, typeTable) =='k' ||
-                             *get_arg_type2(csound, root->right, typeTable) == 'k' ||
-                             *get_arg_type2(csound, root->left, typeTable) =='B' ||
-                             *get_arg_type2(csound, root->right, typeTable) =='B');
+    outarg = get_boolean_arg(csound, typeTable,
+                             leftType[0] == 'k' || rightType[0] == 'k' ||
+                             leftType[0] == 'B' || rightType[0] == 'B');
+  csound->Free(csound, leftType);
+  csound->Free(csound, rightType);
 
   add_arg(csound, outarg, NULL, typeTable, NULL);
   opTree = create_opcode_token(csound, op);
@@ -1238,7 +1402,8 @@ static void collapse_last_assigment(CSOUND* csound, TREE* anchor,
 }
 
 /* Expand struct array member assignment: array[index].member = value
- * Transforms into:
+ * A member written in each cycle becomes ##array_member_set, which writes
+ * it in place. Otherwise, it transforms into:
  *   1. temp = ##array_get_struct(array, index)
  *   2. temp.member = value for init-rate scalars, otherwise ##member_set
  *   3. array[index] = temp (standard assignment, becomes ##array_set_struct)
@@ -1334,8 +1499,8 @@ static int32_t array_has_k_rate_index(CSOUND* csound, TREE* indexExpr,
   return 0;
 }
 
-static int32_t tree_has_k_rate_array_index(CSOUND* csound, TREE* tree,
-                                           TYPE_TABLE* typeTable)
+int32_t tree_has_k_rate_array_index(CSOUND* csound, TREE* tree,
+                                    TYPE_TABLE* typeTable)
 {
   while (tree != NULL) {
     if ((tree->type == T_ARRAY &&
@@ -1431,8 +1596,12 @@ static int32_t resolve_struct_array_member_path(CSOUND* csound,
 
   path->arrayExpr = arrayExpr;
   path->rootStructType = currentStructType;
+  /* an index that reads an array at a k index changes too: fs[iArr[kI]],
+     and so does an array member of an element read at one: hs[kI].points[1] */
   path->hasKRateIndex =
-    array_has_k_rate_index(csound, arrayExpr->right, typeTable);
+    array_has_k_rate_index(csound, arrayExpr->right, typeTable) ||
+    tree_has_k_rate_array_index(csound, arrayExpr->right, typeTable) ||
+    tree_has_k_rate_array_index(csound, arrayExpr->left, typeTable);
 
   for (i = rawMemberCount - 1; i >= 0; i--) {
     int32_t memberIndex = -1;
@@ -1461,6 +1630,28 @@ static int32_t resolve_struct_array_member_path(CSOUND* csound,
   return path->memberCount > 0;
 }
 
+/* At i indices, a member of a type that changes in performance, a k, a B
+   or an a, or an array of one, is read and written in each cycle too, as
+   an element of a k[], a B[] or an a[] is: read through
+   ##array_get_struct_k, which copies the element, and written in place
+   through ##array_member_set, where ##array_get_struct and
+   ##array_set_struct run at init only. At a k index, these run in
+   performance in any case. An array member's element, hs[1].points[1], is
+   left as it was: the member is read from its struct at init only, and is
+   written into a copy of the member that nothing writes back. */
+static int32_t struct_member_follows_at_i_index(
+  const STRUCT_ARRAY_MEMBER_PATH* path, int32_t initContext)
+{
+  const CS_VARIABLE* member = path->memberVars[path->memberCount - 1];
+  const CS_TYPE* type = member->varType == &CS_VAR_TYPE_ARRAY ?
+    member->subType : member->varType;
+
+  return !initContext && !path->hasKRateIndex &&
+    !array_target_missing_lexeme(path->arrayExpr) &&
+    (type == &CS_VAR_TYPE_K || type == &CS_VAR_TYPE_B ||
+     type == &CS_VAR_TYPE_A);
+}
+
 static TREE* create_ident_leaf(CSOUND* csound,
                                int32_t line,
                                uint64_t locn,
@@ -1485,9 +1676,10 @@ static TREE* create_struct_array_get_call(CSOUND* csound,
                                           int32_t line,
                                           uint64_t locn,
                                           const char* outArg,
-                                          TREE* arrayExpr)
+                                          TREE* arrayExpr,
+                                          const char* opname)
 {
-  TREE* getOp = create_opcode_token(csound, "##array_get_struct");
+  TREE* getOp = create_opcode_token(csound, (char*)opname);
   getOp->type = T_OPCALL;
   getOp->line = line;
   getOp->locn = locn;
@@ -1558,9 +1750,10 @@ static TREE* create_struct_array_set_call(CSOUND* csound,
                                           int32_t line,
                                           uint64_t locn,
                                           TREE* arrayExpr,
-                                          const char* valueArg)
+                                          const char* valueArg,
+                                          const char* opname)
 {
-  TREE* arraySetOp = create_opcode_token(csound, "##array_set_struct");
+  TREE* arraySetOp = create_opcode_token(csound, (char*)opname);
   arraySetOp->type = T_OPCALL;
   arraySetOp->line = line;
   arraySetOp->locn = locn;
@@ -1568,6 +1761,94 @@ static TREE* create_struct_array_set_call(CSOUND* csound,
   arraySetOp->right->next = create_ident_leaf(csound, line, locn, valueArg);
   arraySetOp->right->next->next = copy_node(csound, arrayExpr->right);
   return arraySetOp;
+}
+
+static int32_t tree_calls_function(TREE* tree)
+{
+  for (; tree != NULL; tree = tree->next) {
+    if (tree->type == T_FUNCTION || tree_calls_function(tree->left) ||
+        tree_calls_function(tree->right)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* ##array_member_set takes the value before the indexes, where the
+   element's copy read them before the value (and once more after it, for
+   the copy back): an index that calls a function, boxes[Index()], is
+   expanded here, before the write, as the write's own expansion would
+   expand it, so the call runs before the value, once. Any other index is
+   read when the member is written, as the copy back read it. An index
+   that does not expand is left to the write's expansion, which reports
+   it. */
+static TREE* struct_array_calls_before_value(CSOUND* csound, TREE* indexes,
+                                             TREE** anchor,
+                                             TYPE_TABLE* typeTable)
+{
+  TREE *list = NULL, *tail = NULL, *next;
+  TREE* mark = tree_tail(*anchor);
+
+  for (TREE* index = copy_node(csound, indexes); index != NULL;
+       index = next) {
+    next = index->next;
+    index->next = NULL;
+    if (tree_calls_function(index)) {
+      if (is_boolean_expression_node(index)) {
+        TREE* expanded = create_boolean_expression(csound, index, index->line,
+                                                   index->locn, typeTable, 0);
+        index = expanded == NULL ? NULL : create_ans_token(
+          csound, tree_tail(expanded)->left->value->lexeme);
+        *anchor = tree_append(*anchor, expanded);
+      }
+      else {
+        index = expand_expression_arg_list(csound, index, anchor, index->line,
+                                           index->locn, typeTable, 0);
+      }
+      if (index == NULL) {
+        if (mark == NULL) {
+          *anchor = NULL;
+        }
+        else {
+          mark->next = NULL;
+        }
+        return copy_node(csound, indexes);
+      }
+    }
+    if (tail == NULL) {
+      list = index;
+    }
+    else {
+      tail->next = index;
+    }
+    tail = index;
+  }
+  return list;
+}
+
+/* ##array_member_set array, value, depth, member indexes..., indexes... */
+static TREE* create_struct_array_member_set_call(
+  CSOUND* csound, TREE* current, const STRUCT_ARRAY_MEMBER_PATH* path,
+  TREE* indexes)
+{
+  TREE* setOp = create_opcode_token(csound, "##array_member_set");
+  TREE* arg;
+  int32_t i;
+
+  setOp->type = T_OPCALL;
+  setOp->line = current->line;
+  setOp->locn = current->locn;
+  setOp->right = copy_node(csound, path->arrayExpr->left);
+  arg = setOp->right->next = copy_node(csound, current->right);
+  arg = arg->next = create_member_index_leaf(csound, current->line,
+                                             current->locn, path->memberCount);
+  for (i = 0; i < path->memberCount; i++) {
+    arg = arg->next = create_member_index_leaf(csound, current->line,
+                                               current->locn,
+                                               path->memberIndices[i]);
+  }
+  arg->next = indexes;
+  return setOp;
 }
 
 static TREE* create_struct_member_assignment(CSOUND* csound,
@@ -1602,6 +1883,7 @@ int expand_struct_array_member_assignment(CSOUND* csound,
   int32_t i;
   /* Generic member setters need their intermediate reads at performance too. */
   const int32_t initContext = 0;
+  int32_t follows;
 
   if (!current || !current->left || current->left->type != STRUCT_EXPR ||
       current->right == NULL) {
@@ -1613,6 +1895,46 @@ int expand_struct_array_member_assignment(CSOUND* csound,
     return 0;
   }
 
+  /* The member copier needs a full audio block. A typed assignment expression
+     applies plain audio assignment's conversions and type checks. Keep it in
+     the value expression to preserve the order of index and value calls. */
+  if (path.memberVars[path.memberCount - 1]->varType == &CS_VAR_TYPE_A) {
+    char* valueType = get_arg_type2(csound, current->right, typeTable);
+    if (valueType != NULL && strcmp(valueType, "a") != 0) {
+      TREE* value = current->right;
+      TREE* convert = make_node(csound, current->line, current->locn,
+                                  T_FUNCTION, NULL, value);
+      convert->value = make_token(csound, "=", NULL);
+      convert->value->optype = csoundParserStrdup(csound, "a");
+      convert->next = value->next;
+      value->next = NULL;
+      current->right = convert;
+    }
+    if (valueType != NULL) csound->Free(csound, valueType);
+  }
+
+  follows = struct_member_follows_at_i_index(&path, initContext);
+  const CS_TYPE* memberType = path.memberVars[path.memberCount - 1]->varType;
+  /* A scalar member, or an array of scalars, written in each cycle, at an
+     i index that follows or at a k index, is written in place: copying the
+     element out and back again wrote the same member, and copied every
+     other member twice. An index that is an i but reads an array at a k
+     index, fs[iArr[kI]] or fs[i(kArr[kI])], keeps the copy and the rate it
+     had, and so do a struct member and an array of structs, which the copy
+     back copied apart from the value. */
+  const CS_TYPE* elementType = memberType == &CS_VAR_TYPE_ARRAY ?
+    path.memberVars[path.memberCount - 1]->subType : memberType;
+  if ((follows ||
+       array_has_k_rate_index(csound, path.arrayExpr->right, typeTable)) &&
+      current->right->next == NULL &&
+      !array_target_missing_lexeme(path.arrayExpr) &&
+      (elementType == NULL || !elementType->userDefinedType)) {
+    TREE* indexes = struct_array_calls_before_value(
+      csound, path.arrayExpr->right, anchor, typeTable);
+    *anchor = tree_append(*anchor,
+      create_struct_array_member_set_call(csound, current, &path, indexes));
+    return 1;
+  }
   structTemps[0] = create_out_arg(csound,
                                   csoundModuleTypeSignature(csound, path.rootStructType),
                                   typeTable->localPool->synthArgCount++,
@@ -1622,26 +1944,21 @@ int expand_struct_array_member_assignment(CSOUND* csound,
                    create_struct_array_get_call(csound, current->line,
                                                 current->locn,
                                                 structTemps[0],
-                                                path.arrayExpr));
+                                                path.arrayExpr,
+                                                "##array_get_struct"));
 
-  const CS_TYPE* memberType = path.memberVars[path.memberCount - 1]->varType;
-  int32_t initAssignment = !path.hasKRateIndex &&
-    (memberType == &CS_VAR_TYPE_I || memberType == &CS_VAR_TYPE_b);
-  if (initAssignment) {
-    char* valueType = get_arg_type2(csound, current->right, typeTable);
-    initAssignment = valueType != NULL && strlen(valueType) == 1 &&
-      strchr("cipb", valueType[0]) != NULL &&
-      !tree_has_k_rate_array_index(csound, current->right, typeTable);
-    if (valueType != NULL) csound->Free(csound, valueType);
-  }
-  if (initAssignment) {
-    /* Use typed assignment when the field and value are both init-rate.
-       A full member path also avoids two-phase getters for nested structs. */
+  if (!path.hasKRateIndex &&
+      (memberType == &CS_VAR_TYPE_I || memberType == &CS_VAR_TYPE_b)) {
+    /* An i or a b member at i indices is written at init, by a typed
+       assignment, which takes a value as an i or a b variable does and
+       refuses one that changes in performance. A full member path also
+       avoids two-phase getters for nested structs. */
     assignmentOps = tree_append(assignmentOps,
       create_struct_member_assignment(csound, current, structTemps[0], &path));
     assignmentOps = tree_append(assignmentOps,
       create_struct_array_set_call(csound, current->line, current->locn,
-                                    path.arrayExpr, structTemps[0]));
+                                    path.arrayExpr, structTemps[0],
+                                    "##array_set_struct"));
     csound->Free(csound, structTemps[0]);
     *anchor = tree_append(*anchor, assignmentOps);
     return 1;
@@ -1683,7 +2000,8 @@ int expand_struct_array_member_assignment(CSOUND* csound,
                    create_struct_array_set_call(csound, current->line,
                                                 current->locn,
                                                 path.arrayExpr,
-                                                structTemps[0]));
+                                                structTemps[0],
+                                                "##array_set_struct"));
 
   for (i = 0; i < path.memberCount; i++) {
     csound->Free(csound, structTemps[i]);
@@ -1708,6 +2026,7 @@ TREE* expand_struct_array_member_read(CSOUND* csound,
 {
   STRUCT_ARRAY_MEMBER_PATH path;
   TREE* readOps = NULL;
+  TREE* getOp;
   char* currentStructArg;
   int32_t i;
   const char* memberType;
@@ -1730,10 +2049,20 @@ TREE* expand_struct_array_member_read(CSOUND* csound,
                                     csoundModuleTypeSignature(csound, path.rootStructType),
                                     typeTable->localPool->synthArgCount++,
                                     typeTable);
-  readOps = tree_append(readOps,
-                           create_struct_array_get_call(csound, line, locn,
-                                                        currentStructArg,
-                                                        path.arrayExpr));
+  getOp = create_struct_array_get_call(
+    csound, line, locn, currentStructArg, path.arrayExpr,
+    struct_member_follows_at_i_index(&path, initContext)
+      ? "##array_get_struct_k" : "##array_get_struct");
+  /* an element of an array member read at a k index, hs[kI].points[1] */
+  if (tree_has_k_rate_array_index(csound, path.arrayExpr->left, typeTable)) {
+    getOp->right->next = k_rate_indices(csound, getOp->right->next, &readOps,
+                                        line, locn, typeTable);
+    if (getOp->right->next == NULL) {
+      csound->Free(csound, currentStructArg);
+      return NULL;
+    }
+  }
+  readOps = tree_append(readOps, getOp);
 
   for (i = 0; i < path.memberCount - 1; i++) {
     char* nextStructArg = create_out_arg(csound,
@@ -1763,6 +2092,9 @@ TREE* expand_struct_array_member_read(CSOUND* csound,
     outType = memberType;
     if (path.hasKRateIndex && memberType[0] == 'i' && memberType[1] == '\0') {
       outType = "k";
+    }
+    if (path.hasKRateIndex && memberType[0] == 'b' && memberType[1] == '\0') {
+      outType = "B";
     }
   }
 
@@ -1977,11 +2309,13 @@ TREE* expand_statement(CSOUND* csound, TREE* current, TYPE_TABLE* typeTable)
         }
       }
 
-      temp =
-        create_ans_token(csound,
-                         create_out_arg(csound, outType,
+      {
+        char *tempName = create_out_arg(csound, outType,
                                         typeTable->localPool->synthArgCount++,
-                                        typeTable));
+                                        typeTable);
+        temp = create_ans_token(csound, tempName);
+        csound->Free(csound, tempName);
+      }
       csound->Free(csound, outType);
 
       if (previousArg == NULL) {
@@ -2038,7 +2372,7 @@ TREE* expand_if_statement(CSOUND* csound,
 
   TREE* left = current->left;
   TREE* right = current->right;
-  TREE* last;
+  TREE* condition;
   TREE* gotoToken;
 
   if (right->type == IGOTO_TOKEN ||
@@ -2054,17 +2388,16 @@ TREE* expand_if_statement(CSOUND* csound,
       return NULL;
     }
 
-    anchor = tree_append(anchor, expressionNodes);
+    condition = append_condition(&anchor, expressionNodes);
 
     /* reconnect into chain */
-    last = tree_tail(expressionNodes);
-
     gotoToken = create_goto_token(csound,
-                                  last->left->value->lexeme,
+                                  condition->value->lexeme,
                                   right,
-                                  last->left->type == 'k' ||
-                                  right->type =='k');
-    last->next = gotoToken;
+                                  condition->type == 'k' ||
+                                  right->type =='k',
+                                  typeTable->localPool == typeTable->instr0LocalPool);
+    anchor = tree_append(anchor, gotoToken);
     gotoToken->next = current->next;
   }
   else if (LIKELY(right->type == THEN_TOKEN ||
@@ -2101,9 +2434,7 @@ TREE* expand_if_statement(CSOUND* csound,
         return NULL;
       }
 
-      anchor = tree_append(anchor, expressionNodes);
-
-      last = tree_tail(expressionNodes);
+      condition = append_condition(&anchor, expressionNodes);
 
       /* reconnect into chain */
       {
@@ -2120,37 +2451,29 @@ TREE* expand_if_statement(CSOUND* csound,
                   csoundParserStrdup(csound,
                             labelEnd->value->lexeme),
                   typeTable->labelList);
-        // only a #B... temporary's name gives its rate: a variable has a type,
-        // and ithen and global code have only their init jumps to take
-        if (last->type == T_IDENT) {
-          gotoType = tempRight->type != ITHEN_TOKEN &&
-            typeTable->localPool != typeTable->instr0LocalPool &&
-            !boolean_expression_is_init_rate(csound, last, typeTable);
-          gotoToken = create_goto_token(csound,
-            last->value->lexeme,
-            tempRight,
-            gotoType
-          );
-        } else {
-          gotoType = (last->left->value->lexeme[1] == 'B');
-          gotoToken = create_goto_token(csound,
-            last->left->value->lexeme,
-            tempRight,
-            gotoType
-          );
-        }
+        // a name in an ithen has only its init jumps to take
+        gotoType = condition_is_perf_rate(csound, expressionNodes,
+                                          condition, typeTable) &&
+          (expressionNodes->type != T_IDENT || tempRight->type != ITHEN_TOKEN);
+        gotoToken = create_goto_token(csound,
+          condition->value->lexeme,
+          tempRight,
+          gotoType,
+          typeTable->localPool == typeTable->instr0LocalPool
+        );
         gotoToken->next = statements;
         anchor = tree_append(anchor, gotoToken);
 
         /* relinking */
-        last = tree_tail(last);
+        last = tree_tail(gotoToken);
 
         if (endLabelCounter > 0) {
           TREE *endLabel = create_synthetic_ident(csound,
                                                   endLabelCounter);
           int32_t type = (gotoType == 1) ? 0 : 2;
           TREE *gotoEndLabelToken =
-            create_simple_goto_token(csound, endLabel, type);
+            create_simple_goto_token(csound, endLabel, type,
+                                     typeTable->localPool == typeTable->instr0LocalPool);
           if (UNLIKELY(csoundGetDebug(csound) & DEBUG_EXPRESSIONS))
             csound->Message(csound, "Creating simple goto token\n");
 
@@ -2184,7 +2507,7 @@ TREE* expand_if_statement(CSOUND* csound,
                     right->line);
   }
 
-  return anchor->type == T_IDENT ? anchor->next : anchor;
+  return anchor;
 }
 
 static TREE* create_equality_statement(
@@ -2390,6 +2713,7 @@ TREE* expand_until_statement(CSOUND* csound, TREE* current,
   TREE* tempRight = current->right;
   TREE* last = NULL;
   TREE* labelEnd;
+  TREE* condition;
   int32_t gotoType;
 
   anchor = create_synthetic_label(csound, topLabelCounter);
@@ -2397,34 +2721,21 @@ TREE* expand_until_statement(CSOUND* csound, TREE* current,
                                  csoundParserStrdup(csound, anchor->value->lexeme),
                                  typeTable->labelList);
 
-  if (current->left->type == T_IDENT) {
-    last = tree_tail(anchor);
-  } else {
-    int32_t initContext =
-      boolean_expression_is_init_rate(csound, current->left, typeTable);
-    expressionNodes = create_boolean_expression(
-      csound,
-      current->left,
-      current->line,
-      current->locn,
-      typeTable,
-      initContext
-    );
-    if (expressionNodes == NULL) {
-      return NULL;
-    }
-    anchor = tree_append(anchor, expressionNodes);
-    last = tree_tail(anchor);
+  expressionNodes = create_boolean_expression(
+    csound,
+    current->left,
+    current->line,
+    current->locn,
+    typeTable,
+    boolean_expression_is_init_rate(csound, current->left, typeTable)
+  );
+  if (expressionNodes == NULL) {
+    return NULL;
   }
-
-  // only a #B... temporary's name gives its rate: a variable has a type,
-  // and global code has only its init jumps to take
-  if (current->left->type == T_IDENT) {
-    gotoType = typeTable->localPool != typeTable->instr0LocalPool &&
-      !boolean_expression_is_init_rate(csound, current->left, typeTable);
-  } else {
-    gotoType = last->left->value->lexeme[1] == 'B';
-  }
+  condition = append_condition(&anchor, expressionNodes);
+  last = tree_tail(anchor);
+  gotoType = condition_is_perf_rate(csound, expressionNodes, condition,
+                                    typeTable);
 
   labelEnd = create_synthetic_label(csound, endLabelCounter);
   typeTable->labelList = csoundParserCons(csound,
@@ -2432,11 +2743,10 @@ TREE* expand_until_statement(CSOUND* csound, TREE* current,
                                  typeTable->labelList);
   gotoToken =
     create_goto_token(csound,
-                      current->left->type == T_IDENT ?
-                        current->left->value->lexeme :
-                        last->left->value->lexeme,
+                      condition->value->lexeme,
                       labelEnd,
-                      gotoType+0x8000*dowhile);
+                      gotoType+0x8000*dowhile,
+                      typeTable->localPool == typeTable->instr0LocalPool);
   gotoToken->next = tempRight;
   gotoToken->right->next = labelEnd;
 
@@ -2452,7 +2762,8 @@ TREE* expand_until_statement(CSOUND* csound, TREE* current,
                                           topLabelCounter);
   TREE *gotoTopLabelToken = create_simple_goto_token(csound,
                                                      topLabel,
-                                                     (gotoType==1 ? 0 : 1));
+                                                     (gotoType==1 ? 0 : 1),
+                                                     typeTable->localPool == typeTable->instr0LocalPool);
 
   tree_append(last, gotoTopLabelToken);
   gotoTopLabelToken->next = labelEnd;
@@ -2463,6 +2774,284 @@ TREE* expand_until_statement(CSOUND* csound, TREE* current,
   targets->breakTargetIdent = labelEndIdent;
   targets->breakTargetLabel = labelEnd;
   targets->gotoType = (gotoType==1 ? 0 : 1);
+  return anchor;
+}
+
+/* ---- for-in over a literal range: lower to a counter loop ---- */
+
+/* Copy an expression subtree and detach it from the argument chain it came
+   from, so it cannot capture the statements that follow the loop. */
+static TREE *copy_range_arg(CSOUND *csound, TREE *node) {
+  TREE *copy = copy_node(csound, node);
+  if (copy != NULL) copy->next = NULL;
+  return copy;
+}
+
+static TREE *range_assign(CSOUND *csound, TREE *left, TREE *right) {
+  TREE *assign = create_empty_token(csound);
+  assign->value = make_token(csound, "=", NULL);
+  assign->type = T_ASSIGNMENT;
+  assign->value->type = T_ASSIGNMENT;
+  assign->left = left;
+  assign->right = right;
+  return assign;
+}
+
+static TREE *range_ident(CSOUND *csound, const char *name) {
+  TREE *ident = create_empty_token(csound);
+  ident->value = make_token(csound, (char *)name, NULL);
+  ident->type = T_IDENT;
+  ident->value->type = T_IDENT;
+  return ident;
+}
+
+static TREE *range_synth_var(CSOUND *csound, TYPE_TABLE *typeTable,
+                             int32_t isPerfRate, char **nameOut) {
+  char *name = create_synthetic_var_name(csound, csound->genlabs++,
+                                         isPerfRate ? 'k' : 'i');
+  add_arg(csound, name, isPerfRate ? "k" : "i", typeTable, NULL);
+  *nameOut = name;
+  return range_ident(csound, name);
+}
+
+static TREE *range_label(CSOUND *csound, TYPE_TABLE *typeTable,
+                         int32_t counter, int32_t isPerfRate, int32_t declare) {
+  TREE *label = create_synthetic_label(csound, counter);
+  label->type = LABEL_TOKEN;
+  label->value->type = LABEL_TOKEN;
+  if (declare) {
+    CS_VARIABLE *var = csoundCreateVariable(
+      csound, csound->typePool, isPerfRate ? &CS_VAR_TYPE_K : &CS_VAR_TYPE_I,
+      label->value->lexeme, NULL);
+    csoundAddVariable(csound, typeTable->localPool, var);
+  }
+  typeTable->labelList =
+    csoundParserCons(csound, csoundParserStrdup(csound, label->value->lexeme),
+                     typeTable->labelList);
+  return label;
+}
+
+static TREE *range_int(CSOUND *csound, int32_t value) {
+  char lexeme[16];
+  TREE *node = create_empty_token(csound);
+  snprintf(lexeme, sizeof(lexeme), "%" PRIi32, value);
+  node->value = make_token(csound, lexeme, NULL);
+  node->value->value = value;
+  node->type = INTEGER_TOKEN;
+  node->value->type = INTEGER_TOKEN;
+  return node;
+}
+
+static TREE *range_one(CSOUND *csound) {
+  return range_int(csound, 1);
+}
+
+/* Sign of a compile-time constant step, with the default step of 1. */
+static int32_t range_step_sign(TREE *node, cs_double *value) {
+  if (node == NULL) {
+    *value = 1.0;
+    return 1;
+  }
+  if ((node->type == INTEGER_TOKEN || node->type == NUMBER_TOKEN) &&
+      node->value != NULL) {
+    /* Read the literal's spelling, as the constant pool does. The lexer's
+       32-bit integer cache overflows for a step such as 2147483648 and would
+       otherwise turn its positive sign negative. */
+    if (node->value->lexeme != NULL)
+      *value = csoundStrtod(node->value->lexeme, NULL);
+    else if (node->type == NUMBER_TOKEN)
+      *value = node->value->fvalue;
+    else
+      *value = (cs_double)node->value->value;
+    return 1;
+  }
+  if (node->type == S_UPLUS && node->right != NULL)
+    return range_step_sign(node->right, value);
+  if (node->type == S_UMINUS && node->right != NULL &&
+      range_step_sign(node->right, value)) {
+    *value = -*value;
+    return 1;
+  }
+  return 0;
+}
+
+static TREE *expand_range_for_statement(CSOUND *csound, TREE *current,
+                                        TYPE_TABLE *typeTable,
+                                        int32_t isPerfRate,
+                                        LOOP_JUMP_TARGETS *targets,
+                                        int32_t stepSign) {
+  TREE *range = current->right->left;
+  TREE *startExpr = copy_range_arg(csound, range->right);
+  TREE *endExpr = copy_range_arg(csound, range->right->next);
+  TREE *stepExpr = range->right->next->next != NULL
+    ? copy_range_arg(csound, range->right->next->next) : NULL;
+  int32_t hasIndex = current->left->next != NULL;
+  char *sName = NULL, *eName = NULL, *dName = NULL, *prevName = NULL;
+  char *aName = NULL;
+  TREE *sIdent = range_synth_var(csound, typeTable, isPerfRate, &sName);
+  TREE *eIdent = range_synth_var(csound, typeTable, isPerfRate, &eName);
+  TREE *dIdent = range_synth_var(csound, typeTable, isPerfRate, &dName);
+  TREE *prevIdent = range_synth_var(csound, typeTable, isPerfRate, &prevName);
+  TREE *aIdent = NULL;
+
+  /* Hoist the bounds and step out of the loop: expression expansion must not
+     re-evaluate them once per iteration. */
+  TREE *anchor = range_assign(csound, copy_node(csound, sIdent), startExpr);
+  TREE *last = anchor;
+  last->next = range_assign(csound, copy_node(csound, eIdent), endExpr);
+  last = last->next;
+  last->next = range_assign(csound, copy_node(csound, dIdent),
+                            stepExpr != NULL ? stepExpr : range_one(csound));
+  last = last->next;
+  if (stepSign < 0) {
+    aIdent = range_synth_var(csound, typeTable, isPerfRate, &aName);
+    TREE *negated = make_node(csound, current->line, current->locn,
+                              S_UMINUS, NULL, copy_node(csound, dIdent));
+    last->next = range_assign(csound, copy_node(csound, aIdent), negated);
+    last = last->next;
+  }
+
+  int32_t loopCount = csound->genlabs++;
+  int32_t contCount = csound->genlabs++;
+  int32_t breakCount = csound->genlabs++;
+  TREE *loopLabel = range_label(csound, typeTable, loopCount, isPerfRate, 1);
+  TREE *contLabel = range_label(csound, typeTable, contCount, isPerfRate, 0);
+  TREE *breakLabel = range_label(csound, typeTable, breakCount, isPerfRate, 0);
+  TREE *contIdent = create_synthetic_ident(csound, contCount);
+  TREE *breakIdent = create_synthetic_ident(csound, breakCount);
+
+  /* A range whose direction cannot reach the end executes zero times. Enter an
+     ascending range only when start <= end, and a descending one only when
+     start >= end. Negating the comparison also skips a range with a NaN bound,
+     which no comparison against it can satisfy. */
+  TREE *reachesEnd = make_node(csound, current->line, current->locn,
+                               stepSign > 0 ? S_LE : S_GE,
+                               copy_node(csound, sIdent),
+                               copy_node(csound, eIdent));
+  TREE *emptyExpr = make_node(csound, current->line, current->locn,
+                              S_UNOT, reachesEnd, NULL);
+  TREE *emptyNodes = create_boolean_expression(
+    csound, emptyExpr, current->line, current->locn, typeTable,
+    boolean_expression_is_init_rate(csound, emptyExpr, typeTable));
+  if (emptyNodes == NULL) return NULL;
+  TREE *cond = append_condition(&anchor, emptyNodes);
+  last = tree_tail(anchor);
+  TREE *emptyGoto = create_goto_token(
+    csound, cond->value->lexeme, breakIdent,
+    condition_is_perf_rate(csound, emptyNodes, cond, typeTable) ? 1 : 0,
+    typeTable->localPool == typeTable->instr0LocalPool);
+  emptyGoto->right->next = copy_node(csound, breakIdent);
+  last->next = emptyGoto;
+  last = emptyGoto;
+
+  /* The user's value variable is the iteration counter in both forms, so a
+     body assignment to it changes the remaining iterations, as it would in
+     the equivalent while loop. The optional index keeps its own counter. */
+  TREE *valueIdent = current->left;
+  TREE *indexIdent = NULL;
+  if (hasIndex) {
+    char *indexName = current->left->next->value->lexeme;
+    indexIdent = range_ident(csound, indexName);
+    CS_VARIABLE *old = find_var_from_pools(csound, indexName, indexName,
+                                           typeTable);
+    if (old != NULL)
+      csound->Warning(csound, Str("redefining variable %s in loop (type: %s)\n"
+                                  "\t - now using %s type, line %d\n"),
+                      old->varName, old->varType->varTypeName,
+                      isPerfRate ? "k" : "i", current->line);
+    add_arg(csound, indexName, isPerfRate ? "k" : "i", typeTable, NULL);
+    /* Detach the index from the value identifier before it is copied: a copy
+       would carry it as a second output, turning the single value assignment
+       into a multi-output assignment (minit at control rate). The index is
+       initialised by its own assignment below. */
+    current->left->next = NULL;
+  }
+
+  last->next = range_assign(csound, copy_node(csound, valueIdent),
+                            copy_node(csound, sIdent));
+  last = last->next;
+  if (hasIndex) {
+    /* The optional index counts completed iterations, as the array index
+       did. */
+    last->next = range_assign(csound, indexIdent, range_int(csound, 0));
+    last = last->next;
+  }
+  last->next = loopLabel;
+  last = loopLabel;
+
+  if (current->right->right != NULL) {
+    last->next = current->right->right;
+    last = tree_tail(last);
+  }
+  last->next = contLabel;
+  last = contLabel;
+
+  if (hasIndex) {
+    TREE *increment = create_empty_token(csound);
+    increment->value = make_token(csound, "##addin", NULL);
+    increment->type = S_ADDIN;
+    increment->value->type = S_ADDIN;
+    increment->left = copy_node(csound, indexIdent);
+    increment->right = range_one(csound);
+    last->next = increment;
+    last = increment;
+  }
+
+  /* Remember the value the iteration works with before the loop opcode steps
+     it. On a normal exit the counter is either one step past the last value or,
+     when the step could not move it, still equal to the pre-step value; the
+     saved value restores the last iteration's value in both cases without
+     reconstructing it by inverse arithmetic. */
+  last->next = range_assign(csound, copy_node(csound, prevIdent),
+                            copy_node(csound, valueIdent));
+  last = last->next;
+
+  TREE *loopOp = create_opcode_token(
+    csound, stepSign > 0 ? (isPerfRate ? "loople.k" : "loople.i")
+                         : (isPerfRate ? "loopge.k" : "loopge.i"));
+  loopOp->right = copy_node(csound, valueIdent);
+  loopOp->right->next = stepSign > 0 ? copy_node(csound, dIdent)
+                                     : copy_node(csound, aIdent);
+  loopOp->right->next->next = copy_node(csound, eIdent);
+  loopOp->right->next->next->next =
+    range_ident(csound, loopLabel->value->lexeme);
+  last->next = loopOp;
+
+  /* The array lowering left the loop variable holding the last value it read
+     and the index counting completed iterations. A break jumps to the end
+     label and keeps the value of the iteration it left from, so both restores
+     run only on a normal exit. */
+  TREE *fixup = range_assign(csound, copy_node(csound, valueIdent),
+                            copy_node(csound, prevIdent));
+  loopOp->next = fixup;
+  last = fixup;
+
+  /* The index counter is restored with its own statement, separate from the
+     value counter's. */
+  if (hasIndex) {
+    TREE *indexFixup = create_empty_token(csound);
+    indexFixup->value = make_token(csound, "##subin", NULL);
+    indexFixup->type = S_SUBIN;
+    indexFixup->value->type = S_SUBIN;
+    indexFixup->left = copy_node(csound, indexIdent);
+    indexFixup->right = range_one(csound);
+    last->next = indexFixup;
+    last = indexFixup;
+  }
+  last->next = breakLabel;
+  breakLabel->next = current->next;
+
+  csound->Free(csound, sName);
+  csound->Free(csound, eName);
+  csound->Free(csound, dName);
+  csound->Free(csound, prevName);
+  if (aName != NULL) csound->Free(csound, aName);
+
+  targets->continueTargetIdent = contIdent;
+  targets->breakTargetIdent = breakIdent;
+  targets->breakTargetLabel = breakLabel;
+  targets->gotoType = (isPerfRate == 1 ? 0 : 1);
+
   return anchor;
 }
 
@@ -2480,16 +3069,23 @@ TREE* expand_for_statement(CSOUND* csound, TREE* current, TYPE_TABLE* typeTable,
 
   // these array types generated perf-time loops
   if(arrayType == aType || arrayType == kType ||
-     arrayType == xType) isPerfRate = 1;
+     arrayType == &CS_VAR_TYPE_B || arrayType == xType) isPerfRate = 1;
   else isPerfRate = 0;
 
   // if an index var is given, we use it to define the loop time (i or k)
   if (current->left->next != NULL) {
     char *vartype;
     int32_t isItime = !isPerfRate;
+    char *indexLexeme = current->left->next->value->lexeme;
     vartype = current->left->next->value->optype;
     if(vartype)
       isPerfRate = strcmp("k",vartype) == 0 ? 1 : 0;
+    // an undeclared, unannotated k-prefixed index name asks for control rate,
+    // the same way the value variable's prefix does
+    else if (indexLexeme != NULL && indexLexeme[0] == 'k' &&
+             find_var_from_pools(csound, indexLexeme, indexLexeme,
+                                 typeTable) == NULL)
+      isPerfRate = 1;
     if(isPerfRate == 0 &&
        isItime == 0) {
       synterr(csound, Str("cannot run a perf-time loop"
@@ -2497,6 +3093,28 @@ TREE* expand_for_statement(CSOUND* csound, TREE* current, TYPE_TABLE* typeTable,
               current->line);
       csoundLongJmp(csound, 0);
     }
+  }
+
+  /* A for-in over a literal range needs no array: lower it to a counter loop.
+     A dynamic step still uses the array path, which handles it at the right
+     rate and keeps genarray's zero-step diagnostic. */
+  TREE *rangeExpr = current->right->left;
+  cs_double stepValue = 1.0;
+  /* A counter can only stand in for the sequence when the value and the loop
+     share a rate: a k index over i values, say, needs the array to read
+     from. */
+  int32_t valueIsPerfRate = (arrayType == kType);
+  int32_t valueRateMatches = (arrayType == iType || arrayType == kType) &&
+                             valueIsPerfRate == isPerfRate;
+  if (valueRateMatches && rangeExpr != NULL &&
+      rangeExpr->type == T_FUNCTION && rangeExpr->value != NULL &&
+      rangeExpr->value->value == 1 && rangeExpr->value->lexeme != NULL &&
+      !strcmp(rangeExpr->value->lexeme, "genarray") &&
+      rangeExpr->right != NULL && rangeExpr->right->next != NULL &&
+      range_step_sign(rangeExpr->right->next->next, &stepValue) &&
+      stepValue != 0.0) {
+    return expand_range_for_statement(csound, current, typeTable, isPerfRate,
+                                      targets, stepValue > 0.0 ? 1 : -1);
   }
 
   char* op = (char *)csound->Malloc(csound, 10);
@@ -2697,10 +3315,10 @@ int32_t is_statement_expansion_required(TREE* root) {
   return 0;
 }
 
-TREE* convert_break_to_goto(CSOUND* csound, LOOP_JUMP_TARGETS* targets) {
-  return create_simple_goto_token(csound, copy_node(csound, targets->breakTargetIdent), targets->gotoType);
+TREE* convert_break_to_goto(CSOUND* csound, LOOP_JUMP_TARGETS* targets, int32_t inZero) {
+  return create_simple_goto_token(csound, copy_node(csound, targets->breakTargetIdent), targets->gotoType, inZero);
 }
 
-TREE* convert_continue_to_goto(CSOUND* csound, LOOP_JUMP_TARGETS* targets) {
-  return create_simple_goto_token(csound, copy_node(csound, targets->continueTargetIdent), targets->gotoType);
+TREE* convert_continue_to_goto(CSOUND* csound, LOOP_JUMP_TARGETS* targets, int32_t inZero) {
+  return create_simple_goto_token(csound, copy_node(csound, targets->continueTargetIdent), targets->gotoType, inZero);
 }

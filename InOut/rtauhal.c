@@ -26,6 +26,7 @@
 #include <unistd.h>
 #include <stdint.h>
 #include "csdl.h"
+#include "rt_audio_wait.h"
 #include "rt_audio_fade.h"
 #include "soundio.h"
 
@@ -71,7 +72,7 @@ typedef ComponentDescription AudioComponentDescription;
 #define AudioComponentFindNext FindNextComponent
 #define AudioComponentInstanceNew OpenAComponent
 #define  AudioComponentInstanceDispose CloseComponent
-typedef float AudioUnitSampleType;
+typedef cs_float32 AudioUnitSampleType;
 #endif
 
 
@@ -970,7 +971,7 @@ static void rtplay_(CSOUND *csound, const cs_float *outbuff_, int32_t nbytes)
           }
           break;
         }
-        usleep(slt);
+        CSOUND_OUTPUT_WAIT(csound, usleep(slt));
       }
     } while(n);
 }

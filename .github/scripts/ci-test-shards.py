@@ -4,9 +4,11 @@
 import argparse
 from collections import Counter
 import json
+import math
 import os
 from pathlib import Path
 import re
+from statistics import median
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -38,7 +40,18 @@ def inventory(build):
     return ctest, csd
 
 
-def partition(ctest, csd, count):
+def assign_groups(groups, weights, shards, suite):
+    """Place the longest groups first, with stable ordering for equal costs."""
+    ranked = [(sum(weights.get(name, 1) for name in group), sorted(group))
+              for group in groups]
+    totals = [0] * len(shards)
+    for cost, group in sorted(ranked, key=lambda item: (-item[0], item[1])):
+        index = min(range(len(shards)), key=totals.__getitem__)
+        shards[index][suite].extend(group)
+        totals[index] += cost
+
+
+def partition(ctest, csd, count, timings=None):
     """Assign every test once, keeping linked CTest fixtures on the same shard."""
     if count < 1:
         raise ValueError("Shard count must be positive")
@@ -59,11 +72,9 @@ def partition(ctest, csd, count):
         groups = [group for group in groups if not group & members]
         groups.append(set().union(*linked))
     shards = [{"ctest": [], "csd": []} for _ in range(count)]
-    for group in sorted(groups, key=lambda group: (-len(group), sorted(group))):
-        target = min(shards, key=lambda shard: len(shard["ctest"]))
-        target["ctest"].extend(sorted(group))
-    for index, name in enumerate(sorted(csd)):
-        shards[index % count]["csd"].append(name)
+    timings = timings or {}
+    assign_groups(groups, timings.get("ctest", {}), shards, "ctest")
+    assign_groups(([name] for name in csd), timings.get("csd", {}), shards, "csd")
     for shard in shards:
         if not shard["ctest"] or not shard["csd"]:
             raise ValueError("Each shard must contain both CTest and CSD tests")
@@ -90,10 +101,26 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2) + "\n")
 
 
+def load_timings(path):
+    """Use valid historical costs and give unmeasured tests the default cost."""
+    try:
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict) or any(
+                not isinstance(data.get(suite), dict) for suite in ("ctest", "csd")):
+            raise ValueError("expected CTest and CSD cost maps")
+    except (OSError, ValueError) as error:
+        print(f"Using test counts without timing history: {error}", file=sys.stderr)
+        return {}
+    return {suite: {name: cost for name, cost in data[suite].items()
+                    if type(cost) in (int, float) and 1 <= cost <= sys.maxsize}
+            for suite in ("ctest", "csd")}
+
+
 def make_plan(args):
     """Save test assignments with the build paths and source commit they need."""
     ctest, csd = inventory(args.build)
-    plan = partition(ctest, csd, args.count)
+    timings = load_timings(Path(args.timings)) if args.timings else None
+    plan = partition(ctest, csd, args.count, timings)
     # CTest files and linked libraries can hold absolute build paths. Fail
     # explicitly if another runner uses a different workspace or build path.
     plan["source"] = str(SOURCE)
@@ -192,6 +219,36 @@ def audit(args):
     print("Every planned test ran on exactly one shard.")
 
 
+def record_timings(args):
+    """Measure cost relative to the median test on each runner and in each suite."""
+    weights = {"ctest": {}, "csd": {}}
+    reports = sorted(args.results.rglob("executed.json"))
+    if not reports:
+        raise ValueError("No test timing reports")
+    for report in reports:
+        ctest = {
+            case.attrib["name"]: float(case.attrib["time"])
+            for case in ET.parse(report.with_name("ctest.xml")).iter("testcase")
+            if case.find("skipped") is None
+        }
+        csd = {
+            name: float(seconds)
+            for name, seconds in re.findall(
+                r"^Test \d+: .* \((.+)\)\nReturn Code: [^\n]*\nExecution Time: ([\d.]+)s",
+                report.with_name("csd-results.txt").read_text(), re.M)
+        }
+        for suite, elapsed in (("ctest", ctest), ("csd", csd)):
+            durations = {name: value for name, value in elapsed.items()
+                         if math.isfinite(value) and value > 0}
+            if not durations:
+                raise ValueError(f"No {suite} durations in {report.parent}")
+            typical = median(durations.values())
+            # A slow runner should not make even its short tests look expensive.
+            weights[suite].update({name: round(value / typical, 2)
+                                   for name, value in durations.items() if value > typical})
+    write_json(args.output, weights)
+
+
 def main():
     """Dispatch plan, run or audit commands and report errors with a failing exit."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -200,6 +257,7 @@ def main():
     plan.add_argument("--build", required=True, type=Path)
     plan.add_argument("--plan", required=True, type=Path)
     plan.add_argument("--count", type=int, default=4)
+    plan.add_argument("--timings", help="JSON file of relative test costs")
     plan.set_defaults(function=make_plan)
     run = commands.add_parser("run")
     run.add_argument("--build", required=True, type=Path)
@@ -212,6 +270,10 @@ def main():
     check.add_argument("--plan", required=True, type=Path)
     check.add_argument("--results", required=True, type=Path)
     check.set_defaults(function=audit)
+    timings = commands.add_parser("timings")
+    timings.add_argument("--results", required=True, type=Path)
+    timings.add_argument("--output", required=True, type=Path)
+    timings.set_defaults(function=record_timings)
     args = parser.parse_args()
     try:
         return args.function(args) or 0

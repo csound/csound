@@ -27,6 +27,7 @@
 #include <windows.h>
 #endif
 #include "csdl.h"
+#include "rt_audio_wait.h"
 #include "rt_audio_fade.h"
 #if !defined(WIN32)
 #include "soundio.h"
@@ -44,7 +45,7 @@ typedef struct PaAlsaStreamInfo {
 
 typedef struct devparams_ {
   PaStream    *handle;        /* stream handle                    */
-  float       *buf;           /* sample conversion buffer         */
+  cs_float32       *buf;           /* sample conversion buffer         */
   int32_t      bufSamples;    /* buffer size in samples           */
   int32_t      sampleRate;    /* stream sample rate               */
   int32_t      isCoreAudio;       /* CoreAudio needs a longer tail  */
@@ -287,13 +288,13 @@ static int32_t audio_callback(const void *input, void *output,unsigned long fram
 
   PA_BLOCKING_STREAM *pabs = (PA_BLOCKING_STREAM*) userData;
   CSOUND  *csound = pabs->csound;
-  float   *paInput = (float*) input;
-  float   *paOutput = (float*) output;
+  cs_float32   *paInput = (cs_float32*) input;
+  cs_float32   *paOutput = (cs_float32*) output;
   int32_t samps;
   int32_t nout = 0;
 
   if ((pabs->mode & 2) && paOutput != NULL) {
-    memset(paOutput, 0, (size_t) pabs->outBufSamples * sizeof(float));
+    memset(paOutput, 0, (size_t) pabs->outBufSamples * sizeof(cs_float32));
   }
 
 #ifdef WIN32
@@ -366,12 +367,13 @@ static void rtplay_noblock(CSOUND *csound, const cs_float *outbuff_, int32_t nby
     l = csound->WriteCircularBuffer(csound, pabs->outcb,&outbuff_[m],n);
     m += l;
     n -= l;
-    if(n)
+    if (n) {
 #ifdef WIN32
-    csound->Sleep(1); // ms res
+      CSOUND_OUTPUT_WAIT(csound, csound->Sleep(1));
 #else
-    usleep(100); // more responsive
-#endif  
+      CSOUND_OUTPUT_WAIT(csound, usleep(100));
+#endif
+    }
   } while(n);
 }
 
@@ -671,9 +673,9 @@ static int32_t set_device_params(CSOUND *csound, DEVPARAMS *dev,
   dev->nchns = parm->nChannels;
   dev->bufSamples = parm->bufSamp_SW * parm->nChannels;
   dev->sampleRate = (int32_t) parm->sampleRate;
-  dev->buf = (float*) p->Calloc(p, (size_t) (parm->bufSamp_SW
+  dev->buf = (cs_float32*) p->Calloc(p, (size_t) (parm->bufSamp_SW
                                              * parm->nChannels
-                                             * (int32_t) sizeof(float)));
+                                             * (int32_t) sizeof(cs_float32)));
   if (UNLIKELY(dev->buf == NULL)) {
     pa_PrintErrMsg(p, "%s\n", Str("Memory allocation failure"));
     Pa_CloseStream(dev->handle);
@@ -772,8 +774,9 @@ static void rtplay_blocking(CSOUND *csound, const cs_float *outbuf, int32_t nbyt
   n = nbytes / (dev->nchns * (int32_t) sizeof(cs_float));
   /* convert samples from cs_float */
   for (i = 0; i < (n * dev->nchns); i++)
-    dev->buf[i] = (float) outbuf[i];
-  err = (int32_t) Pa_WriteStream(dev->handle, dev->buf, (unsigned long) n);
+    dev->buf[i] = (cs_float32) outbuf[i];
+  CSOUND_OUTPUT_WAIT(csound,
+      err = (int32_t) Pa_WriteStream(dev->handle, dev->buf, (unsigned long) n));
   if (UNLIKELY(err != (int32_t) paNoError &&
                (csound->GetMessageLevel(csound) & 4)))
     csound->Warning(csound, "%s\n",
@@ -817,7 +820,7 @@ static void pad_blocking_output_with_silence(CSOUND *csound, DEVPARAMS *dev)
   if (padFrames <= 0)
     return;
 
-  memset(dev->buf, 0, (size_t) dev->bufSamples * sizeof(float));
+  memset(dev->buf, 0, (size_t) dev->bufSamples * sizeof(cs_float32));
   while (padFrames > 0) {
     int32_t n = padFrames < bufferFrames ? padFrames : bufferFrames;
     PaError err = Pa_WriteStream(dev->handle, dev->buf, (unsigned long) n);

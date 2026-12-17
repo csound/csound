@@ -35,6 +35,20 @@ describe("shared WASI filesystem", () => {
     host.setMemory(memory());
   });
 
+  it("uses the supplied monotonic clock for the host and its commands", () => {
+    let milliseconds = 1500;
+    const host = new WASI({ monotonicNow: () => milliseconds });
+    const command = host.createCommand([]);
+    host.setMemory(memory());
+    command.setMemory(memory());
+
+    assert.equal(host.clock_time_get(constants.WASI_CLOCK_MONOTONIC, 0n, 0), 0);
+    assert.equal(host.getMemory().getBigUint64(0, true), 1_500_000_000n);
+    milliseconds = 1501;
+    assert.equal(command.clock_time_get(constants.WASI_CLOCK_MONOTONIC, 0n, 0), 0);
+    assert.equal(command.getMemory().getBigUint64(0, true), 1_501_000_000n);
+  });
+
   it("opens UTF-8 paths and fills random bytes in shared Wasm memory", () => {
     host.setMemory(new WebAssembly.Memory({ initial: 2, maximum: 2, shared: true }));
     host.writeFile("音", encode("audio"));

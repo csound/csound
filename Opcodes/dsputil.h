@@ -38,7 +38,7 @@
 void    Polar2Real_PVOC(CSOUND *, cs_float *, CSOUND_FFT_SETUP *);
 void    RewrapPhase(cs_float *, int32, cs_float *);
 void    FrqToPhase(cs_float *, int32, cs_float, cs_float, cs_float);
-void    FetchIn(float *, cs_float *, int32, cs_float);
+void    FetchIn(cs_float32 *, cs_float *, int32, cs_float);
 void    ApplyHalfWin(cs_float *, cs_float *, int32);
 void    addToCircBuf(const cs_float *, cs_float *, int32, int32, int32);
 void    writeClrFromCircBuf(cs_float *, cs_float *, int32, int32, int32);

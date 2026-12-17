@@ -22,7 +22,9 @@
 */
 
 #include "csoundCore.h" /*                              UGENS6.C        */
+#include "udo.h"
 #include "ugens6.h"
+#include "csound_smoothing.h"
 #include <math.h>
 
 #define log001 (-FL(6.9078))    /* log(.001) */
@@ -140,27 +142,96 @@ int32_t interp(CSOUND *csound, INTERP *p)
     return OK;
 }
 
-int32_t indfset(CSOUND *csound, INDIFF *p)
+#ifdef USE_FLOAT
+/* TwoSum retains both the rounded sum and its error regardless of which
+   term is larger. Renormalize after adding the previous error. */
+#define INTEG_ADD(value, tail, input) do { \
+    CS_SMOOTH_ORDER \
+    CS_SMOOTH_ROUND(integ_sum, (value) + (input)); \
+    CS_SMOOTH_ROUND(integ_rhs, integ_sum - (value)); \
+    CS_SMOOTH_ROUND(integ_lhs, integ_sum - integ_rhs); \
+    CS_SMOOTH_ROUND(integ_left_error, (value) - integ_lhs); \
+    CS_SMOOTH_ROUND(integ_right_error, (input) - integ_rhs); \
+    CS_SMOOTH_ROUND(integ_error, integ_left_error + integ_right_error); \
+    CS_SMOOTH_ROUND(integ_tail, (tail) + integ_error); \
+    CS_SMOOTH_ROUND(integ_next, integ_sum + integ_tail); \
+    const bool integ_sum_larger = FABS(integ_sum) >= FABS(integ_tail); \
+    const cs_double integ_larger = integ_sum_larger ? integ_sum : integ_tail; \
+    CS_SMOOTH_ROUND(integ_carried, integ_next - integ_larger); \
+    (tail) = (integ_sum_larger ? integ_tail : integ_sum) - integ_carried; \
+    (value) = integ_next; \
+  } while (0)
+
+/* A wide sum may overflow the output and later return to range. Keep its
+   exponent separate until the sum fits the ordinary accumulator again. */
+static CS_NOINLINE cs_float integ_wide(cs_double *value, cs_double *tail,
+                                       int *exponent, cs_float input)
+{
+    if (!isfinite(*value) || !isfinite(input)) {
+      *value += input;
+      *tail = FL(0.0);
+      *exponent = 0;
+      return *value;
+    }
+    cs_float aligned = *exponent == 0 ? input : scalbnf(input, -*exponent);
+    if (FABS(*value) > 0x1p126f || FABS(aligned) > 0x1p126f) {
+      *value *= 0x1p-2f;
+      *tail *= 0x1p-2f;
+      aligned *= 0x1p-2f;
+      *exponent += 2;
+    }
+    INTEG_ADD(*value, *tail, aligned);
+    cs_float output = scalbnf(*value, *exponent);
+    if (FABS(output) <= 0x1p126f) {
+      *value = output;
+      *tail = scalbnf(*tail, *exponent);
+      *exponent = 0;
+    }
+    return output;
+}
+
+#define INTEG_SAMPLE(output, value, tail, exponent, input) do { \
+    const cs_float integ_input = (input); \
+    if (LIKELY((exponent) == 0 && FABS(value) <= 0x1p126f && \
+                                  FABS(integ_input) <= 0x1p126f)) { \
+      INTEG_ADD(value, tail, integ_input); \
+      (output) = (value); \
+    } else { \
+      (output) = integ_wide(&(value), &(tail), &(exponent), integ_input); \
+    } \
+  } while (0)
+#endif
+
+int32_t integset(CSOUND *csound, INTEGRATE *p)
 {
     IGN(csound);
-    if (*p->istor == FL(0.0))   /* IV - Sep 5 2002 */
+    if (*p->istor == FL(0.0)) {  /* IV - Sep 5 2002 */
+#ifdef USE_FLOAT
+      p->sum.value = p->sum.tail = FL(0.0);
+      p->sum.exponent = 0;
+#else
       p->prev = FL(0.0);
+#endif
+    }
     return OK;
 }
 
-int32_t kntegrate(CSOUND *csound, INDIFF *p)
+int32_t kntegrate(CSOUND *csound, INTEGRATE *p)
 {
     IGN(csound);
+#ifdef USE_FLOAT
+    INTEG_SAMPLE(*p->rslt, p->sum.value, p->sum.tail, p->sum.exponent, *p->xsig);
+#else
     p->prev += *p->xsig;
     *p->rslt = (cs_float)p->prev;
+#endif
     return OK;
 }
 
-int32_t integrate(CSOUND *csound, INDIFF *p)
+int32_t integrate(CSOUND *csound, INTEGRATE *p)
 {
     IGN(csound);
     cs_float       *rslt, *asig;
-    double      sum;
     uint32_t offset = p->h.insdshead->ksmps_offset;
     uint32_t early  = p->h.insdshead->ksmps_no_end;
     uint32_t n, nsmps = CS_KSMPS;
@@ -172,16 +243,35 @@ int32_t integrate(CSOUND *csound, INDIFF *p)
       memset(&rslt[nsmps], '\0', early*sizeof(cs_float));
     }
     asig = p->xsig;
-    sum = p->prev;
+#ifdef USE_FLOAT
+    cs_double sum = p->sum.value, tail = p->sum.tail;
+    int exponent = p->sum.exponent;
+    for (n=offset; n<nsmps; n++) {
+      INTEG_SAMPLE(rslt[n], sum, tail, exponent, asig[n]);
+    }
+    p->sum.value = sum;
+    p->sum.tail = tail;
+    p->sum.exponent = exponent;
+#else
+    cs_float64 sum = p->prev;
     for (n=offset; n<nsmps; n++) {
       sum += asig[n];
       rslt[n] = (cs_float)sum;
     }
     p->prev = sum;
+#endif
     return OK;
 }
 
-int32_t kdiff(CSOUND *csound, INDIFF *p)
+int32_t diffset(CSOUND *csound, DIFF_STATE *p)
+{
+    IGN(csound);
+    if (*p->istor == FL(0.0))
+      p->prev = FL(0.0);
+    return OK;
+}
+
+int32_t kdiff(CSOUND *csound, DIFF_STATE *p)
 {
     IGN(csound);
     cs_float       tmp;
@@ -191,7 +281,7 @@ int32_t kdiff(CSOUND *csound, INDIFF *p)
     return OK;
 }
 
-int32_t diff(CSOUND *csound, INDIFF *p)
+int32_t diff(CSOUND *csound, DIFF_STATE *p)
 {
     IGN(csound);
     cs_float       *ar, *asig, prev, tmp;
@@ -310,7 +400,7 @@ typedef struct {
 
 /* This queue contains readers still waiting for a delayw in this instance.
    Taps and writers cache their resolved reader for performance. */
-static DELAY_PAIRING *delay_pairing(CSOUND *csound, INSDS *owner)
+static DELAY_PAIRING *delay_pairing(CSOUND *csound, const INSDS *owner)
 {
     return (DELAY_PAIRING *)csound->QueryInstanceVariable(
         csound, owner, DELAY_PAIRING_INSTANCE);
@@ -384,6 +474,7 @@ int32_t delrset(CSOUND *csound, DELAYR *p)
     pairing->last = p;
     pairing->depth++;
     p->next_delayr = NULL;
+    p->init_pass = p->h.insdshead->init_pass;
     if (p->OUTOCOUNT > 1)
       *(p->indx) = (cs_float)-pairing->depth;
     return OK;
@@ -405,13 +496,46 @@ int32_t delwset(CSOUND *csound, DELAYW *p)
     return OK;
 }
 
-static DELAYR *delayr_find(CSOUND *csound, INSDS *owner, const cs_float *ndx)
+static DELAYR *caller_delayr(CSOUND *csound, const INSDS *owner)
+{
+    while (owner->opcod_iobufs != NULL) {
+      const OPCOD_IOBUFS *io = (const OPCOD_IOBUFS *) owner->opcod_iobufs;
+      const INSDS *caller = io->init_parent_ip;
+      if (caller == NULL || caller->ksmps != owner->ksmps ||
+          caller->esr != owner->esr)
+        break;
+
+      /* A local reader owns this scope even if an init jump skipped it. */
+      for (const OPDS *op = owner->nxtd; op != NULL; op = op->nxtd)
+        if (op->deinit == (SUBR) delrdeinit)
+          return NULL;
+
+      DELAY_PAIRING *pairing = delay_pairing(csound, caller);
+      if (pairing != NULL) {
+        DELAYR *reader = pairing->first;
+        if (reader != NULL && pairing->depth == 1 &&
+            reader->init_pass == caller->init_pass)
+          return reader;
+        break;
+      }
+      owner = caller;
+    }
+    return NULL;
+}
+
+static DELAYR *delayr_find(CSOUND *csound, const INSDS *owner,
+                          const cs_float *ndx, int32_t allow_caller)
 {
     DELAY_PAIRING *pairing = delay_pairing(csound, owner);
     DELAYR *d = pairing != NULL ? pairing->first : NULL;
     int32_t     n = (int32_t)CS_FLOAT2LRND(*ndx);
 
     if (UNLIKELY(d == NULL)) {
+      if (allow_caller && n == 0 && pairing == NULL) {
+        d = caller_delayr(csound, owner);
+        if (d != NULL)
+          return d;
+      }
       csound->InitError(csound, Str("deltap: associated delayr not found\n"));
       return NULL;
     }
@@ -435,8 +559,12 @@ static DELAYR *delayr_find(CSOUND *csound, INSDS *owner, const cs_float *ndx)
 
 int32_t tapset(CSOUND *csound, DELTAP *p)
 {
-    p->delayr = delayr_find(csound, p->h.insdshead, p->indx);
-    return (p->delayr != NULL ? OK : NOTOK);
+    DELAYR *reader = delayr_find(csound, p->h.insdshead, p->indx, 1);
+    /* A failed reinit can leave the previous tap running. */
+    if (UNLIKELY(reader == NULL))
+      return NOTOK;
+    p->delayr = reader;
+    return OK;
 }
 
 int32_t delay(CSOUND *csound, DELAY *p)
@@ -765,7 +893,7 @@ int32_t deltap3(CSOUND *csound, DELTAP *p)
 
 int32_t tapxset(CSOUND *csound, DELTAPX *p)
 {
-    p->delayr = delayr_find(csound, p->h.insdshead, p->indx);
+    p->delayr = delayr_find(csound, p->h.insdshead, p->indx, 0);
     if (UNLIKELY(p->delayr == NULL))
       return NOTOK;
     p->wsize = (int32_t)(*(p->iwsize) + FL(0.5));          /* window size */

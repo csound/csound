@@ -122,13 +122,13 @@ void FrqToPhase(cs_float *buf, int32 size, cs_float incr, cs_float sampRate, cs_
 
 /* Unpack stored mag/frq data into buffer */
 void FetchIn(
-    float   *inp,       /* pointer to input data */
+    cs_float32   *inp,       /* pointer to input data */
     cs_float   *buf,       /* where to put our nice mag/frq pairs */
     int32    fsize,      /* frame size we're working with */
     cs_float   pos)        /* fractional frame we want */
 {
     int32    j;
-    float   *frm_0, *frm_1;
+    cs_float32   *frm_0, *frm_1;
     int32    base;
     cs_float   frac;
 
@@ -302,7 +302,7 @@ void UDSample(
                         - p->dsputil_sncTab[nrst]))
              * (cs_float) inSnd[x];
       }
-      outSnd[i] = (float)a;
+      outSnd[i] = (cs_float32)a;
       realInStep += stepInStep;
     }
 }

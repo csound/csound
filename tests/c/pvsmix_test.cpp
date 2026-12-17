@@ -48,8 +48,8 @@ protected:
         const auto orchestra = "gfFirst pvsinit " + configuration +
             "\ngfSecond pvsinit " + configuration + "\n";
         ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0);
-        auto *first = static_cast<float *>(signal("gfFirst")->frame.auxp);
-        auto *second = static_cast<float *>(signal("gfSecond")->frame.auxp);
+        auto *first = static_cast<cs_float32 *>(signal("gfFirst")->frame.auxp);
+        auto *second = static_cast<cs_float32 *>(signal("gfSecond")->frame.auxp);
         for (int bin = 0; bin < 33; ++bin) {
             // Alternate which input wins, with a tie in every third bin.
             first[2 * bin] = bin % 3 == 0 ? .25f : bin % 3 == 1 ? .75f : .5f;
@@ -74,9 +74,9 @@ protected:
         ASSERT_EQ(mixed->N, first->N);
         ASSERT_EQ(mixed->NB, first->N / 2 + 1);
         ASSERT_EQ(mixed->format, first->format);
-        const auto *a = static_cast<float *>(first->frame.auxp);
-        const auto *b = static_cast<float *>(second->frame.auxp);
-        const auto *out = static_cast<float *>(mixed->frame.auxp);
+        const auto *a = static_cast<cs_float32 *>(first->frame.auxp);
+        const auto *b = static_cast<cs_float32 *>(second->frame.auxp);
+        const auto *out = static_cast<cs_float32 *>(mixed->frame.auxp);
         for (int bin = 0; bin < 33; ++bin) {
             const auto *winner = a[2 * bin] >= b[2 * bin] ? a : b;
             EXPECT_EQ(out[2 * bin], winner[2 * bin]) << "magnitude at bin " << bin;
@@ -85,10 +85,10 @@ protected:
         }
     }
 
-    std::vector<float> snapshot()
+    std::vector<cs_float32> snapshot()
     {
         auto *mixed = signal("gfMixed");
-        const auto *data = static_cast<float *>(mixed->frame.auxp);
+        const auto *data = static_cast<cs_float32 *>(mixed->frame.auxp);
         return {data, data + mixed->N + 2};
     }
 };
@@ -114,7 +114,7 @@ TEST_F(PvsMixTests, EitherInputCanPublishANewFrame)
     for (const char *name : {"gfSecond", "gfFirst"}) {
         SCOPED_TRACE(name);
         auto *input = signal(name);
-        auto *data = static_cast<float *>(input->frame.auxp);
+        auto *data = static_cast<cs_float32 *>(input->frame.auxp);
         const auto oldOutput = snapshot();
         const auto oldCount = signal("gfMixed")->framecount;
         // Editing the buffer alone must not publish another frame.

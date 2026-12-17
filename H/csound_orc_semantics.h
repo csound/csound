@@ -23,9 +23,11 @@
 #ifndef CSOUND_ORC_SEMANTICS_H
 #define CSOUND_ORC_SEMANTICS_H
 
+#include <string.h>
 #include "csoundCore.h"
 #include "csound_orc.h"
 #include "csound_orc_structs.h"  /* CS_STRUCT_VAR public layout */
+#include "csound_standard_types.h"
 
 /** Gets short version of opcode name, trimming off anything after '.'.
  If opname has no '.' in name, simply returns the opname pointer.
@@ -33,6 +35,26 @@
  on returned value.  Caller should compare the returned value with the
  passed in opname to see if it is different and thus requires csoundFree'ing. */
 #include "find_opcode.h"
+
+/* Compare the names in either spelling, ignoring an internal ':...;' wrapper. */
+static inline size_t strip_type_wrapper(const char *typeName, const char **core) {
+  size_t len = strlen(typeName);
+  if (len >= 2 && typeName[0] == ':' && typeName[len - 1] == ';') {
+    *core = typeName + 1;
+    return len - 2;
+  }
+  *core = typeName;
+  return len;
+}
+
+static inline int32_t type_names_equal(const char *a, const char *b) {
+  const char *ca, *cb;
+  size_t la, lb;
+  if (!a || !b) return 0;
+  la = strip_type_wrapper(a, &ca);
+  lb = strip_type_wrapper(b, &cb);
+  return la == lb && memcmp(ca, cb, la) == 0;
+}
 
 char *strip_extension(CSOUND *csound, const char *s);
 char* get_arg_type2(CSOUND* csound, TREE* tree, TYPE_TABLE* typeTable);
@@ -84,10 +106,19 @@ OENTRY* resolve_index_set_entry(CSOUND* csound, const CS_TYPE* type, const char*
                                 TREE* value, TREE* indices, TYPE_TABLE* typeTable,
                                 char** valueType);
 TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable);
+void stage_instr_variables(CSOUND *csound, TREE *astTree, TYPE_TABLE *typeTable);
+CS_VARIABLE *find_provisional_instr_var(CSOUND *csound, const char *name);
+void retain_parsed_provisional_instrs(CSOUND *csound, TREE *astTree,
+                                      TYPE_TABLE *typeTable);
+void release_provisional_instrs(CSOUND *csound, CONS_CELL **retainedInstrs);
 int32_t verify_opcode(CSOUND* csound, TREE* root, TYPE_TABLE* typeTable);
+const CS_TYPE *resolve_type_annotation(CSOUND *csound,
+                                       const char *annotation,
+                                       ARRAY_VAR_INIT *varInit,
+                                       const void **typeArg);
 // bison functions
 extern int32_t csound_orcget_lineno(void*);
-extern char *csound_orcget_current_pointer(void *);
+extern int csound_orcget_previous_char(void *);
 
 
 

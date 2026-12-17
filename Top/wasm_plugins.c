@@ -183,10 +183,10 @@ static void store_u32_le(uint8_t *data, uint32_t offset, uint32_t value)
 }
 
 /* The guest format always uses IEEE 64-bit values, even in a USE_FLOAT build. */
-static void store_f64_le(uint8_t *data, uint32_t offset, double value)
+static void store_f64_le(uint8_t *data, uint32_t offset, cs_float64 value)
 {
   union {
-    double value;
+    cs_float64 value;
     uint64_t bits;
   } item;
   uint32_t i;
@@ -195,10 +195,10 @@ static void store_f64_le(uint8_t *data, uint32_t offset, double value)
     data[offset + i] = (uint8_t) (item.bits >> (i * 8));
 }
 
-static double load_f64_le(const uint8_t *data, uint32_t offset)
+static cs_float64 load_f64_le(const uint8_t *data, uint32_t offset)
 {
   union {
-    double value;
+    cs_float64 value;
     uint64_t bits;
   } item;
   uint32_t i;
@@ -1401,14 +1401,14 @@ static int32_t copy_arguments_to_guest(WasmOpcodeInstance *opcode,
       for (sample = 0; sample < sample_count; sample++)
         store_f64_le(memory,
                      voice->arguments[i].address + (offset + sample) * 8,
-                     (double) argument[offset + sample]);
+                     (cs_float64) argument[offset + sample]);
 #else
       memcpy(memory + voice->arguments[i].address + offset * sizeof(cs_float),
              argument + offset, bytes);
 #endif
     }
     else
-      store_f64_le(memory, voice->arguments[i].address, (double) *argument);
+      store_f64_le(memory, voice->arguments[i].address, (cs_float64) *argument);
   }
   return CSOUND_SUCCESS;
 }

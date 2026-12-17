@@ -7,10 +7,13 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
 
+extern "C" void allocate_message_queue(CSOUND *csound);
+extern "C" size_t csound_tracked_block_count(CSOUND *csound);
 extern "C" void message_dequeue(CSOUND *csound);
 extern "C" void input_message_async(CSOUND *, const char *);
 extern "C" void read_score_async(CSOUND *, const char *);
@@ -18,6 +21,28 @@ extern "C" void score_event_async(CSOUND *, char, const cs_float *, long);
 extern "C" int32_t csoundKillInstance(CSOUND *, cs_float, char *, int32_t,
                                       int32_t, int32_t);
 extern "C" void free_inactive_instances(CSOUND *csound);
+
+TEST(ApiMessageQueueStorageTests, SetupUsesTwoTrackedBlocksAfterReset)
+{
+    std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
+        csoundCreate(nullptr, nullptr), csoundDestroy);
+    ASSERT_NE(engine, nullptr);
+    CSOUND *csound = engine.get();
+    ASSERT_NE(csound->msg_queue, nullptr);
+    input_message_async(csound, "i 1 0 1");
+    ASSERT_EQ(csoundGetAsyncStatus(csound), CSOUND_SUCCESS);
+
+    csoundReset(csound);
+    ASSERT_EQ(csound->msg_queue, nullptr);
+    const size_t before = csound_tracked_block_count(csound);
+    allocate_message_queue(csound);
+    EXPECT_EQ(csound_tracked_block_count(csound), before + 2);
+    allocate_message_queue(csound);
+    EXPECT_EQ(csound_tracked_block_count(csound), before + 2);
+    EXPECT_NE(csound->msg_queue, nullptr);
+    EXPECT_EQ(csound->msg_queue_write, 0);
+    EXPECT_EQ(csound->msg_queue_read, 0);
+}
 
 #if defined(CSOUND_TEST_PTHREADS)
 namespace {

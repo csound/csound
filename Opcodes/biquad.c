@@ -30,6 +30,7 @@
 /* October 1998 by Hans Mikelson                               */
 /***************************************************************/
 //#include "csdl.h"
+#include <float.h>
 #include <math.h>
 #include "biquad.h"
 #include "csound_standard_types.h"
@@ -962,12 +963,134 @@ static int32_t vco(CSOUND *csound, VCO *p)
     /* ************************************************** */
 
     /* Implementation of Zoelzer's Parametric Equalizer Filters */
+#ifdef USE_FLOAT
+/* Keep the rounding steps in registers on hardware-float RISC-V. */
+#if defined(__riscv_flen) && __riscv_flen >= 32 && defined(__has_builtin)
+# if __has_builtin(__builtin_assoc_barrier)
+#  define PAREQ_ROUND(expression) __builtin_assoc_barrier(expression)
+#  define PAREQ_STEP(name, expression) const cs_double name = PAREQ_ROUND(expression)
+# endif
+#endif
+#ifndef PAREQ_STEP
+# define PAREQ_ROUND(expression) (expression)
+# define PAREQ_STEP(name, expression) volatile cs_double name = (expression)
+#endif
+
+/* Store each state as value - error. Keep fast-math from folding the
+   additions and subtractions that recover the rounding error. */
+#define PAREQ_ADD(value, error, increment) do {                             \
+  PAREQ_STEP(pe_increment, (increment) - (error));                           \
+  PAREQ_STEP(pe_next, (value) + pe_increment);                                \
+  PAREQ_STEP(pe_back, pe_next - (value));                                     \
+  (error) = PAREQ_ROUND(pe_back - pe_increment);                             \
+  (value) = pe_next;                                                        \
+} while (0)
+#endif
+
+#ifdef PAREQ_TRANSPOSED
+    static int32_t pareq_transposed(PAREQ *p, uint32_t offset, uint32_t nsmps)
+    {
+      const cs_double damping = p->a1, stiffness = p->a2, margin = FL(0x1p-18);
+      /* Retain the compensated recurrence close to a unit pole or with
+         very small damping. The guard keeps the effect of rounding 1-damping
+         and each state update small in the transposed recurrence. */
+      if (!(damping >= FL(0x1p-12) && damping <= FL(2.0) - FL(0x1p-8) &&
+            stiffness >= margin && FL(4.0) - FL(2.0)*damping - stiffness >= margin &&
+            p->prv_fc > FL(0.0) && p->prv_fc < FL(0.5)*CS_ESR &&
+            p->prv_v >= FL(0.0) && p->prv_v <= FL(8.0)))
+        return 0;
+
+      const cs_float *in = p->in;
+      cs_float *out = p->out;
+      /* Leave ample headroom for the internal states, including after a
+         coefficient change. Use the scaled recurrence for very large input. */
+      const cs_double limit = FLT_MAX * FL(0x1p-64);
+      if (UNLIKELY(!(FABS(p->xnm1) <= limit && FABS(p->xnm2) <= limit &&
+                     FABS(p->ynm1) <= limit && FABS(p->ynm2) <= limit)))
+        return 0;
+      cs_double peak = FL(0.0);
+#pragma GCC unroll 4
+      for (uint32_t n = offset; n < nsmps; n++)
+        peak = __builtin_fmaxf(peak, FABS(in[n]));
+      if (UNLIKELY(peak > limit))
+        return 0;
+
+      const cs_double sign = p->sign, low = p->b2, band = p->b1;
+      const cs_double wet = band + low, direct = p->b0 + wet;
+      const cs_double tail = PAREQ_ROUND(sign * (FL(1.0) - damping));
+      const cs_double tail_change = PAREQ_ROUND(tail - sign);
+      const cs_double r_to_d = -sign * stiffness;
+      const cs_double d_input = sign * (FL(4.0)*low - stiffness*wet);
+      const cs_double r_input = sign * (FL(2.0)*band - damping*wet);
+      cs_double r = p->zr, d = p->zd;
+      if (!p->transposed) {
+        /* Convert the saved direct histories without forming two nearly
+           equal outputs and subtracting them to initialise the difference. */
+        const cs_double history_r = PAREQ_ROUND(p->ynm1 - p->rerror);
+        const cs_double history_d = PAREQ_ROUND(p->ynm2 - p->derror);
+        const cs_double common = __builtin_fmaf(tail, history_d, (low-band)*p->xnm2);
+        d = __builtin_fmaf(sign*(damping-stiffness), history_r,
+                           __builtin_fmaf(sign*(FL(3.0)*low-band), p->xnm1, common));
+        r = __builtin_fmaf(r_to_d, history_r,
+                           __builtin_fmaf(sign, history_r,
+                                          __builtin_fmaf(FL(2.0)*sign*low, p->xnm1, common)));
+      }
+
+      /* Transposed direct form II with r = z1 and d = z1 + sign*z2.
+         Keep the small stiffness term explicit rather than rounding it
+         into the feedback coefficients. */
+#define PAREQ_TRANSPOSE_SAMPLE(x) do {                                    \
+  out[n] = __builtin_fmaf(direct, (x), r);                                  \
+  d = __builtin_fmaf(sign, d, __builtin_fmaf(r_to_d, r, d_input*(x)));        \
+  step = PAREQ_ROUND(__builtin_fmaf(r_input, (x), d));                     \
+  r_next = __builtin_fmaf(tail, r, step);                                 \
+} while (0)
+      uint32_t n = offset;
+      const uint32_t penultimate = nsmps - 2;
+      cs_double step, r_next;
+#pragma GCC unroll 2
+      for (; n < penultimate; n++) {
+        const cs_double x = in[n];
+        PAREQ_TRANSPOSE_SAMPLE(x);
+        r = r_next;
+      }
+      const cs_double previous_x = in[n];
+      PAREQ_TRANSPOSE_SAMPLE(previous_x);
+      const cs_double dr = __builtin_fmaf(tail_change, r, step);
+      r = r_next;
+      ++n;
+      /* Save the residual and its difference before the final update.
+         This also preserves history when the output reuses the input. */
+      const cs_double x = in[n];
+      p->ynm1 = __builtin_fmaf(wet, x, r);
+      p->ynm2 = __builtin_fmaf(wet, PAREQ_ROUND(x-sign*previous_x), dr);
+      p->rerror = p->derror = FL(0.0);
+      PAREQ_TRANSPOSE_SAMPLE(x);
+      p->zr = r_next;
+      p->zd = d;
+      p->xnm1 = x; p->xnm2 = previous_x;
+      p->large_samples = 0;
+      p->transposed = 1;
+#undef PAREQ_TRANSPOSE_SAMPLE
+      return 1;
+    }
+#endif
+
     static int32_t pareqset(CSOUND *csound, PAREQ *p)
     {
       IGN(csound);
       /* Initialize once before honoring iskip. */
       if (*p->iskip == FL(0.0) || !p->initialized) {
         p->xnm1 = p->xnm2 = p->ynm1 = p->ynm2 = 0.0;
+#ifdef USE_FLOAT
+        p->rerror = p->derror = p->b0 = FL(0.0);
+        p->sign = 1;
+        p->large_samples = 0;
+#endif
+#ifdef PAREQ_TRANSPOSED
+        p->zr = p->zd = FL(0.0);
+        p->transposed = 0;
+#endif
         p->prv_fc = p->prv_v = p->prv_q = FL(-1.0);
         p->imode = (int32_t) CS_FLOAT2LONG(*p->mode);
         p->initialized = 1;
@@ -975,6 +1098,145 @@ static int32_t vco(CSOUND *csound, VCO *p)
       return OK;
     } /* end pareqset(p) */
 
+#ifdef USE_FLOAT
+    static int32_t pareq(CSOUND *csound, PAREQ *p)
+    {
+      uint32_t offset = p->h.insdshead->ksmps_offset;
+      uint32_t early = p->h.insdshead->ksmps_no_end;
+      uint32_t n, nsmps = CS_KSMPS;
+#ifdef PAREQ_TRANSPOSED
+      int32_t try_transposed = 1;
+#endif
+      if (*p->fc != p->prv_fc || *p->v != p->prv_v || *p->q != p->prv_q) {
+        cs_double fs = CS_ESR, frequency = FMOD(*p->fc, fs);
+        if (frequency > fs * FL(0.5)) frequency -= fs;
+        else if (frequency < -fs * FL(0.5)) frequency += fs;
+        int32_t sign = 1;
+        if (frequency > fs * FL(0.25)) {
+          sign = -1; frequency = fs * FL(0.5) - frequency;
+        }
+        else if (frequency < -fs * FL(0.25)) {
+          sign = -1; frequency = -fs * FL(0.5) - frequency;
+        }
+        cs_double k = TAN((cs_double)PI * (frequency / fs));
+        cs_double kk = k * k, norm, normalized_damping;
+        const cs_double q = *p->q;
+        if (q > FL(0.0) && FABS(k) > q) {
+          /* Divide the denominator by k/Q before it can overflow. */
+          const cs_double inverse = q / k;
+          normalized_damping = FL(1.0) / (FL(1.0) + inverse * (FL(1.0) + kk));
+          norm = inverse * normalized_damping;
+        }
+        else {
+          const cs_double damping = k / q;
+          norm = FL(1.0) / (FL(1.0) + damping + kk);
+          normalized_damping = damping * norm;
+        }
+        cs_double dry = FL(1.0), low = FL(0.0), band;
+        if (p->imode == 1 || p->imode == 2) {
+          if ((p->imode == 1) == (sign == 1)) low = *p->v - FL(1.0);
+          else { dry = *p->v; low = FL(1.0) - dry; }
+          band = SQRT(FL(2.0) * *p->v) * (k * norm) - dry * normalized_damping;
+        }
+        else band = (*p->v - FL(1.0)) * normalized_damping;
+
+        /* r[n] = y[n] - dry*x[n], d[n] = r[n] - sign*r[n-1].
+           Transform the saved history when the dry gain or reflection changes,
+           so changing parameters retain the direct-form history semantics. */
+        if (sign != p->sign) {
+          cs_double delta = FL(2.0) * (p->ynm1 - p->rerror);
+          p->ynm2 = -p->ynm2; p->derror = -p->derror;
+          PAREQ_ADD(p->ynm2, p->derror, delta);
+        }
+        cs_double gain_change = p->b0 - dry;
+        PAREQ_ADD(p->ynm1, p->rerror, gain_change * p->xnm1);
+        PAREQ_ADD(p->ynm2, p->derror,
+                  gain_change * (p->xnm1 - sign * p->xnm2));
+        p->sign = sign;
+        const cs_double damping = FL(2.0) * normalized_damping;
+        const cs_double stiffness = FL(4.0) * kk * norm;
+#ifdef PAREQ_TRANSPOSED
+        /* Preserve the compensated update for the first block after a
+           large change in the pole frequency or damping. */
+        try_transposed = p->prv_fc < FL(0.0) ||
+          (damping <= FL(2.0)*p->a1 && p->a1 <= FL(2.0)*damping &&
+           stiffness <= FL(2.0)*p->a2 && p->a2 <= FL(2.0)*stiffness);
+#endif
+        p->a1 = damping;
+        p->a2 = stiffness;
+        p->b0 = dry; p->b1 = band; p->b2 = low * kk * norm;
+        p->prv_fc = *p->fc; p->prv_v = *p->v; p->prv_q = *p->q;
+#ifdef PAREQ_TRANSPOSED
+        p->transposed = 0;
+#endif
+      }
+      if (UNLIKELY(offset)) memset(p->out, 0, offset * sizeof(cs_float));
+      if (UNLIKELY(early)) {
+        nsmps -= early;
+        memset(p->out + nsmps, 0, early * sizeof(cs_float));
+      }
+#ifdef PAREQ_TRANSPOSED
+      if (offset >= nsmps)
+        return OK;
+      /* Small blocks cannot amortize the scan and state conversion. */
+      if (nsmps - offset >= 32 && try_transposed &&
+          pareq_transposed(p, offset, nsmps))
+        return OK;
+      p->transposed = 0;
+#endif
+      /* Expanding the denominator in differences gives
+         d[n] = sign*d[n-1] + force - 2*k/Q/a0*sign*d[n-1]
+                - 4*k*k/a0*sign*r[n-1], r[n] = sign*r[n-1] + d[n].
+         Keep these small terms separate instead of rounding poles near +/-1.
+         Reflection keeps |k| <= 1, including frequencies near Nyquist. */
+      cs_double r = p->ynm1, d = p->ynm2, re = p->rerror, de = p->derror;
+      cs_double x1 = p->xnm1, x2 = p->xnm2;
+      const cs_double sign = p->sign, dry = p->b0, band = p->b1, low = p->b2;
+      const cs_double damping = p->a1, stiffness = p->a2;
+      int32_t large_samples = p->large_samples;
+      for (n = offset; n < nsmps; n++) {
+        cs_double x = p->in[n];
+        if (sign < FL(0.0)) {
+          r = -r; re = -re; d = -d; de = -de;
+        }
+        cs_double force;
+        /* A large sample requires scaling here and in the next two updates. */
+        if (UNLIKELY(FABS(x) > FLT_MAX * FL(0.25))) large_samples = 3;
+        if (UNLIKELY(large_samples != 0)) {
+          --large_samples;
+          /* Scale large inputs before summing; retain exact cancellation
+             for constant or alternating signals in either reflection. */
+          volatile cs_double halfx = FL(0.5) * x;
+          volatile cs_double halfx2 = FL(0.5) * x2;
+          volatile cs_double difference = halfx - halfx2;
+          volatile cs_double midpoint = FL(0.5) * (halfx + halfx2);
+          volatile cs_double average = midpoint + FL(0.5) * sign * x1;
+          /* Apply the coefficients before restoring scale. Reassociation
+             can otherwise overflow the input sum before the multiplication. */
+          volatile cs_double band_force = band * difference;
+          volatile cs_double low_force = low * average;
+          volatile cs_double half_force = band_force + FL(2.0) * low_force;
+          force = FL(2.0) * half_force;
+        }
+        else {
+          force = band * (x - x2) + low * (x + FL(2.0)*sign*x1 + x2);
+        }
+        cs_double delta = force - damping * PAREQ_ROUND(d - de) -
+                          stiffness * PAREQ_ROUND(r - re);
+        PAREQ_ADD(d, de, delta);
+        PAREQ_ADD(r, re, PAREQ_ROUND(d - de));
+        p->out[n] = (cs_float)(dry * x + PAREQ_ROUND(r - re));
+        x2 = x1; x1 = x;
+      }
+      p->ynm1 = r; p->ynm2 = d; p->rerror = re; p->derror = de;
+      p->xnm1 = x1; p->xnm2 = x2;
+      p->large_samples = large_samples;
+      return OK;
+    }
+#undef PAREQ_ADD
+#undef PAREQ_STEP
+#undef PAREQ_ROUND
+#else
     static int32_t pareq(CSOUND *csound, PAREQ *p)
     {
       IGN(csound);
@@ -1055,6 +1317,8 @@ static int32_t vco(CSOUND *csound, VCO *p)
       }
       return OK;
     }
+
+#endif
 
     /* Nested all-pass filters useful for creating reverbs */
     /* Coded by Hans Mikelson January 1999                 */
@@ -1665,16 +1929,214 @@ static int32_t vco(CSOUND *csound, VCO *p)
       return OK;
     }
 
-    static int32_t mvmfilterset(CSOUND *csound, MVMFILT *p)
-    {
-      IGN(csound);
-      if (*p->reinit==FL(0.0)) {
-        p->x = 0;
-        p->y = 0;
-      }
-      return OK;
+static int32_t mvmfilterset(CSOUND *csound, MVMFILT *p)
+{
+    IGN(csound);
+    if (*p->reinit == FL(0.0)) {
+      p->x = p->y = FL(0.0);
+#ifdef USE_FLOAT
+      p->xerror = p->yerror = FL(0.0);
+      p->phase = p->phase_error = FL(0.0);
+#endif
     }
+    return OK;
+}
 
+#ifdef USE_FLOAT
+/* If z[n] = r[n]*exp(i*theta[n])*z[n-1] + input[n], set
+   w[n] = exp(-i*phi[n])*z[n], where phi accumulates theta. Then
+   w[n] = r[n]*w[n-1] + input[n]*exp(-i*phi[n]). This avoids feeding
+   rounded rotation coefficients back into the next sample. */
+
+/* Represent each value as value - error. Volatile protects the rounding
+   steps from fast-math reassociation. */
+#define MVM_VOLATILE_STEP(name, expression)                                  \
+  volatile cs_double name = (expression)
+
+/* GCC can keep the first two state rounding steps in floating-point
+   registers on RISC-V. Keep the residual and both projection sums volatile. */
+#if defined(__riscv_flen) && __riscv_flen >= 32 && defined(__has_builtin)
+# if __has_builtin(__builtin_assoc_barrier)
+#  define MVM_STATE_STEP(name, expression)                                    \
+  const cs_double name = __builtin_assoc_barrier(expression)
+# endif
+#endif
+#ifndef MVM_STATE_STEP
+# define MVM_STATE_STEP MVM_VOLATILE_STEP
+#endif
+
+#define MVM_SUM_ORDERED(result, error, high, low, step) do {                 \
+  step(mv_sum, (high) + (low));                                               \
+  step(mv_back, mv_sum - (high));                                             \
+  volatile cs_double mv_error = mv_back - (low);                            \
+  (result) = mv_sum;                                                         \
+  (error) = mv_error;                                                        \
+} while (0)
+
+#define MVM_SUM(result, error, a, b, step) do {                             \
+  const cs_double mv_a = (a), mv_b = (b);                                   \
+  const cs_double mv_absa = mv_a < FL(0.0) ? -mv_a : mv_a;                  \
+  const cs_double mv_absb = mv_b < FL(0.0) ? -mv_b : mv_b;                  \
+  const cs_double mv_high = mv_absa >= mv_absb ? mv_a : mv_b;               \
+  const cs_double mv_low = mv_absa >= mv_absb ? mv_b : mv_a;                \
+  MVM_SUM_ORDERED(result, error, mv_high, mv_low, step);                     \
+} while (0)
+
+#define MVM_ADD(value, error, increment) do {                               \
+  cs_double mv_next, mv_remainder;                                          \
+  MVM_SUM(mv_next, mv_remainder, (value), (increment), MVM_STATE_STEP);      \
+  mv_remainder += (error);                                                  \
+  MVM_SUM((value), (error), mv_next, -mv_remainder, MVM_STATE_STEP);         \
+} while (0)
+
+#define MVM_PHASE(phase, error, step, detail) do {                          \
+  cs_double mv_next, mv_remainder;                                          \
+  MVM_SUM(mv_next, mv_remainder, (phase), (step), MVM_STATE_STEP);           \
+  mv_remainder += (error) - (detail);                                       \
+  MVM_SUM((phase), (error), mv_next, -mv_remainder, MVM_STATE_STEP);         \
+  if ((phase) >= FL(1.0)) (phase) -= FL(1.0);                               \
+  else if ((phase) < FL(0.0)) {                                             \
+    volatile cs_double mv_wrapped = (phase) + FL(1.0);                      \
+    volatile cs_double mv_back = mv_wrapped - FL(1.0);                      \
+    volatile cs_double mv_wrap_error = mv_back - (phase);                   \
+    (error) += mv_wrap_error;                                               \
+    (phase) = mv_wrapped;                                                   \
+  }                                                                         \
+} while (0)
+
+/* For a pole near one, retain exp(argument)-1 instead of rounding exp to one.
+   For faster decay, multiply directly so a small nonzero pole stays nonzero. */
+#define MVM_DECAY(value, error, factor, incremental) do {                   \
+  const cs_double mv_old = (value), mv_old_error = (error);                 \
+  volatile cs_double mv_product = mv_old * (factor);                        \
+  if (incremental) {                                                        \
+    cs_double mv_next, mv_remainder;                                        \
+    cs_double mv_detail = fmaf(mv_old, (factor), -mv_product);              \
+    /* The expm1 factor has magnitude below one, so mv_old comes first. */ \
+    MVM_SUM_ORDERED(mv_next, mv_remainder, mv_old, mv_product, MVM_STATE_STEP); \
+    mv_remainder += mv_old_error + mv_old_error * (factor) - mv_detail;     \
+    MVM_SUM((value), (error), mv_next, -mv_remainder, MVM_STATE_STEP);       \
+  }                                                                         \
+  else {                                                                    \
+    (value) = mv_product;                                                   \
+    (error) = fmaf(-mv_old, (factor), mv_product)                           \
+      + mv_old_error * (factor);                                            \
+  }                                                                         \
+} while (0)
+
+static void mvmfilter_frequency(cs_double frequency, cs_double fs,
+                                cs_double *step, cs_double *detail)
+{
+    if (frequency > fs * FL(0.5)) frequency = fs * FL(0.5);
+    if (frequency <= -fs) {
+      frequency = FMOD(frequency, fs);
+    }
+    /* Keep fast-math from cancelling the division remainder. */
+    volatile cs_double quotient = frequency / fs;
+    cs_double remainder;
+    *step = quotient;
+    CS_PRODUCT_RESIDUAL(remainder, -quotient, fs, -frequency);
+    *detail = remainder / fs;
+}
+
+static cs_double mvmfilter_decay(cs_double tau, cs_double fs,
+                                 int32_t *incremental)
+{
+    if (!(tau > FL(0.0))) {
+      *incremental = 0;
+      return FL(0.0);
+    }
+    /* Divide in this order to avoid overflow in tau * fs. */
+    cs_double argument = (-FL(1.0) / fs) / tau;
+    *incremental = argument > -FL(0.5);
+    return *incremental ? expm1f(argument) : EXP(argument);
+}
+
+static int32_t mvmfilter(CSOUND *csound, MVMFILT *p)
+{
+    uint32_t offset = p->h.insdshead->ksmps_offset;
+    uint32_t early = p->h.insdshead->ksmps_no_end;
+    uint32_t n, nsmps = CS_KSMPS;
+    int32_t asigtau = IS_ASIG_ARG(p->tau), asigf0 = IS_ASIG_ARG(p->f0);
+    int32_t incremental = 0;
+    cs_double fs = CS_ESR, step = 0, detail = 0, decay = 0;
+    cs_double x = p->x, y = p->y, xerror = p->xerror, yerror = p->yerror;
+    cs_double phase = p->phase, phase_error = p->phase_error;
+    cs_float *out = p->out, *in = p->in, *f0 = p->f0, *tau = p->tau;
+
+    if (!asigf0) mvmfilter_frequency(*f0, fs, &step, &detail);
+    if (!asigtau) decay = mvmfilter_decay(*tau, fs, &incremental);
+    if (UNLIKELY(offset)) memset(out, 0, offset * sizeof(cs_float));
+    if (UNLIKELY(early)) {
+      nsmps -= early;
+      memset(out + nsmps, 0, early * sizeof(cs_float));
+    }
+    for (n = offset; n < nsmps; n++) {
+      if (asigf0) mvmfilter_frequency(f0[n], fs, &step, &detail);
+      if (asigtau) decay = mvmfilter_decay(tau[n], fs, &incremental);
+      cs_double input = in[n], cosine, sine;
+      MVM_PHASE(phase, phase_error, step, detail);
+      /* Reduce around an exact quarter cycle before applying the remainder.
+         This also keeps DC and Nyquist on exact sine/cosine endpoints. */
+      int32_t quadrant = 0;
+      if (LIKELY(isfinite(phase)))
+        quadrant = (int32_t)(phase * FL(4.0) + FL(0.5));
+      cs_double position = (phase - quadrant * FL(0.25)) - phase_error;
+      cs_double angle = position * (cs_double)TWOPI;
+      if (LIKELY(FABS(angle) <= FL(PI / 4.0))) {
+        /* The phase is already reduced. The first omitted Taylor terms
+           are below 2e-9 for sine and 2e-10 for cosine on this interval. */
+        const cs_double squared = angle * angle;
+        sine = fmaf(FL(1.0 / 362880.0), squared, FL(-1.0 / 5040.0));
+        sine = fmaf(sine, squared, FL(1.0 / 120.0));
+        sine = fmaf(sine, squared, FL(-1.0 / 6.0));
+        sine = angle * fmaf(sine, squared, FL(1.0));
+        cosine = fmaf(FL(-1.0 / 3628800.0), squared, FL(1.0 / 40320.0));
+        cosine = fmaf(cosine, squared, FL(-1.0 / 720.0));
+        cosine = fmaf(cosine, squared, FL(1.0 / 24.0));
+        cosine = fmaf(cosine, squared, FL(-0.5));
+        cosine = fmaf(cosine, squared, FL(1.0));
+      } else {
+        cosine = COS(angle);
+        sine = SIN(angle);
+      }
+      cs_double cosbase = cosine;
+      switch (quadrant & 3) {
+      case 1: cosine = -sine; sine = cosbase; break;
+      case 2: cosine = -cosine; sine = -sine; break;
+      case 3: cosine = sine; sine = -cosbase; break;
+      }
+      /* In the rotating frame, feedback only applies decay. Rounded sine
+         and cosine values never become repeated rotation coefficients. */
+      MVM_DECAY(x, xerror, decay, incremental);
+      MVM_DECAY(y, yerror, decay, incremental);
+      volatile cs_double real = x * cosine, imaginary = y * sine;
+      cs_double sum, input_error, projection_error;
+      MVM_SUM(sum, input_error, real, input, MVM_VOLATILE_STEP);
+      MVM_SUM(sum, projection_error, sum, -imaginary, MVM_VOLATILE_STEP);
+      const cs_double detail = fmaf(x, cosine, -real) - fmaf(y, sine, -imaginary)
+        - xerror * cosine + yerror * sine;
+      out[n] = (cs_float)(sum + (detail - input_error - projection_error));
+      if (input != FL(0.0)) {
+        MVM_ADD(x, xerror, input * cosine);
+        MVM_ADD(y, yerror, -input * sine);
+      }
+    }
+    p->x = x; p->y = y;
+    p->xerror = xerror; p->yerror = yerror;
+    p->phase = phase; p->phase_error = phase_error;
+    return OK;
+}
+
+#undef MVM_SUM
+#undef MVM_SUM_ORDERED
+#undef MVM_STATE_STEP
+#undef MVM_VOLATILE_STEP
+#undef MVM_ADD
+#undef MVM_PHASE
+#undef MVM_DECAY
+
+#else
     static int32_t mvmfilter(CSOUND *csound, MVMFILT *p) {
       uint32_t      offset   = p->h.insdshead->ksmps_offset;
       uint32_t      early    = p->h.insdshead->ksmps_no_end;
@@ -1690,7 +2152,7 @@ static int32_t vco(CSOUND *csound, VCO *p)
       f0  = p->f0;
       tau = p->tau;
 
-      /* Long decays and repeated rotations need cs_double coefficients and state. */
+      /* Mixed and double builds retain the direct recursive rotation. */
       cs_double theta,r1,x1,y1,x,y;
       cs_float limit;
       x  = p->x;
@@ -1747,6 +2209,8 @@ static int32_t vco(CSOUND *csound, VCO *p)
 
       return OK;
     }
+
+#endif
 
 
 #define S(x)    sizeof(x)

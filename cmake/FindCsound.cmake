@@ -101,28 +101,47 @@ if(CSOUND_INCLUDE_DIR AND EXISTS "${CSOUND_INCLUDE_DIR}/version.h")
     string(REGEX REPLACE "^#define[ \t]+CS_PATCHLEVEL[ \t]+\\(([0-9]+)\\)" "\\1"
         _csound_patch "${_csound_version_patch}")
 
-    if(_csound_major AND _csound_minor AND _csound_patch)
-        set(CSOUND_VERSION "${_csound_major}.${_csound_minor}.${_csound_patch}")
-    elseif(_csound_major AND _csound_minor)
+    if(_csound_major MATCHES "^[0-9]+$" AND _csound_minor MATCHES "^[0-9]+$")
         set(CSOUND_VERSION "${_csound_major}.${_csound_minor}")
+        if(_csound_patch MATCHES "^[0-9]+$")
+            string(APPEND CSOUND_VERSION ".${_csound_patch}")
+        endif()
     endif()
 
     unset(_csound_version_major)
     unset(_csound_version_minor)
     unset(_csound_version_patch)
-    unset(_csound_major)
     unset(_csound_minor)
     unset(_csound_patch)
 endif()
 
 include(FindPackageHandleStandardArgs)
 
-# Handle the QUIETLY and REQUIRED arguments and set CSOUND_FOUND to TRUE
-# if all listed variables are TRUE
+# Match the installed Config-mode package's major-version requirement.
+set(_csound_compatible_major TRUE)
+if(DEFINED Csound_FIND_VERSION_MAJOR AND NOT Csound_FIND_VERSION_MAJOR STREQUAL _csound_major)
+    set(_csound_compatible_major FALSE)
+endif()
+if(Csound_FIND_VERSION_RANGE)
+    # SameMajorVersion also accepts the next major as an exclusive upper bound.
+    set(_csound_range_option HANDLE_VERSION_RANGE)
+    if(_csound_compatible_major AND NOT Csound_FIND_VERSION_MAX_MAJOR STREQUAL _csound_major)
+        math(EXPR _csound_next_major "${_csound_major} + 1")
+        if(NOT (Csound_FIND_VERSION_RANGE_MAX STREQUAL "EXCLUDE" AND
+                Csound_FIND_VERSION_MAX VERSION_EQUAL _csound_next_major))
+            set(_csound_compatible_major FALSE)
+        endif()
+        unset(_csound_next_major)
+    endif()
+endif()
 find_package_handle_standard_args(Csound
-    REQUIRED_VARS CSOUND_LIBRARY CSOUND_INCLUDE_DIR
+    REQUIRED_VARS CSOUND_LIBRARY CSOUND_INCLUDE_DIR _csound_compatible_major
     VERSION_VAR CSOUND_VERSION
+    ${_csound_range_option}
 )
+unset(_csound_range_option)
+unset(_csound_major)
+unset(_csound_compatible_major)
 
 mark_as_advanced(CSOUND_INCLUDE_DIR CSOUND_LIBRARY)
 

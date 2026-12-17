@@ -22,6 +22,7 @@
 
 #include "pvoc.h"         /*      UGENS8.C        */
 #include <math.h>
+#include "strarg2name.h"
 
 /* RWD 10:9:2000 read pvocex file format */
 #include "pvfileio.h"
@@ -49,10 +50,10 @@ static int32_t pvset_(CSOUND *csound, PVOC *p, int32_t stringname)
 
   if (stringname==0){
     if (IsStringCode(*p->ifilno))
-      strncpy(pvfilnam,csound->GetArgString(csound, *p->ifilno), MAXNAME-1);
-    else csound->StringArg2Name(csound, pvfilnam, p->ifilno, "pvoc.",0);
+      strname_bounded(csound, pvfilnam, sizeof(pvfilnam), csound->GetArgString(csound, *p->ifilno));
+    else strarg2name_bounded(csound, pvfilnam, sizeof(pvfilnam), p->ifilno, "pvoc.",0);
   }
-  else strncpy(pvfilnam, ((STRINGDAT *)p->ifilno)->data, MAXNAME-1);
+  else strname_bounded(csound, pvfilnam, sizeof(pvfilnam), ((STRINGDAT *)p->ifilno)->data);
 
   if (UNLIKELY(pvx_loadfile(csound, pvfilnam, p) != OK))
     return NOTOK;
@@ -61,7 +62,7 @@ static int32_t pvset_(CSOUND *csound, PVOC *p, int32_t stringname)
   if (*p->imode == 1 || *p->imode == 2) {
     int32  n = (int32) ((p->frSiz + 2L) * (p->maxFr + 2L));
 #ifdef USE_DOUBLE
-    n = (n + 1L) * (int32) sizeof(float) / (int32) sizeof(cs_double);
+    n = (n + 1L) * (int32) sizeof(cs_float32) / (int32) sizeof(cs_double);
 #endif
     memsize += n;
   }
@@ -77,7 +78,7 @@ static int32_t pvset_(CSOUND *csound, PVOC *p, int32_t stringname)
     p->window = fltp;
     if (*p->imode == 1 || *p->imode == 2) {
       fltp += PVWINLEN;
-      p->pvcopy = (float*) ((void*) fltp);
+      p->pvcopy = (cs_float32*) ((void*) fltp);
     }
   }
   p->mems = memsize;
@@ -256,7 +257,7 @@ static int32_t pvx_loadfile(CSOUND *csound, const char *fname, PVOC *p)
   }
   /* ignore the window spec until we can use it! */
   p->frSiz    = pp.fftsize;
-  p->frPtr    = (float*) pp.data;
+  p->frPtr    = (cs_float32*) pp.data;
   p->baseFr   = 0;  /* point to first data frame */
   /* highest possible frame index */
   p->maxFr    = pp.nframes - 1;

@@ -22,6 +22,7 @@
 */
 
 #include "csoundCore.h"
+#include "csound_data_structures_internal.h"
 #include "csound_module.h"
 #include "csound_orc.h"
 #include "csound_standard_types.h"
@@ -533,6 +534,7 @@ int csoundRegisterModuleType(CSOUND *csound, CS_MODULE *module,
     if (state->type_names == NULL) {
         state->type_names = cs_hash_table_create(csound);
         state->type_signatures = cs_hash_table_create(csound);
+        state->type_owners = cs_hash_table_create(csound);
     }
     size_t size = strlen(name) + 32;
     char *signature = csound->Malloc(csound, size);
@@ -544,9 +546,38 @@ int csoundRegisterModuleType(CSOUND *csound, CS_MODULE *module,
     char key[2 * sizeof(void *) + 3];
     pointer_key(key, sizeof(key), type);
     cs_hash_table_put(csound, state->type_signatures, key, signature);
+    cs_hash_table_put(csound, state->type_owners, key, module);
     cs_hash_table_put(csound, state->type_names, signature, (void *)type);
     cs_hash_table_put(csound, module->types, (char *)name, (void *)type);
     return 1;
+}
+
+CS_MODULE *csoundModuleTypeOwner(CSOUND *csound, const CS_TYPE *type)
+{
+    MODULE_STATE *state = csound->module_state;
+    if (state == NULL || state->type_owners == NULL) return NULL;
+    char key[2 * sizeof(void *) + 3];
+    pointer_key(key, sizeof(key), type);
+    return cs_hash_table_get(csound, state->type_owners, key);
+}
+
+void csoundUnregisterModuleType(CSOUND *csound, const CS_TYPE *type)
+{
+    CS_MODULE *module = csoundModuleTypeOwner(csound, type);
+    if (module == NULL) return;
+    MODULE_STATE *state = csound->module_state;
+    char key[2 * sizeof(void *) + 3];
+    pointer_key(key, sizeof(key), type);
+    char *signature = cs_hash_table_get(csound, state->type_signatures, key);
+    const char *internal = type->varTypeName;
+    char *name = cs_strndup(csound, internal + 1, strlen(internal) - 2);
+    if (cs_hash_table_get(csound, module->types, name) == type)
+        cs_hash_table_remove_owned(csound, module->types, name);
+    csound->Free(csound, name);
+    cs_hash_table_remove_owned(csound, state->type_names, signature);
+    cs_hash_table_remove_owned(csound, state->type_owners, key);
+    cs_hash_table_remove_owned(csound, state->type_signatures, key);
+    csound->Free(csound, signature);
 }
 
 void csoundPublishModuleTypes(CSOUND *csound, CS_MODULE *scope)
@@ -594,7 +625,8 @@ const CS_TYPE *csoundResolveModuleType(CSOUND *csound, const char *name)
     char *plain = cs_strndup(csound, start, len);
     const CS_TYPE *type = csoundFindModuleType(csound, module, plain);
     csound->Free(csound, plain);
-    return type;
+    return type != NULL || csoundModuleOwner(module) != state->root_module
+        ? type : global;
 }
 
 /* Translate only quoted descriptors; array rank and scalar rate tokens remain

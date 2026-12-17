@@ -25,7 +25,7 @@ protected:
 
   void setPluginDirectory()
   {
-    const std::string option = std::string(sizeof(cs_float) == sizeof(float)
+    const std::string option = std::string(sizeof(cs_float) == sizeof(cs_float32)
         ? "--env:OPCODE7DIR=" : "--env:OPCODE7DIR64=") +
         CSOUND_TEST_CONFIGURATION_PLUGIN_DIR;
     ASSERT_EQ(csoundSetOption(csound, option.c_str()), CSOUND_SUCCESS);
@@ -65,6 +65,21 @@ TEST_F(PluginOptionTests, StringOptionLoadsItsDefinition)
   expectClient("Csound");
   ASSERT_EQ(csoundSetOption(csound, "-+test_plugin_client=Changed"), 0);
   expectClient("Changed");
+}
+
+TEST_F(PluginOptionTests, StringOptionAcceptsFullBuffer)
+{
+  const std::string maxValue(63, 'x');
+  ASSERT_EQ(csoundSetOption(csound,
+          ("-+test_plugin_client=" + maxValue).c_str()), 0);
+  expectClient(maxValue.c_str());
+
+  const std::string tooLong(64, 'x');
+  ASSERT_EQ(csoundSetOption(csound,
+          ("-+test_plugin_client=" + tooLong).c_str()), 0);
+  EXPECT_NE(messages().find("string exceeds maximum allowed length"),
+            std::string::npos);
+  expectClient(maxValue.c_str());
 }
 
 TEST_F(PluginOptionTests, BooleanOptionLoadsItsDefinition)

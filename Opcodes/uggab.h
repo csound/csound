@@ -95,12 +95,23 @@ typedef struct {
         int32_t nsegs;
 } LOOPSEGP;
 
+#ifdef USE_FLOAT
+typedef struct {
+        cs_float start, output, inv_duration;
+        uint64_t remaining, elapsed;
+} LINETO_RAMP;
+#endif
+
 typedef struct {  /* gab f1 */
         OPDS    h;
         cs_float   *kr, *ksig, *ktime;
         cs_float   current_val;
+#ifdef USE_FLOAT
+        LINETO_RAMP ramp;
+#else
         /* Preserve increments smaller than one output sample step. */
-        double  incr, val_incremented, remaining;
+        cs_double incr, val_incremented, remaining;
+#endif
         int32_t flag;
 } LINETO;
 
@@ -108,7 +119,11 @@ typedef struct {  /* gab f1 */
         OPDS    h;
         cs_float   *kr, *ksig, *ktime, *ktrig;
         cs_float   current_val;
-        double  incr, val_incremented, remaining;
+#ifdef USE_FLOAT
+        LINETO_RAMP ramp;
+#else
+        cs_double incr, val_incremented, remaining;
+#endif
         int32_t flag;
 } LINETO2;
 

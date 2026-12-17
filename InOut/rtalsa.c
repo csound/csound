@@ -37,6 +37,7 @@
 #endif
 
 #include "csdl.h"
+#include "rt_audio_wait.h"
 
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -281,7 +282,7 @@ static void CS_FLOAT_to_long(int32_t nSmps, const cs_float *inBuf, int32_t *outB
     }
 }
 
-static void CS_FLOAT_to_float(int32_t nSmps, const cs_float *inBuf, float *outBuf,
+static void CS_FLOAT_to_float(int32_t nSmps, const cs_float *inBuf, cs_float32 *outBuf,
     /* The playback callback shares writable dither state. */
     /* NOLINTNEXTLINE(readability-non-const-parameter) */
                               int32_t *seed)
@@ -289,7 +290,7 @@ static void CS_FLOAT_to_float(int32_t nSmps, const cs_float *inBuf, float *outBu
     (void) seed;
     int32_t n;
     for (n=0; n<nSmps; n++)
-      outBuf[n] = (float) inBuf[n];
+      outBuf[n] = (cs_float32) inBuf[n];
 }
 
 /* sample conversion routines for recording */
@@ -310,7 +311,7 @@ static void long_to_CS_FLOAT(int32_t nSmps, const int32_t *inBuf, cs_float *outB
       outBuf[n] = (cs_float) inBuf[n] * adjust;
 }
 
-static void float_to_CS_FLOAT(int32_t nSmps, const float *inBuf, cs_float *outBuf)
+static void float_to_CS_FLOAT(int32_t nSmps, const cs_float32 *inBuf, cs_float *outBuf)
 {
     int32_t n;
     for (n=0; n<nSmps; n++)
@@ -829,7 +830,8 @@ static void rtplay_(CSOUND *csound, const cs_float *outbuf, int32_t nbytes)
     dev->playconv(n * dev->nchns, (cs_float*) outbuf, dev->buf, &(dev->seed));
 
     while (n) {
-      err = (int32_t) snd_pcm_writei(dev->handle, dev->buf, (snd_pcm_uframes_t) n);
+      CSOUND_OUTPUT_WAIT(csound,
+          err = (int32_t) snd_pcm_writei(dev->handle, dev->buf, (snd_pcm_uframes_t) n));
       if (err >= 0) {
         n -= err; continue;
       }
@@ -842,7 +844,8 @@ static void rtplay_(CSOUND *csound, const cs_float *outbuf, int32_t nbytes)
       else if (err == -ESTRPIPE) {
         /* suspend */
         warning(Str("Real-time audio output suspended\n"));
-        while (snd_pcm_resume(dev->handle) == -EAGAIN) sleep(1);
+        while (snd_pcm_resume(dev->handle) == -EAGAIN)
+          CSOUND_OUTPUT_WAIT(csound, sleep(1));
         if (snd_pcm_prepare(dev->handle) >= 0) continue;
       }
       /* could not recover from error */
@@ -1873,7 +1876,7 @@ static int32_t listAlsaSeq(CSOUND *csound, CS_MIDIDEVICE *list, int32_t isOutput
 
     if (snd_seq_open(&seq, "default", SND_SEQ_OPEN_DUPLEX, 0) < 0) {
       fprintf(stderr, Str("cannot open sequencer\n"));
-      return 1;
+      return 0;
     }
 
     snd_seq_client_info_alloca(&cinfo);

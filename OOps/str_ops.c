@@ -23,6 +23,9 @@
 */
 
 #include "csoundCore.h"
+#if defined(MSVC)
+#include <intrin.h> /* for ATOMIC_SET_SIZE */
+#endif
 #define CSOUND_STR_OPS_C    1
 #include "str_ops.h"
 #include "csound_standard_types.h"
@@ -195,7 +198,7 @@ static CS_NOINLINE int32_t StrOp_ErrMsg(void *p, const char *msg)
   CSOUND      *csound = ((OPDS*) p)->insdshead->csound;
   const char  *opname = GetOpcodeName(p);
 
-  if (UNLIKELY(csound->ids != NULL && csound->ids->insdshead == csound->curip))
+  if (UNLIKELY(opcode_execution_phase(csound) == OPCODE_INIT))
     return csound->InitError(csound, "%s: %s\n", opname, Str(msg));
   else if (UNLIKELY(((OPDS*) p)->insdshead->pds != NULL))
     return csound->PerfError(csound, (OPDS*)p,
@@ -266,9 +269,7 @@ int32_t strcpy_opcode_p(CSOUND *csound, STRGET_OP *p)
   else {
     /* StringArg2Name copies into a buffer it is given whatever its size, and
        a strset string can be longer. The string type's own copy keeps the
-       variable's own buffer unless the text outgrows it, as more than the
-       variable can point there: a literal passed by reference to a UDO is
-       the string pool's too, and printks2 holds on to its format. */
+       variable's own buffer unless the text outgrows it. */
     char buf[32];
     STRINGDAT name = {
       .data = (char *) number_name(csound, *p->indx, buf, sizeof(buf)),
@@ -457,7 +458,8 @@ sprintf_opcode_(CSOUND *csound, void *p, STRINGDAT *str, const char *fmt,
   size_t len = 0, i = 0, maxChars;
   int32_t j = 0, n;
   const char *segwaiting = NULL, *error = NULL;
-  char *strseg;
+  char localSegment[256];
+  char *strseg = localSegment;
   cs_float *parm;
 
   if (UNLIKELY(((OPDS*)p)->optext->t.inArgCount > 31))
@@ -491,7 +493,12 @@ sprintf_opcode_(CSOUND *csound, void *p, STRINGDAT *str, const char *fmt,
   }
 
   /* A segment is never longer than the original format string. */
-  strseg = csound->Malloc(csound, strlen(fmt) + 1);
+  size_t segmentSize = strlen(fmt) + 1;
+  if (segmentSize > sizeof(localSegment)) {
+    strseg = csound->Malloc(csound, segmentSize);
+    if (UNLIKELY(strseg == NULL))
+      return StrOp_ErrMsg(p, Str("memory allocation failure"));
+  }
   while (1) {
     if (*fmt != '%' && *fmt != '\0') {
       strseg[i++] = *fmt++;
@@ -580,11 +587,13 @@ sprintf_opcode_(CSOUND *csound, void *p, STRINGDAT *str, const char *fmt,
     error = Str("too many arguments for format");
     goto fail;
   }
-  csound->Free(csound, strseg);
+  if (strseg != localSegment)
+    csound->Free(csound, strseg);
   return OK;
 
  fail:
-  csound->Free(csound, strseg);
+  if (strseg != localSegment)
+    csound->Free(csound, strseg);
   return StrOp_ErrMsg(p, error);
 }
 
@@ -1240,6 +1249,7 @@ int32_t print_type_opcode(CSOUND* csound, PRINT_TYPE_OP* p) {
   else {
     sdata->data = (char *) csound->ReAlloc(csound, (char *)
                                            sdata->data, bytes+1);
+    ATOMIC_SET_SIZE(sdata->size, bytes + 1);
     strcpy(sdata->data, str);
   }
 }

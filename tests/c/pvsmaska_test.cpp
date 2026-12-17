@@ -68,7 +68,7 @@ protected:
                     data[index + 1] = second;
                 }
                 else {
-                    auto *data = static_cast<float *>(input->frame.auxp);
+                    auto *data = static_cast<cs_float32 *>(input->frame.auxp);
                     data[index] = amplitude;
                     data[index + 1] = second;
                 }
@@ -86,7 +86,7 @@ protected:
         ASSERT_EQ(output->format, input->format);
         const size_t samples = input->sliding ? 16 : 1;
         ASSERT_GE(output->frame.size, samples * (input->N + 2) *
-                  (input->sliding ? sizeof(cs_float) : sizeof(float)));
+                  (input->sliding ? sizeof(cs_float) : sizeof(cs_float32)));
         cs_float *mask = nullptr;
         ASSERT_EQ(csoundGetTable(csound, &mask, 1), 128);
         const cs_double depth = std::clamp(requestedDepth, cs_double(0), cs_double(1));
@@ -95,10 +95,10 @@ protected:
                 const size_t index = sample * (input->N + 2) + 2 * bin;
                 const cs_double amplitude = input->sliding
                     ? static_cast<cs_float *>(output->frame.auxp)[index]
-                    : static_cast<float *>(output->frame.auxp)[index];
+                    : static_cast<cs_float32 *>(output->frame.auxp)[index];
                 const cs_double second = input->sliding
                     ? static_cast<cs_float *>(output->frame.auxp)[index + 1]
-                    : static_cast<float *>(output->frame.auxp)[index + 1];
+                    : static_cast<cs_float32 *>(output->frame.auxp)[index + 1];
                 // Depth blends unity gain with the mask; frequency/phase stays intact.
                 EXPECT_DOUBLE_EQ(amplitude, (1.0 + sample / 16.0) *
                     ((1.0 - depth) + depth * mask[bin])) << sample << ":" << bin;
