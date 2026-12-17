@@ -26,23 +26,25 @@ Do not use `-I` (i-time-only): `printf` does not emit its output in that mode.
 Default workload:
 
 - `kN = 500` calls per timed loop
-- `ksmps = 1024` samples per call
+- `ksmps = 64` samples per call
 - `iReps = 5` timed loop repetitions per control period
 - `iCycles = 12` control periods per run
 - best of all `60` timed loops per path
 
 Edit `kN`, `iReps`, and `iCycles` in the CSD to change the workload. Keep
-`ksmps = 1024` in the orchestra header when comparing per-sample times.
+`ksmps = 64` in the orchestra header when comparing per-sample times. If you
+change `iCycles` or `ksmps`, update the score event duration to cover the
+control periods plus margin: `(iCycles + 1) * ksmps / sr`.
 
 Example output (one run pinned to one core; absolute values vary):
 
 ```text
-N=500 ksmps=1024 reps=5 cycles=12
-vudb best=0.000200 s  (400.0 ns/call, 0.39 ns/sample)
-pure best=0.013230 s  (26460.0 ns/call, 25.84 ns/sample)
-pure/vudb time ratio=66.150  (higher is better for vudb)
-vudb checksum=-271073.674
-pure checksum=-271073.674
+N=500 ksmps=64 reps=5 cycles=12
+vudb best=0.000048 s  (96.0 ns/call, 1.50 ns/sample)
+pure best=0.000805 s  (1610.0 ns/call, 25.16 ns/sample)
+pure/vudb time ratio=16.771  (higher is better for vudb)
+vudb checksum=-272557.673
+pure checksum=-272557.673
 checksums match=1
 ```
 
@@ -52,9 +54,11 @@ vectorized block update, while the pure Csound chain calls the general-purpose
 `rms`, `dbamp` and `lagud` opcodes separately. At small `ksmps` the fixed
 per-call overhead is a larger fraction, so the ratio is lower; at large block
 sizes the vectorized RMS loop dominates. Blocks with extreme amplitudes or
-weights automatically fall back to the full RMS implementation for numerical
-stability, so those blocks measure the same general algorithm as the pure
-chain.
+tiny weights automatically switch that opcode instance to the full RMS
+implementation for numerical stability. The switch is sticky: after an extreme
+block, subsequent blocks—including ordinary ones—continue using the full
+detector until the instance is reinitialized, so mixed workloads measure a
+blend of the fast and full paths and should be interpreted accordingly.
 
 ## Method
 

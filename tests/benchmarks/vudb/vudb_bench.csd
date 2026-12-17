@@ -96,7 +96,9 @@ instr 1
 endin
 </CsInstruments>
 <CsScore>
-i 1 0 1
+; Run for iCycles control periods plus one block of margin:
+; (iCycles + 1) * ksmps / sr = 13 * 64 / 48000.
+i 1 0 [13 * 64 / 48000]
 e
 </CsScore>
 </CsoundSynthesizer>

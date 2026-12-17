@@ -383,15 +383,20 @@ lagud_a(CSOUND *csound, LagUD *p) {
 
   kout vudb asig, kup=0.05, kdown=0.5, ihp=10
 
-  Equivalent to lagud(dbamp(rms(asig, ihp) + 1e-12), kup, kdown).
+  After resolving the effective lag times below, equivalent to:
+    lagud(dbamp(rms(asig, ihp) + 1e-12), kup, kdown)
 
-  kup and kdown are optional k-rate inputs defaulting to -1:
+  kup and kdown are optional k-rate inputs; -1 means omitted and is
+  resolved to effective lag times as follows:
     - if kup >= 0 and kdown < 0, kdown = kup * 10;
     - if kup < 0 and kdown < 0, kup = 0.05 and kdown = kup * 10;
     - if kup < 0 and kdown >= 0, kup = kdown / 10;
     - if kup == 0, kup = 0.01;
     - if kdown == 0, kdown = kup * 10.
-  If ihp is 0, it is set to 10.
+  Explicit zero lag times are therefore substituted before filtering:
+  kup=0 becomes 0.01, and kdown=0 becomes the resolved kup * 10. Pass a
+  positive value to request a non-default lag time. If ihp is 0, it is
+  set to 10.
 
 */
 
