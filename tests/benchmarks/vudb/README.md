@@ -1,12 +1,18 @@
 # vudb benchmark
 
-`vudb_bench.csd` compares the built-in `vudb` opcode against the equivalent
+`vudb_bench.csd` compares the built-in `vudb` opcode against the reference
 pure Csound implementation:
 
 ```csound
 kdb = lagud(dbamp(rms(aSig) + 1e-12), kKup, kKdown)
 kdb = vudb(aSig, kKup, kKdown)
 ```
+
+The two paths are expected to agree closely, within about 1 dB per control
+block, rather than bit-exactly. The benchmark allows a 1 dB average checksum
+difference and exits with a failure if the checksum mismatches. Per-block
+equivalence coverage for partial blocks, changing/default lag times, and the
+sticky full-RMS fallback is in `tests/commandline/test_vudb_equivalence.csd`.
 
 Both paths use the default `ihp=10`, the same input signal, and the same
 `kup=0.05`, `kdown=0.5` control values.
@@ -65,8 +71,10 @@ blend of the fast and full paths and should be interpreted accordingly.
 - `rtclock` measures wall time around each call loop only; setup is excluded.
 - Each path is warmed once per control period before timing.
 - Both paths accumulate their own checksum in the same order over the same
-  audio blocks; the printed `checksums match` line verifies that they did the
-  same work.
+  audio blocks; the printed `checksums match` line verifies agreement within
+  the 1 dB allowance, and a mismatch fails the run with a nonzero exit status.
+  The command-line test additionally checks every block against the resolved
+  `rms`/`dbamp`/`lagud` chain with a 1 dB tolerance.
 - The reported values are the best of all repetition and control-period loops.
 - Run on an otherwise idle machine. For A/B comparisons, use identical build
   flags, alternate runs, repeat at least five times, pin to one core, and

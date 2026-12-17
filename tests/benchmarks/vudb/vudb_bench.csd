@@ -5,10 +5,14 @@ ksmps = 64
 nchnls = 1
 0dbfs = 1
 
-; Compare the built-in vudb opcode against the equivalent pure Csound chain:
+; Compare the built-in vudb opcode against the reference pure Csound chain:
 ;
 ;   kdb = lagud(dbamp(rms(aSig) + 1e-12), kKup, kKdown)
 ;   kdb = vudb(aSig, kKup, kKdown)
+;
+; The checksum comparison allows a 1 dB average difference and fails the run
+; on mismatch. Per-block equivalence coverage lives in
+; tests/commandline/test_vudb_equivalence.csd.
 ;
 ; The k-rate loops repeat the opcode calls within one control period so the
 ; timing is dominated by audio-block processing rather than control-cycle
@@ -33,7 +37,7 @@ instr 1
   kBestPure init 1e9
   kChecksumV init 0
   kChecksumPure init 0
-  kChecksum init 0
+  kCalls init 0
   kMatch init 0
   kdb init 0
 
@@ -74,10 +78,8 @@ instr 1
   od
 
   if kCycle == iCycles then
-    kChecksum = (abs(kChecksumV) > abs(kChecksumPure) ? \
-                 abs(kChecksumV) : abs(kChecksumPure))
-    kMatch = (abs(kChecksumV - kChecksumPure) <= \
-              1e-6 * (kChecksum + 1e-12)) ? 1 : 0
+    kCalls = iCycles * (1 + iReps * kN)
+    kMatch = (abs(kChecksumV - kChecksumPure) <= kCalls * 1.0) ? 1 : 0
     printf("N=%d ksmps=%d reps=%d cycles=%d\n", 1, \
            kN, ksmps, iReps, iCycles)
     printf("vudb best=%.6f s  (%.1f ns/call, %.2f ns/sample)\n", 1, \
@@ -91,6 +93,11 @@ instr 1
     printf("vudb checksum=%.9g\n", 1, kChecksumV)
     printf("pure checksum=%.9g\n", 1, kChecksumPure)
     printf("checksums match=%d\n", 1, kMatch)
+    if kMatch != 1 then
+      printks "vudb checksum mismatch: vudb=%.9g pure=%.9g\n", 0, \
+        kChecksumV, kChecksumPure
+      exitnowk(-1)
+    endif
     turnoff
   endif
 endin

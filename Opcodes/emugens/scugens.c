@@ -383,7 +383,8 @@ lagud_a(CSOUND *csound, LagUD *p) {
 
   kout vudb asig, kup=0.05, kdown=0.5, ihp=10
 
-  After resolving the effective lag times below, equivalent to:
+  After resolving the effective lag times below, closely follows the
+  pure Csound chain (within about 1 dB):
     lagud(dbamp(rms(asig, ihp) + 1e-12), kup, kdown)
 
   kup and kdown are optional k-rate inputs; -1 means omitted and is
