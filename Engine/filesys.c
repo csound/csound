@@ -251,6 +251,7 @@ char *csound_get_directory_for_path(CSOUND* csound, const char * path) {
     }
 
     if (lastIndex == NULL) {
+      csound->Free(csound, tempPath);
       return cwd;
     }
 
@@ -267,6 +268,37 @@ char *csound_get_directory_for_path(CSOUND* csound, const char * path) {
 
     return retval;
 #endif
+}
+
+char *csoundSourcePath(CSOUND *csound, const char *path)
+{
+    if (path == NULL || path[0] == '\0' || strstr(path, "://") != NULL)
+        return NULL;
+    char resolved[PATH_MAX];
+#if defined(WIN32) && !defined(__CYGWIN__)
+    if (_fullpath(resolved, path, sizeof(resolved)) != NULL)
+        return csoundStrdup(csound, resolved);
+#else
+    if (realpath(path, resolved) != NULL)
+        return csoundStrdup(csound, resolved);
+#endif
+    char *directory = csound_get_directory_for_path(csound, path);
+    if (directory == NULL)
+        return csoundStrdup(csound, path);
+    const char *base = strrchr(path, '/');
+#if defined(WIN32)
+    const char *backslash = strrchr(path, '\\');
+    if (backslash != NULL && (base == NULL || backslash > base))
+        base = backslash;
+#else
+    if (realpath(directory, resolved) != NULL) {
+        csound->Free(csound, directory);
+        directory = csoundStrdup(csound, resolved);
+    }
+#endif
+    char *full = csound_concatenate_paths(csound, directory, base != NULL ? base + 1 : path);
+    csound->Free(csound, directory);
+    return full;
 }
 
 static SNDFILE *open_file_snd(CSOUND *csound, const char *path, int32_t mode, SFLIB_INFO *sfinfo){

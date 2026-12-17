@@ -1271,8 +1271,8 @@ static int32_t register_struct_placeholder(CSOUND *csound, TREE *structDefTree,
     existing = cs_hash_table_get(csound, module->types, structName);
     if (csoundModuleOwner(module) == state->root_module) {
       if (existing == NULL) existing = global;
-      /* A running engine can publish a new type identity for future notes.
-         Repeated declarations within this parse still share one layout. */
+      /* Start with a provisional layout. Reuse a previous identity only
+         after resolving member types in this edit. */
       if (existing != NULL && (csound->engineStatus & CS_STATE_COMP) &&
           csoundModuleTypeOwner(csound, existing) != module)
         existing = NULL;
@@ -1485,6 +1485,124 @@ int32_t add_struct_definition(CSOUND* csound, TREE* structDefTree) {
   return 1;
 }
 
+typedef struct {
+  const CS_TYPE *incoming;
+  const CS_TYPE *previous;
+} STRUCT_REDECLARATION;
+
+static const CS_TYPE *reused_struct_type(const CS_TYPE *type,
+                                        const STRUCT_REDECLARATION *edits,
+                                        size_t count) {
+  if (type != NULL && type->userDefinedType == CS_TYPE_USER_DEFINED) {
+    for (size_t i = 0; i < count; ++i) {
+      if (edits[i].incoming == type && edits[i].previous != NULL)
+        return edits[i].previous;
+    }
+  }
+  return type;
+}
+
+static int32_t same_struct_layout(const STRUCT_REDECLARATION *edit,
+                                  const STRUCT_REDECLARATION *edits,
+                                  size_t count) {
+  const CONS_CELL *incoming = edit->incoming->members;
+  const CONS_CELL *previous = edit->previous->members;
+  for (; incoming != NULL && previous != NULL;
+       incoming = incoming->next, previous = previous->next) {
+    const CS_VARIABLE *field = incoming->value;
+    const CS_VARIABLE *oldField = previous->value;
+    if (strcmp(field->varName, oldField->varName) ||
+        field->dimensions != oldField->dimensions ||
+        reused_struct_type(field->varType, edits, count) != oldField->varType ||
+        reused_struct_type(field->subType, edits, count) != oldField->subType)
+      return 0;
+  }
+  return incoming == NULL && previous == NULL;
+}
+
+static size_t reuse_root_struct_types(CSOUND *csound, TREE *definitions,
+                                      CS_TYPE **completed, size_t count,
+                                      CONS_CELL **newTypes) {
+  MODULE_STATE *state = csoundGetModuleState(csound);
+  CS_MODULE *scope = state->current_module;
+  CS_MODULE *root = state->root_module;
+  if (scope == NULL || scope->owner != root || root == NULL ||
+      !(csound->engineStatus & CS_STATE_COMP) || count == 0 || newTypes == NULL)
+    return count;
+
+  STRUCT_REDECLARATION *edits = csound->Malloc(csound, count * sizeof(*edits));
+  size_t editCount = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const char *internal = completed[i]->varTypeName;
+    char *name = cs_strndup(csound, internal + 1, strlen(internal) - 2);
+    const CS_TYPE *previous = cs_hash_table_get(csound, root->types, name);
+    csound->Free(csound, name);
+    if (previous == NULL)
+      previous = get_struct_type_by_internal_name(csound->typePool, internal);
+    if (previous != completed[i] && struct_is_completed(previous) &&
+        csoundModuleOwner(csoundModuleTypeOwner(csound, previous)) == root)
+      edits[editCount++] = (STRUCT_REDECLARATION){ completed[i], previous };
+  }
+  if (editCount == 0) {
+    csound->Free(csound, edits);
+    return count;
+  }
+
+  /* Assume all redeclarations can reuse their old identities, then remove
+     each mismatch and propagate it to members of other redeclared structs.
+     Recursive array members can reuse their identities as a group. */
+  int32_t changed;
+  do {
+    changed = 0;
+    for (size_t i = 0; i < editCount; ++i) {
+      if (edits[i].previous != NULL && !same_struct_layout(&edits[i], edits, editCount)) {
+        edits[i].previous = NULL;
+        changed = 1;
+      }
+    }
+  } while (changed);
+
+  for (TREE *node = definitions; node != NULL; node = node->next) {
+    if (node->type == STRUCT_TOKEN) {
+      const CS_TYPE *type = reused_struct_type(node->markup, edits, editCount);
+      if (type != node->markup) {
+        node->markup = (void *)type;
+        cs_hash_table_put(csound, scope->types, node->left->value->lexeme, (void *)type);
+      }
+    }
+  }
+
+  /* Constructors are generated after this pass, using the final member
+     identities even for newly declared structs that reference old ones. */
+  size_t keepCount = 0;
+  for (size_t i = 0; i < count; ++i) {
+    CS_TYPE *type = completed[i];
+    if (reused_struct_type(type, edits, editCount) != type)
+      continue;
+    for (CONS_CELL *cell = type->members; cell != NULL; cell = cell->next) {
+      CS_VARIABLE *field = cell->value;
+      field->varType = reused_struct_type(field->varType, edits, editCount);
+      field->subType = reused_struct_type(field->subType, edits, editCount);
+    }
+    completed[keepCount++] = type;
+  }
+
+  CONS_CELL *discarded = NULL;
+  for (CONS_CELL **link = newTypes; *link != NULL;) {
+    CONS_CELL *cell = *link;
+    if (reused_struct_type(cell->value, edits, editCount) != cell->value) {
+      *link = cell->next;
+      cell->next = discarded;
+      discarded = cell;
+    } else {
+      link = &cell->next;
+    }
+  }
+  csound->Free(csound, edits);
+  rollback_struct_definitions(csound, &discarded);
+  return keepCount;
+}
+
 int32_t process_struct_definitions_two_phase_tracked(CSOUND *csound,
                                                      TREE *structDefList,
                                                      CONS_CELL **newTypesOut) {
@@ -1552,6 +1670,9 @@ int32_t process_struct_definitions_two_phase_tracked(CSOUND *csound,
     }
   }
   csound->Free(csound, (void *)visited);
+
+  completedCount = reuse_root_struct_types(csound, structDefList, completedTypes,
+                                          completedCount, newTypesOut);
 
   // Phase 2c: Register constructors and assignment opcodes
   for (size_t i = 0; i < completedCount; i++) {

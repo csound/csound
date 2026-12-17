@@ -245,6 +245,11 @@ extern "C" {
     unsigned char    *input_written;   /* per input: the body writes it */
   } PBR_REWIRE_PLAN;
 
+  typedef struct cs_module_dependencies {
+    CS_MODULE **items;
+    int32_t count;
+  } CS_MODULE_DEPENDENCIES;
+
   typedef struct opcodinfo {
     int32    instno;
     char    *name, *intypes, *outtypes;
@@ -254,6 +259,7 @@ extern "C" {
     CS_VAR_POOL* out_arg_pool;
     CS_VAR_POOL* in_arg_pool;
     CS_MODULE *module;
+    CS_MODULE_DEPENDENCIES required; /* Unready modules used by this root overload. */
     uint64_t publication; /* Zero until the compiled definition reaches the engine. */
     struct instr *ip;
     int32_t recurse_depth;

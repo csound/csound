@@ -72,29 +72,15 @@ static const char* find_unimported_var_module(CSOUND *csound, const char *varNam
   }
 
   CS_MODULE *current = module_state->current_module;
-  for (int32_t i = 0; i < current->import_count; i++) {
-    CS_MODULE *imported = current->imports[i];
-    if (imported == NULL) continue;
-
-    /* Look up the source definition without reconstructing it from syntax. */
-    if (csoundFindModuleVariable(csound, imported, varName) != NULL) {
-      /* Check if this item was NOT imported (i.e., import was selective and excluded it) */
-      if (!csoundIsItemImportAllowed(csound, current, imported, varName)) {
+  for (CS_MODULE *scope = current; scope != NULL; scope = scope->owner) {
+    for (int32_t i = 0; i < scope->import_count; i++) {
+      CS_MODULE *imported = scope->imports[i];
+      if (csoundFindModuleVariable(csound, imported, varName) == NULL &&
+          csoundFindModuleOpcodes(csound, imported, varName) == NULL) continue;
+      if (!csoundIsItemImportAllowed(csound, current, imported, varName))
         return imported->file_path ? imported->file_path : imported->name;
-      }
-    }
-
-    /* Also check for UDOs defined in module */
-    if (imported->opcodes) {
-      void *entry = cs_hash_table_get(csound, imported->opcodes, (char *)varName);
-      if (entry != NULL) {
-        if (!csoundIsItemImportAllowed(csound, current, imported, varName)) {
-          return imported->file_path ? imported->file_path : imported->name;
-        }
-      }
     }
   }
-
   return NULL;
 }
 
@@ -256,16 +242,23 @@ static int32_t is_irate(TREE *t)
 static CS_VARIABLE *find_parser_global(CSOUND *csound, TYPE_TABLE *typeTable,
                                       const char *name)
 {
-  CS_VARIABLE *var = typeTable != NULL && typeTable->globalPool != NULL
-      ? csoundFindVariableWithName(csound, typeTable->globalPool, name) : NULL;
-  if (var != NULL) return var;
-
-  MODULE_STATE *state = csoundGetModuleState(csound);
-  if (typeTable != NULL && typeTable->module != NULL &&
-      csoundModuleOwner(typeTable->module) != state->root_module)
+  CS_MODULE *scope = typeTable != NULL ? typeTable->module : NULL;
+  CS_VARIABLE *var = NULL;
+  if (scope != NULL && scope->owner != NULL) {
+    /* The compiler owns this chain. Never link queued variable pools to
+       one another: a merge can still be preparing a different edit. */
+    var = csoundFindModuleVariable(csound, scope, name);
+    for (CS_MODULE *pending = scope->owner->compiler_scope;
+         var == NULL && pending != NULL; pending = pending->compiler_scope)
+      var = csoundFindModuleVariable(csound, pending, name);
+  } else if (typeTable != NULL && typeTable->globalPool != NULL) {
+    var = csoundFindVariableWithName(csound, typeTable->globalPool, name);
+  }
+  if (var == NULL && scope != NULL && csoundModuleOwner(scope) !=
+      csoundGetModuleState(csound)->root_module)
     return csoundFindSystemVariable(csound, name);
-
-  var = csoundFindVariableWithName(csound, csound->engineState.varPool, name);
+  if (var == NULL) var = csoundFindVariableWithName(csound, csound->engineState.varPool, name);
+  csoundRequireModuleVariable(csound, scope, name, var);
   return var != NULL ? var : find_provisional_instr_var(csound, name);
 }
 
@@ -3260,20 +3253,31 @@ static TREE* convert_unary_op_to_binary(CSOUND* csound, TREE* new_left, TREE* un
 char LEGACY_OPCODE_COMMA;
 char LEGACY_QUALIFIED_OPCODE;
 
+static int32_t is_simple_member(const TREE *member)
+{
+  return member != NULL && member->type == STRUCT_EXPR &&
+         member->left->type == T_IDENT && member->right->type == T_MEMBER_IDENT;
+}
+
+static void restore_signed_member_expression(TREE *member, TREE *unary)
+{
+  member->next = NULL;
+  unary->type = (unary->type == S_UMINUS) ? '-' : '+';
+  unary->left = member;
+}
+
 static int32_t resolve_legacy_qualified_call(CSOUND *csound, TREE *call,
                                              TYPE_TABLE *typeTable)
 {
   TREE *member = call->right;
   TREE *args = member->next;
   TREE *unary = get_initial_unary_operator(args);
-  int32_t simple = member->type == STRUCT_EXPR &&
-                   member->left->type == T_IDENT &&
-                   member->right->type == T_MEMBER_IDENT;
+  int32_t simple = is_simple_member(member);
   const char *alias = simple ? member->left->value->lexeme : NULL;
   const char *name = simple ? member->right->value->lexeme : NULL;
   call->markup = NULL;
 
-  if (unary != NULL && call->left->type == T_IDENT &&
+  if (unary != NULL && call->left != NULL && call->left->type == T_IDENT &&
       call->left->next == NULL) {
     CS_MODULE *module = simple ? csoundFindModuleByAlias(csound, alias) : NULL;
     CS_VARIABLE *var = simple ? find_var_from_pools(csound, alias, alias, typeTable)
@@ -3284,9 +3288,7 @@ static int32_t resolve_legacy_qualified_call(CSOUND *csound, TREE *call,
         (csoundFindModuleOpcodes(csound, module, name) == NULL &&
          csoundFindModuleVariable(csound, module, name) != NULL)) {
       /* The sign separates the struct read from the rest of the expression. */
-      member->next = NULL;
-      unary->type = (unary->type == S_UMINUS) ? '-' : '+';
-      unary->left = member;
+      restore_signed_member_expression(member, unary);
       call->right = args;
       return 1;
     }
@@ -3309,7 +3311,8 @@ static int32_t resolve_legacy_qualified_call(CSOUND *csound, TREE *call,
 
 TREE* make_legacy_no_output_call(CSOUND *csound, TREE *opcode, TREE *suffix)
 {
-  if (opcode->type != T_IDENT) {
+  int32_t qualified = is_simple_member(opcode);
+  if (opcode->type != T_IDENT && !qualified) {
     synterr(csound, Str("Expected an opcode name before the comma, line %d\n"),
             opcode->line);
     goto invalid;
@@ -3321,6 +3324,13 @@ TREE* make_legacy_no_output_call(CSOUND *csound, TREE *opcode, TREE *suffix)
               arg->line);
       goto invalid;
     }
+  }
+  if (qualified) {
+    opcode->next = tree_append(opcode->next, suffix);
+    TREE *call = make_node(csound, opcode->line, opcode->locn, T_OPCALL,
+                           NULL, opcode);
+    call->markup = &LEGACY_QUALIFIED_OPCODE;
+    return call;
   }
   opcode->type = T_OPCALL;
   opcode->right = tree_append(opcode->next, suffix);
@@ -3439,6 +3449,31 @@ TREE* convert_statement_to_opcall(CSOUND* csound, TREE* root,
             Str("Internal Error: convert_statement_to_opcall "
                 "received a non T_OPCALL TREE\n"));
     return NULL;
+  }
+
+  /* A single dotted name at the start of an opcode statement can be
+     the name of a no-output UDO or a struct member used as an output. */
+  TREE *first = root->left;
+  if (root->value == NULL && is_simple_member(first) && first->next == NULL) {
+    const char *alias = first->left->value->lexeme;
+    CS_MODULE *module = csoundFindModuleByAlias(csound, alias);
+    if (module != NULL &&
+        find_var_from_pools(csound, alias, alias, typeTable) == NULL &&
+        csoundFindModuleOpcodes(csound, module, first->right->value->lexeme) != NULL) {
+      TREE *args = root->right;
+      if (root->markup == &LEGACY_QUALIFIED_OPCODE) {
+        TREE *unary = get_initial_unary_operator(args->next);
+        if (unary != NULL) {
+          TREE *expression = args->next;
+          restore_signed_member_expression(args, unary);
+          args = expression;
+        }
+      }
+      first->next = args;
+      root->left = NULL;
+      root->right = first;
+      root->markup = &LEGACY_QUALIFIED_OPCODE;
+    }
   }
 
   if (root->markup == &LEGACY_QUALIFIED_OPCODE &&
@@ -3589,6 +3624,71 @@ char *strip_extension(CSOUND *csound, const char *s) {
   if(dot != NULL)
       *dot = '\0';
   return s1;
+}
+
+static int32_t has_instrument_declaration(const TYPE_TABLE *types, const char *name)
+{
+  for (const TREE *node = types->firstInstrument; node != NULL; node = node->next) {
+    if (node->type != INSTR_TOKEN)
+      continue;
+    for (const TREE *id = node->left; id != NULL; id = id->next) {
+      const TREE *target = id->left != NULL ? id->left : id;
+      if ((target->type == T_IDENT || target->type == T_PLUS_IDENT) &&
+          target->value->lexeme != NULL && strcmp(target->value->lexeme, name) == 0)
+        return 1;
+    }
+  }
+  return 0;
+}
+
+/* Bind literal names at the call site while keeping the string overload's
+   behavior, including fractional tags and any string p-fields. */
+static void bind_local_instrument_literal(CSOUND *csound, const OENTRY *opcode,
+                                          TREE *arg, TYPE_TABLE *types)
+{
+  CS_MODULE *module = csoundModuleOwner(types->module);
+  if (module == NULL || module == csoundGetModuleState(csound)->root_module ||
+      arg == NULL)
+    return;
+
+  SUBR init = opcode->init;
+  SUBR perf = opcode->perf;
+  if (init == event_opcode_i_S || perf == event_opcode_S ||
+      perf == kschedule) {
+    arg = arg->next;
+  } else if (init == triginset_S) {
+    arg = arg->next->next->next;
+  } else if (init != schedule && perf != schedule &&
+             init != schedule_SN && perf != schedule_SN &&
+             init != instance_opcode_S && perf != instance_opcode_S &&
+             init != turnoff2S && perf != turnoff2S && perf != turnoff3S) {
+    return;
+  }
+  if (arg == NULL || arg->type != STRING_TOKEN)
+    return;
+
+  const char *literal = arg->value->lexeme + 1;
+  int negative = *literal == '-';
+  const char *name = literal + negative;
+  size_t length = strcspn(name, ".\"");
+  if (length == 0 || name[length] == '\0')
+    return;
+  char *base = csound->Malloc(csound, length + 1);
+  memcpy(base, name, length);
+  base[length] = '\0';
+  CS_VARIABLE *local = cs_hash_table_get(csound, types->globalPool->table, base);
+  if (local != NULL && local->varType == &CS_VAR_TYPE_INSTR &&
+      has_instrument_declaration(types, base)) {
+    char *registered = csoundModuleInstrumentName(csound, module, base);
+    size_t quoted_size = strlen(registered) + strlen(name + length) + negative + 2;
+    char *quoted = csoundParserOwn(csound, csound->Malloc(csound, quoted_size));
+    snprintf(quoted, quoted_size, "\"%s%s%s", negative ? "-" : "",
+             registered, name + length);
+    csound->Free(csound, arg->value->lexeme);
+    arg->value->lexeme = quoted;
+    csound->Free(csound, registered);
+  }
+  csound->Free(csound, base);
 }
 
 /*
@@ -3744,6 +3844,8 @@ int32_t verify_opcode(CSOUND* csound, TREE* root, TYPE_TABLE* typeTable) {
     char *displayRight = csoundFormatTypeList(csound, rightArgString);
     csoundMessageS(csound, CSOUNDMSG_ERROR, Str("Found:\n  %s %s %s\n"),
                    displayLeft, name, displayRight);
+    csoundReportModuleTypeOrigins(csound, leftArgString);
+    csoundReportModuleTypeOrigins(csound, rightArgString);
     csound->Free(csound, displayLeft);
     csound->Free(csound, displayRight);
     csound->Free(csound, name);
@@ -3756,6 +3858,8 @@ int32_t verify_opcode(CSOUND* csound, TREE* root, TYPE_TABLE* typeTable) {
       displayRight = csoundFormatTypeList(csound, entry->intypes);
       csoundMessageS(csound, CSOUNDMSG_ERROR, "  %s %s %s\n",
                      displayLeft, name, displayRight);
+      csoundReportModuleTypeOrigins(csound, entry->outypes);
+      csoundReportModuleTypeOrigins(csound, entry->intypes);
       csound->Free(csound, displayLeft);
       csound->Free(csound, displayRight);
       csound->Free(csound, name);
@@ -3797,6 +3901,15 @@ int32_t verify_opcode(CSOUND* csound, TREE* root, TYPE_TABLE* typeTable) {
           oentry = entries->entries[i];
         }
     }
+    /* Only the resolved overload contributes requirements. Another
+       overload of the same root UDO can already be usable. */
+    const OPCODINFO *udo = oentry->useropinfo;
+    if (udo != NULL) {
+      csoundRequireModule(csound, typeTable->module, udo->module);
+      for (int32_t i = 0; i < udo->required.count; ++i)
+        csoundRequireModule(csound, typeTable->module, udo->required.items[i]);
+    }
+    bind_local_instrument_literal(csound, oentry, right, typeTable);
     root->markup = oentry;
   }
   csound->Free(csound, leftArgString);
@@ -4417,7 +4530,11 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
 
         typeTable->udoOutTypes = top->left->markup;
         if (top->left->type != UDO_ANS_TOKEN) typeTable->udoName = udo_name;
+        CS_MODULE *scope = typeTable->module;
+        if (scope != NULL && scope->owner != NULL)
+          scope->checking_udo = udo_definition;
         newRight = verify_tree(csound, current->right, typeTable);
+        if (scope != NULL) scope->checking_udo = NULL;
         typeTable->udoOutTypes = NULL;
         typeTable->udoName = NULL;
 
@@ -5169,11 +5286,12 @@ void csoundDeleteTree(CSOUND *csound, TREE *tree)
       }
     }
     if (types != NULL) {
-      csoundFinishModuleUpdate(csound, types->module_update, 0);
       release_provisional_structs(csound, &types->retainedStructs);
       release_provisional_instrs(csound, &types->retainedInstrs);
       if (types->module == NULL)
         csoundFreeParserVarPool(csound, types->globalPool);
+      else
+        csoundDiscardModuleUpdate(csound, types->module);
       csoundFreeParserVarPool(csound, types->instr0LocalPool);
       cs_cons_free_complete(csound, types->labelList);
       csound->Free(csound, types);
@@ -5510,8 +5628,8 @@ void retain_parsed_provisional_instrs(CSOUND *csound, TREE *astTree,
       int32_t alreadyRetained = 0;
       CONS_CELL *cell;
 
-      if (target->type != T_IDENT || target->value == NULL ||
-          target->value->lexeme == NULL) {
+      if ((target->type != T_IDENT && target->type != T_PLUS_IDENT) ||
+          target->value == NULL || target->value->lexeme == NULL) {
         continue;
       }
       varname = target->value->lexeme;
@@ -5604,13 +5722,15 @@ void stage_instr_variables(CSOUND *csound, TREE *astTree, TYPE_TABLE *typeTable)
     if (node->type != INSTR_TOKEN) {
       continue;
     }
+    if (typeTable->firstInstrument == NULL)
+      typeTable->firstInstrument = node;
     for (id = node->left; id != NULL; id = id->next) {
       TREE *target = (id->left != NULL) ? id->left : id;
       char *varname;
       CS_VARIABLE *existing;
       CS_VARIABLE *var;
-      if (target->type != T_IDENT || target->value == NULL ||
-          target->value->lexeme == NULL) {
+      if ((target->type != T_IDENT && target->type != T_PLUS_IDENT) ||
+          target->value == NULL || target->value->lexeme == NULL) {
         continue;
       }
       varname = target->value->lexeme;

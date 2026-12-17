@@ -113,16 +113,9 @@ static void free_preprocessor(CSOUND *csound, PRE_PARM *qq)
     for (uint32_t i = qq->macro_stack_ptr; i > 0; --i)
       csound_pre_free_macro_args(csound, qq->alt_stack[i - 1].s,
                                 qq->alt_stack[i - 1].n);
-    /* Includes save their previous path in the macro stack. Compare the
-       borrowed root by identity: an include may also allocate ".". */
-    if (qq->path != NULL && qq->path != qq->initial_path)
-      free(qq->path);
-    for (uint32_t i = 0; i < qq->macro_stack_ptr; ++i) {
-      char *path = qq->alt_stack[i].path;
-      if (path != NULL && path != qq->initial_path)
-        free(path);
-    }
-    csound->Free(csound, (void *)qq->initial_path);
+    csound->Free(csound, qq->path);
+    for (uint32_t i = 0; i < qq->macro_stack_ptr; ++i)
+      csound->Free(csound, qq->alt_stack[i].path);
     csound->Free(csound, qq->alt_stack);
     corfile_rm(csound, &csound->orchstr);
 }
@@ -135,13 +128,26 @@ static int32_t preprocess_orc(CSOUND *csound, const char *str, PRE_PARM *qq)
       csound_prelex_init(&qq->yyscanner);
       csound_preset_extra(qq, qq->yyscanner);
       qq->line = csound->orcLineOffset;
-      CS_MODULE *module = csoundGetModuleState(csound)->current_module;
+      MODULE_STATE *state = csoundGetModuleState(csound);
+      CS_MODULE *module = state->current_module;
+      const char *source = NULL;
+      const char *directory_source = NULL;
       if (module != NULL && module->is_loading) {
-        qq->initial_path = csound_get_directory_for_path(csound, module->file_path);
+        source = module->file_path;
         qq->line = 1;
+      } else if (str == NULL) {
+        source = csound->orchname;
+        if (source == NULL || source[0] == '\0')
+          source = csound->csdname;
+        directory_source = state->csd_source;
       }
-      if (qq->initial_path == NULL)
-        qq->initial_path = csoundStrdup(csound, ".");
+      if (directory_source == NULL)
+        directory_source = source;
+      if (directory_source != NULL && strcmp(directory_source, "*string*") != 0 &&
+          strcmp(directory_source, "cmd-string") != 0 && strstr(directory_source, "://") == NULL)
+        qq->path = csound_get_directory_for_path(csound, directory_source);
+      if (qq->path == NULL)
+        qq->path = csoundStrdup(csound, ".");
       csound->expanded_orc = corfile_create_w(csound);
       file_to_int(csound, "**unknown**");
       if (str==NULL) {
@@ -153,17 +159,9 @@ static int32_t preprocess_orc(CSOUND *csound, const char *str, PRE_PARM *qq)
         else if (csound->orchstr==NULL && csound->oparms->daemon)  return CSOUND_ERROR;
 
         add_include_udo_dir(csound, csound->orchstr);
-        if (csound->orchname==NULL ||
-            csound->orchname[0]=='\0') {
-          /* Duplicate csdname instead of just pointing to it, to avoid
-           * dangling pointer if csdname gets freed during recompilation */
-          if (csound->csdname != NULL) {
-            csound->orchname = csoundStrdup(csound, csound->csdname);
-          }
-        }
-        /* We know this is the start so stack is empty so far */
-        snprintf(bb, 80, "#source %d\n",
-                qq->lstack[0] = file_to_int(csound, csound->orchname));
+        /* We know this is the start so stack is empty so far. */
+        snprintf(bb, sizeof(bb), "#source %d\n",
+                qq->lstack[0] = file_to_int(csound, source != NULL ? source : "**unknown**"));
         corfile_puts(csound, bb, csound->expanded_orc);
         snprintf(bb, 80, "#line %d\n", csound->orcLineOffset);
         corfile_puts(csound, bb, csound->expanded_orc);
@@ -205,7 +203,7 @@ static int32_t preprocess_orc(CSOUND *csound, const char *str, PRE_PARM *qq)
     return csound->synterrcnt ? CSOUND_ERROR : CSOUND_SUCCESS;
 }
 
-static int32_t preprocess_orc_scoped(CSOUND *csound, const char *str)
+static int32_t preprocess_orc_caught(CSOUND *csound, const char *str)
 {
 #ifdef CSOUND_WASI_REALTIME
     CSOUND_WASI_COMPILE_JUMP *parent = csoundWasiCompileJumpContext(csound);
@@ -250,6 +248,21 @@ static int32_t preprocess_orc_scoped(CSOUND *csound, const char *str)
     csound->Free(csound, qq);
     if (result != CSOUND_SUCCESS)
       corfile_rm(csound, &csound->expanded_orc);
+    return result;
+}
+
+static int32_t preprocess_orc_scoped(CSOUND *csound, const char *str)
+{
+    CS_MODULE *module = csoundGetModuleState(csound)->current_module;
+    if (module == NULL || !module->is_loading)
+      return preprocess_orc_caught(csound, str);
+
+    /* Includes share this module's macros. Other compilation units do not. */
+    MACRO *parent_macros = csound->orc_macros;
+    csound->orc_macros = NULL;
+    int32_t result = preprocess_orc_caught(csound, str);
+    csound_pre_delete_macro_list(csound, &csound->orc_macros);
+    csound->orc_macros = parent_macros;
     return result;
 }
 
@@ -374,7 +387,6 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
         goto ending;
       }
 
-      typeTable->module_aliases = typeTable->module->aliases;
       stage_instr_variables(csound, astTree, typeTable);
 
       /* Empty input parses to no statements, which is valid: the compiler is
@@ -484,10 +496,10 @@ TREE *csoundParseOrc(CSOUND *csound, const char *str)
       return NULL;
     csoundCreateRootModule(csound);
     CS_MODULE *previous_module = csoundGetModuleState(csound)->current_module;
-    CS_MODULE_UPDATE *update = csoundBeginModuleUpdate(csound);
+    CS_MODULE *update = csoundBeginModuleUpdate(csound);
     if (preprocess_orc_scoped(csound, str) != CSOUND_SUCCESS) {
       csoundGetModuleState(csound)->current_module = previous_module;
-      csoundFinishModuleUpdate(csound, update, 0);
+      csoundDiscardModuleUpdate(csound, update);
       return NULL;
     }
 #ifdef CSOUND_WASI_REALTIME
@@ -529,8 +541,7 @@ TREE *csoundParseOrc(CSOUND *csound, const char *str)
         csoundWasiFinishAllocScope(&state->allocations, result == NULL);
       csound->Free(csound, state);
       csoundGetModuleState(csound)->current_module = previous_module;
-      if (result != NULL) ((TYPE_TABLE *)result->markup)->module_update = update;
-      else csoundFinishModuleUpdate(csound, update, 0);
+      if (result == NULL) csoundDiscardModuleUpdate(csound, update);
       return result;
     }
 #endif
@@ -551,7 +562,6 @@ TREE *csoundParseOrc(CSOUND *csound, const char *str)
     corfile_rm(csound, &csound->expanded_orc);
     csound->Free(csound, parser);
     csoundGetModuleState(csound)->current_module = previous_module;
-    if (result != NULL) ((TYPE_TABLE *)result->markup)->module_update = update;
-    else csoundFinishModuleUpdate(csound, update, 0);
+    if (result == NULL) csoundDiscardModuleUpdate(csound, update);
     return result;
 }

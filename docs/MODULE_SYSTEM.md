@@ -176,10 +176,13 @@ signatures, including arrays. A type omitted from a selective import is
 unavailable by its source name. Use new-style typed UDO syntax for struct
 parameters; old-style comma-separated struct type names are not supported.
 
-An accepted root struct redefinition creates a new descriptor. Existing templates
-and values keep the earlier descriptor and layout. Rejected edits do not replace
-the active type. Public root type names retain the ordinary `:Point;` form;
-compiler identities used to distinguish modules and edited layouts are private.
+During live compilation, repeating an identical root struct declaration preserves
+its type identity so existing UDOs still accept new values. Changing the layout,
+including the identity of a nested member type, creates a new descriptor.
+Existing templates and values keep their earlier descriptor and layout.
+Rejected edits leave the active type intact. Public root type names retain the
+ordinary `:Point;` form.
+Compiler identities for distinct modules and layouts are private.
 
 ## Named instruments
 
@@ -195,8 +198,14 @@ endin
 ```
 
 A qualified reference also works: `schedule voices.Voice, 0, 1, 440`, after a
-plain import binding `voices`. String scheduling uses the unqualified imported
-name or its selective alias, as shown above.
+plain import binding `voices`. An instrument-name literal in a scheduling or
+turnoff opcode binds to a same-named instrument defined in that module. For
+example, `schedule "Voice", 0, 1` inside the module that defines `Voice` selects
+that definition even when the root orchestra uses the same name.
+
+Root orchestra strings, score names, and strings computed at runtime use the
+shared instrument registry. Use the unqualified imported name or its selective
+alias for those lookups.
 
 Imported instruments are registered automatically in the existing runtime
 instrument table. Their numeric IDs are allocated by the engine; source modules
@@ -236,10 +245,15 @@ Set the paths before compiling imports. Absolute paths are accepted. The resolve
 canonical path is the module cache key and the identity used for cycle detection.
 Equivalent relative spellings therefore share one module instance.
 
-A `#include` inside a module resolves relative to that module's directory, followed
-by the preprocessor's normal include search. Diagnostics identify the module
-source. An include is textual preprocessing; an import establishes a module
-namespace, cache identity and initialization dependency.
+Each module starts with its own preprocessor macros, including built-ins and
+host `--omacro` definitions. A textual `#include` shares its caller's macros.
+Nested includes search the directory of the file containing the directive
+before the preprocessor's normal include paths.
+
+The usual host file callbacks can supply and observe module source files.
+A successful file-based CSD compilation sets the main directory for subsequent
+imports. Compiling a CSD from text clears that directory on success. A rejected
+CSD leaves the previous source location intact.
 
 ## Compilation and initialization
 
@@ -258,12 +272,26 @@ the importing edit's global code executes.
 code. System constants such as `sr`, `ksmps` and `nchnls` require numeric header
 values; imported globals cannot supply those header values.
 
-A parsed root edit has a private namespace. Deleting an uncompiled parse tree or
-rejecting an edit leaves the active bindings intact. Accepted asynchronous edits
-make compiler bindings available to subsequent requests; their UDO definitions
-become visible to runtime lookup only at merge. Discarded edits do not execute
-module initializers. Initialization errors use normal Csound error reporting;
-external effects performed during execution are not transactional.
+A parsed root edit retains the bindings used by its definitions. Accepting it
+publishes only its declarations, so compiling a saved tree preserves unrelated
+changes made since parsing. Discarding a tree or rejecting a compilation leaves
+active bindings intact and runs no initializers. A successfully parsed module
+can remain cached until reset even when its importer is discarded.
+
+Accepted asynchronous edits make compiler bindings available to later requests.
+Runtime UDO lookup sees the definitions at merge. A synchronous edit that needs
+a module still waiting in the queue returns `CSOUND_ERROR` and identifies the
+pending module. Queue the dependent edit too, or retry after the engine processes
+the queued work. This also applies to a module used inside a root UDO, including
+through nested calls. Only the selected overload contributes its dependencies.
+Unrelated synchronous edits can proceed.
+
+If a module initializer fails, its dependents do not run. Live synchronous
+compilation reports `CSOUND_INITIALIZATION`. A queued call reports admission
+to the queue and later initialization failures use Csound's normal diagnostics.
+Completed modules remain ready. A module skipped after an earlier failure can
+initialize on its next use. The failed initializer itself stays failed until
+reset because it may already have produced external effects.
 
 ## Implementation and compatibility
 
@@ -296,22 +324,25 @@ The enclosing global template records new dependencies in initialization order.
 lifecycle, checking initialization separately from compilation. Module execution
 does not require another runtime engine or a module-to-root storage repair pass.
 
-Parsed trees, queued edits and running instances may retain namespace versions
-and struct descriptors. Those versions remain valid until reset. Private metadata
-must not be stored in new fields of installed public structs or recovered by
-reading beyond an externally allocated public object.
+Deleting an uncompiled tree releases its private lookup tables. After an edit
+merges, the next parse collects those tables on the compiler thread. Referenced
+struct identities, cached modules and live instrument-zero values have separate
+lifetimes and can remain until reset. Keep private metadata outside installed
+public structs and within the bounds of externally allocated objects.
 
 ## Regression coverage
 
 Module CSDs live in `tests/commandline/imports/`; focused regressions are in its
-`regressions/` subdirectory. Native host tests are in `tests/c/module_tests.cpp`.
+`regressions/` subdirectory. Native host tests are in `tests/c/module_tests.cpp`
+and `tests/c/module_loader_tests.inc`.
 `tests/c/fixtures/module_abi_layout.h` freezes the relevant develop layouts for
 compile-time compatibility checks.
 
 Coverage includes shared state, overloads, type aliases, omitted symbols, distinct
 struct layouts, named instruments, relative paths, cycles, dependency ordering,
-syntax-only validation, rejected edits, direct parse/compile ownership and queued
-publication. Compatibility checks also exercise ordinary root type names, public
+syntax-only validation, rejected edits, discarded tree memory, out-of-order
+compilation, queued publication and recovery after an initializer failure.
+Compatibility checks also exercise ordinary root type names, public
 constructor lookup, caller-owned type pools, edited layouts and reset cleanup.
 
 Build and run the project suites from the configured build directory:

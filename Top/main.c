@@ -21,6 +21,7 @@
 #include "soundio.h"
 #include "csmodule.h"
 #include "corfile.h"
+#include "csound_module.h"
 #include "soundfile.h"
 #include "csound_orc.h"
 #include "sread.h"
@@ -319,6 +320,9 @@ static int32_t compile_args(CSOUND *csound, int32_t argc, const char **argv) {
     }
 
     if (csound->orchname != NULL) {
+      MODULE_STATE *state = csoundGetModuleState(csound);
+      csound->Free(csound, state->csd_source);
+      state->csd_source = NULL;
       csound->csdname = csound->orchname; /* save original CSD name */
       {
         CORFIL *cf = copy_to_corefile(csound, csound->csdname, NULL, 0);
@@ -430,7 +434,7 @@ static int32_t compile_args(CSOUND *csound, int32_t argc, const char **argv) {
       csound->Message(csound, Str("Compiling Csound code...\n"));
 
   if (UNLIKELY(csound_compile_orc(csound, NULL, 0) != 0)) {
-    if (csound->oparms->daemon != 1 && csound->orchname != NULL)
+    if (csound->oparms->daemon != 1 && (csdFound || csound->orchname != NULL))
       csoundDie(csound, Str("\t ... failed to compile code.\n"));
     else {
       if (csound->oparms->daemon == 1)
@@ -518,20 +522,15 @@ static int32_t compile_args(CSOUND *csound, int32_t argc, const char **argv) {
 }
 
 static int32_t compile_csd_txt(CSOUND *csound, const char *csd_text,
-                               const char *csd_name, int32_t async) {
+                               char *csd_name, int32_t async) {
   int32_t res = read_unified_file4(csound, corfile_create_r(csound, csd_text));
   int32_t scoreErrCnt;
   if (LIKELY(res)) {
-    /* File mode supplies its path; text mode supplies "*string*". */
-    char *name = csoundStrdup(csound, csd_name);
-    if (csound->csdname != NULL)
-      csound->Free(csound, csound->csdname);
-    csound->csdname = name;
-    /* Ensure any stale orchname from a previous compile is not used */
+    csound->csdname = csd_name;
     csound->orchname = NULL;
     if (UNLIKELY(csound->orchstr == NULL)) {
       csoundErrorMsg(csound, Str("No orchestra: CSD file %s has no "
-                                 "<CsInstruments>\n"), name);
+                                 "<CsInstruments>\n"), csd_name);
       if (csound->scorestr != NULL)
         corfile_rm(csound, &csound->scorestr);
       return CSOUND_ERROR;
@@ -595,6 +594,11 @@ static int32_t compile_csd_txt(CSOUND *csound, const char *csd_text,
 
 int32_t csoundCompileCSD(CSOUND *csound, const char *str, int32_t mode, int32_t async) {
   CORFIL *volatile input = NULL;
+  char *volatile name = NULL;
+  MODULE_STATE *state = csoundGetModuleState(csound);
+  char *old_source = state->csd_source;
+  char *old_csdname = csound->csdname;
+  char *old_orchname = csound->orchname;
   int32_t result;
   API_CALL call;
   api_call_begin(csound, &call);
@@ -604,11 +608,30 @@ int32_t csoundCompileCSD(CSOUND *csound, const char *str, int32_t mode, int32_t 
     sread_abandon(csound);
     result = (result - CSOUND_EXITJMP_SUCCESS) | CSOUND_EXITJMP_SUCCESS;
   } else if (mode == 0) {
-    input = copy_to_corefile(csound, str, NULL, 0);
-    result = input != NULL ? compile_csd_txt(csound, input->body, str, async)
-                           : CSOUND_ERROR;
+    char *opened_name = NULL;
+    input = copy_to_corefile_with_name(csound, str, NULL, 0, &opened_name);
+    result = CSOUND_ERROR;
+    if (input != NULL) {
+      name = opened_name;
+      state->csd_source = csoundSourcePath(csound, opened_name);
+      result = compile_csd_txt(csound, input->body, name, async);
+    }
   } else {
-    result = compile_csd_txt(csound, str, "*string*", async);
+    name = csoundStrdup(csound, "*string*");
+    state->csd_source = NULL;
+    result = compile_csd_txt(csound, str, name, async);
+  }
+  if (result == CSOUND_SUCCESS) {
+    csound->Free(csound, old_csdname);
+    csound->Free(csound, old_source);
+  } else {
+    /* A failed request cannot change the base of subsequent imports. */
+    if (state->csd_source != old_source)
+      csound->Free(csound, state->csd_source);
+    state->csd_source = old_source;
+    csound->csdname = old_csdname;
+    csound->orchname = old_orchname;
+    csound->Free(csound, name);
   }
   if (input != NULL) {
     CORFIL *file = input;

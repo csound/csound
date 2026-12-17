@@ -211,49 +211,63 @@ char *corfile_current(CORFIL *f)
     return f->body+f->p;
 }
 
-/* *** THIS NEEDS TO TAKE ACCOUNT OF SEARCH PATH *** */
-CORFIL *copy_to_corefile(CSOUND *csound, const char *fname,
-                         const char *env, int32_t fromScore)
+CORFIL *read_corefile(CSOUND *csound, FILE *stream, int32_t fromScore)
 {
-    CORFIL *mm;
-    FILE *ff;
-    void *fd;
-    int32_t n;
+    CORFIL *file = corfile_create_w(csound);
     char buffer[1024];
-    if (UNLIKELY(fname==NULL)) {
+    size_t count;
+    while ((count = fread(buffer, 1, sizeof(buffer) - 1, stream)) != 0) {
+      buffer[count] = '\0';
+      corfile_puts(csound, buffer, file);
+    }
+    if (ferror(stream)) {
+      corfile_rm(csound, &file);
+      return NULL;
+    }
+    if (fromScore)
+      corfile_puts(csound, "\ne\n#exit\n", file);
+    corfile_putc(csound, '\0', file);
+    corfile_putc(csound, '\0', file);
+    if (fromScore)
+      corfile_flush(csound, file);
+    return file;
+}
+
+CORFIL *copy_to_corefile_with_name(CSOUND *csound, const char *fname,
+                                   const char *env, int32_t fromScore,
+                                   char **opened_name)
+{
+    if (opened_name != NULL)
+      *opened_name = NULL;
+    if (UNLIKELY(fname == NULL)) {
       csound->ErrorMsg(csound, Str("Null file name in copy_to_corefile"));
       csound->LongJmp(csound, 1);
     }
 #ifdef HAVE_CURL
-    if (strstr(fname,"://")) {
-      /* Strip optional ./ prefix only when present */
+    if (strstr(fname, "://") != NULL) {
+      /* Strip optional ./ prefix only when present. */
       const char *url = (strncmp(fname, "./", 2) == 0) ? fname + 2 : fname;
-      return copy_url_corefile(csound, url, fromScore);
+      CORFIL *file = copy_url_corefile(csound, url, fromScore);
+      if (file != NULL && opened_name != NULL)
+        *opened_name = csoundStrdup(csound, url);
+      return file;
     }
 #endif
-    fd = fopen_path(csound, &ff, (const char *)fname, NULL, (char *)env, fromScore);
-    if (UNLIKELY(ff==NULL)) return NULL;
-    mm = corfile_create_w(csound);
-    memset(buffer, '\0', 1024);
-    while ((n = (int32_t)  fread(buffer, 1, 1023, ff))) {
-      /* Need to lose \r characters  here */
-      /* while ((s = strchr(buffer, '\r'))) { */
-      /*   int32_t k = n - (s-buffer); */
-      /*   memmove(s, s+1, k); */
-      /*   n--; */
-      /* } */
-      corfile_puts(csound, buffer, mm);
-      memset(buffer, '\0', 1024);
-    }
-    if (fromScore) {
-      corfile_puts(csound, "\ne\n#exit\n", mm);
-    }
-    corfile_putc(csound, '\0', mm);     /* For use in bison/flex */
-    corfile_putc(csound, '\0', mm);     /* For use in bison/flex */
-    if (fromScore) corfile_flush(csound, mm);
+    FILE *stream;
+    void *fd = fopen_path(csound, &stream, fname, NULL, (char *)env, fromScore);
+    if (fd == NULL)
+      return NULL;
+    CORFIL *file = read_corefile(csound, stream, fromScore);
+    if (file != NULL && opened_name != NULL)
+      *opened_name = csoundStrdup(csound, csoundGetFileName(fd));
     csoundFileClose(csound, fd, CSFILE_CLOSE_SYNC);
-    //if (fromScore) printf("Copy is >>%s<<\n", mm->body);
-    return mm;
+    return file;
+}
+
+CORFIL *copy_to_corefile(CSOUND *csound, const char *fname,
+                         const char *env, int32_t fromScore)
+{
+    return copy_to_corefile_with_name(csound, fname, env, fromScore, NULL);
 }
 
 void corfile_preputs(CSOUND *csound, const char *s, CORFIL *f)

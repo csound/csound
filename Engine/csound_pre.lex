@@ -68,7 +68,6 @@ static void pre_fatal(yyscan_t, const char *);
     csound_preset_lineno(PARM->line, yyscanner);                        \
     PARM->macro_stack_size = 0;                                         \
     PARM->alt_stack = NULL; PARM->macro_stack_ptr = 0;                  \
-    PARM->path = (char *)PARM->initial_path;                           \
   }
 
 #define S_INC (10)
@@ -284,7 +283,7 @@ QNAN            "qnan"[ \t]*\(
                     }
                     PARM->macro_stack_ptr--;
                     if (PARM->alt_stack[PARM->macro_stack_ptr].path) {
-                      free(PARM->path);
+                      csound->Free(csound, PARM->path);
                       PARM->path = PARM->alt_stack[PARM->macro_stack_ptr].path;
                     }
                     if (PARM->alt_stack[PARM->macro_stack_ptr].n != 0) {
@@ -567,7 +566,7 @@ QNAN            "qnan"[ \t]*\(
                   if (PARM->alt_stack[PARM->macro_stack_ptr].path) {
                     //printf("restoring path from %s to %s\n",
                     //    PARM->path, PARM->alt_stack[PARM->macro_stack_ptr].path);
-                    free(PARM->path);
+                    csound->Free(csound, PARM->path);
                     PARM->path = PARM->alt_stack[PARM->macro_stack_ptr].path;
                   }
                   /* printf("lineno on stack is %llu\n", */
@@ -873,12 +872,67 @@ static void skip_line(yyscan_t yyscanner)
     do c = input(yyscanner); while (c != '\n' && c != EOF && c != '\0');
 }
 
+static void push_include(CSOUND *csound, const char *name, yyscan_t yyscanner)
+{
+    if (UNLIKELY(PARM->depth >= sizeof(PARM->lstack) / sizeof(PARM->lstack[0]) - 1))
+      csound->Die(csound, Str("Includes nested too deeply\n"));
+    csound_preset_lineno(1 + csound_preget_lineno(yyscanner), yyscanner);
+    CORFIL *file = NULL;
+    char *opened_name = NULL;
+    if (name[0] != '/' && name[0] != '\\' && !(name[0] && name[1] == ':') &&
+        strstr(name, "://") == NULL) {
+      char *candidate = csound_concatenate_paths(csound, PARM->path, name);
+      file = copy_to_corefile_with_name(csound, candidate, NULL, 0, &opened_name);
+      csound->Free(csound, candidate);
+    }
+    if (file == NULL)
+      file = copy_to_corefile_with_name(csound, name, "INCDIR", 0, &opened_name);
+    if (UNLIKELY(file == NULL)) {
+#if defined(__wasi__)
+      csound->Message(csound, Str("Cannot open #include'd file %s\n"), name);
+      csound->synterrcnt++;
+      return;
+#else
+      csound->Die(csound, Str("Cannot open #include'd file %s\n"), name);
+#endif
+    }
+
+    PARM->lstack[++PARM->depth] = file_to_int(csound, name);
+    char *directory;
+    if (strstr(opened_name, "://") != NULL) {
+      const char *slash = strrchr(opened_name, '/');
+      directory = cs_strndup(csound, opened_name, slash - opened_name);
+    } else {
+      directory = csound_get_directory_for_path(csound, opened_name);
+    }
+    csound->Free(csound, opened_name);
+    char location[80];
+    PARM->llocn = PARM->locn = make_location(PARM);
+    snprintf(location, sizeof(location), "#source %" PRIu64 "\n", PARM->locn);
+    corfile_puts(csound, location, csound->expanded_orc);
+
+    if (UNLIKELY(PARM->macro_stack_ptr + 1 >= PARM->macro_stack_size)) {
+      PARM->alt_stack = (MACRON *)csound->ReAlloc(csound, PARM->alt_stack,
+                               sizeof(MACRON) * (PARM->macro_stack_size += S_INC));
+    }
+    MACRON *frame = &PARM->alt_stack[PARM->macro_stack_ptr++];
+    frame->n = 0;
+    frame->line = csound_preget_lineno(yyscanner);
+    frame->path = PARM->path;
+    frame->included = 1;
+    frame->s = NULL;
+    PARM->path = directory != NULL ? directory : csoundStrdup(csound, ".");
+    pre_push_buffer(csound, yyscanner);
+    pre_scan_string(file->body, yyscanner);
+    corfile_rm(csound, &file);
+    csound_preset_lineno(1, yyscanner);
+}
+
 void do_include(CSOUND *csound, int term, yyscan_t yyscanner)
 {
     char buffer[INCLUDE_NAME_SIZE];
-    int p=0;
+    int p = 0;
     int c;
-    CORFIL *cf;
     while ((c=input(yyscanner))!=term) {
       if (c=='\n' || c==EOF || c=='\0') {
         csound->Warning(csound, Str("Ill formed #include ignored\n"));
@@ -897,87 +951,16 @@ void do_include(CSOUND *csound, int term, yyscan_t yyscanner)
     }
     buffer[p] = '\0';
     skip_line(yyscanner);
-    if (UNLIKELY(PARM->depth++>=1024)) {
-      csound->Die(csound, Str("Includes nested too deeply\n"));
-    }
-    csound_preset_lineno(1+csound_preget_lineno(yyscanner), yyscanner);
-    csound->DebugMsg(csound,"line %d at end of #include line\n",
-                     csound_preget_lineno(yyscanner));
-    csound->DebugMsg(csound,"reading included file \"%s\"\n", buffer);
-    if (UNLIKELY(csound_pre_is_dir(buffer)))
-      csound->Warning(csound, Str("%s is a directory; not including\n"), buffer);
-    if (PARM->path && buffer[0]!= DIRSEP) { // if nested included directories
-      char tmp[2*INCLUDE_NAME_SIZE];
-      csound->DebugMsg(csound, "using path %s\n", PARM->path);
-      snprintf(tmp, sizeof(tmp), "%s/%s", PARM->path, buffer);
-      if ((cf = copy_to_corefile(csound, tmp, "INCDIR", 0))==NULL)
-          cf = copy_to_corefile(csound, buffer, "INCDIR", 0);
-    }
-    else cf = copy_to_corefile(csound, buffer, "INCDIR", 0);
-    if (UNLIKELY(cf == NULL)) {
-#if defined(__wasi__)
-      csound->Message(csound,
-                      Str("Cannot open #include'd file %s\n"), buffer);
-      csound->synterrcnt++;
-      if (PARM->depth > 0) {
-        PARM->depth--;
-      }
-      return;
-#else
-      csound->Die(csound,
-                  Str("Cannot open #include'd file %s\n"), buffer);
-#endif
-    }
-    {
-      uint8_t n = file_to_int(csound, buffer);
-      char bb[128];
-      PARM->lstack[PARM->depth] = n;
-      snprintf(bb, 80, "#source %"PRIu64"\n", PARM->locn = make_location(PARM)) ;
-      PARM->llocn = PARM->locn;
-      corfile_puts(csound, bb, csound->expanded_orc);
-    }
-    if (UNLIKELY(PARM->macro_stack_ptr +1 >= PARM->macro_stack_size )) {
-      PARM->alt_stack =
-        (MACRON*) csound->ReAlloc(csound, PARM->alt_stack,
-                                  sizeof(MACRON)*(PARM->macro_stack_size+=S_INC));
-      if (UNLIKELY(PARM->alt_stack == NULL)) {
-        csound->Message(csound, Str("Memory exhausted"));
-        csound->LongJmp(csound, 1);
-      }
-      /* csound->DebugMsg(csound, "alt_stack now %d long,\n", */
-      /*                  PARM->macro_stack_size); */
-    }
-    csound->DebugMsg(csound,"cso_pre(%d): stacking line %d at %d\n", __LINE__,
-           csound_preget_lineno(yyscanner),PARM->macro_stack_ptr);
-    PARM->alt_stack[PARM->macro_stack_ptr].n = 0;
-    PARM->alt_stack[PARM->macro_stack_ptr].line = csound_preget_lineno(yyscanner);
-    if (strrchr(buffer,DIRSEP)) {
-      PARM->alt_stack[PARM->macro_stack_ptr].path = PARM->path;
-      PARM->path = strdup(buffer); /* wasteful! */
-      *(strrchr(PARM->path,DIRSEP)) = '\0';
-      csound->DebugMsg(csound, "setting path from %s to %s\n",
-                       PARM->alt_stack[PARM->macro_stack_ptr].path, PARM->path);
-    }
-    else PARM->alt_stack[PARM->macro_stack_ptr].path = NULL;
-    PARM->alt_stack[PARM->macro_stack_ptr].included = 1;
-    PARM->alt_stack[PARM->macro_stack_ptr++].s = NULL;
-    pre_push_buffer(csound, yyscanner);
-    pre_scan_string(cf->body, yyscanner);
-    corfile_rm(csound, &cf);
-    csound->DebugMsg(csound,"Set line number to 1\n");
-    csound_preset_lineno(1, yyscanner);
+    push_include(csound, buffer, yyscanner);
 }
 
-void  do_new_include(CSOUND *csound, yyscan_t yyscanner)
+void do_new_include(CSOUND *csound, yyscan_t yyscanner)
 {
     char buffer[INCLUDE_NAME_SIZE];
     CORFIL *cf = csound->expanded_orc;
-    int p = cf->p-2;
-
-    //printf("*** in do_new_include\n");
-    cf->body[p+1] = '\0';
-    while (cf->body[p]!='"') p--;
-    //printf("*** name is >>%s<<\n", &cf->body[p]);
+    int p = cf->p - 2;
+    cf->body[p + 1] = '\0';
+    while (cf->body[p] != '"') p--;
     cf->body[p] = '\0';
     cf->p = p;
     if (UNLIKELY(strlen(&cf->body[p+1]) >= sizeof(buffer))) {
@@ -990,72 +973,7 @@ void  do_new_include(CSOUND *csound, yyscan_t yyscanner)
     }
     strcpy(buffer, &cf->body[p+1]);
     skip_line(yyscanner);
-    if (UNLIKELY(PARM->depth++>=1024)) {
-      csound->Die(csound, Str("Includes nested too deeply\n"));
-    }
-    csound_preset_lineno(1+csound_preget_lineno(yyscanner), yyscanner);
-    csound->DebugMsg(csound,"line %d at end of #include line\n",
-                     csound_preget_lineno(yyscanner));
-    csound->DebugMsg(csound,"reading included file \"%s\"\n", buffer);
-    if (UNLIKELY(csound_pre_is_dir(buffer)))
-      csound->Warning(csound, Str("%s is a directory; not including\n"), buffer);
-    if (PARM->path && buffer[0]!=DIRSEP) {
-      char tmp[2*INCLUDE_NAME_SIZE];
-      snprintf(tmp, sizeof(tmp), "%s/%s", PARM->path, buffer);
-      if ((cf = copy_to_corefile(csound, tmp, "INCDIR", 0))==NULL)
-        cf = copy_to_corefile(csound, buffer, "INCDIR", 0);
-    }
-    else cf = copy_to_corefile(csound, buffer, "INCDIR", 0);
-    if (UNLIKELY(cf == NULL)) {
-#if defined(__wasi__)
-      csound->Message(csound,
-                      Str("Cannot open #include'd file %s\n"), buffer);
-      csound->synterrcnt++;
-      if (PARM->depth > 0) {
-        PARM->depth--;
-      }
-      return;
-#else
-      csound->Die(csound,
-                  Str("Cannot open #include'd file %s\n"), buffer);
-#endif
-    }
-    {
-      uint8_t n = file_to_int(csound, buffer);
-      char bb[128];
-      PARM->lstack[PARM->depth] = n;
-      snprintf(bb, 128, "#source %"PRIu64"\n", PARM->locn = make_location(PARM));
-      PARM->llocn = PARM->locn;
-      corfile_puts(csound, bb, csound->expanded_orc);
-    }
-    if (UNLIKELY(PARM->macro_stack_ptr +1 >= PARM->macro_stack_size )) {
-      PARM->alt_stack =
-        (MACRON*) csound->ReAlloc(csound, PARM->alt_stack,
-                                  sizeof(MACRON)*(PARM->macro_stack_size+=S_INC));
-      if (UNLIKELY(PARM->alt_stack == NULL)) {
-        csound->Message(csound, Str("Memory exhausted"));
-        csound->LongJmp(csound, 1);
-      }
-      /* csound->DebugMsg(csound, "alt_stack now %d long,\n", */
-      /*                  PARM->macro_stack_size); */
-    }
-    csound->DebugMsg(csound,"cso_pre(%d): stacking line %d at %d\n", __LINE__,
-           csound_preget_lineno(yyscanner),PARM->macro_stack_ptr);
-    PARM->alt_stack[PARM->macro_stack_ptr].n = 0;
-    PARM->alt_stack[PARM->macro_stack_ptr].line = csound_preget_lineno(yyscanner);
-    if (strrchr(buffer,DIRSEP)) {
-      PARM->alt_stack[PARM->macro_stack_ptr].path = PARM->path;
-      PARM->path = strdup(buffer); /* wasteful! */
-      *(strrchr(PARM->path,DIRSEP)) = '\0';
-    }
-    else PARM->alt_stack[PARM->macro_stack_ptr].path = NULL;
-    PARM->alt_stack[PARM->macro_stack_ptr].included = 1;
-    PARM->alt_stack[PARM->macro_stack_ptr++].s = NULL;
-    pre_push_buffer(csound, yyscanner);
-    pre_scan_string(cf->body, yyscanner);
-    corfile_rm(csound, &cf);
-    csound->DebugMsg(csound,"Set line number to 1\n");
-    csound_preset_lineno(1, yyscanner);
+    push_include(csound, buffer, yyscanner);
 }
 
 static inline int isNameChar(int c, int pos)

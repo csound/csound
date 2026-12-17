@@ -32,7 +32,7 @@
 
 int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async);
 int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async);
-void merge_state(CSOUND *csound, ENGINE_STATE *engineState,
+int32_t merge_state(CSOUND *csound, ENGINE_STATE *engineState,
                  TYPE_TABLE* typetable, OPDS *ids);
 void xturnoff_instance(CSOUND *csound, cs_float instr, int32_t insno, INSDS *ip,
                   int32_t mode, int32_t allow_release);

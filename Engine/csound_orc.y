@@ -350,11 +350,10 @@ out_type : identifier
   as well as old-style opcode line calls. While ambiguous, it *should* only match valid code.
   The ambiguity is resolved by the semantic analyzer.
 */
-opcall  : identifier NEWLINE
-          { $$ = make_leaf(csound, LINE,LOCN, T_OPCALL, NULL);
-            $$->left = $1;
+opcall  : out_arg_list NEWLINE
+          { $$ = make_legacy_no_output_call(csound, $1, NULL);
+            if ($$ == NULL) YYABORT;
           }
-
         | out_arg_list expr_list NEWLINE
           { $$ = make_leaf(csound, LINE,LOCN, T_OPCALL, NULL);
             $$->left = $1;
@@ -460,9 +459,7 @@ opcall  : identifier NEWLINE
             $$ = $1; }
         ;
 
-legacy_no_output_call : multi_out_arg_list NEWLINE
-                        { $$ = make_legacy_no_output_call(csound, $1, NULL); }
-                      | legacy_initial_comma optnewline expr_list NEWLINE
+legacy_no_output_call : legacy_initial_comma optnewline expr_list NEWLINE
                         { $$ = make_legacy_no_output_call(csound, $1, $3); }
                       | out_arg_list ',' legacy_first_arg legacy_arg_tail NEWLINE
                         { $$ = make_legacy_no_output_call(

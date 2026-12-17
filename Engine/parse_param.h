@@ -51,7 +51,6 @@ typedef struct pre_parm_s {
     uint16_t        lstack[1024];
     unsigned char   isinclude;
     char            *path;
-    const char      *initial_path; /* borrowed root path */
 } PRE_PARM;
 
 typedef struct parse_parm_s {

@@ -39,8 +39,8 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async);
 int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async);
 uint8_t file_to_int(CSOUND *csound, const char *name);
 void named_instr_assign_numbers(CSOUND *csound, ENGINE_STATE *engineState);
-void merge_state(CSOUND *csound, ENGINE_STATE *engineState,
+int32_t merge_state(CSOUND *csound, ENGINE_STATE *engineState,
                  TYPE_TABLE *typetable, OPDS *ids); 
-void merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
+int32_t merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
                           TYPE_TABLE *typetable, OPDS *ids);
 #endif

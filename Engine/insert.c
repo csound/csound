@@ -1784,12 +1784,19 @@ static int32_t init_instr0(CSOUND *csound, INSTRTXT *tp)
   int32_t   landed, jumped = 0;
 
   CS_MODULE_INSTRUMENT *scope = csoundModuleInstrument(csound, tp);
-  for (int32_t i = 0; i < scope->dependency_count; i++) {
-    CS_MODULE *module = scope->dependencies[i];
-    if (module->is_initialized) continue;
+  for (int32_t i = 0; i < scope->dependencies.count; i++) {
+    CS_MODULE *module = scope->dependencies.items[i];
+    int32_t state = PERF_ATOMIC_GET(module->init_state);
+    if (state == CS_MODULE_READY) continue;
+    if (state != CS_MODULE_PUBLISHED) {
+      csound->ErrorMsg(csound, Str("Module initializer unavailable: %s\n"),
+                       module->file_path);
+      return CSOUND_INITIALIZATION;
+    }
+    PERF_ATOMIC_SET(module->init_state, CS_MODULE_INITIALIZING);
     int32_t error = init_instr0(csound, module->instr0);
-    if (error != 0) return error;
-    module->is_initialized = true;
+    PERF_ATOMIC_SET(module->init_state, error ? CS_MODULE_FAILED : CS_MODULE_READY);
+    if (error != 0) return CSOUND_INITIALIZATION;
   }
 
   ip = allocate_or_take_instance(csound, tp, 0);
@@ -1801,6 +1808,10 @@ static int32_t init_instr0(CSOUND *csound, INSTRTXT *tp)
   if (csound->curip == NULL &&
       (scope->module == NULL || scope->module == csound->module_state->root_module))
     csound->curip = ip;
+  /* The root's preparation and dependency walk are complete. Unlike its
+     i-time values, this temporary record is never needed by a later note. */
+  if (scope->module == csound->module_state->root_module)
+    csoundFreeModuleInstrument(csound, tp);
   opcode_execution_enter(csound, &execution, OPCODE_INIT, ip, (OPDS *)ip);
   PERF_ATOMIC_ADD(tp->active, 1);
   ip->actflg++;
@@ -1879,6 +1890,8 @@ int32_t init0_pending(CSOUND *csound)
   if (UNLIKELY(current_instr0(csound) == NULL))
     return csound->InitError(csound, "%s\n",
                              Str("instrument 0 is not compiled"));
+  /* Count failed passes. Module failures return a negative status and
+     ordinary initialization errors return a positive count. */
   /* Re-check the queue after each initialization. A nested compilestr can
      append more globals. Once it is empty, run the current instr 0 unless
      csoundEvalCode has already initialized it. */
@@ -1889,13 +1902,13 @@ int32_t init0_pending(CSOUND *csound)
       csound->instr0_waiting_count--;
       memmove(csound->instr0_waiting, csound->instr0_waiting + 1,
               csound->instr0_waiting_count * sizeof(INSTRTXT *));
-      errors += init_instr0(csound, tp);
+      errors += (init_instr0(csound, tp) != 0);
       continue;
     }
     tp = current_instr0(csound);
     if (tp->instance != NULL)
       break;
-    errors += init_instr0(csound, tp);
+    errors += (init_instr0(csound, tp) != 0);
     if (UNLIKELY(tp->instance == NULL))
       break;                      /* could not be allocated: an error said */
   }

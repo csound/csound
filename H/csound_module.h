@@ -32,17 +32,17 @@ extern "C" {
 
 typedef struct cs_module_instrument {
     CS_MODULE *module;
-    CS_HASH_TABLE *aliases;
-    CS_MODULE **dependencies;
-    int32_t dependency_count;
+    CS_MODULE *bindings;          /* Only needed through instr_prep. */
+    CS_MODULE_DEPENDENCIES dependencies;
 } CS_MODULE_INSTRUMENT;
 
 struct cs_module_state {
     CS_HASH_TABLE *modules;
     CS_MODULE *current_module, *root_module;
+    char *csd_source;              /* Canonical origin of a file-mode host CSD. */
     int32_t next_module_id;
     uint64_t next_publication;
-    CS_HASH_TABLE *pool_bindings;
+    CS_HASH_TABLE *pool_bindings, *variable_owners;
     CS_HASH_TABLE *instruments;
     CS_HASH_TABLE *type_names, *type_signatures, *type_owners;
     CS_HASH_TABLE *public_opcodes, *compiler_opcodes;
@@ -50,23 +50,20 @@ struct cs_module_state {
 
 CS_HASH_TABLE *csoundModuleBindings(CSOUND *, const CS_VAR_POOL *, int create);
 void csoundFreeModuleBindings(CSOUND *, CS_VAR_POOL *);
+void csoundPublishBindings(CSOUND *, CS_HASH_TABLE *target, CS_HASH_TABLE *local);
 CS_MODULE_INSTRUMENT *csoundModuleInstrument(CSOUND *, const INSTRTXT *);
 void csoundFreeModuleInstrument(CSOUND *, const INSTRTXT *);
 
-typedef struct cs_import_item {
-    char *original_name;
-    char *local_name;
-} CS_IMPORT_ITEM;
-
-typedef struct cs_import {
-    bool is_wildcard;
-    CS_IMPORT_ITEM *items;
-    int32_t item_count;
-} CS_IMPORT;
+/* The compiler can resolve a queued definition before the engine publishes
+   its template. Only a completed initializer makes the values usable. */
+enum {
+    CS_MODULE_UNPUBLISHED, CS_MODULE_PUBLISHED, CS_MODULE_INITIALIZING,
+    CS_MODULE_READY, CS_MODULE_FAILED
+};
 
 struct cs_module {
     CS_MODULE *owner;              /* Root edits share an identity, not parser storage. */
-    CS_MODULE *compiler_scope;
+    CS_MODULE *compiler_scope;     /* Chain of edits awaiting collection after merge. */
     char *name;
     char *file_path;                /* Canonical file identity; NULL for root. */
     int32_t id;
@@ -78,29 +75,28 @@ struct cs_module {
     TREE *ast;
     INSTRTXT *instr0;
     bool is_loading;
-    bool is_compiled;
-    bool is_initialized;
+    int32_t published;             /* Set by the merge thread after preparation. */
+    int32_t type_count;            /* Types that still need this edit's identity. */
+    CS_HASH_TABLE *resolved_aliases, *resolved_variables;
+    int32_t init_state;
+    CS_MODULE_DEPENDENCIES required; /* Unready dependencies of this edit, in order. */
+    OPCODINFO *checking_udo;        /* Root overload whose body is being verified. */
     CS_MODULE **imports;
-    CS_IMPORT **import_info;
+    CS_HASH_TABLE **import_info;   /* Selected source names, NULL for wildcard. */
     int32_t import_count;
 };
 
-typedef struct cs_module_update {
-    CS_MODULE *module, *scope, *previous_scope;
-    CS_HASH_TABLE *opcodes, *aliases, *types, *type_bindings;
-    CS_MODULE **imports;
-    CS_IMPORT **import_info;
-    int32_t import_count;
-    bool accepted;
-} CS_MODULE_UPDATE;
-CS_MODULE_UPDATE *csoundBeginModuleUpdate(CSOUND *csound);
-void csoundAcceptModuleUpdate(CS_MODULE_UPDATE *update);
-void csoundFinishModuleUpdate(CSOUND *csound, CS_MODULE_UPDATE *update, int commit);
+void csoundRequireModule(CSOUND *, CS_MODULE *scope, CS_MODULE *source);
+void csoundRequireModuleVariable(CSOUND *, CS_MODULE *scope, const char *, CS_VARIABLE *);
+CS_MODULE *csoundBeginModuleUpdate(CSOUND *csound);
+void csoundAcceptModuleUpdate(CSOUND *csound, CS_MODULE *scope);
+void csoundDiscardModuleUpdate(CSOUND *csound, CS_MODULE *scope);
 static inline CS_MODULE *csoundModuleOwner(CS_MODULE *module) {
     return module != NULL && module->owner != NULL ? module->owner : module;
 }
 
 const char *csoundModuleTypeSignature(CSOUND *, const CS_TYPE *);
+void csoundReportModuleTypeOrigins(CSOUND *, const char *signature);
 int csoundRegisterModuleType(CSOUND *, CS_MODULE *, const char *, const CS_TYPE *);
 CS_MODULE *csoundModuleTypeOwner(CSOUND *, const CS_TYPE *);
 void csoundUnregisterModuleType(CSOUND *, const CS_TYPE *);

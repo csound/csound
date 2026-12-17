@@ -291,9 +291,9 @@ ERSTR           "}R"
                   lvalp->token->type = KGOTO_TOKEN;
                   return KGOTO_TOKEN; };
 
-^[ \t]*"import"[ \t]    { BEGIN(importmode);
+^[ \t]*"import"{WHITE}/\"  { BEGIN(importmode);
                         return IMPORT_TOKEN; };
-^[ \t]*"from"[ \t]      { BEGIN(importmode);
+^[ \t]*"from"{WHITE}/\"    { BEGIN(importmode);
                         return FROM_TOKEN; };
 
 <importmode>{

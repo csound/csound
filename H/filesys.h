@@ -195,6 +195,8 @@ extern "C" {
    * Note: does not check if file exists
    */
   char *csound_get_directory_for_path(CSOUND* csound, const char * path);
+  /* Canonical disk path, or an absolute logical path for a host-supplied file. */
+  char *csoundSourcePath(CSOUND *, const char *);
 
 
   void *fopen_path(CSOUND *csound, FILE **fp, const char *name,

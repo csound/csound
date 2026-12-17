@@ -22,6 +22,7 @@
 */
 
 #include "csoundCore.h"
+#include "corfile.h"
 #include "csound_data_structures_internal.h"
 #include "csound_module.h"
 #include "csound_orc.h"
@@ -30,16 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(WIN32) && !defined(__CYGWIN__)
-#include <direct.h>
-#include <io.h>
-#define access _access
-#ifndef R_OK
-#define R_OK 4
-#endif
-#else
-#include <unistd.h>
-#endif
+#include <sys/stat.h>
 
 MODULE_STATE *csoundGetModuleState(CSOUND *csound)
 {
@@ -80,7 +72,7 @@ void csoundFreeModuleBindings(CSOUND *csound, CS_VAR_POOL *pool)
     if (bindings == NULL) return;
     char key[2 * sizeof(void *) + 3];
     pointer_key(key, sizeof(key), pool);
-    cs_hash_table_remove(csound, csound->module_state->pool_bindings, key);
+    cs_hash_table_remove_owned(csound, csound->module_state->pool_bindings, key);
     cs_hash_table_free(csound, bindings);
 }
 
@@ -106,8 +98,8 @@ void csoundFreeModuleInstrument(CSOUND *csound, const INSTRTXT *instrument)
     pointer_key(key, sizeof(key), instrument);
     CS_MODULE_INSTRUMENT *scope = cs_hash_table_get(csound, state->instruments, key);
     if (scope == NULL) return;
-    cs_hash_table_remove(csound, state->instruments, key);
-    csound->Free(csound, scope->dependencies);
+    cs_hash_table_remove_owned(csound, state->instruments, key);
+    csound->Free(csound, scope->dependencies.items);
     csound->Free(csound, scope);
 }
 
@@ -132,8 +124,6 @@ static CS_MODULE *create_module(CSOUND *csound, const char *name)
     return module;
 }
 
-static char *canonical_path(CSOUND *csound, const char *path);
-
 CS_MODULE *csoundCreateRootModule(CSOUND *csound)
 {
     initialize_module_system(csound);
@@ -143,106 +133,120 @@ CS_MODULE *csoundCreateRootModule(CSOUND *csound)
         csoundFreeVarPool(csound, state->root_module->varPool);
         state->root_module->varPool = csound->engineState.varPool;
     }
-    if (state->current_module == NULL || state->current_module == state->root_module) {
-        const char *source = csound->csdname != NULL ? csound->csdname : csound->orchname;
-        if (source != NULL) {
-            char *file = canonical_path(csound, source);
-            if (file != NULL) {
-                if (state->root_module->file_path == NULL ||
-                    strcmp(state->root_module->file_path, file) != 0)
-                    state->root_module->file_path = file;
-                else csound->Free(csound, file);
-            }
-        }
+    if (state->current_module == NULL)
         state->current_module = state->root_module;
-    }
     return state->root_module;
 }
 
-static CS_HASH_TABLE *copy_bindings(CSOUND *csound, CS_HASH_TABLE *source)
+/* A dependency is a file, irrespective of how many aliases or edits refer
+   to it. Keep just the set of selected names for missing-import diagnostics. */
+static CS_HASH_TABLE *record_import(CSOUND *csound, CS_MODULE *target,
+                                    CS_MODULE *source, bool wildcard)
 {
-    CS_HASH_TABLE *copy = cs_hash_table_create(csound);
-    for (int32_t i = 0; i < source->table_size; i++)
-        for (CS_HASH_TABLE_ITEM *item = source->buckets[i]; item; item = item->next)
-            cs_hash_table_put(csound, copy, item->key, item->value);
-    return copy;
+    int32_t i;
+    for (i = 0; i < target->import_count; ++i) {
+        if (target->imports[i] != source) continue;
+        if (wildcard && target->import_info[i] != NULL) {
+            cs_hash_table_free(csound, target->import_info[i]);
+            target->import_info[i] = NULL;
+        }
+        return target->import_info[i];
+    }
+    target->imports = csound->ReAlloc(csound, target->imports,
+                                      (i + 1) * sizeof(*target->imports));
+    target->import_info = csound->ReAlloc(csound, target->import_info,
+                                          (i + 1) * sizeof(*target->import_info));
+    target->import_count++;
+    target->imports[i] = source;
+    target->import_info[i] = wildcard ? NULL : cs_hash_table_create(csound);
+    return target->import_info[i];
 }
 
-CS_MODULE_UPDATE *csoundBeginModuleUpdate(CSOUND *csound)
+void csoundDiscardModuleUpdate(CSOUND *csound, CS_MODULE *scope)
+{
+    if (scope == NULL || scope->owner == NULL) return;
+    if (scope->varPool != NULL) csoundFreeParserVarPool(csound, scope->varPool);
+    cs_hash_table_free(csound, scope->opcodes);
+    cs_hash_table_free(csound, scope->aliases);
+    cs_hash_table_free(csound, scope->types);
+    cs_hash_table_free(csound, scope->type_bindings);
+    if (scope->resolved_aliases) cs_hash_table_free(csound, scope->resolved_aliases);
+    if (scope->resolved_variables) cs_hash_table_free(csound, scope->resolved_variables);
+    for (int32_t i = 0; i < scope->import_count; i++)
+        if (scope->import_info[i]) cs_hash_table_free(csound, scope->import_info[i]);
+    csound->Free(csound, scope->import_info);
+    csound->Free(csound, scope->imports);
+    csound->Free(csound, scope->required.items);
+    csound->Free(csound, scope->name);
+    /* A provisional type may have been adopted by another parsed tree.
+       Its owner and generation must outlive this edit's lookup tables. */
+    if (scope->type_count == 0) csound->Free(csound, scope);
+    else {
+        CS_MODULE identity = {0};
+        identity.owner = scope->owner;
+        identity.id = scope->id;
+        identity.type_count = scope->type_count;
+        *scope = identity;
+    }
+}
+
+/* Only the compiler edits this chain. A queued merge signals completion
+   after its final use of the scope. A later parse reclaims it off the render
+   thread and keeps any still-pending declarations visible to the parser. */
+static void collect_published_scopes(CSOUND *csound, CS_MODULE *root)
+{
+    CS_MODULE **link = &root->compiler_scope;
+    while (*link != NULL) {
+        CS_MODULE *scope = *link;
+        if (PERF_ATOMIC_GET(scope->published)) {
+            *link = scope->compiler_scope;
+            csoundDiscardModuleUpdate(csound, scope);
+        } else {
+            link = &scope->compiler_scope;
+        }
+    }
+}
+
+CS_MODULE *csoundBeginModuleUpdate(CSOUND *csound)
 {
     MODULE_STATE *state = csoundGetModuleState(csound);
-    CS_MODULE *module = state->current_module;
-    if (module != state->root_module) return NULL;
-    CS_MODULE_UPDATE *update = csound->Calloc(csound, sizeof(*update));
-    CS_MODULE *scope = csound->Calloc(csound, sizeof(*scope));
-    *scope = *module;
-    scope->owner = module;
-    scope->id = state->next_module_id++;
-    scope->varPool = csoundCreateVarPool(csound);
-    scope->varPool->parent = module->compiler_scope != NULL &&
-                            !module->compiler_scope->is_compiled
-        ? module->compiler_scope->varPool : csound->engineState.varPool;
-    scope->opcodes = copy_bindings(csound, module->opcodes);
-    scope->aliases = copy_bindings(csound, module->aliases);
-    scope->types = copy_bindings(csound, module->types);
-    scope->type_bindings = copy_bindings(csound, module->type_bindings);
-    size_t count = module->import_count;
-    scope->imports = csound->Malloc(csound, (count + 1) * sizeof(CS_MODULE *));
-    scope->import_info = csound->Malloc(csound, (count + 1) * sizeof(CS_IMPORT *));
-    if (count != 0) {
-        memcpy(scope->imports, module->imports, count * sizeof(CS_MODULE *));
-        memcpy(scope->import_info, module->import_info, count * sizeof(CS_IMPORT *));
-    }
-    update->module = module;
-    update->scope = scope;
-    update->previous_scope = module->compiler_scope;
-    update->opcodes = module->opcodes;
-    update->aliases = module->aliases;
-    update->types = module->types;
-    update->type_bindings = module->type_bindings;
-    update->imports = module->imports;
-    update->import_info = module->import_info;
-    update->import_count = module->import_count;
+    CS_MODULE *root = state->current_module;
+    if (root != state->root_module) return NULL;
+    collect_published_scopes(csound, root);
+    CS_MODULE *scope = create_module(csound, root->name);
+    scope->owner = root;
+    scope->varPool->parent = csound->engineState.varPool;
     state->current_module = scope;
-    return update;
+    return scope;
 }
 
-/* Accepted async edits must be visible to the next compiler request before merge. */
-void csoundAcceptModuleUpdate(CS_MODULE_UPDATE *update)
+/* Never replace the namespace with a snapshot from an earlier parse. Only
+   declarations made by this edit become visible. The retained bindings used
+   to prepare its templates are independent of these declaration tables. */
+void csoundPublishBindings(CSOUND *csound, CS_HASH_TABLE *target,
+                           CS_HASH_TABLE *local)
 {
-    if (update == NULL) return;
-    CS_MODULE *module = update->module, *scope = update->scope;
-    module->opcodes = scope->opcodes;
-    module->aliases = scope->aliases;
-    module->types = scope->types;
-    module->type_bindings = scope->type_bindings;
-    module->imports = scope->imports;
-    module->import_info = scope->import_info;
-    module->import_count = scope->import_count;
-    module->compiler_scope = scope;
-    update->accepted = true;
+    if (local->count == 0) return;
+    for (int32_t i = 0; i < local->table_size; i++)
+        for (CS_HASH_TABLE_ITEM *item = local->buckets[i]; item; item = item->next)
+            cs_hash_table_put(csound, target, item->key, item->value);
 }
 
-void csoundFinishModuleUpdate(CSOUND *csound, CS_MODULE_UPDATE *update, int commit)
+void csoundAcceptModuleUpdate(CSOUND *csound, CS_MODULE *scope)
 {
-    if (update == NULL) return;
-    CS_MODULE *module = update->module;
-    if (!commit && update->accepted && module->compiler_scope == update->scope) {
-        module->opcodes = update->opcodes;
-        module->aliases = update->aliases;
-        module->types = update->types;
-        module->type_bindings = update->type_bindings;
-        module->imports = update->imports;
-        module->import_info = update->import_info;
-        module->import_count = update->import_count;
-        module->compiler_scope = update->previous_scope;
+    if (scope == NULL || scope->owner == NULL) return;
+    CS_MODULE *root = scope->owner;
+    csoundPublishBindings(csound, root->opcodes, scope->opcodes);
+    csoundPublishBindings(csound, root->aliases, scope->aliases);
+    csoundPublishBindings(csound, root->types, scope->types);
+    csoundPublishBindings(csound, root->type_bindings, scope->type_bindings);
+    for (int32_t i = 0; i < scope->import_count; ++i) {
+        CS_HASH_TABLE *items = scope->import_info[i];
+        CS_HASH_TABLE *selected = record_import(csound, root, scope->imports[i], !items);
+        if (selected != NULL) csoundPublishBindings(csound, selected, items);
     }
-    if (commit) {
-        update->scope->is_compiled = true;
-        update->scope->varPool->parent = csound->engineState.varPool;
-    }
-    /* Namespace versions can still be held by parsed trees or queued edits. */
-    csound->Free(csound, update);
+    scope->compiler_scope = root->compiler_scope;
+    root->compiler_scope = scope;
 }
 
 static char *unquote(CSOUND *csound, const char *path)
@@ -253,39 +257,59 @@ static char *unquote(CSOUND *csound, const char *path)
     return csoundStrdup(csound, path);
 }
 
-static char *canonical_path(CSOUND *csound, const char *path)
+typedef struct {
+    char *path;
+    void *handle;
+    FILE *stream;
+    CS_MODULE *cached;
+} MODULE_SOURCE;
+
+static int open_module_candidate(CSOUND *csound, const char *candidate,
+                                 MODULE_SOURCE *source)
 {
-    char resolved[PATH_MAX];
-    if (access(path, R_OK) != 0) return NULL;
-#if defined(WIN32) && !defined(__CYGWIN__)
-    if (_fullpath(resolved, path, sizeof(resolved)) == NULL) return NULL;
+    struct stat info;
+    if (stat(candidate, &info) == 0) {
+#if defined(WIN32)
+        if ((info.st_mode & _S_IFMT) != _S_IFREG) return 0;
 #else
-    if (realpath(path, resolved) == NULL) return NULL;
+        if (!S_ISREG(info.st_mode)) return 0;
 #endif
-    return csoundStrdup(csound, resolved);
+    } else if (csound->OpenFileCallback_ == NULL) {
+        return 0;
+    }
+
+    char *path = csoundSourcePath(csound, candidate);
+    if (path == NULL) return 0;
+    CS_MODULE *cached = cs_hash_table_get(csound, csoundGetModuleState(csound)->modules, path);
+    if (cached == NULL || (!cached->is_loading && cached->ast == NULL)) {
+        source->handle = csound->FileOpen(csound, &source->stream, CSFILE_STD,
+                                          candidate, "rb", NULL, CSFTYPE_ORCHESTRA, 0);
+        if (source->handle == NULL) {
+            csound->Free(csound, path);
+            return 0;
+        }
+    }
+    source->path = path;
+    source->cached = cached;
+    return 1;
 }
 
-static char *relative_path(CSOUND *csound, const char *file, const char *path)
+static int open_relative_module(CSOUND *csound, const char *file, const char *name,
+                                MODULE_SOURCE *source)
 {
-    if (file == NULL) return NULL;
-    const char *slash = strrchr(file, '/');
-#if defined(WIN32) && !defined(__CYGWIN__)
-    const char *backslash = strrchr(file, '\\');
-    if (backslash != NULL && (slash == NULL || backslash > slash)) slash = backslash;
-#endif
-    if (slash == NULL) return NULL;
-    size_t prefix = slash - file + 1;
-    char *candidate = csound->Malloc(csound, prefix + strlen(path) + 1);
-    memcpy(candidate, file, prefix);
-    strcpy(candidate + prefix, path);
-    char *result = canonical_path(csound, candidate);
+    if (file == NULL) return 0;
+    char *directory = csound_get_directory_for_path(csound, file);
+    if (directory == NULL) return 0;
+    char *candidate = csound_concatenate_paths(csound, directory, name);
+    int found = open_module_candidate(csound, candidate, source);
     csound->Free(csound, candidate);
-    return result;
+    csound->Free(csound, directory);
+    return found;
 }
 
-static char *resolve_module_path(CSOUND *csound, const char *path)
+static int resolve_module_source(CSOUND *csound, const char *path, MODULE_SOURCE *source)
 {
-    if (path == NULL) return NULL;
+    if (path == NULL) return 0;
     MODULE_STATE *state = csoundGetModuleState(csound);
     char *name = unquote(csound, path);
     size_t length = strlen(name);
@@ -293,91 +317,92 @@ static char *resolve_module_path(CSOUND *csound, const char *path)
         name = csound->ReAlloc(csound, name, length + 5);
         strcpy(name + length, ".orc");
     }
-    char *result = NULL;
+    int found = 0;
     int absolute = name[0] == '/' || name[0] == '\\' ||
                    (strlen(name) > 1 && name[1] == ':');
-    if (absolute) result = canonical_path(csound, name);
-    else {
+    if (absolute) {
+        found = open_module_candidate(csound, name, source);
+    } else {
         if (state->current_module != NULL)
-            result = relative_path(csound, state->current_module->file_path, name);
-        if (result == NULL) result = relative_path(csound, csound->csdname, name);
-        char **paths = csoundGetSearchPathFromEnv(csound, "INCDIR");
-        for (int32_t i = 0; result == NULL && paths != NULL && paths[i] != NULL; ++i) {
-            size_t size = strlen(paths[i]) + strlen(name) + 2;
-            char *candidate = csound->Malloc(csound, size);
-            snprintf(candidate, size, "%s/%s", paths[i], name);
-            result = canonical_path(csound, candidate);
+            found = open_relative_module(csound, state->current_module->file_path,
+                                         name, source);
+        if (!found && state->csd_source != NULL) {
+            found = open_relative_module(csound, state->csd_source, name, source);
+        } else if (!found) {
+            const char *root = csound->csdname != NULL ? csound->csdname : csound->orchname;
+            if (root != NULL && strcmp(root, "*string*") != 0 && strcmp(root, "cmd-string") != 0) {
+                char *file = csoundSourcePath(csound, root);
+                found = open_relative_module(csound, file, name, source);
+                csound->Free(csound, file);
+            }
+        }
+        char **paths = !found ? csoundGetSearchPathFromEnv(csound, "INCDIR") : NULL;
+        for (int32_t i = 0; !found && paths != NULL && paths[i] != NULL; ++i) {
+            char *candidate = csound_concatenate_paths(csound, paths[i], name);
+            found = open_module_candidate(csound, candidate, source);
             csound->Free(csound, candidate);
         }
-        const char *fallbacks[] = {"./", "./lib/", "./modules/"};
-        for (int i = 0; result == NULL && i < 3; i++) {
-            size_t size = strlen(fallbacks[i]) + strlen(name) + 1;
-            char *candidate = csound->Malloc(csound, size);
-            snprintf(candidate, size, "%s%s", fallbacks[i], name);
-            result = canonical_path(csound, candidate);
+        const char *fallbacks[] = {".", "./lib", "./modules"};
+        for (size_t i = 0; !found && i < sizeof(fallbacks) / sizeof(fallbacks[0]); ++i) {
+            char *candidate = csound_concatenate_paths(csound, fallbacks[i], name);
+            found = open_module_candidate(csound, candidate, source);
             csound->Free(csound, candidate);
         }
     }
     csound->Free(csound, name);
-    return result;
+    return found;
 }
 
 CS_MODULE *csoundGetOrLoadModule(CSOUND *csound, const char *path)
 {
     initialize_module_system(csound);
     MODULE_STATE *state = csoundGetModuleState(csound);
-    char *file = resolve_module_path(csound, path);
-    if (file == NULL) {
+    MODULE_SOURCE source = {0};
+    if (!resolve_module_source(csound, path, &source)) {
         synterr(csound, Str("Module file not found: %s\n"), path);
         return NULL;
     }
-    CS_MODULE *module = cs_hash_table_get(csound, state->modules, file);
-    if (module != NULL) {
-        csound->Free(csound, file);
+    CS_MODULE *module = source.cached;
+    if (source.handle == NULL) {
+        csound->Free(csound, source.path);
         if (module->is_loading) {
             synterr(csound, Str("Circular import detected: %s\n"), module->file_path);
             return NULL;
         }
-        if (module->ast != NULL) return module;
-    } else {
-        const char *base = strrchr(file, '/');
-        const char *backslash = strrchr(file, '\\');
+        return module;
+    }
+
+    CORFIL *code = read_corefile(csound, source.stream, 0);
+    csoundFileClose(csound, source.handle, CSFILE_CLOSE_SYNC);
+    if (code == NULL) {
+        synterr(csound, Str("Could not read module file: %s\n"), source.path);
+        csound->Free(csound, source.path);
+        return NULL;
+    }
+    if (module == NULL) {
+        const char *base = strrchr(source.path, '/');
+        const char *backslash = strrchr(source.path, '\\');
         if (backslash != NULL && (base == NULL || backslash > base)) base = backslash;
-        base = base != NULL ? base + 1 : file;
-        module = create_module(csound, base);
+        module = create_module(csound, base != NULL ? base + 1 : source.path);
         char *extension = strrchr(module->name, '.');
         if (extension != NULL) *extension = '\0';
-        module->file_path = file;
-        cs_hash_table_put(csound, state->modules, file, module);
+        module->file_path = source.path;
+        cs_hash_table_put(csound, state->modules, module->file_path, module);
+    } else {
+        csound->Free(csound, source.path);
     }
-    FILE *fp = fopen(module->file_path, "rb");
-    char *code = NULL;
-    if (fp == NULL || fseek(fp, 0, SEEK_END) != 0) goto read_failed;
-    long size = ftell(fp);
-    if (size < 0 || fseek(fp, 0, SEEK_SET) != 0) goto read_failed;
-    code = csound->Malloc(csound, (size_t)size + 1);
-    size_t read = fread(code, 1, (size_t)size, fp);
-    if (ferror(fp) || read != (size_t)size) goto read_failed;
-    fclose(fp);
-    code[size] = '\0';
     CS_MODULE *previous = state->current_module;
     module->is_loading = true;
     state->current_module = module;
-    module->ast = csoundParseOrc(csound, code);
+    module->ast = csoundParseOrc(csound, code->body);
     state->current_module = previous;
     module->is_loading = false;
-    csound->Free(csound, code);
+    corfile_rm(csound, &code);
     if (module->ast == NULL) {
-        cs_hash_table_remove(csound, state->modules, module->file_path);
+        cs_hash_table_remove_owned(csound, state->modules, module->file_path);
         return NULL;
     }
     return module;
- read_failed:
-    if (fp != NULL) fclose(fp);
-    csound->Free(csound, code);
-    cs_hash_table_remove(csound, state->modules, module->file_path);
-    synterr(csound, Str("Could not read module file: %s\n"), module->file_path);
-    return NULL;
 }
 
 CS_VARIABLE *csoundFindModuleVariable(CSOUND *csound, CS_MODULE *module,
@@ -407,20 +432,82 @@ const CS_TYPE *csoundFindModuleType(CSOUND *csound, CS_MODULE *module,
 {
     if (module == NULL) return NULL;
     const CS_TYPE *type = cs_hash_table_get(csound, module->types, (char *)name);
-    return type != NULL ? type
-        : cs_hash_table_get(csound, module->type_bindings, (char *)name);
+    if (type == NULL && module->owner != NULL)
+        type = cs_hash_table_get(csound, module->owner->types, (char *)name);
+    if (type == NULL) type = cs_hash_table_get(csound, module->type_bindings, (char *)name);
+    if (type == NULL && module->owner != NULL)
+        type = cs_hash_table_get(csound, module->owner->type_bindings, (char *)name);
+    return type;
 }
 
 CONS_CELL *csoundFindModuleOpcodes(CSOUND *csound, CS_MODULE *module,
                                   const char *name)
 {
-    return module != NULL ? cs_hash_table_get(csound, module->opcodes, (char *)name) : NULL;
+    if (module == NULL) return NULL;
+    CONS_CELL *entries = cs_hash_table_get(csound, module->opcodes, (char *)name);
+    if (entries == NULL && module->owner != NULL)
+        entries = cs_hash_table_get(csound, module->owner->opcodes, (char *)name);
+    return entries;
+}
+
+/* Record uses, not just declarations. A previous edit may have compiled a
+   dependency without ever running it. The file graph is acyclic by construction. */
+static void require_dependency(CSOUND *csound, CS_MODULE_DEPENDENCIES *dependencies,
+                               CS_MODULE *source)
+{
+    if (PERF_ATOMIC_GET(source->init_state) == CS_MODULE_READY) return;
+    for (int32_t i = 0; i < dependencies->count; ++i)
+        if (dependencies->items[i] == source) return;
+    for (int32_t i = 0; i < source->import_count; ++i)
+        require_dependency(csound, dependencies, source->imports[i]);
+    dependencies->items = csound->ReAlloc(csound, dependencies->items,
+                          (dependencies->count + 1) * sizeof(*dependencies->items));
+    dependencies->items[dependencies->count++] = source;
+}
+
+void csoundRequireModule(CSOUND *csound, CS_MODULE *scope, CS_MODULE *source)
+{
+    if (scope == NULL || scope->owner == NULL || source == NULL || source == scope->owner)
+        return;
+    require_dependency(csound, &scope->required, source);
+    /* A later edit can call a root UDO without spelling the import. Record
+       only dependencies used in its body, even if the edit already has them. */
+    if (scope->checking_udo != NULL)
+        require_dependency(csound, &scope->checking_udo->required, source);
+}
+
+void csoundRequireModuleVariable(CSOUND *csound, CS_MODULE *scope,
+                                 const char *name, CS_VARIABLE *var)
+{
+    MODULE_STATE *state = csound->module_state;
+    if (scope == NULL || scope->owner == NULL || var == NULL ||
+        state == NULL || state->variable_owners == NULL) return;
+    char key[2 * sizeof(void *) + 3];
+    pointer_key(key, sizeof(key), var);
+    CS_MODULE *source = cs_hash_table_get(csound, state->variable_owners, key);
+    if (source == NULL) return;
+    if (scope->resolved_variables == NULL)
+        scope->resolved_variables = cs_hash_table_create(csound);
+    cs_hash_table_put(csound, scope->resolved_variables, (char *)name, var);
+    csoundRequireModule(csound, scope, source);
 }
 
 CS_MODULE *csoundFindModuleByAlias(CSOUND *csound, const char *alias)
 {
     CS_MODULE *module = csoundGetModuleState(csound)->current_module;
-    return module != NULL ? cs_hash_table_get(csound, module->aliases, (char *)alias) : NULL;
+    CS_MODULE *source = module != NULL
+        ? cs_hash_table_get(csound, module->aliases, (char *)alias) : NULL;
+    if (module != NULL && module->owner != NULL) {
+        if (source == NULL)
+            source = cs_hash_table_get(csound, module->owner->aliases, (char *)alias);
+        if (source != NULL) {
+            if (module->resolved_aliases == NULL)
+                module->resolved_aliases = cs_hash_table_create(csound);
+            cs_hash_table_put(csound, module->resolved_aliases, (char *)alias, source);
+            csoundRequireModule(csound, module, source);
+        }
+    }
+    return source;
 }
 
 char *csoundModuleInstrumentName(CSOUND *csound, CS_MODULE *module, const char *name)
@@ -444,6 +531,15 @@ static int bind_item(CSOUND *csound, CS_MODULE *target, CS_MODULE *source,
         return CSOUND_ERROR;
     }
     if (var != NULL) {
+        /* A selective rename or re-export still refers to the original variable. */
+        if (cs_hash_table_get(csound, source->varPool->table, (char *)name) == var) {
+            MODULE_STATE *state = csoundGetModuleState(csound);
+            if (state->variable_owners == NULL)
+                state->variable_owners = cs_hash_table_create(csound);
+            char key[2 * sizeof(void *) + 3];
+            pointer_key(key, sizeof(key), var);
+            cs_hash_table_put(csound, state->variable_owners, key, source);
+        }
         cs_hash_table_put(csound, csoundModuleBindings(csound, pool, 1),
                           (char *)local, var);
     }
@@ -459,22 +555,16 @@ int csoundProcessImportStatements(CSOUND *csound, CS_MODULE *source,
     CS_MODULE *target = csoundGetModuleState(csound)->current_module;
     if (target == NULL || source == NULL) return CSOUND_ERROR;
     tree->markup = source;
-    CS_IMPORT *info = csound->Calloc(csound, sizeof(*info));
-    info->is_wildcard = tree->type == IMPORT_TOKEN ||
+    csoundRequireModule(csound, target, source);
+    bool wildcard = tree->type == IMPORT_TOKEN ||
         (tree->right != NULL && tree->right->value != NULL &&
          strcmp(tree->right->value->lexeme, "*") == 0);
-    int32_t count = target->import_count++;
-    target->imports = csound->ReAlloc(csound, target->imports,
-                                      (count + 1) * sizeof(CS_MODULE *));
-    target->import_info = csound->ReAlloc(csound, target->import_info,
-                                          (count + 1) * sizeof(CS_IMPORT *));
-    target->imports[count] = source;
-    target->import_info[count] = info;
+    CS_HASH_TABLE *selected = record_import(csound, target, source, wildcard);
     if (tree->type == IMPORT_TOKEN) {
         const char *alias = tree->right != NULL ? tree->right->value->lexeme : source->name;
         cs_hash_table_put(csound, target->aliases, (char *)alias, source);
     }
-    if (info->is_wildcard) {
+    if (wildcard) {
         CS_HASH_TABLE *tables[] = {source->varPool->table, csoundModuleBindings(csound, source->varPool, 0),
                                   source->opcodes, source->types, source->type_bindings};
         for (int t = 0; t < 5; t++) {
@@ -488,11 +578,7 @@ int csoundProcessImportStatements(CSOUND *csound, CS_MODULE *source,
         for (TREE *item = tree->right; item != NULL; item = item->next) {
             const char *name = item->value->lexeme;
             const char *local = item->right != NULL ? item->right->value->lexeme : name;
-            info->items = csound->ReAlloc(csound, info->items,
-                                (info->item_count + 1) * sizeof(CS_IMPORT_ITEM));
-            CS_IMPORT_ITEM *binding = &info->items[info->item_count++];
-            binding->original_name = csoundStrdup(csound, name);
-            binding->local_name = csoundStrdup(csound, local);
+            if (selected != NULL) cs_hash_table_put(csound, selected, (char *)name, source);
             if (bind_item(csound, target, source, pool, name, local) != CSOUND_SUCCESS)
                 return CSOUND_ERROR;
         }
@@ -503,14 +589,14 @@ int csoundProcessImportStatements(CSOUND *csound, CS_MODULE *source,
 int csoundIsItemImportAllowed(CSOUND *csound, CS_MODULE *target,
                               CS_MODULE *source, const char *name)
 {
-    IGN(csound);
-    if (target == NULL || source == NULL) return 0;
-    for (int32_t i = 0; i < target->import_count; i++) {
-        if (target->imports[i] != source) continue;
-        CS_IMPORT *info = target->import_info[i];
-        if (info->is_wildcard) return 1;
-        for (int32_t j = 0; j < info->item_count; j++)
-            if (strcmp(info->items[j].original_name, name) == 0) return 1;
+    if (source == NULL) return 0;
+    for (; target != NULL; target = target->owner) {
+        for (int32_t i = 0; i < target->import_count; i++) {
+            if (target->imports[i] != source) continue;
+            CS_HASH_TABLE *selected = target->import_info[i];
+            if (selected == NULL || cs_hash_table_get(csound, selected, (char *)name))
+                return 1;
+        }
     }
     return 0;
 }
@@ -547,6 +633,7 @@ int csoundRegisterModuleType(CSOUND *csound, CS_MODULE *module,
     pointer_key(key, sizeof(key), type);
     cs_hash_table_put(csound, state->type_signatures, key, signature);
     cs_hash_table_put(csound, state->type_owners, key, module);
+    module->type_count++;
     cs_hash_table_put(csound, state->type_names, signature, (void *)type);
     cs_hash_table_put(csound, module->types, (char *)name, (void *)type);
     return 1;
@@ -561,6 +648,34 @@ CS_MODULE *csoundModuleTypeOwner(CSOUND *csound, const CS_TYPE *type)
     return cs_hash_table_get(csound, state->type_owners, key);
 }
 
+void csoundReportModuleTypeOrigins(CSOUND *csound, const char *signature)
+{
+    MODULE_STATE *state = csound->module_state;
+    if (signature == NULL || state == NULL || state->type_names == NULL) return;
+    const char *start = signature;
+    while ((start = strstr(start, ":#module_")) != NULL) {
+        const char *end = strchr(start, ';');
+        if (end == NULL) break;
+        char *key = cs_strndup(csound, start, (size_t)(end + 1 - start));
+        const CS_TYPE *type = cs_hash_table_get(csound, state->type_names, key);
+        csound->Free(csound, key);
+        start = end + 1;
+        if (type == NULL) continue;
+        CS_MODULE *scope = csoundModuleTypeOwner(csound, type);
+        if (scope == NULL) continue;
+        char *name = csoundFormatTypeName(csound, type->varTypeName, 0);
+        if (csoundModuleOwner(scope) == state->root_module) {
+            csoundMessageS(csound, CSOUNDMSG_ERROR, Str("    %s from root edit %d\n"),
+                           name, scope->id);
+        } else {
+            const char *source = scope->file_path != NULL ? scope->file_path : scope->name;
+            csoundMessageS(csound, CSOUNDMSG_ERROR, Str("    %s from module '%s'\n"),
+                           name, source);
+        }
+        csound->Free(csound, name);
+    }
+}
+
 void csoundUnregisterModuleType(CSOUND *csound, const CS_TYPE *type)
 {
     CS_MODULE *module = csoundModuleTypeOwner(csound, type);
@@ -571,13 +686,15 @@ void csoundUnregisterModuleType(CSOUND *csound, const CS_TYPE *type)
     char *signature = cs_hash_table_get(csound, state->type_signatures, key);
     const char *internal = type->varTypeName;
     char *name = cs_strndup(csound, internal + 1, strlen(internal) - 2);
-    if (cs_hash_table_get(csound, module->types, name) == type)
+    if (module->types != NULL && cs_hash_table_get(csound, module->types, name) == type)
         cs_hash_table_remove_owned(csound, module->types, name);
     csound->Free(csound, name);
     cs_hash_table_remove_owned(csound, state->type_names, signature);
     cs_hash_table_remove_owned(csound, state->type_owners, key);
     cs_hash_table_remove_owned(csound, state->type_signatures, key);
     csound->Free(csound, signature);
+    if (--module->type_count == 0 && module->types == NULL)
+        csound->Free(csound, module);
 }
 
 void csoundPublishModuleTypes(CSOUND *csound, CS_MODULE *scope)

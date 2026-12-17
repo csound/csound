@@ -1986,8 +1986,8 @@ static void varpool_merge(CSOUND *csound, ENGINE_STATE *current_state,
 
   CS_HASH_TABLE *bindings = csoundModuleBindings(csound, varPool, 0);
   if (bindings != NULL)
-    cs_hash_table_merge(csound, csoundModuleBindings(csound, current_state->varPool, 1),
-                        bindings);
+    csoundPublishBindings(csound, csoundModuleBindings(csound, current_state->varPool, 1),
+                          bindings);
   CS_VARIABLE *gVar = varPool->head;
   while (gVar != NULL) {
     CS_VARIABLE *var;
@@ -2179,8 +2179,8 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
     }
   }
 
+  int32_t hasUdo = 0;
   {
-    int32_t hasUdo = 0;
     for (current = engineState->instxtanchor.nxtinstxt;
          current != NULL; current = current->nxtinstxt) {
       if (current->opcode_info != NULL) {
@@ -2211,7 +2211,7 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   }
   /* inserts after all instruments are merged so
      that we get the correct number */
-  publish_udo_definitions(csound, engineState);
+  if (hasUdo) publish_udo_definitions(csound, engineState);
   insert_opcodes(csound, csound->opcodeInfo, current_state);
   /* now we need to patch up instr order */
   end = current_state->maxinsno;
@@ -2240,7 +2240,9 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   finish_instr_references(csound, engineState, 1);
   publish_imported_instruments(csound);
   named_instr_publish_numbers(csound);
-  csound_publish_latest_udos(csound);
+  /* Relocating existing templates changes instrument numbers, but cannot
+     change which definition of a user opcode is the most recent. */
+  if (hasUdo) csound_publish_latest_udos(csound);
   if (csound->oparms->numThreads > 1) {
     PERF_ATOMIC_ADD(csound->dag_changed, 1);
   }
@@ -2254,8 +2256,8 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
 
 static int32_t enginestate_free(CSOUND *csound, ENGINE_STATE *engineState) {
   cs_hash_table_free(csound, engineState->constantsPool);
-  /* Parsed trees and queued namespace versions can still borrow this pool.
-     Its variables share published memory and live until engine reset. */
+  /* The compiler reclaims the edit's pool after publication. The engine's
+     own variable descriptors continue to own the shared value storage. */
   if (engineState->instrumentNames != NULL) {
     CONS_CELL *values =
       cs_hash_table_values(csound, engineState->instrumentNames);
@@ -2412,24 +2414,27 @@ static void merge_engine_state(CSOUND *csound, ENGINE_STATE *engineState,
   enginestate_merge(csound, engineState);
   publish_modules(csound, csound->engineState.instrtxtp[0]);
   csoundPublishModuleTypes(csound, typetable->module);
-  csoundFinishModuleUpdate(csound, typetable->module_update, 1);
-  typetable->module_update = NULL;
+  PERF_ATOMIC_SET(typetable->module->published, 1);
   enginestate_free(csound, engineState);
   free_typetable(csound, typetable);
 }
 
-static void run_merged_global_init(CSOUND *csound, OPDS *ids) {
-  /* run global i-time code, which before the start waits for it */
+static int32_t run_merged_global_init(CSOUND *csound, OPDS *ids) {
+  /* A module init error occurs after publication. Never discard the merged
+     state, and keep the existing status convention for ordinary root code. */
+  int32_t error = 0;
   if (csound->engineStatus & CS_STATE_COMP)
-    init0(csound);
+    error = init0(csound);
   csound->ids = ids;
+  return error == CSOUND_INITIALIZATION ? CSOUND_INITIALIZATION : CSOUND_SUCCESS;
 }
 
 /** Merge and Dispose of engine state and type table,
     and run global i-time code
 */
-void merge_state(CSOUND *csound, ENGINE_STATE *engineState,
+int32_t merge_state(CSOUND *csound, ENGINE_STATE *engineState,
                  TYPE_TABLE *typetable, OPDS *ids) {
+  volatile int32_t result = CSOUND_INITIALIZATION;
   INIT_LANDING landing;
   int32_t landed = init_landing_push(csound, &landing);
   if (csound->init_pass_threadlock)
@@ -2440,16 +2445,18 @@ void merge_state(CSOUND *csound, ENGINE_STATE *engineState,
       (void)dag_publish_active_snapshot_locked(csound);
 #endif
     merge_engine_state(csound, engineState, typetable);
-    run_merged_global_init(csound, ids);
+    result = run_merged_global_init(csound, ids);
   }
   if (csound->init_pass_threadlock)
     csoundUnlockMutex(csound->init_pass_threadlock);
   if (landed)
     init_landing_pop(&landing);
+  return result;
 }
 
-void merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
+int32_t merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
                           TYPE_TABLE *typetable, OPDS *ids) {
+  volatile int32_t result = CSOUND_INITIALIZATION;
   INIT_LANDING landing;
   int32_t landed;
   volatile int32_t allocLocked = 0;
@@ -2482,7 +2489,7 @@ void merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
     csoundSpinUnLock(&csound->alloc_spinlock);
     allocLocked = 0;
     /* Global i-time opcodes may acquire the allocation lock themselves. */
-    run_merged_global_init(csound, ids);
+    result = run_merged_global_init(csound, ids);
   }
   if (csound->init_pass_threadlock)
     csoundUnlockMutex(csound->init_pass_threadlock);
@@ -2492,6 +2499,7 @@ void merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
   if (compile != NULL)
     compile->enabled = canRecover;
 #endif
+  return result;
 }
 
 typedef struct init_getter_use {
@@ -2703,7 +2711,7 @@ static int32_t compile_definitions(CSOUND *csound, TREE *root,
         goto invalid;
       }
       csoundModuleInstrument(csound, instrtxt)->module = csoundModuleOwner(scope);
-      csoundModuleInstrument(csound, instrtxt)->aliases = typeTable->module_aliases;
+      csoundModuleInstrument(csound, instrtxt)->bindings = scope;
       prvinstxt = prvinstxt->nxtinstxt = instrtxt;
 
       /* Handle Inserting into CSOUND here by checking ids (name or
@@ -2788,7 +2796,7 @@ static int32_t compile_definitions(CSOUND *csound, TREE *root,
       instrtxt = create_instrument(csound, current, engineState, typeTable);
       if (UNLIKELY(instrtxt == NULL)) goto invalid;
       csoundModuleInstrument(csound, instrtxt)->module = csoundModuleOwner(scope);
-      csoundModuleInstrument(csound, instrtxt)->aliases = typeTable->module_aliases;
+      csoundModuleInstrument(csound, instrtxt)->bindings = scope;
       prvinstxt = prvinstxt->nxtinstxt = instrtxt;
       opname = current->left->value->lexeme;
       OPCODINFO *opinfo = current->left->markup;
@@ -2819,13 +2827,13 @@ static int32_t compile_definitions(CSOUND *csound, TREE *root,
     case FROM_TOKEN: {
       CS_MODULE *module = current->markup;
       if (module == NULL) goto invalid;
-      if (!module->is_compiled && module->instr0 == NULL) {
+      if (module->instr0 == NULL) {
         TYPE_TABLE *module_types = module->ast->markup;
         module_types->instr0LocalPool->parent = module->varPool;
         INSTRTXT *init = create_global_instrument(csound, module->ast->next,
                               engineState, module_types->instr0LocalPool);
         csoundModuleInstrument(csound, init)->module = module;
-        csoundModuleInstrument(csound, init)->aliases = module_types->module_aliases;
+        csoundModuleInstrument(csound, init)->bindings = module;
         init->insname = csound->Malloc(csound, 48);
         snprintf(init->insname, 48, "#module_%d_init", module->id);
         module->instr0 = init;
@@ -2833,10 +2841,6 @@ static int32_t compile_definitions(CSOUND *csound, TREE *root,
         named_instr_alloc(csound, init->insname, init, -1, engineState, 0);
         if (compile_definitions(csound, module->ast, engineState, global_init,
                                  references) != CSOUND_SUCCESS) goto invalid;
-        CS_MODULE_INSTRUMENT *globals = csoundModuleInstrument(csound, global_init);
-        globals->dependencies = csound->ReAlloc(csound, globals->dependencies,
-                                (globals->dependency_count + 1) * sizeof(CS_MODULE *));
-        globals->dependencies[globals->dependency_count++] = module;
         while (prvinstxt->nxtinstxt != NULL) prvinstxt = prvinstxt->nxtinstxt;
       }
       break;
@@ -2861,8 +2865,12 @@ static int32_t compile_definitions(CSOUND *csound, TREE *root,
 
 static void publish_modules(CSOUND *csound, INSTRTXT *global_init) {
   CS_MODULE_INSTRUMENT *scope = csoundModuleInstrument(csound, global_init);
-  for (int32_t i = 0; i < scope->dependency_count; i++)
-    scope->dependencies[i]->is_compiled = true;
+  for (int32_t i = 0; i < scope->dependencies.count; ++i) {
+    CS_MODULE *module = scope->dependencies.items[i];
+    if (PERF_ATOMIC_GET(module->init_state) == CS_MODULE_UNPUBLISHED) {
+      PERF_ATOMIC_SET(module->init_state, CS_MODULE_PUBLISHED);
+    }
+  }
 }
 
 static void print_instr(CSOUND *csound, INSTRTXT *tp, ENGINE_STATE *e);
@@ -2878,6 +2886,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
   INSTRTXT *global_init;
   COMPILE_REFERENCE *references = NULL;
   int32_t plansBuilt = 0;
+  volatile int32_t result = CSOUND_SUCCESS;
 
   if (current == NULL) {
     csound->Message(csound, Str("Error: root is NULL in csound_compile_tree\n"));
@@ -2887,6 +2896,25 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
   if (typeTable == NULL) {
     csound->Message(csound, Str("Error: missing TYPE_TABLE on AST root\n"));
     return CSOUND_ERROR;
+  }
+
+  /* The next asynchronous merge is ordered behind its producer. A synchronous
+     caller cannot wait here: it may also be responsible for draining the queue. */
+  CS_MODULE *scope = typeTable->module;
+  for (int32_t i = 0; scope != NULL && i < scope->required.count; ++i) {
+    CS_MODULE *module = scope->required.items[i];
+    int32_t state = PERF_ATOMIC_GET(module->init_state);
+    if (state == CS_MODULE_FAILED) {
+      csound->ErrorMsg(csound, Str("Module initialization failed: %s\n"),
+                       module->file_path);
+      return CSOUND_INITIALIZATION;
+    }
+    if (!async && (state == CS_MODULE_INITIALIZING ||
+                   (state == CS_MODULE_UNPUBLISHED && module->instr0 != NULL))) {
+      csound->ErrorMsg(csound, Str("Module initialization pending: %s\n"),
+                       module->file_path);
+      return CSOUND_ERROR;
+    }
   }
 
   /* Advance past sentinel header node only if this node is the synthetic head
@@ -2956,8 +2984,13 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
   }
 
 
-  csoundModuleInstrument(csound, global_init)->module = csoundModuleOwner(typeTable->module);
-  csoundModuleInstrument(csound, global_init)->aliases = typeTable->module_aliases;
+  CS_MODULE_INSTRUMENT *globals = csoundModuleInstrument(csound, global_init);
+  globals->module = csoundModuleOwner(scope);
+  globals->bindings = scope;
+  if (scope != NULL) {
+    globals->dependencies = scope->required;
+    scope->required = (CS_MODULE_DEPENDENCIES){0};
+  }
   if (compile_definitions(csound, root, engineState, global_init,
                            &references) != CSOUND_SUCCESS) goto invalid;
   root->markup = NULL;
@@ -2988,7 +3021,8 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
   }
   plansBuilt = 1;
 
-  csoundAcceptModuleUpdate(typeTable->module_update);
+  if (firstCompilation || !async)
+    csoundAcceptModuleUpdate(csound, scope);
 
   if (engineState != &csound->engineState) {
     OPDS *ids = csound->ids;
@@ -3003,7 +3037,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       if (csound->oparms->realtime && csound->realtime_locks_initialized) {
         /* A synchronous background caller needs the same publication lock
            as the realtime init queue. Rendering only tries this spinlock. */
-        merge_state_realtime(csound, engineState, typeTable, ids);
+        result = merge_state_realtime(csound, engineState, typeTable, ids);
       } else {
         /* now add the instruments with names, assigning them fake instr numbers */
         named_instr_assign_numbers(csound, engineState);
@@ -3012,7 +3046,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
           int32_t apiLanded = init_landing_push(csound, &apiLanding);
           csoundLockMutex(csound->API_lock);
           if (!apiLanded || setjmp(apiLanding.target) == 0) {
-            merge_state(csound, engineState, typeTable, ids);
+            result = merge_state(csound, engineState, typeTable, ids);
           }
           csoundUnlockMutex(csound->API_lock);
           if (apiLanded)
@@ -3035,6 +3069,10 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
                                            "async queue is full or busy\n"));
         goto invalid;
       }
+      /* Admission can fail. Do not expose bindings until the queue owns the
+         edit. The merge may already have released typeTable, but only this
+         compiler can collect the scope, starting with its next parse. */
+      csoundAcceptModuleUpdate(csound, scope);
       commit_provisional_structs(csound, &retained);
       release_provisional_instrs(csound, &retainedInstrs);
     }
@@ -3083,8 +3121,8 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
     named_instr_publish_numbers(csound);
     publish_modules(csound, csound->instr0);
     csoundPublishModuleTypes(csound, typeTable->module);
-    csoundFinishModuleUpdate(csound, typeTable->module_update, 1);
-    typeTable->module_update = NULL;
+    typeTable->instr0LocalPool->parent = engineState->varPool;
+    PERF_ATOMIC_SET(scope->published, 1);
     CS_VARIABLE *var;
     var = csoundFindVariableWithName(csound, engineState->varPool, "sr");
     if (var && var->memBlock) {
@@ -3138,25 +3176,24 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
     release_provisional_instrs(csound, &typeTable->retainedInstrs);
     free_typetable(csound, typeTable);
   }
-  return CSOUND_SUCCESS;
+  return result;
 
  invalid:
   csound->synterrcnt = 0;
   root->markup = NULL;
-  csoundFinishModuleUpdate(csound, typeTable->module_update, 0);
-  typeTable->module_update = NULL;
   for (INSTRTXT *instrument = engineState->instxtanchor.nxtinstxt;
        instrument != NULL; instrument = instrument->nxtinstxt) {
     CS_MODULE *module = csoundModuleInstrument(csound, instrument)->module;
     if (module != NULL && module != csoundGetModuleState(csound)->root_module &&
-        !module->is_compiled) {
-      cs_hash_table_remove(csound, csoundGetModuleState(csound)->modules, module->file_path);
+        PERF_ATOMIC_GET(module->init_state) == CS_MODULE_UNPUBLISHED) {
+      cs_hash_table_remove_owned(csound, csoundGetModuleState(csound)->modules, module->file_path);
       module->instr0 = NULL;
     }
   }
   finish_compile_references(csound, references, 1, plansBuilt);
   if (engineState != &csound->engineState) {
     discard_compile_state(csound, engineState);
+    scope->varPool = NULL;  /* Discarded with the unmerged engine state. */
   } else {
     finish_instr_references(csound, engineState, 0);
     csound->instr0 = previousInstr0;
@@ -3174,6 +3211,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
   /* Release only structs and instruments no other live parsed tree or committed compile owns. */
   release_provisional_structs(csound, &typeTable->retainedStructs);
   release_provisional_instrs(csound, &typeTable->retainedInstrs);
+  csoundDiscardModuleUpdate(csound, scope);
   free_typetable(csound, typeTable);
   return CSOUND_ERROR;
 }
@@ -3263,7 +3301,9 @@ int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async) {
     csoundWasiSwapCompileJumpContext(previous);
     if (scope != NULL) {
       csoundWasiSwapAllocScope(previousScope);
-      csoundWasiFinishAllocScope(scope, retVal != CSOUND_SUCCESS);
+      /* A failed initializer can belong to an already published edit. */
+      csoundWasiFinishAllocScope(scope, retVal != CSOUND_SUCCESS &&
+                                       retVal != CSOUND_INITIALIZATION);
       csound->Free(csound, scope);
     }
     return retVal;
@@ -3494,7 +3534,7 @@ static void instr_prep(CSOUND *csound, INSTRTXT *tp, ENGINE_STATE *engineState)
       csound->Message(csound, "\n");
   }
 
-  csoundModuleInstrument(csound, tp)->aliases = NULL;
+  csoundModuleInstrument(csound, tp)->bindings = NULL;
 }
 
 /* build pool of floating const values  */
@@ -3621,9 +3661,12 @@ static ARG *create_arg(CSOUND *csound, INSTRTXT *ip, char *s,
     if (var != NULL && (ip->varPool == engineState->varPool ||
                        ip->varPool == csound->engineState.varPool)) arg->type = ARG_GLOBAL;
     CS_MODULE *source = NULL;
-    if (var == NULL && dot != NULL && scope->module != NULL)
-      source = cs_hash_table_get(csound, scope->aliases != NULL
-                                          ? scope->aliases : scope->module->aliases, base);
+    CS_MODULE *bindings = scope->bindings;
+    if (var == NULL && dot != NULL && bindings != NULL) {
+      CS_HASH_TABLE *aliases = bindings->owner == NULL ? bindings->aliases
+                                                       : bindings->resolved_aliases;
+      if (aliases != NULL) source = cs_hash_table_get(csound, aliases, base);
+    }
     if (source != NULL) {
       const char *member = dot + 1;
       const char *path = strchr(member, '.');
@@ -3635,7 +3678,10 @@ static ARG *create_arg(CSOUND *csound, INSTRTXT *ip, char *s,
       arg->type = ARG_GLOBAL;
     } else if (var == NULL) {
       arg->type = ARG_GLOBAL;
-      if (scope->module != NULL && scope->module != csoundGetModuleState(csound)->root_module)
+      if (bindings != NULL && bindings->resolved_variables != NULL)
+        var = cs_hash_table_get(csound, bindings->resolved_variables, base);
+      if (var == NULL && scope->module != NULL &&
+          scope->module != csoundGetModuleState(csound)->root_module)
         var = csoundFindModuleVariable(csound, scope->module, base);
       if (var == NULL && (scope->module == NULL ||
                          scope->module == csoundGetModuleState(csound)->root_module)) {
