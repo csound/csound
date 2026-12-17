@@ -25,6 +25,10 @@
 #include "emugens_common.h"
 #include "csound_smoothing.h"
 #include "interlocks.h"
+#include "entry.h"
+#if defined(__AVX2__) && defined(USE_DOUBLE)
+#include <immintrin.h>
+#endif
 
 #define LOG001 ((cs_double)-6.907755278982137)
 #define LAG_COEFFICIENT(coeff, time, rate) do { \
@@ -371,6 +375,274 @@ lagud_a(CSOUND *csound, LagUD *p) {
     return OK;
 }
 
+
+
+// ------------------------- VUdb ---------------------------
+
+/*
+
+  kout vudb asig, kup=0.05, kdown=0.5, ihp=10
+
+  Equivalent to lagud(dbamp(rms(asig, ihp) + 1e-12), kup, kdown).
+
+  kup and kdown are optional k-rate inputs defaulting to -1:
+    - if kup >= 0 and kdown < 0, kdown = kup * 10;
+    - if kup < 0 and kdown < 0, kup = 0.05 and kdown = kup * 10;
+    - if kup < 0 and kdown >= 0, kup = kdown / 10;
+    - if kup == 0, kup = 0.01;
+    - if kdown == 0, kdown = kup * 10.
+  If ihp is 0, it is set to 10.
+
+*/
+
+typedef struct {
+    OPDS h;
+    cs_float *out, *asig, *kup, *kdown, *ihp;
+    RMS rms_state;
+    cs_double fast_energy;
+    cs_float rms_out;
+    cs_float ihp_val, istor_val;
+    cs_float lagu, lagd;
+    cs_double y1, sr;
+    CS_SMOOTH_COEFF up, down;
+    CS_SMOOTH_CORRECTION_FIELD
+    int32_t started;
+    int32_t fast_mode;
+} VUDB;
+
+
+#ifndef USE_FLOAT
+/* Keep the fused detector in its raw-energy fast path only while all
+   intermediate values are comfortably inside the cs_double range. Blocks
+   with extreme amplitudes or tiny weights use the full RMS implementation,
+   which tracks the mantissa exponent separately. */
+#define VUDB_FAST_INPUT_MAX    (cs_double)1e100
+#define VUDB_FAST_INPUT_MIN    (cs_double)1e-100
+#define VUDB_FAST_ENERGY_MAX   (cs_double)1e205
+#define VUDB_FAST_ENERGY_FLOOR (cs_double)1e-280
+#define VUDB_FAST_MIN_C1       (cs_double)1e-30
+
+static void vudb_fast_to_rms(VUDB *p) {
+    RMS_ENERGY *e = &p->rms_state.energy;
+    if (p->fast_energy > 0.0 && isfinite(p->fast_energy)) {
+        int exponent = 0;
+        cs_double value = frexp(p->fast_energy, &exponent);
+        e->value = value;
+        e->correction = 0.0;
+        e->exponent = exponent;
+    } else {
+        e->value = 0.0;
+        e->correction = 0.0;
+        e->exponent = 0;
+    }
+    p->fast_mode = 0;
+}
+
+static void vudb_update_rms(CSOUND *csound, VUDB *p) {
+    p->rms_state.h.insdshead = p->h.insdshead;
+    p->rms_state.asig = p->asig;
+    if (UNLIKELY(!p->fast_mode)) {
+        rms(csound, &p->rms_state);
+        return;
+    }
+
+    const cs_double c1 = p->rms_state.coefficients.c1;
+    if (c1 == 0.0) {
+        p->rms_out = (cs_float)sqrt(p->fast_energy);
+        return;
+    }
+    const cs_double old_energy = p->fast_energy;
+    if (UNLIKELY(!(c1 >= VUDB_FAST_MIN_C1 && c1 < 1.0) ||
+                 !(old_energy == 0.0 ||
+                   (old_energy >= VUDB_FAST_ENERGY_FLOOR &&
+                    old_energy <= VUDB_FAST_ENERGY_MAX)))) {
+        vudb_fast_to_rms(p);
+        rms(csound, &p->rms_state);
+        return;
+    }
+
+    const cs_float *restrict asig = p->asig;
+    uint32_t nsmps = CS_KSMPS;
+    const uint32_t early = p->h.insdshead->ksmps_no_end;
+    if (UNLIKELY(early)) nsmps -= early;
+    const uint32_t offset = p->h.insdshead->ksmps_offset;
+
+    const cs_double c2 = p->rms_state.coefficients.c2;
+    const cs_double c2_2 = c2 * c2;
+    const cs_double c2_3 = c2_2 * c2;
+    const cs_double c2_4 = c2_2 * c2_2;
+    cs_double sum = 0.0;
+    cs_double maxabs = 0.0;
+    cs_double decay;
+    uint32_t k = nsmps;
+
+#if defined(__AVX2__) && defined(USE_DOUBLE)
+    const __m256d step = _mm256_set1_pd(c2_4);
+    const __m256d sign = _mm256_set1_pd(-0.0);
+    __m256d weights = _mm256_set_pd(1.0, c2, c2_2, c2_3);
+    __m256d acc = _mm256_setzero_pd();
+    __m256d vmax = _mm256_setzero_pd();
+    while (k - offset >= 4) {
+        k -= 4;
+        const __m256d x = _mm256_loadu_pd(&asig[k]);
+        const __m256d x2 = _mm256_mul_pd(x, x);
+        const __m256d ax = _mm256_andnot_pd(sign, x);
+        vmax = _mm256_max_pd(vmax, ax);
+        acc = _mm256_add_pd(acc, _mm256_mul_pd(weights, x2));
+        weights = _mm256_mul_pd(weights, step);
+    }
+    cs_double w[4];
+    _mm256_storeu_pd(w, weights);
+    const __m128d acc_lo = _mm256_castpd256_pd128(acc);
+    const __m128d acc_hi = _mm256_extractf128_pd(acc, 1);
+    const __m128d acc_sum = _mm_add_pd(acc_lo, acc_hi);
+    sum = _mm_cvtsd_f64(_mm_add_sd(acc_sum, _mm_unpackhi_pd(acc_sum, acc_sum)));
+    const __m128d max_lo = _mm256_castpd256_pd128(vmax);
+    const __m128d max_hi = _mm256_extractf128_pd(vmax, 1);
+    const __m128d max_pair = _mm_max_pd(max_lo, max_hi);
+    maxabs = _mm_cvtsd_f64(_mm_max_sd(max_pair, _mm_unpackhi_pd(max_pair, max_pair)));
+    decay = w[3];
+    const uint32_t rem = k - offset;
+    for (uint32_t j = 0; j < rem; j++) {
+        const cs_double x = (cs_double)asig[k - 1 - j];
+        const cs_double ax = fabs(x);
+        if (ax > maxabs) maxabs = ax;
+        sum += w[3 - j] * x * x;
+    }
+    for (uint32_t j = 0; j < rem; j++)
+        decay *= c2;
+#else
+    cs_double w[4] = { c2_3, c2_2, c2, 1.0 };
+    const cs_double step = c2_4;
+    while (k - offset >= 4) {
+        k -= 4;
+        const cs_double x0 = (cs_double)asig[k];
+        const cs_double x1 = (cs_double)asig[k + 1];
+        const cs_double x2 = (cs_double)asig[k + 2];
+        const cs_double x3 = (cs_double)asig[k + 3];
+        cs_double ax = fabs(x0); if (ax > maxabs) maxabs = ax;
+        ax = fabs(x1); if (ax > maxabs) maxabs = ax;
+        ax = fabs(x2); if (ax > maxabs) maxabs = ax;
+        ax = fabs(x3); if (ax > maxabs) maxabs = ax;
+        sum += w[0] * x0 * x0 + w[1] * x1 * x1 +
+               w[2] * x2 * x2 + w[3] * x3 * x3;
+        w[0] *= step; w[1] *= step; w[2] *= step; w[3] *= step;
+    }
+    decay = w[3];
+    const uint32_t rem = k - offset;
+    for (uint32_t j = 0; j < rem; j++) {
+        const cs_double x = (cs_double)asig[k - 1 - j];
+        const cs_double ax = fabs(x);
+        if (ax > maxabs) maxabs = ax;
+        sum += w[3 - j] * x * x;
+    }
+    for (uint32_t j = 0; j < rem; j++)
+        decay *= c2;
+#endif
+
+    const cs_double energy = old_energy * decay + c1 * sum;
+    if (UNLIKELY((maxabs > 0.0 && maxabs < VUDB_FAST_INPUT_MIN) ||
+                 maxabs > VUDB_FAST_INPUT_MAX ||
+                 !isfinite(energy) || energy < 0.0)) {
+        p->fast_energy = old_energy;
+        vudb_fast_to_rms(p);
+        rms(csound, &p->rms_state);
+        return;
+    }
+    p->fast_energy = energy < VUDB_FAST_ENERGY_FLOOR ? 0.0 : energy;
+    p->rms_out = (cs_float)sqrt(p->fast_energy);
+}
+#else
+static void vudb_update_rms(CSOUND *csound, VUDB *p) {
+    p->rms_state.h.insdshead = p->h.insdshead;
+    p->rms_state.asig = p->asig;
+    rms(csound, &p->rms_state);
+}
+#endif
+
+
+static int32_t vudb_init(CSOUND *csound, VUDB *p) {
+    cs_float ihp = *p->ihp;
+    if (ihp == FL(0.0))
+        ihp = FL(10.0);
+    p->ihp_val = ihp;
+    p->istor_val = FL(0.0);
+    memset(&p->rms_state, 0, sizeof(p->rms_state));
+    p->rms_state.h.insdshead = p->h.insdshead;
+    p->rms_state.asig = p->asig;
+    p->rms_state.ihp = &p->ihp_val;
+    p->rms_state.istor = &p->istor_val;
+    p->rms_state.kr = &p->rms_out;
+    if (UNLIKELY(rmsset(csound, &p->rms_state) != OK))
+        return NOTOK;
+    p->fast_energy = 0.0;
+#ifndef USE_FLOAT
+    p->fast_mode = 1;
+#else
+    p->fast_mode = 0;
+#endif
+
+    p->lagu = -1;
+    p->lagd = -1;
+    p->y1 = FL(0.0);
+    CS_SMOOTH_INIT(p->up, FL(0.0));
+    p->down = p->up;
+    CS_SMOOTH_RESET(p);
+    p->started = 0;
+    p->sr = CS_EKR;
+    return OK;
+}
+
+
+static int32_t vudb_perf(CSOUND *csound, VUDB *p) {
+    cs_float kup = *p->kup;
+    cs_float kdown = *p->kdown;
+
+    if (UNLIKELY(!(kup == FL(-1.0) || kup >= FL(0.0)) ||
+                 !(kdown == FL(-1.0) || kdown >= FL(0.0)))) {
+        return PERFERR("vudb: kup and kdown must be -1 or non-negative\n");
+    }
+    if (kup >= FL(0.0) && kdown < FL(0.0)) {
+        kdown = kup * FL(10.0);
+    } else if (kup < FL(0.0) && kdown < FL(0.0)) {
+        kup = FL(0.05);
+        kdown = kup * FL(10.0);
+    } else if (kup < FL(0.0) && kdown >= FL(0.0)) {
+        kup = kdown / FL(10.0);
+    }
+    if (kup == FL(0.0))
+        kup = FL(0.01);
+    if (kdown == FL(0.0))
+        kdown = kup * FL(10.0);
+
+    vudb_update_rms(csound, p);
+    cs_float amp = p->rms_out + FL(1e-12);
+    cs_float y0 = (cs_float)(LOG(FABS(amp)) / LOG10D20);
+    cs_double y1;
+
+    if (UNLIKELY(!isfinite(y0))) {
+        return PERFERRF("Non-finite value detected: %f\n", y0);
+    }
+
+    if (LIKELY(p->started))
+        y1 = p->y1;
+    else {
+        p->started = 1;
+        y1 = y0;
+    }
+
+    if (kup != p->lagu || kdown != p->lagd) {
+        LAG_COEFFICIENT(p->up, kup, p->sr);
+        p->lagu = kup;
+        LAG_COEFFICIENT(p->down, kdown, p->sr);
+        p->lagd = kdown;
+    }
+    const CS_SMOOTH_COEFF coeff = y0 > y1 ? p->up : p->down;
+    CS_SMOOTH_ADVANCE(y1, p->correction, y0, coeff);
+    p->y1 = y1;
+    *p->out = (cs_float)y1;
+    return OK;
+}
 
 
 /* ------------------ Trig -------------------------
@@ -764,7 +1036,10 @@ static OENTRY scugens_localops[] = {
      (SUBR)phasor_init, (SUBR)phasor_a_kk }, /* alias */
 
     {"trigphasor", S(Phasor), 0,  "a", "kkkkO",
-     (SUBR)phasor_init, (SUBR)phasor_a_kk }
+     (SUBR)phasor_init, (SUBR)phasor_a_kk },
+
+    {"vudb", S(VUDB), 0, "k", "aJJo",
+     (SUBR)vudb_init, (SUBR)vudb_perf }
 };
 
 LINKAGE_BUILTIN(scugens_localops)
