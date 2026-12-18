@@ -2,7 +2,7 @@
 description = "init(str, capacity) rejects a negative capacity"
 [expect]
 exit = 1
-stderr = ["init: invalid string capacity"]
+stderr = ["init: string capacity must be between 0 and 4294967294 bytes, got -1"]
 </CsTest>
 <CsoundSynthesizer>
 <CsOptions>

@@ -229,7 +229,9 @@ int32_t strinit_opcode(CSOUND *csound, STRINIT_OP *p)
 
   if (UNLIKELY(!(requested >= 0.0 &&
                  requested <= (cs_double) (MAX_STRINGDAT_SIZE - 1))))
-    return csound->InitError(csound, Str("init: invalid string capacity\n"));
+    return csound->InitError(csound,
+        Str("init: string capacity must be between 0 and %u bytes, got %g\n"),
+        (unsigned int) (MAX_STRINGDAT_SIZE - 1), (double) requested);
   capacity = (size_t) (requested + 0.5);
   if (capacity == 0)
     capacity = 1;
@@ -237,7 +239,10 @@ int32_t strinit_opcode(CSOUND *csound, STRINIT_OP *p)
   if (text != NULL) {
     size_t len = strlen(text);
     if (UNLIKELY(len >= (size_t) (MAX_STRINGDAT_SIZE - 1)))
-      return csound->InitError(csound, Str("init: string too long\n"));
+      return csound->InitError(csound,
+          Str("init: initial string exceeds the maximum string size "
+              "(%u bytes)\n"),
+          (unsigned int) (MAX_STRINGDAT_SIZE - 1));
     textBytes = len + 1;
   }
   if (capacity < textBytes)
@@ -247,7 +252,9 @@ int32_t strinit_opcode(CSOUND *csound, STRINIT_OP *p)
   if (dest->data == NULL || dest->refcount == -1) {
     char *data = (char *) csound->Calloc(csound, capacity);
     if (UNLIKELY(data == NULL))
-      return csound->InitError(csound, Str("init: memory allocation failure\n"));
+      return csound->InitError(csound,
+          Str("init: failed to allocate %zu bytes for the string buffer\n"),
+          capacity);
     if (text != NULL)
       memcpy(data, text, textBytes);
     else
@@ -261,7 +268,8 @@ int32_t strinit_opcode(CSOUND *csound, STRINIT_OP *p)
       char *data = (char *) csound->ReAlloc(csound, dest->data, capacity);
       if (UNLIKELY(data == NULL))
         return csound->InitError(csound,
-                                 Str("init: memory allocation failure\n"));
+            Str("init: failed to allocate %zu bytes for the string buffer\n"),
+            capacity);
       dest->data = data;
       dest->size = capacity;
     }

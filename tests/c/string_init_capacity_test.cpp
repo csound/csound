@@ -136,4 +136,29 @@ TEST_F(StringInitCapacityTests, SmallerCapacityStillGrowsInPerf)
     EXPECT_GT(allocations.count, 0u);
     EXPECT_EQ(0, csoundErrCnt(csound));
 }
+
+TEST_F(StringInitCapacityTests, LegacyStatementFormReservesCapacity)
+{
+    start("  SBuffer init \"\", 100\n");
+    AllocationProbe allocations(csound);
+    csoundEventString(csound, "i 1 0 10", 0);
+    ASSERT_EQ(0, csoundPerformKsmps(csound));
+    allocations.count = 0;
+    ASSERT_EQ(0, csoundPerformKsmps(csound));
+    EXPECT_EQ(0u, allocations.count);
+    EXPECT_EQ(0, csoundErrCnt(csound));
+}
+
+TEST_F(StringInitCapacityTests, SelfAliasInitReservesAfterGrowth)
+{
+    start("  SBuffer = init(\"keep\", 50)\n"
+          "  SBuffer = init(SBuffer, 100)\n");
+    AllocationProbe allocations(csound);
+    csoundEventString(csound, "i 1 0 10", 0);
+    ASSERT_EQ(0, csoundPerformKsmps(csound));
+    allocations.count = 0;
+    ASSERT_EQ(0, csoundPerformKsmps(csound));
+    EXPECT_EQ(0u, allocations.count);
+    EXPECT_EQ(0, csoundErrCnt(csound));
+}
 }

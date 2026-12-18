@@ -33,6 +33,22 @@ instr 1
     prints "init with zero capacity changed the initial string\n"
     exitnow 1
   endif
+  Slegacy init "", 100
+  if strcmp(Slegacy, "") != 0 then
+    prints "init statement form with capacity changed an empty string\n"
+    exitnow 1
+  endif
+  Sself = init("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", 4)
+  Sself = init(Sself, 100)
+  if strcmp(Sself, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != 0 then
+    prints "init of a string from itself changed its text\n"
+    exitnow 1
+  endif
+  Sself = init(Sself, 4)
+  if strcmp(Sself, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != 0 then
+    prints "init of a string from itself changed its text when shrinking the request\n"
+    exitnow 1
+  endif
   prints "string init capacity passed\n"
 endin
 </CsInstruments>

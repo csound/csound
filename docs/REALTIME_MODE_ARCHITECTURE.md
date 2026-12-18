@@ -361,7 +361,8 @@ A string variable can reserve buffer space at initialization with
 `Sdst = init(str, capacity)`, where `capacity` is the minimum buffer size in
 bytes including the terminating NUL. The initial string is copied, and the
 buffer is sized for the longer of the text or the requested capacity. Later
-string operations that fit within that capacity do not reallocate it.
+string operations that fit within that capacity normally do not reallocate it,
+although this depends on the implementation of each opcode.
 
 ### Compatibility outside real-time mode
 
