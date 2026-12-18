@@ -1165,6 +1165,7 @@ static int32_t set_output_wait(CSOUND *csound, int32_t waiting)
 }
 
 void csoundLongJmp(CSOUND *csound, int32_t retval) {
+  csoundResetAllocRecoverable();
   set_output_wait(csound, 0);
   score_read_unwind(csound);
 #ifdef CSOUND_WASI_REALTIME
@@ -1225,6 +1226,7 @@ static void jump_to_landing(CSOUND *csound, int32_t n) {
 }
 
 void jump_on(CSOUND *csound, int32_t n) {
+  csoundResetAllocRecoverable();
   API_CALL *call = api_call_of(csound);
   if (call != NULL)
     api_call_jump(call, n);

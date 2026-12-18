@@ -171,6 +171,13 @@ static memAllocBlock_t *alloc_aligned(size_t align, size_t bytes)
    error instead of taking the engine's fatal memory-error jump. */
 static MEMALLOC_THREAD_LOCAL int32_t alloc_recoverable;
 
+/* A replacement allocator may leave through a fatal jump, unwinding the try
+   frame before it can restore the counter. Landings clear it for that thread. */
+void csoundResetAllocRecoverable(void)
+{
+    alloc_recoverable = 0;
+}
+
 #ifdef CSOUND_WASI_REALTIME
 static _Thread_local CSOUND_WASI_ALLOC_SCOPE *alloc_scope;
 
@@ -345,11 +352,12 @@ void *csoundMalloc_debug(CSOUND *csound, size_t size, char *file, int32_t line)
 
 void *csoundCallocTry(CSOUND *csound, size_t size)
 {
+    int32_t previous = alloc_recoverable;
     void *p;
 
-    alloc_recoverable++;
+    alloc_recoverable = previous + 1;
     p = csound->Calloc(csound, size);
-    alloc_recoverable--;
+    alloc_recoverable = previous;
     return p;
 }
 
@@ -451,11 +459,12 @@ void csoundFree_debug(CSOUND *csound, void *ans, char *file, int32_t line)
 
 void *csoundReallocTry(CSOUND *csound, void *oldp, size_t size)
 {
+    int32_t previous = alloc_recoverable;
     void *p;
 
-    alloc_recoverable++;
+    alloc_recoverable = previous + 1;
     p = csound->ReAlloc(csound, oldp, size);
-    alloc_recoverable--;
+    alloc_recoverable = previous;
     return p;
 }
 

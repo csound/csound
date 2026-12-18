@@ -96,8 +96,10 @@ static SCORE_READ_LOCAL SCORE_READ *score_read;
 
 /* Does not return if this thread is reading a score for this instance. */
 void score_read_unwind(CSOUND *csound) {
-  if (score_read != NULL && score_read->csound == csound)
+  if (score_read != NULL && score_read->csound == csound) {
+    csoundResetAllocRecoverable();
     longjmp(score_read->target, 1);
+  }
 }
 
 int32_t csoundReadScore(CSOUND *csound, const char *str) {
