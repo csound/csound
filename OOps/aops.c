@@ -341,6 +341,86 @@ RELATN(le,<=)
 RELATN(eq,==)
 RELATN(ne,!=)
 
+/* Comparison operators with an audio operand produce an audio result:
+   1 where the comparison holds sample by sample, 0 otherwise. */
+#define RELAT_AK(OPNAME,OP)                                             \
+  int32_t OPNAME(CSOUND *csound, AOP *p)                                \
+  {                                                                     \
+    uint32_t n, nsmps = CS_KSMPS;                                       \
+    cs_float *r = p->r, *a = p->a, b = *p->b;                           \
+    uint32_t offset = p->h.insdshead->ksmps_offset;                     \
+    uint32_t early = p->h.insdshead->ksmps_no_end;                      \
+    IGN(csound);                                                        \
+    if (UNLIKELY(offset))                                               \
+      memset(r, '\0', offset * sizeof(cs_float));                       \
+    if (UNLIKELY(early)) {                                              \
+      nsmps -= early;                                                   \
+      memset(&r[nsmps], '\0', early * sizeof(cs_float));                \
+    }                                                                   \
+    for (n = offset; n < nsmps; n++)                                    \
+      r[n] = (a[n] OP b) ? FL(1.0) : FL(0.0);                           \
+    return OK;                                                          \
+  }
+
+#define RELAT_KA(OPNAME,OP)                                             \
+  int32_t OPNAME(CSOUND *csound, AOP *p)                                \
+  {                                                                     \
+    uint32_t n, nsmps = CS_KSMPS;                                       \
+    cs_float *r = p->r, a = *p->a, *b = p->b;                           \
+    uint32_t offset = p->h.insdshead->ksmps_offset;                     \
+    uint32_t early = p->h.insdshead->ksmps_no_end;                      \
+    IGN(csound);                                                        \
+    if (UNLIKELY(offset))                                               \
+      memset(r, '\0', offset * sizeof(cs_float));                       \
+    if (UNLIKELY(early)) {                                              \
+      nsmps -= early;                                                   \
+      memset(&r[nsmps], '\0', early * sizeof(cs_float));                \
+    }                                                                   \
+    for (n = offset; n < nsmps; n++)                                    \
+      r[n] = (a OP b[n]) ? FL(1.0) : FL(0.0);                           \
+    return OK;                                                          \
+  }
+
+#define RELAT_AA(OPNAME,OP)                                             \
+  int32_t OPNAME(CSOUND *csound, AOP *p)                                \
+  {                                                                     \
+    uint32_t n, nsmps = CS_KSMPS;                                       \
+    cs_float *r = p->r, *a = p->a, *b = p->b;                           \
+    uint32_t offset = p->h.insdshead->ksmps_offset;                     \
+    uint32_t early = p->h.insdshead->ksmps_no_end;                      \
+    IGN(csound);                                                        \
+    if (UNLIKELY(offset))                                               \
+      memset(r, '\0', offset * sizeof(cs_float));                       \
+    if (UNLIKELY(early)) {                                              \
+      nsmps -= early;                                                   \
+      memset(&r[nsmps], '\0', early * sizeof(cs_float));                \
+    }                                                                   \
+    for (n = offset; n < nsmps; n++)                                    \
+      r[n] = (a[n] OP b[n]) ? FL(1.0) : FL(0.0);                        \
+    return OK;                                                          \
+  }
+
+RELAT_AK(gt_ak,>)
+RELAT_AK(ge_ak,>=)
+RELAT_AK(lt_ak,<)
+RELAT_AK(le_ak,<=)
+RELAT_AK(eq_ak,==)
+RELAT_AK(ne_ak,!=)
+
+RELAT_KA(gt_ka,>)
+RELAT_KA(ge_ka,>=)
+RELAT_KA(lt_ka,<)
+RELAT_KA(le_ka,<=)
+RELAT_KA(eq_ka,==)
+RELAT_KA(ne_ka,!=)
+
+RELAT_AA(gt_aa,>)
+RELAT_AA(ge_aa,>=)
+RELAT_AA(lt_aa,<)
+RELAT_AA(le_aa,<=)
+RELAT_AA(eq_aa,==)
+RELAT_AA(ne_aa,!=)
+
 int32_t bassign(CSOUND *csound, RELAT *p) {
   *p->rbool = (*p->a != FL(0.0)) ? 1 : 0;
   return OK;
