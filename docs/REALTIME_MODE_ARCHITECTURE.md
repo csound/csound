@@ -357,6 +357,12 @@ For [`sprintfk`](../OOps/str_ops.c), formats up to 255 bytes fit in local
 scratch. Longer formats with arguments use temporary heap storage. The
 formatted result can also grow independently of the format length.
 
+A string variable can reserve buffer space at initialization with
+`Sdst = init(str, capacity)`, where `capacity` is the minimum buffer size in
+bytes including the terminating NUL. The initial string is copied, and the
+buffer is sized for the longer of the text or the requested capacity. Later
+string operations that fit within that capacity do not reallocate it.
+
 ### Compatibility outside real-time mode
 
 Keep any exception local to the opcode that needs it. `slicearray` preserves

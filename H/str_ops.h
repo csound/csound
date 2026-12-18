@@ -64,6 +64,15 @@ typedef struct {
     STRINGDAT   *str;
 } STRCPY_OP;
 
+/* init(str:S, capacity:i):S -- initialise the string and reserve at least
+   capacity bytes of buffer space (including the terminating NUL). */
+typedef struct {
+    OPDS    h;
+    STRINGDAT  *r;
+    STRINGDAT   *str;
+    cs_float   *capacity;
+} STRINIT_OP;
+
 typedef struct {
     OPDS    h;
     STRINGDAT   *r;
@@ -161,6 +170,7 @@ int32_t     strget_init(CSOUND *, void *);
 int32_t     commandline_args_init(CSOUND *, ARGV_OP *);
 int32_t     strcpy_opcode_p(CSOUND *, void *);
 int32_t     strcpy_opcode_S(CSOUND *, void *);
+int32_t     strinit_opcode(CSOUND *, void *);
 int32_t     strcat_opcode(CSOUND *, void *);
 int32_t     strcmp_opcode(CSOUND *, void *);
 int32_t     sprintf_opcode(CSOUND *, void *);
