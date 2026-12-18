@@ -2814,15 +2814,25 @@ void add_arg(CSOUND* csound, char* varName, char* annotation,
           var->subType ? var->subType->varTypeName : var->varType->varTypeName,
           var->dimensions);
 	char *newType = csoundFormatTypeName(csound, type->varTypeName, 0);
-	 // remove variable if it belongs to the same pool (local/global)
 	if(pool == var_pool ||
 	   (var_pool == csound->engineState.varPool
 	    && pool == typeTable->globalPool)) {
-	  if(tree)
-	   csound->Warning(csound, Str("Replacing previous definition %s:%s by %s:%s, line %d\n"),
-                              var->varName, previousType,
-			  lvarName, newType, tree->line);
-	  remove_var_binding(csound, var_pool, var->varName);
+	  if(tree) {
+	    synterr(csound, Str("variable '%s:%s' cannot be redefined as '%s:%s' "
+	                        "in the same scope, line %d\n"),
+	            var->varName, previousType, lvarName, newType, tree->line);
+	    do_baktrace(csound, tree->locn);
+	  } else {
+	    synterr(csound, Str("variable '%s:%s' cannot be redefined as '%s:%s' "
+	                        "in the same scope\n"),
+	            var->varName, previousType, lvarName, newType);
+	  }
+	  csound->Free(csound, previousType);
+	  csound->Free(csound, newType);
+	  csound->Free(csound, t);
+	  csound->Free(csound, lvarName);
+	  csound->LongJmp(csound, 1);
+	  return;
 	}
 	else if(pool == typeTable->globalPool)
 	  if(tree) // synterr should not happen tree is NULL, as arg is synthetic
