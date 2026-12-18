@@ -2814,7 +2814,7 @@ void add_arg(CSOUND* csound, char* varName, char* annotation,
           var->subType ? var->subType->varTypeName : var->varType->varTypeName,
           var->dimensions);
 	char *newType = csoundFormatTypeName(csound, type->varTypeName, 0);
-	if(pool == var_pool ||
+	  if(pool == var_pool ||
 	   (var_pool == csound->engineState.varPool
 	    && pool == typeTable->globalPool)) {
 	  if(tree) {
@@ -2831,7 +2831,6 @@ void add_arg(CSOUND* csound, char* varName, char* annotation,
 	  csound->Free(csound, newType);
 	  csound->Free(csound, t);
 	  csound->Free(csound, lvarName);
-	  csound->LongJmp(csound, 1);
 	  return;
 	}
 	else if(pool == typeTable->globalPool)
@@ -4399,14 +4398,15 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
               csound->Message(csound, "%s-type loop with %s-type array\n",
                               var->varType->varTypeName, atype);
           }
-          else {
+	  else {
 	    // otherwise we just shadow the var with a new one
             add_arg(csound, current->left->value->lexeme, typ,
 	                        typeTable, current);
 	    var = find_var_from_pools(csound, current->left->value->lexeme,
                                               current->left->value->lexeme,
                                               typeTable);
-            csound->Warning(csound, Str("redefining variable %s in loop (type: %s)\n"
+            if (var != NULL && strcmp(var->varType->varTypeName, otype) != 0)
+              csound->Warning(csound, Str("redefining variable %s in loop (type: %s)\n"
 			    "\t - now using %s type, line %d\n"),
 			    var->varName, otype,
 			    var->varType->varTypeName, current->line);
