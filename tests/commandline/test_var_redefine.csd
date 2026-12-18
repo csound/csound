@@ -1,5 +1,5 @@
 <CsTest>
-description = "test variable redefinition"
+description = "test variable shadowing and redeclaration"
 
 [expect]
 exit = 0
@@ -13,10 +13,9 @@ exit = 0
 test@global:i init 1 // variable declared
 
 instr 1
- test:k init 0   // replaced by new definition - shadowed by a local
- test:a oscili 1000, 440 // local var replaced by new definition
+ test:k init 0   // local shadows global
  out oscili(0.5,test+p4)
- prints typeof(test) // type is always of the last definition - never the first
+ prints typeof(test) // local k-rate variable
  prints "\n"
 endin
 
@@ -44,7 +43,7 @@ oscili:i init 0
 print oscili
 endin
 
-num@global:k init 0 // ok: different context, redefining global
+num@global:i init 3 // same type redeclaration of global
 
 schedule(1,0,1,440)
 schedule(1,0,1,100)
