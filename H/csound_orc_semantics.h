@@ -78,7 +78,7 @@ void handle_optional_args(CSOUND *, TREE *);
 char* resolve_opcode_get_outarg(CSOUND* , OENTRIES* , char*);
 /* grammar-rule variant of tree_append(); only for use in parser rules */
 TREE* parser_append(CSOUND * csound, TREE *first, TREE *newlast);
-void add_arg(CSOUND* csound, char* varName, char* annotation,
+int32_t add_arg(CSOUND* csound, char* varName, char* annotation,
 	     TYPE_TABLE* typeTable, TREE *tree);
 void add_array_arg(CSOUND* csound, char* varName, char* annotation,
                           int32_t dimensions,

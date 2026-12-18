@@ -2698,7 +2698,7 @@ const CS_TYPE *resolve_type_annotation(CSOUND *csound,
    If the variable is found, a consistency check is made
    to make sure the argument type matches the existing variable
 */
-void add_arg(CSOUND* csound, char* varName, char* annotation,
+int32_t add_arg(CSOUND* csound, char* varName, char* annotation,
              TYPE_TABLE* typeTable, TREE* tree) {
 
   const CS_TYPE* type = NULL;
@@ -2716,8 +2716,7 @@ void add_arg(CSOUND* csound, char* varName, char* annotation,
     if (tree != NULL) do_baktrace(csound, tree->locn);
     csound->Free(csound, t);
     csound->Free(csound, lvarName);
-    csound->LongJmp(csound, 1);
-    return;
+    return 0;
   }
   // search on  all pools
   var = find_var_from_pools(csound, t, t, typeTable);
@@ -2742,7 +2741,7 @@ void add_arg(CSOUND* csound, char* varName, char* annotation,
       csound->Free(csound, nm);
       if (type == NULL) {
         csound->Free(csound, lvarName);
-        return;
+        return 0;
       }
     } else {
       // check for @global in implicit-type rhs vars
@@ -2807,48 +2806,71 @@ void add_arg(CSOUND* csound, char* varName, char* annotation,
       if (type == NULL) {
         csound->Free(csound, t);
         csound->Free(csound, lvarName);
-        return;
+        return 0;
       }
-      if(type && type != var->varType){
-	char *previousType = csoundFormatTypeName(csound,
-          var->subType ? var->subType->varTypeName : var->varType->varTypeName,
-          var->dimensions);
-	char *newType = csoundFormatTypeName(csound, type->varTypeName, 0);
-	  if(pool == var_pool ||
-	   (var_pool == csound->engineState.varPool
-	    && pool == typeTable->globalPool)) {
-	  if(tree) {
-	    synterr(csound, Str("variable '%s:%s' cannot be redefined as '%s:%s' "
-	                        "in the same scope, line %d\n"),
-	            var->varName, previousType, lvarName, newType, tree->line);
-	    do_baktrace(csound, tree->locn);
-	  } else {
-	    synterr(csound, Str("variable '%s:%s' cannot be redefined as '%s:%s' "
-	                        "in the same scope\n"),
-	            var->varName, previousType, lvarName, newType);
-	  }
-	  csound->Free(csound, previousType);
-	  csound->Free(csound, newType);
-	  csound->Free(csound, t);
-	  csound->Free(csound, lvarName);
-	  return;
-	}
-	else if(pool == typeTable->globalPool)
-	  if(tree) // synterr should not happen tree is NULL, as arg is synthetic
-	  synterr(csound, Str("global variable %s:%s cannot shadow local variable %s:%s, line %d\n"),
-		  lvarName, newType, var->varName, previousType, tree->line);
-	csound->Free(csound, previousType);
-	csound->Free(csound, newType);
+      if (type) {
+        int32_t typeChanged = (type != var->varType);
+        const char *newTypeName = type->varTypeName;
+        int32_t newDims = 0;
+        if (type == &CS_VAR_TYPE_ARRAY) {
+          newTypeName = varInit.type ? varInit.type->varTypeName : type->varTypeName;
+          newDims = varInit.dimensions;
+          if (!typeChanged) {
+            typeChanged = (var->subType != varInit.type ||
+                           var->dimensions != newDims);
+          }
+        }
+        if (typeChanged) {
+          char *previousType = csoundFormatTypeName(csound,
+            var->subType ? var->subType->varTypeName : var->varType->varTypeName,
+            var->dimensions);
+          char *newType = csoundFormatTypeName(csound, newTypeName, newDims);
+          if (pool == var_pool ||
+              (var_pool == csound->engineState.varPool
+               && pool == typeTable->globalPool)) {
+            if (tree) {
+              synterr(csound, Str("variable '%s:%s' cannot be redefined as '%s:%s' "
+                                  "in the same scope, line %d\n"),
+                      var->varName, previousType, lvarName, newType, tree->line);
+              do_baktrace(csound, tree->locn);
+            } else {
+              synterr(csound, Str("variable '%s:%s' cannot be redefined as '%s:%s' "
+                                  "in the same scope\n"),
+                      var->varName, previousType, lvarName, newType);
+            }
+            csound->Free(csound, previousType);
+            csound->Free(csound, newType);
+            csound->Free(csound, t);
+            csound->Free(csound, lvarName);
+            return 0;
+          }
+          else if (pool == typeTable->globalPool) {
+            if (tree) /* synterr should not happen tree is NULL, as arg is synthetic */
+              synterr(csound,
+                      Str("global variable %s:%s cannot shadow local variable %s:%s, line %d\n"),
+                      lvarName, newType, var->varName, previousType, tree->line);
+          }
+          csound->Free(csound, previousType);
+          csound->Free(csound, newType);
+        } else {
+          /* do nothing if it's the same type & pool */
+          if (pool == var_pool) goto end;
+          /* if it's a global var was requested, print warning, do nothing */
+          if (pool == typeTable->globalPool) {
+            if (tree)
+              csound->Warning(csound, Str("@global annotation ignored for variable %s, line %d\n"),
+                              lvarName, tree->line);
+            goto end;
+          }
+        }
       } else {
-	// do nothing if it's the same type & pool
-	if(pool == var_pool) goto end;
-	// if it's a global var was requested, print warning, do nothing
-        if(pool == typeTable->globalPool) {
-	  if(tree)
-	    csound->Warning(csound, Str("@global annotation ignored for variable %s, line %d\n"),
-			    lvarName, tree->line);
-	  goto end;
-	}
+        if (pool == var_pool) goto end;
+        if (pool == typeTable->globalPool) {
+          if (tree)
+            csound->Warning(csound, Str("@global annotation ignored for variable %s, line %d\n"),
+                            lvarName, tree->line);
+          goto end;
+        }
       }
       // create a new variable (local vars shadow globals)
       var = csoundCreateVariable(csound, csound->typePool,
@@ -2883,6 +2905,7 @@ void add_arg(CSOUND* csound, char* varName, char* annotation,
   }
  end:
   csound->Free(csound, lvarName);
+  return 1;
 }
 
 /* This function creates a new array variable for a rhs argument
@@ -3011,7 +3034,8 @@ static int32_t add_args(CSOUND* csound, TREE* tree, TYPE_TABLE* typeTable)
         // skip reserved vars, these are handled elsewhere
         break;
       }
-      add_arg(csound, varName, current->value->optype, typeTable, current);
+      if (!add_arg(csound, varName, current->value->optype, typeTable, current))
+        return 0;
 
       break;
 
@@ -3020,7 +3044,7 @@ static int32_t add_args(CSOUND* csound, TREE* tree, TYPE_TABLE* typeTable)
       if (array_target_missing_lexeme(current)) {
         char *arrayElementType = get_arg_type2(csound, current, typeTable);
         if (arrayElementType == NULL) {
-          csound->LongJmp(csound, 1);
+          return 0;
         }
         csound->Free(csound, arrayElementType);
         break;
@@ -3032,7 +3056,7 @@ static int32_t add_args(CSOUND* csound, TREE* tree, TYPE_TABLE* typeTable)
       if(arrvar == NULL) {
         synterr(csound,Str("cannot find array variable %s, line %d\n"),
                 varName, current->line);
-        csound->LongJmp(csound, 1);
+        return 0;
       }
       // & needs to be an array or asigs
       if(arrvar->varType != &CS_VAR_TYPE_ARRAY &&
@@ -3040,10 +3064,11 @@ static int32_t add_args(CSOUND* csound, TREE* tree, TYPE_TABLE* typeTable)
          !type_has_index_opcode(csound, arrvar->varType, "##array_set") &&
          !type_has_index_opcode(csound, arrvar->varType, "##array_init")) {
         synterr(csound, Str("variable %s is not an array, line %d\n"), varName, current->line);
-        csound->LongJmp(csound, 1);
+        return 0;
       }
-      add_arg(csound, varName, current->left->value->optype,
-              typeTable, current);
+      if (!add_arg(csound, varName, current->left->value->optype,
+                    typeTable, current))
+        return 0;
       break;
 
     default:
@@ -3391,7 +3416,8 @@ int32_t verify_opcode(CSOUND* csound, TREE* root, TYPE_TABLE* typeTable) {
     return 0;
   }
 
-  add_args(csound, root->left, typeTable);
+  if (!add_args(csound, root->left, typeTable))
+    return 0;
 
   opcodeName = root->value->lexeme;
   /* i reads its argument at init, written i(x) or as an opcode; a signed
@@ -4154,7 +4180,10 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
 	 csound->Message(csound, "New-style UDO found\n");
         if(current->left->right != NULL &&
            *current->left->right->value->lexeme != '0') {
-          add_args(csound, current->left->right, typeTable);
+          if (!add_args(csound, current->left->right, typeTable)) {
+            anchor = NULL;
+            goto cleanup;
+          }
         }
         char* outArgString = get_out_types_from_tree(csound,
                                                      current->left->left);
@@ -4382,8 +4411,13 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
           typ = csoundStrdup(csound, "k");
         }
        // now create the arg based on the array type
-       add_arg(csound, current->left->value->lexeme, typ,
-	       typeTable, current);
+       if (!add_arg(csound, current->left->value->lexeme, typ,
+	            typeTable, current)) {
+         csound->Free(csound, atype);
+         csound->Free(csound, typ);
+         anchor = NULL;
+         goto cleanup;
+       }
        } else {
         // now we need to check that the array matches the
         // var type - automatic conversion possible for i and k
@@ -4400,8 +4434,13 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
           }
 	  else {
 	    // otherwise we just shadow the var with a new one
-            add_arg(csound, current->left->value->lexeme, typ,
-	                        typeTable, current);
+            if (!add_arg(csound, current->left->value->lexeme, typ,
+                         typeTable, current)) {
+              csound->Free(csound, atype);
+              csound->Free(csound, typ);
+              anchor = NULL;
+              goto cleanup;
+            }
 	    var = find_var_from_pools(csound, current->left->value->lexeme,
                                               current->left->value->lexeme,
                                               typeTable);
@@ -4447,7 +4486,10 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
     case T_TYPED_IDENT: {
       TREE *next = current->next;
 
-      add_args(csound, current, typeTable);
+      if (!add_args(csound, current, typeTable)) {
+        anchor = NULL;
+        goto cleanup;
+      }
       if (previous != NULL) {
         previous->next = next;
       }
