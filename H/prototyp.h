@@ -32,6 +32,10 @@ extern "C" {
   void *csoundCalloc(CSOUND *, size_t);
   void *csoundCallocAligned(CSOUND *, size_t, size_t);  
   void *csoundRealloc(CSOUND *, void *, size_t);
+  /* Recoverable variants: return NULL on allocation failure without raising
+     the engine's fatal memory error; existing blocks stay intact. */
+  void *csoundCallocTry(CSOUND *, size_t);
+  void *csoundReallocTry(CSOUND *, void *, size_t);
   void csoundFree(CSOUND *, void *);
   /* Requested size of a live block owned by Engine/memalloc.c. */
   size_t csound_allocated_bytes(const void *);

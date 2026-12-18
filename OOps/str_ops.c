@@ -31,6 +31,7 @@
 #include "csound_standard_types.h"
 #include "arrays.h"
 #include <ctype.h>
+#include <math.h>
 #ifdef HAVE_CURL
 #include <curl/curl.h>
 #include "corfile.h"
@@ -227,12 +228,13 @@ int32_t strinit_opcode(CSOUND *csound, STRINIT_OP *p)
   size_t capacity, textBytes = 1;
   int32_t aliases;
 
-  if (UNLIKELY(!(requested >= 0.0 &&
-                 requested <= (cs_double) (MAX_STRINGDAT_SIZE - 1))))
+  if (UNLIKELY(!((cs_float64) requested >= 0.0 &&
+                 (cs_float64) requested <=
+                     (cs_float64) (MAX_STRINGDAT_SIZE - 1))))
     return csound->InitError(csound,
         Str("init: string capacity must be between 0 and %u bytes, got %g\n"),
-        (unsigned int) (MAX_STRINGDAT_SIZE - 1), (double) requested);
-  capacity = (size_t) (requested + 0.5);
+        (unsigned int) (MAX_STRINGDAT_SIZE - 1), requested);
+  capacity = (size_t) ceil(requested);
   if (capacity == 0)
     capacity = 1;
 
@@ -250,7 +252,7 @@ int32_t strinit_opcode(CSOUND *csound, STRINIT_OP *p)
 
   aliases = text != NULL && dest->data != NULL && text == dest->data;
   if (dest->data == NULL || dest->refcount == -1) {
-    char *data = (char *) csound->Calloc(csound, capacity);
+    char *data = (char *) csoundCallocTry(csound, capacity);
     if (UNLIKELY(data == NULL))
       return csound->InitError(csound,
           Str("init: failed to allocate %zu bytes for the string buffer\n"),
@@ -265,7 +267,7 @@ int32_t strinit_opcode(CSOUND *csound, STRINIT_OP *p)
   }
   else {
     if (capacity > dest->size) {
-      char *data = (char *) csound->ReAlloc(csound, dest->data, capacity);
+      char *data = (char *) csoundReallocTry(csound, dest->data, capacity);
       if (UNLIKELY(data == NULL))
         return csound->InitError(csound,
             Str("init: failed to allocate %zu bytes for the string buffer\n"),

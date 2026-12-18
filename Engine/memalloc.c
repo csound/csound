@@ -159,6 +159,18 @@ static memAllocBlock_t *alloc_aligned(size_t align, size_t bytes)
 
 #define MEMALLOC_DB (csound->memalloc_db)
 
+#if defined(_MSC_VER)
+#define MEMALLOC_THREAD_LOCAL __declspec(thread)
+#elif defined(BARE_METAL)
+#define MEMALLOC_THREAD_LOCAL
+#else
+#define MEMALLOC_THREAD_LOCAL _Thread_local
+#endif
+
+/* While positive, allocation failures return NULL so an opcode can report an
+   error instead of taking the engine's fatal memory-error jump. */
+static MEMALLOC_THREAD_LOCAL int32_t alloc_recoverable;
+
 #ifdef CSOUND_WASI_REALTIME
 static _Thread_local CSOUND_WASI_ALLOC_SCOPE *alloc_scope;
 
@@ -313,6 +325,8 @@ void *csoundMalloc(CSOUND *csound, size_t size)
 #endif
     /* allocate memory */
     if (UNLIKELY(bytes == 0 || (p = CS_MALLOC(bytes)) == NULL)) {
+        if (alloc_recoverable)
+          return NULL;
         csound->ErrorMsg(csound, Str("Malloc failed: "));
         memdie(csound, size);     /* does a long jump */
         return NULL;
@@ -329,6 +343,16 @@ void *csoundMalloc_debug(CSOUND *csound, size_t size, char *file, int32_t line)
 }
 
 
+void *csoundCallocTry(CSOUND *csound, size_t size)
+{
+    void *p;
+
+    alloc_recoverable++;
+    p = csound->Calloc(csound, size);
+    alloc_recoverable--;
+    return p;
+}
+
 void *csoundCalloc(CSOUND *csound, size_t size)
 {
     void  *p;
@@ -343,6 +367,8 @@ void *csoundCalloc(CSOUND *csound, size_t size)
 #endif
     /* allocate memory */
     if (UNLIKELY(bytes == 0 || (p = CS_CALLOC(bytes, (size_t) 1)) == NULL)) {
+      if (alloc_recoverable)
+        return NULL;
       csound->ErrorMsg(csound, Str("Calloc failed: "));
       memdie(csound, size);     /* does longjump */
       return NULL;
@@ -423,6 +449,16 @@ void csoundFree_debug(CSOUND *csound, void *ans, char *file, int32_t line)
     csoundFree(csound,ans);
 }
 
+void *csoundReallocTry(CSOUND *csound, void *oldp, size_t size)
+{
+    void *p;
+
+    alloc_recoverable++;
+    p = csound->ReAlloc(csound, oldp, size);
+    alloc_recoverable--;
+    return p;
+}
+
 void *csoundRealloc(CSOUND *csound, void *oldp, size_t size)
 {
     memAllocBlock_t *pp;
@@ -438,6 +474,8 @@ void *csoundRealloc(CSOUND *csound, void *oldp, size_t size)
     /* Reject overflow before locking or changing the live block's header. */
     bytes = alloc_bytes(size);
     if (UNLIKELY(bytes == 0)) {
+      if (alloc_recoverable)
+        return NULL;
       csound->ErrorMsg(csound, Str("Realloc failed: "));
       memdie(csound, size);
       return NULL;
@@ -511,6 +549,8 @@ void *csoundRealloc(CSOUND *csound, void *oldp, size_t size)
         return DATA_PTR(replacement);
       }
     }
+    if (alloc_recoverable)
+      return NULL;
     csound->ErrorMsg(csound, Str("Realloc failed: "));
     memdie(csound, size);
     return NULL;
