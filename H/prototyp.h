@@ -36,6 +36,8 @@ extern "C" {
      the engine's fatal memory error; existing blocks stay intact. */
   void *csoundCallocTry(CSOUND *, size_t);
   void *csoundReallocTry(CSOUND *, void *, size_t);
+  int32_t csoundGetAllocRecoverable(void);
+  void csoundSetAllocRecoverable(int32_t);
   void csoundResetAllocRecoverable(void);
   void csoundFree(CSOUND *, void *);
   /* Requested size of a live block owned by Engine/memalloc.c. */

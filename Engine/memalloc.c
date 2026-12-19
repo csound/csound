@@ -172,7 +172,18 @@ static memAllocBlock_t *alloc_aligned(size_t align, size_t bytes)
 static MEMALLOC_THREAD_LOCAL int32_t alloc_recoverable;
 
 /* A replacement allocator may leave through a fatal jump, unwinding the try
-   frame before it can restore the counter. Landings clear it for that thread. */
+   frame before it can restore the counter. Landings restore or clear it for
+   that thread. */
+int32_t csoundGetAllocRecoverable(void)
+{
+    return alloc_recoverable;
+}
+
+void csoundSetAllocRecoverable(int32_t value)
+{
+    alloc_recoverable = value;
+}
+
 void csoundResetAllocRecoverable(void)
 {
     alloc_recoverable = 0;
