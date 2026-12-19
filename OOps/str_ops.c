@@ -31,6 +31,7 @@
 #include "csound_standard_types.h"
 #include "arrays.h"
 #include <ctype.h>
+#include <math.h>
 #ifdef HAVE_CURL
 #include <curl/curl.h>
 #include "corfile.h"
@@ -215,6 +216,74 @@ int32_t strcpy_opcode_S(CSOUND *csound, STRCPY_OP *p) {
   strType->copyValue(csound, strType, p->r, p->str,  p->h.insdshead);
   }
   return  OK;
+}
+
+/* init(str:S, capacity:i):S -- copy str into the output and make sure the
+   output has room for at least capacity bytes (including the NUL). */
+int32_t strinit_opcode(CSOUND *csound, STRINIT_OP *p)
+{
+  STRINGDAT *dest = p->r;
+  const char *text = p->str != NULL ? p->str->data : NULL;
+  cs_double requested = (cs_double) *p->capacity;
+  size_t capacity, textBytes = 1;
+  int32_t aliases;
+
+  if (UNLIKELY(!((cs_float64) requested >= 0.0 &&
+                 (cs_float64) requested <=
+                     (cs_float64) (MAX_STRINGDAT_SIZE - 1))))
+    return csound->InitError(csound,
+        Str("init: string capacity must be between 0 and %u bytes, got %g\n"),
+        (unsigned int) (MAX_STRINGDAT_SIZE - 1), requested);
+  capacity = (size_t) ceil(requested);
+  if (capacity == 0)
+    capacity = 1;
+
+  if (text != NULL) {
+    size_t len = strlen(text);
+    if (UNLIKELY(len >= (size_t) (MAX_STRINGDAT_SIZE - 1)))
+      return csound->InitError(csound,
+          Str("init: initial string exceeds the maximum string size "
+              "(%u bytes)\n"),
+          (unsigned int) (MAX_STRINGDAT_SIZE - 1));
+    textBytes = len + 1;
+  }
+  if (capacity < textBytes)
+    capacity = textBytes;
+
+  aliases = text != NULL && dest->data != NULL && text == dest->data;
+  if (dest->data == NULL || dest->refcount == -1) {
+    char *data = (char *) csoundCallocTry(csound, capacity);
+    if (UNLIKELY(data == NULL))
+      return csound->InitError(csound,
+          Str("init: failed to allocate %zu bytes for the string buffer\n"),
+          capacity);
+    if (text != NULL)
+      memcpy(data, text, textBytes);
+    else
+      data[0] = '\0';
+    dest->data = data;
+    dest->size = capacity;
+    dest->refcount = 0;
+  }
+  else {
+    if (capacity > dest->size) {
+      char *data = (char *) csoundReallocTry(csound, dest->data, capacity);
+      if (UNLIKELY(data == NULL))
+        return csound->InitError(csound,
+            Str("init: failed to allocate %zu bytes for the string buffer\n"),
+            capacity);
+      dest->data = data;
+      dest->size = capacity;
+    }
+    /* ReAlloc keeps the old contents when the source is this same string. */
+    if (!aliases) {
+      if (text != NULL)
+        memcpy(dest->data, text, textBytes);
+      else
+        dest->data[0] = '\0';
+    }
+  }
+  return OK;
 }
 
 

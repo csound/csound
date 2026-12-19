@@ -2578,6 +2578,9 @@ const OENTRY opcodlst_1[] = {
   { "jsonmarshal", S(JSON_MARSHAL), 0, "S", ".oo", (SUBR)json_marshal },
   { "exp", S(CXOP), 0, ":Complex;", "i", (SUBR) complex_exp_real,  (SUBR) complex_exp_real },
   { "exp", S(CXOP), 0, ":Complex;", "k", NULL,  (SUBR) complex_exp_real },
+  /* Appended after the existing init overloads so their opcode-object
+     overload indices stay unchanged. */
+  { "init.SSi", S(STRINIT_OP), 0, "S", "Si", (SUBR) strinit_opcode },
   /* terminate list */
   {  NULL, 0, 0, 0, NULL, NULL, NULL, NULL, NULL       }
 };

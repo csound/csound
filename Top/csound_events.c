@@ -89,6 +89,7 @@ int32_t csound_score_event_absolute(CSOUND *csound, char type,
 typedef struct score_read_s {
   CSOUND *csound;
   jmp_buf target;
+  int32_t allocRecoverable;
   struct score_read_s *outer;
 } SCORE_READ;
 
@@ -120,8 +121,10 @@ int32_t csoundReadScore(CSOUND *csound, const char *str) {
   first = csound->scstr == NULL && (csound->engineStatus & CS_STATE_COMP) == 0;
   guard.csound = csound;
   guard.outer = score_read;
+  guard.allocRecoverable = csoundGetAllocRecoverable();
   if (setjmp(guard.target)) {
     score_read = guard.outer;
+    csoundSetAllocRecoverable(guard.allocRecoverable);
     csound->scoLineOffset = offset;
     sread_abandon(csound);
     if (first)
