@@ -917,7 +917,36 @@ static char* get_arg_type2_impl(CSOUND* csound, TREE* tree, TYPE_TABLE* typeTabl
 
   if (is_boolean_expression_node(tree)) {
     if (tree->type == S_UNOT) {
-      return get_arg_type2(csound, tree->left, typeTable);
+      char* argType = get_arg_type2(csound, tree->left, typeTable);
+      OENTRIES* entries;
+      char* out;
+      if (argType == NULL) {
+        return NULL;
+      }
+      if (strcmp(argType, "a") == 0) {
+        synterr(csound,
+                Str("error: logical operator '!' cannot be applied to an "
+                    "audio signal, line %d\n"), tree->line);
+        do_baktrace(csound, tree->locn);
+        csound->Free(csound, argType);
+        return NULL;
+      }
+      entries = find_opcode2(csound, "!");
+      out = resolve_opcode_get_outarg(csound, entries, argType);
+      csound->Free(csound, entries);
+      if (UNLIKELY(out == NULL)) {
+        char* display = csoundFormatTypeName(csound, argType, 0);
+        synterr(csound, Str("error: boolean expression '%s' with arg "
+                            "type %s not found, line %d\n"),
+                "!", display, tree->line);
+        if (display != NULL) {
+          csound->Free(csound, display);
+        }
+        do_baktrace(csound, tree->locn);
+        csound->Free(csound, argType);
+        return NULL;
+      }
+      return argType;
     }
     else {
       char* argTypeLeft = get_arg_type2(csound, tree->left, typeTable);
@@ -935,6 +964,19 @@ static char* get_arg_type2_impl(CSOUND* csound, TREE* tree, TYPE_TABLE* typeTabl
                     "Line %d\n"),
                 opname, tree->line);
         do_baktrace(csound, tree->locn);
+        return NULL;
+      }
+
+      if ((tree->type == S_AND || tree->type == S_OR) &&
+          (strcmp(argTypeLeft, "a") == 0 ||
+           strcmp(argTypeRight, "a") == 0)) {
+        synterr(csound,
+                Str("error: logical operator '%s' cannot be applied to "
+                    "audio signals, line %d\n"),
+                opname, tree->line);
+        do_baktrace(csound, tree->locn);
+        csound->Free(csound, argTypeLeft);
+        csound->Free(csound, argTypeRight);
         return NULL;
       }
 

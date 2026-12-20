@@ -557,10 +557,11 @@ static char* create_out_arg_for_expression(CSOUND* csound, char* op, TREE* left,
   OENTRIES* opentries = find_opcode2(csound, op);
 
   char* leftArgType = get_arg_string_from_tree(csound, left, typeTable);
-  char* rightArgType = get_arg_string_from_tree(csound, right, typeTable);
+  char* rightArgType = (right == NULL ? NULL
+                       : get_arg_string_from_tree(csound, right, typeTable));
   char* argString = csound->Calloc(csound, 80);
 
-  if (leftArgType == NULL || rightArgType == NULL) {
+  if (leftArgType == NULL || (right != NULL && rightArgType == NULL)) {
     csound->Free(csound, argString);
     csound->Free(csound, leftArgType);
     csound->Free(csound, rightArgType);
@@ -569,7 +570,8 @@ static char* create_out_arg_for_expression(CSOUND* csound, char* op, TREE* left,
   }
 
   strNcpy(argString, leftArgType, 80);
-  strlcat(argString, rightArgType, 80);
+  if (rightArgType != NULL)
+    strlcat(argString, rightArgType, 80);
 
   outType = resolve_opcode_get_outarg(csound, opentries, argString);
 
@@ -1252,17 +1254,36 @@ static TREE *create_boolean_expression(CSOUND *csound, TREE *root,
   }
 
 
-  if (root->type == S_UNOT)
-    outarg = get_boolean_arg(csound, typeTable,
-                             leftType[0] == 'k' || leftType[0] == 'B');
-  else
-    outarg = get_boolean_arg(csound, typeTable,
-                             leftType[0] == 'k' || rightType[0] == 'k' ||
-                             leftType[0] == 'B' || rightType[0] == 'B');
+  /* Resolve the result type as for any other expression, so comparison
+     operators can be overloaded for audio (and user-defined) types. */
+  outarg = create_out_arg_for_expression(csound, op, root->left,
+                                         root->type == S_UNOT ? NULL : root->right,
+                                         typeTable);
+  if (outarg == NULL) {
+    char *displayLeft = csoundFormatTypeName(csound, leftType, 0);
+    if (root->type == S_UNOT) {
+      synterr(csound,
+              Str("error: boolean expression '%s' with arg type %s "
+                  "not found, line %d\n"),
+              op, displayLeft != NULL ? displayLeft : leftType, line);
+    }
+    else {
+      char *displayRight = csoundFormatTypeName(csound, rightType, 0);
+      synterr(csound,
+              Str("error: boolean expression '%s' with arg types "
+                  "%s, %s not found, line %d\n"),
+              op, displayLeft != NULL ? displayLeft : leftType,
+              displayRight != NULL ? displayRight : rightType, line);
+      csound->Free(csound, displayRight);
+    }
+    csound->Free(csound, displayLeft);
+    csound->Free(csound, leftType);
+    csound->Free(csound, rightType);
+    csound->Free(csound, op);
+    return NULL;
+  }
   csound->Free(csound, leftType);
   csound->Free(csound, rightType);
-
-  add_arg(csound, outarg, NULL, typeTable, NULL);
   opTree = create_opcode_token(csound, op);
   opTree->right = root->type == T_IDENT ? root : root->left;
   opTree->right->next = root->right;
