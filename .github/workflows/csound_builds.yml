@@ -1709,6 +1709,15 @@ jobs:
           xcrun stapler staple "$PKG"
           xcrun stapler validate "$PKG"
 
+      - name: Test installed package with a third-party opcode plugin
+        run: |
+          set -euo pipefail
+          python3 tests/macos_installer_plugin_test.py \
+            --package "CsoundLib64-${CSOUND_VERSION}-universal.pkg" \
+            --plugin-source tests/c/fixtures/requested_opcode_plugin.c \
+            --include-dir include \
+            --include-dir build/include
+
       - name: Upload zip
         uses: actions/upload-artifact@v7.0.1
         with:
