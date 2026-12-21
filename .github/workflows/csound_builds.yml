@@ -1466,6 +1466,22 @@ jobs:
           install_name_tool -change @rpath/liblo.7.dylib @loader_path/../../../../libs/liblo.dylib "$opcodes/libosc.dylib"
           install_name_tool -add_rpath /Applications/Csound/CsoundLib64.framework/libs liblo_install/lib/liblo.dylib
 
+      - name: Validate macOS signing secrets
+        run: |
+          set -euo pipefail
+
+          configured=0
+          for secret in "$DEV_ID_APP_CERT" "$DEV_ID_APP_PASSWORD" "$DEV_ID_INSTALLER_CERT" "$DEV_ID_INSTALLER_PASSWORD"; do
+            if [[ -n "$secret" ]]; then
+              configured=$((configured + 1))
+            fi
+          done
+
+          if (( configured > 0 && configured < 4 )); then
+            echo "::error::Only $configured of 4 macOS signing secrets are configured; set all four or none."
+            exit 1
+          fi
+
       - name: Import macOS signing certificates
         if: ${{ env.DEV_ID_APP_CERT != '' && env.DEV_ID_APP_PASSWORD != '' && env.DEV_ID_INSTALLER_CERT != '' && env.DEV_ID_INSTALLER_PASSWORD != '' }}
         uses: sudara/basic-macos-keychain-action@v1
@@ -1612,19 +1628,31 @@ jobs:
             timestamp_args=(--timestamp=none)
           fi
 
+          csound_cli="csound_install/PkgContents/Applications/Csound/csound"
+
           while IFS= read -r -d '' file; do
             if file -b "$file" | grep -q 'Mach-O'; then
               echo "Signing $file"
 
-              codesign --force \
-                --options runtime \
-                "${timestamp_args[@]}" \
-                --sign "$DEVELOPER_APP_ID" \
-                "$file"
+              codesign_args=(
+                --force
+                --options runtime
+                "${timestamp_args[@]}"
+                --sign "$DEVELOPER_APP_ID"
+              )
+              if [[ "$file" == "$csound_cli" ]]; then
+                codesign_args+=(--entitlements platform/osx/csound.entitlements)
+              fi
 
-                codesign --verify --verbose=2 "$file"
+              codesign "${codesign_args[@]}" "$file"
+              codesign --verify --verbose=2 "$file"
             fi
           done < <(find csound_install/PkgContents -type f -print0)
+
+          if ! codesign -d --entitlements :- "$csound_cli" 2>&1 | grep -q 'com.apple.security.cs.disable-library-validation'; then
+            echo "::error::csound executable is missing the disable-library-validation entitlement"
+            exit 1
+          fi
 
       - name: Build installer
         env:
