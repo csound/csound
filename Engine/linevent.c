@@ -331,10 +331,15 @@ static void line_event_lock(CSOUND *csound)
     line_event_lock_owner = csound;
 }
 
-static void line_event_unlock(CSOUND *csound)
+static void line_event_spin_unlock(CSOUND *csound)
 {
     line_event_lock_owner = NULL;
     csoundSpinUnLock(&csound->line_event_spinlock);
+}
+
+static void line_event_unlock(CSOUND *csound)
+{
+    line_event_spin_unlock(csound);
     message_defer_end(csound);
 }
 
@@ -343,10 +348,8 @@ static void line_event_unlock(CSOUND *csound)
    lock and drop the deferral here so neither survives the unwind. */
 void line_event_unlock_on_jump(CSOUND *csound)
 {
-    if (line_event_lock_owner == csound) {
-      line_event_lock_owner = NULL;
-      csoundSpinUnLock(&csound->line_event_spinlock);
-    }
+    if (line_event_lock_owner == csound)
+      line_event_spin_unlock(csound);
     message_defer_reset();
 }
 
@@ -365,11 +368,12 @@ static int32_t input_message(CSOUND *csound, const char *message,
       line_event_lock(csound);
       lost = append_message(csound, message, block, grown);
     }
-    line_event_unlock(csound);
-    if (landed) {
+    line_event_spin_unlock(csound);
+    if (landed)
       init_landing_pop(&landing);
-    }
     api_call_end(&call);
+    if (landed)
+      message_defer_end(csound);
     return lost;
 }
 
