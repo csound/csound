@@ -316,23 +316,60 @@ static int32_t append_message(CSOUND *csound, const char *message,
    csound->exitjmp, which another API call may hold, is neither used nor set
    here. Host messages from the append, including memdie's, are deferred until
    the lock and this call are gone. */
+#if defined(_MSC_VER)
+#define LINEVENT_THREAD_LOCAL __declspec(thread)
+#elif defined(BARE_METAL)
+#define LINEVENT_THREAD_LOCAL
+#else
+#define LINEVENT_THREAD_LOCAL _Thread_local
+#endif
+static LINEVENT_THREAD_LOCAL CSOUND *line_event_lock_owner;
+
+static void line_event_lock(CSOUND *csound)
+{
+    csoundSpinLock(&csound->line_event_spinlock);
+    line_event_lock_owner = csound;
+}
+
+static void line_event_unlock(CSOUND *csound)
+{
+    line_event_lock_owner = NULL;
+    csoundSpinUnLock(&csound->line_event_spinlock);
+    message_defer_end(csound);
+}
+
+/* A jump that skips the line-event landings (score_read_unwind, WASI compile
+   jump) leaves with the spinlock held and messages still deferred: release the
+   lock and drop the deferral here so neither survives the unwind. */
+void line_event_unlock_on_jump(CSOUND *csound)
+{
+    if (line_event_lock_owner == csound) {
+      line_event_lock_owner = NULL;
+      csoundSpinUnLock(&csound->line_event_spinlock);
+    }
+    message_defer_reset();
+}
+
 static int32_t input_message(CSOUND *csound, const char *message,
                              int32_t block, int32_t *grown) {
     API_CALL call;
     INIT_LANDING landing;
     volatile int32_t lost = 1;
+    int32_t landed;
 
     api_call_begin(csound, &call);
-    init_landing_push(csound, &landing);
-    message_defer_begin();
-    if (setjmp(landing.target) == 0) {
-      csoundSpinLock(&csound->line_event_spinlock);
+    landed = init_landing_push(csound, &landing);
+    if (landed)
+      message_defer_begin();
+    if (!landed || setjmp(landing.target) == 0) {
+      line_event_lock(csound);
       lost = append_message(csound, message, block, grown);
     }
-    csoundSpinUnLock(&csound->line_event_spinlock);
-    init_landing_pop(&landing);
+    line_event_unlock(csound);
+    if (landed) {
+      init_landing_pop(&landing);
+    }
     api_call_end(&call);
-    message_defer_end(csound);
     return lost;
 }
 
@@ -378,12 +415,6 @@ static int32_t grow_linebuf(CSOUND *csound, int32_t newsize)
     return allocErr;
 }
 
-static void line_event_unlock(CSOUND *csound)
-{
-    csoundSpinUnLock(&csound->line_event_spinlock);
-    message_defer_end(csound);
-}
-
 /* The complete lines waiting in the line-event buffer, with what the -L
    input has to give, moved into sense_line's own work buffer under the lock,
    and the rest - a line not ended yet - moved down to the buffer's start.
@@ -397,7 +428,7 @@ static char *take_lines(CSOUND *csound, int32_t *lost)
 
     while (1) {
       message_defer_begin();
-      csoundSpinLock(&csound->line_event_spinlock);
+      line_event_lock(csound);
       /* An init on the realtime init thread asked for a rewind, or the rewind
          it asked for is not made yet: the lines wait, and are read once the
          performance has rewound, as they are without --realtime. Under the

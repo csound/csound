@@ -2236,7 +2236,7 @@ TEST(HostLineEvents, ALongLineAllocationFailureLetsACallbackSendALine)
     ASSERT_EQ(CSOUND_SUCCESS, csoundSpinTryLock(&host.csound->line_event_spinlock))
         << state.text();
     csoundSpinUnLock(&host.csound->line_event_spinlock);
-    EXPECT_GE(host.played(), 1) << state.text();
+    EXPECT_EQ(2, host.played()) << state.text();
     csoundSetMessageCallback(host.csound, nullptr);
     csoundSetHostData(host.csound, nullptr);
 }
@@ -2270,7 +2270,51 @@ TEST(HostLineEvents, AWorkBufferFailureLetsACallbackSendALine)
     ASSERT_EQ(CSOUND_SUCCESS, csoundSpinTryLock(&host.csound->line_event_spinlock))
         << state.text();
     csoundSpinUnLock(&host.csound->line_event_spinlock);
-    EXPECT_GE(host.played(), 1) << state.text();
+    EXPECT_EQ(3, host.played()) << state.text();
+    csoundSetMessageCallback(host.csound, nullptr);
+    csoundSetHostData(host.csound, nullptr);
+}
+
+/* A score read's own message callback sends a line whose allocation fails:
+   the resulting long jump unwinds through score_read_unwind, skipping the
+   line-event landing, so the deferral depth must be restored there. */
+void reenterOnScoreReadMessage(CSOUND *csound, int32_t, const char *format,
+                               va_list args)
+{
+    char text[256];
+    vsnprintf(text, sizeof text, format, args);
+    auto *state = static_cast<ReentryState *>(csoundGetHostData(csound));
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->said += text;
+    }
+    if (!state->reentered.exchange(true)) {
+        failingSize = sizeof(cs_float) * (PMAX + 1);
+        csound->InputMessage(csound, "i 1 0 0\n");
+    }
+}
+
+TEST(HostLineEvents, ScoreReaderUnwindRestoresMessageDeferral)
+{
+    DeadlockWatchdog watchdog;
+    ReentryState state;
+    Host host;
+    ASSERT_NO_FATAL_FAILURE(host.start());
+    callocThatWorks = host.csound->Calloc;
+    host.csound->Calloc = failOnce;
+    csoundSetHostData(host.csound, &state);
+    csoundSetMessageCallback(host.csound, reenterOnScoreReadMessage);
+    csoundEventString(host.csound, "nonsense\n", 0);
+    host.csound->Calloc = callocThatWorks;
+    EXPECT_EQ(0u, failingSize.load()) << "the allocation was not made";
+    EXPECT_TRUE(state.reentered.load()) << state.text();
+    const std::string before = state.text();
+    csoundMessage(host.csound, "after unwinding\n");
+    EXPECT_NE(std::string::npos, state.text().find("after unwinding"))
+        << before;
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSpinTryLock(&host.csound->line_event_spinlock))
+        << state.text();
+    csoundSpinUnLock(&host.csound->line_event_spinlock);
     csoundSetMessageCallback(host.csound, nullptr);
     csoundSetHostData(host.csound, nullptr);
 }

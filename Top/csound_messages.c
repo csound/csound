@@ -70,6 +70,12 @@ void message_defer_end(CSOUND *csound)
     csoundMessageS(csound, entries[i].attr, "%s", entries[i].text);
 }
 
+void message_defer_reset(void)
+{
+  msg_defer_depth = 0;
+  msg_defer_count = 0;
+}
+
 void csoundDefaultMessageCallback(CSOUND *csound, int32_t attr,
                                          const char *format, va_list args) {
 #if defined(WIN32)
