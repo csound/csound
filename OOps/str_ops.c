@@ -1203,10 +1203,17 @@ int32_t getcfg_int_opcode(CSOUND *csound, GETCFG_I_OP *p)
     *(p->idst) = (cs_float) (O->Beatmode ? 1 : 0);
     break;
   case GETCFG_CMD_OUTPUTBUFFER:
-    *(p->idst) = (cs_float) O->outbufsamps;
-    break;
   case GETCFG_CMD_INPUTBUFFER:
-    *(p->idst) = (cs_float) (O->inbufsamps * O->sndfileSampleSize);
+    if (!csound->io_initialised) {
+      return csound->InitError(csound,
+                               Str("getcfg: command '%s' requires audio I/O "
+                                   "to be initialised\n"), cmd);
+    }
+    if (command == GETCFG_CMD_OUTPUTBUFFER)
+      *(p->idst) = (cs_float) O->outbufsamps;
+    else
+      *(p->idst) = (cs_float) (O->inbufsamps *
+                               (int32_t) sndfileSampleSize(FORMAT2SF(O->informat)));
     break;
   case GETCFG_CMD_INPUT:
   case GETCFG_CMD_OUTPUT:
