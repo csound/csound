@@ -1212,8 +1212,7 @@ int32_t getcfg_int_opcode(CSOUND *csound, GETCFG_I_OP *p)
     if (command == GETCFG_CMD_OUTPUTBUFFER)
       *(p->idst) = (cs_float) O->outbufsamps;
     else
-      *(p->idst) = (cs_float) (O->inbufsamps *
-                               (int32_t) sndfileSampleSize(FORMAT2SF(O->informat)));
+      *(p->idst) = (cs_float) O->inbufsamps;
     break;
   case GETCFG_CMD_INPUT:
   case GETCFG_CMD_OUTPUT:

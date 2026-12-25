@@ -60,7 +60,7 @@ instr 1
   if ioutputbuffer != 128 then
     Fail sprintf("outputbuffer was %d", ioutputbuffer)
   endif
-  if iinputbuffer != 256 then
+  if iinputbuffer != 128 then
     Fail sprintf("inputbuffer was %d", iinputbuffer)
   endif
 endin
