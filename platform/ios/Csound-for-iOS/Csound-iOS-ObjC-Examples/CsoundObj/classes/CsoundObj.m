@@ -459,12 +459,14 @@ OSStatus  Csound_Render(void *inRefCon,
 
     int startResult = 0;
     int performResult = 0;
+    int errcnt = 0;
     if (compileResult == 0) {
       startResult = csoundStart(cs);
       if (startResult == 0) {
         do {
           performResult = csoundPerformKsmps(cs);
         } while (performResult == 0);
+        errcnt = csoundErrCnt(cs);
       }
     }
     csoundDestroy(cs);
@@ -475,10 +477,10 @@ OSStatus  Csound_Render(void *inRefCon,
     } else if (startResult != 0) {
       NSLog(@"Csound disk render start failed: %d", startResult);
       self.diskRenderResult = CsoundObjDiskRenderResultStartFailed;
-    } else if (performResult > 0) {
+    } else if (performResult > 0 && errcnt == 0) {
       self.diskRenderResult = CsoundObjDiskRenderResultSucceeded;
     } else {
-      NSLog(@"Csound disk render performance failed: %d", performResult);
+      NSLog(@"Csound disk render performance failed: perform=%d errors=%d", performResult, errcnt);
       self.diskRenderResult = CsoundObjDiskRenderResultPerformanceFailed;
     }
 
