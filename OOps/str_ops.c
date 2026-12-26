@@ -1084,6 +1084,151 @@ int32_t getcfg_opcode(CSOUND *csound, GETCFG_OP *p)
   return OK;
 }
 
+enum {
+  GETCFG_CMD_INVALID = -1,
+  GETCFG_CMD_INPUT,
+  GETCFG_CMD_OUTPUT,
+  GETCFG_CMD_REALTIME,
+  GETCFG_CMD_BEATMODE,
+  GETCFG_CMD_OS,
+  GETCFG_CMD_VERSION,
+  GETCFG_CMD_APIVERSION,
+  GETCFG_CMD_OUTPUTBUFFER,
+  GETCFG_CMD_INPUTBUFFER
+};
+
+static int32_t getcfg_parse_command(const char *cmd)
+{
+  if (!strcmp(cmd, "input"))
+    return GETCFG_CMD_INPUT;
+  if (!strcmp(cmd, "output"))
+    return GETCFG_CMD_OUTPUT;
+  if (!strcmp(cmd, "realtime"))
+    return GETCFG_CMD_REALTIME;
+  if (!strcmp(cmd, "beatmode"))
+    return GETCFG_CMD_BEATMODE;
+  if (!strcmp(cmd, "os"))
+    return GETCFG_CMD_OS;
+  if (!strcmp(cmd, "version"))
+    return GETCFG_CMD_VERSION;
+  if (!strcmp(cmd, "apiversion"))
+    return GETCFG_CMD_APIVERSION;
+  if (!strcmp(cmd, "outputbuffer"))
+    return GETCFG_CMD_OUTPUTBUFFER;
+  if (!strcmp(cmd, "inputbuffer"))
+    return GETCFG_CMD_INPUTBUFFER;
+  return GETCFG_CMD_INVALID;
+}
+
+static int32_t getcfg_set_string(CSOUND *csound, STRINGDAT *dst, const char *s)
+{
+  size_t len = strlen(s);
+  if (dst->data == NULL || dst->size <= len) {
+    size_t size = len + 1;
+    char *temp = csound->ReAlloc(csound, dst->data, size);
+    if (UNLIKELY(temp == NULL)) {
+      return csound->InitError(csound, Str("getcfg: memory allocation failure\n"));
+    }
+    dst->data = temp;
+    dst->size = size;
+  }
+  memcpy(dst->data, s, len + 1);
+  return OK;
+}
+
+int32_t getcfg_string_opcode(CSOUND *csound, GETCFG_S_OP *p)
+{
+  OPARMS *O = csound->oparms;
+  const char *cmd = p->Scmd->data != NULL ? p->Scmd->data : "";
+  const char *s = NULL;
+  char buf[64];
+  int32_t command = getcfg_parse_command(cmd);
+
+  switch (command) {
+  case GETCFG_CMD_INPUT:
+    s = (O->sfread && !csound->initonly) ? O->infilename : NULL;
+    break;
+  case GETCFG_CMD_OUTPUT:
+    s = (O->sfwrite && !csound->initonly) ? O->outfilename : NULL;
+    break;
+  case GETCFG_CMD_OS:
+#ifdef LINUX
+    s = "Linux";
+#elif defined(WIN32)
+    s = "Win32";
+#elif defined(MACOSX)
+    s = "MacOSX";
+#else
+    s = "unknown";
+#endif
+    break;
+  case GETCFG_CMD_VERSION:
+    snprintf(buf, sizeof(buf), "%d.%d.%d", CS_VERSION, CS_SUBVER,
+             CS_PATCHLEVEL);
+    s = buf;
+    break;
+  case GETCFG_CMD_APIVERSION:
+    snprintf(buf, sizeof(buf), "%d.%d", CS_VERSION, CS_SUBVER);
+    s = buf;
+    break;
+  case GETCFG_CMD_REALTIME:
+  case GETCFG_CMD_BEATMODE:
+  case GETCFG_CMD_OUTPUTBUFFER:
+  case GETCFG_CMD_INPUTBUFFER:
+    return csound->InitError(csound,
+                             Str("getcfg: command '%s' requires an i output\n"),
+                             cmd);
+  default:
+    return csound->InitError(csound, Str("getcfg: invalid command '%s'\n"),
+                             cmd);
+  }
+  return getcfg_set_string(csound, p->Sdst, s != NULL ? s : "");
+}
+
+int32_t getcfg_int_opcode(CSOUND *csound, GETCFG_I_OP *p)
+{
+  OPARMS *O = csound->oparms;
+  const char *cmd = p->Scmd->data != NULL ? p->Scmd->data : "";
+  int32_t command = getcfg_parse_command(cmd);
+
+  switch (command) {
+  case GETCFG_CMD_REALTIME:
+    *(p->idst) = (cs_float) (((O->sfread && !csound->initonly &&
+                              check_rtaudio_name(O->infilename, NULL, 0) >= 0) ||
+                             (O->sfwrite && !csound->initonly &&
+                              check_rtaudio_name(O->outfilename, NULL, 1) >= 0))
+                            ? FL(1.0) : FL(0.0));
+    break;
+  case GETCFG_CMD_BEATMODE:
+    *(p->idst) = (cs_float) (O->Beatmode ? 1 : 0);
+    break;
+  case GETCFG_CMD_OUTPUTBUFFER:
+  case GETCFG_CMD_INPUTBUFFER:
+    if (!csound->io_initialised) {
+      return csound->InitError(csound,
+                               Str("getcfg: command '%s' requires audio I/O "
+                                   "to be initialised\n"), cmd);
+    }
+    if (command == GETCFG_CMD_OUTPUTBUFFER)
+      *(p->idst) = (cs_float) O->outbufsamps;
+    else
+      *(p->idst) = (cs_float) O->inbufsamps;
+    break;
+  case GETCFG_CMD_INPUT:
+  case GETCFG_CMD_OUTPUT:
+  case GETCFG_CMD_OS:
+  case GETCFG_CMD_VERSION:
+  case GETCFG_CMD_APIVERSION:
+    return csound->InitError(csound,
+                             Str("getcfg: command '%s' requires an S output\n"),
+                             cmd);
+  default:
+    return csound->InitError(csound, Str("getcfg: invalid command '%s'\n"),
+                             cmd);
+  }
+  return OK;
+}
+
 /**
  * ipos    strindex    Sstr1, Sstr2
  * kpos    strindexk   Sstr1, Sstr2
