@@ -389,21 +389,21 @@ int32_t tempo(CSOUND *csound, TEMPO *p)
     return OK;
 }
 
-static void print_maxamp(CSOUND *csound, cs_float x)
+static void print_maxamp(CSOUND *csound, cs_float x, int32_t type)
 {
-    int32_t   attr = 0;
+    int32_t   attr = type;
     if (!(csound->oparms->msglevel & 0x60)) {   /* 0x00: raw amplitudes */
       if (csound->oparms->msglevel & 0x300) {
         cs_float y = x / csound->e0dbfs;     /* relative level */
         if (UNLIKELY(y >= FL(1.0)))                    /* >= 0 dB: red */
-          attr = CSOUNDMSG_FG_BOLD | CSOUNDMSG_FG_RED;
+          attr |= CSOUNDMSG_FG_BOLD | CSOUNDMSG_FG_RED;
         else if (csound->oparms->msglevel & 0x200) {
           if (y >= FL(0.5))                            /* -6..0 dB: yellow */
-            attr = CSOUNDMSG_FG_BOLD | CSOUNDMSG_FG_CYAN; /* was yellow but... */
+            attr |= CSOUNDMSG_FG_BOLD | CSOUNDMSG_FG_CYAN; /* was yellow but... */
           else if (y >= FL(0.125))                      /* -24..-6 dB: green */
-            attr = CSOUNDMSG_FG_BOLD | CSOUNDMSG_FG_GREEN;
+            attr |= CSOUNDMSG_FG_BOLD | CSOUNDMSG_FG_GREEN;
           else                                          /* -200..-24 dB: blue */
-            attr = CSOUNDMSG_FG_BOLD | CSOUNDMSG_FG_BLUE;
+            attr |= CSOUNDMSG_FG_BOLD | CSOUNDMSG_FG_BLUE;
         }
       }
       if (csound->e0dbfs > FL(3000.0))
@@ -421,20 +421,20 @@ static void print_maxamp(CSOUND *csound, cs_float x)
       cs_float y = x / csound->e0dbfs;     /* relative level */
       if (UNLIKELY(y < FL(1.0e-10))) {
         /* less than -200 dB: print zero */
-        csound->Message(csound, "      0  ");
+        csoundMessageS(csound, attr, "      0  ");
         return;
       }
       y = FL(20.0) * (cs_float) log10((cs_double) y);
       if (csound->oparms->msglevel & 0x40) {
         if (UNLIKELY(y >= FL(0.0)))                     /* >= 0 dB: red */
-          attr = CSOUNDMSG_FG_BOLD | CSOUNDMSG_FG_RED;
+          attr |= CSOUNDMSG_FG_BOLD | CSOUNDMSG_FG_RED;
         else if (csound->oparms->msglevel & 0x20) {
           if (y >= FL(-6.0))                            /* -6..0 dB: yellow */
-            attr = CSOUNDMSG_FG_BOLD | CSOUNDMSG_FG_YELLOW;
+            attr |= CSOUNDMSG_FG_BOLD | CSOUNDMSG_FG_YELLOW;
           else if (y >= FL(-24.0))                      /* -24..-6 dB: green */
-            attr = CSOUNDMSG_FG_BOLD | CSOUNDMSG_FG_GREEN;
+            attr |= CSOUNDMSG_FG_BOLD | CSOUNDMSG_FG_GREEN;
           else                                          /* -200..-24 dB: blue */
-            attr = CSOUNDMSG_FG_BOLD | CSOUNDMSG_FG_BLUE;
+            attr |= CSOUNDMSG_FG_BOLD | CSOUNDMSG_FG_BLUE;
         }
       }
       csoundMessageS(csound, attr, "%+9.2f", y);
@@ -877,7 +877,7 @@ int32_t csound_cleanup(CSOUND *csound)
       if(csound->oparms->msglevel > 0) {
         csound->MessageS(csound, CSOUNDMSG_INFO, Str("\t\t   overall amps:"));
         for (maxp = csound->omaxamp, n = csound->nchnls; n--; )
-          print_maxamp(csound, *maxp++);
+          print_maxamp(csound, *maxp++, CSOUNDMSG_INFO);
       }
       if (csound->oparms->outformat != AE_FLOAT) {
         // only print samples out of range if there were actually any
@@ -1017,7 +1017,7 @@ static void print_amp_values(CSOUND *csound, int32_t score_evt)
                  p->curp2 - p->timeOffs,  p->curp2);
 
     for (n = p->nchnls, maxp = p->maxamp; n--; )
-      print_maxamp(p, *maxp++);               /* IV - Jul 9 2002 */
+      print_maxamp(p, *maxp++, CSOUNDMSG_DEFAULT); /* IV - Jul 9 2002 */
     p->Message(p, "\n");
     if (UNLIKELY(p->rngflg)) {
       p->Message(p, Str("\t number of samples out of range:"));
@@ -1072,7 +1072,7 @@ static void section_amps(CSOUND *csound, int32_t enable_msgs)
     else if (enable_msgs == 2)
       p->Message(p, Str("end of lplay event list\t      peak amps:"));
     for (n = p->nchnls, maxp = p->smaxamp; n--; )
-      print_maxamp(p, *maxp++);               /* IV - Jul 9 2002 */
+      print_maxamp(p, *maxp++, CSOUNDMSG_DEFAULT); /* IV - Jul 9 2002 */
     p->Message(p, "\n");
     if (UNLIKELY(STA(srngflg))) {
       p->Message(p, Str("\t number of samples out of range:"));
