@@ -13,7 +13,11 @@ import ctcsound
 
 # From msg_attr.h
 TYPE_MASK = 0x7000
+DEFAULT = 0x0000
 ERROR = 0x1000
+INFO = 0x6000
+FG_ATTR_MASK = 0x0088
+FG_COLOR_MASK = 0x0107
 
 ORCHESTRA = """sr = 48000
 ksmps = 64
@@ -24,6 +28,16 @@ instr 1
 endin
 instr 2
   y:i = ftlen(99)
+endin
+"""
+
+TWO_CHANNEL_ORCHESTRA = """sr = 48000
+ksmps = 64
+nchnls = 2
+0dbfs = 2
+instr 1
+  a1 = oscili:a(2, 440)
+  out(a1, a1 * 0)
 endin
 """
 
@@ -79,12 +93,11 @@ class TestMessages(unittest.TestCase):
         self.assertEqual(self.cs.first_message(), '3 voices, 50% café\n')
         self.assertEqual(self.cs.first_message_attr(), attributes)
 
-    def performed(self, score):
-        """A run of ORCHESTRA's score to its end, and what it said, as
-        (type, text): the statistics come at the reset."""
-        for option in ('-n', '-d'):
+    def message_log(self, orchestra, score, options=()):
+        """A run's buffered (attr, text) fragments, in order."""
+        for option in ('-n', '-d', *options):
             self.cs.set_option(option)
-        self.cs.compile_orc(ORCHESTRA)
+        self.cs.compile_orc(orchestra)
         self.cs.event_string(score)
         self.cs.start()
         while self.cs.perform_ksmps() == 0:
@@ -92,9 +105,66 @@ class TestMessages(unittest.TestCase):
         self.cs.reset()
         said = []
         while self.cs.message_cnt():
-            said.append((self.cs.first_message_attr() & TYPE_MASK, self.cs.first_message()))
+            said.append((self.cs.first_message_attr(), self.cs.first_message()))
             self.cs.pop_first_message()
         return said
+
+    def line_fragments(self, said, marker):
+        """The buffered fragments making up the line containing marker."""
+        start = next(i for i, (_, text) in enumerate(said) if marker in text)
+        fragments = []
+        for attr, text in said[start:]:
+            fragments.append((attr, text))
+            if '\n' in text:
+                return fragments
+        self.fail('no line ending for %r' % marker)
+
+    def performed(self, score):
+        """A run of ORCHESTRA's score to its end, and what it said, as
+        (type, text): the statistics come at the reset."""
+        said = self.message_log(ORCHESTRA, score)
+        return [(attr & TYPE_MASK, text) for attr, text in said]
+
+    def test_overall_amps_report_has_one_message_type(self):
+        score = 'i 1 0 0.01\ns\ni 1 0 0.01\ne\n'
+        fragments = self.line_fragments(
+            self.message_log(TWO_CHANNEL_ORCHESTRA, score), 'overall amps:')
+        self.assertTrue(fragments[0][1].endswith('overall amps:'))
+        self.assertEqual(len(fragments), 4)
+        self.assertTrue(fragments[-1][1].endswith('\n'))
+        for attr, text in fragments:
+            self.assertEqual(attr & TYPE_MASK, INFO, repr((attr, text)))
+
+    def check_coloured_report(self, option, check_silent=False):
+        score = 'i 1 0 0.01\ns\ni 1 0 0.01\ne\n'
+        fragments = self.line_fragments(
+            self.message_log(TWO_CHANNEL_ORCHESTRA, score, (option,)),
+            'overall amps:')
+        self.assertEqual(len(fragments), 4)
+        for attr, text in fragments:
+            self.assertEqual(attr & TYPE_MASK, INFO, repr((attr, text)))
+        value_attr, value_text = fragments[1]
+        self.assertNotEqual(value_attr & (FG_ATTR_MASK | FG_COLOR_MASK), 0,
+                            repr((value_attr, value_text)))
+        if check_silent:
+            self.assertIn('      0  ', fragments[2][1])
+
+    def test_overall_amps_report_keeps_type_in_db_mode(self):
+        self.check_coloured_report('-m 96', check_silent=True)
+
+    def test_overall_amps_report_keeps_type_with_colours(self):
+        self.check_coloured_report('-m 768')
+
+    def test_other_amplitude_reports_keep_default_type(self):
+        score = 'i 1 0 0.01\ns\ni 1 0 0.01\ne\n'
+        said = self.message_log(ORCHESTRA, score, ('-m 1',))
+        for marker in ('sect peak amps:', 'M:'):
+            with self.subTest(marker=marker):
+                fragments = self.line_fragments(said, marker)
+                self.assertGreater(len(fragments), 2)
+                self.assertTrue(fragments[-1][1].endswith('\n'))
+                for attr, text in fragments:
+                    self.assertEqual(attr & TYPE_MASK, DEFAULT, repr((attr, text)))
 
     def test_a_run_reports_itself_as_information(self):
         said = self.performed('i 1 0 0.01\ns\ni 1 0 0.01\ne\n')
