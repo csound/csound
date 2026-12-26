@@ -791,9 +791,19 @@ static int32_t is_named_type(const CS_TYPE *type, const char *name, size_t len) 
  * expects inargs to follow outargs + 1 skip (for obj arg)
  * returns an error if args do not match
  */
-static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *args[],
+typedef struct {
+  cs_float *out[VARGMAX];
+  cs_float *in[VARGMAX];
+  cs_float **outBase;
+  cs_float **inBase;
+  int32_t inCount;
+} OPCODE_ARGPLAN;
+
+static uint32_t input_slots(const char *types, uint32_t given);
+
+static int32_t setup_args_plan(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *args[],
                     const CS_TYPE **cstypes, int32_t no, int32_t ni,
-                    OPCODE_SNAPSHOT *snap){
+                    OPCODE_SNAPSHOT *snap, OPCODE_ARGPLAN *plan){
   OPDS *dataspace;
   uint32_t udo_flag;
   TEXT *t;
@@ -805,9 +815,13 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
   int32_t  len, i = 0;
   cs_float **outargs;
   cs_float **inargs;
+  cs_float *outTmp[VARGMAX] = {0};
+  cs_float *inTmp[VARGMAX] = {0};
+  uint32_t inSlots;
+  (void) obj;
+  (void) h;
   dataspace = snap->dataspace;
   udo_flag = snap->udo_flag;
-  opcode_dataspace_invalidate_binding(dataspace);
   t = &(dataspace->optext->t);
   ep = t->oentry;
   opname = ep->opname;
@@ -819,7 +833,13 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
     // opcode args located after OPDS struct
     outargs = (cs_float **) (dataspace + 1);
   }
-  snap->outargp = outargs;
+  inSlots = input_slots(ep->intypes, (uint32_t) ni);
+  if((uint32_t) no > VARGMAX || inSlots > VARGMAX) {
+    csound->Message(csound,
+                    Str("%s argument list too large for transactional bind\n"),
+                    opname);
+    return NOTOK;
+  }
   // out args first
   types = ep->outypes;
   while(*types != '\0') {
@@ -828,8 +848,8 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
       // expecting only a single char here
       // connect all args: with none, the opcode keeps one empty slot (as
       // oprun_args reads it), and the inputs follow either way
-      for(;n < no; n++) outargs[i++] = args[n];
-      if(i == 0) outargs[i++] = NULL;
+      for(;n < no; n++) outTmp[i++] = args[n];
+      if(i == 0) outTmp[i++] = NULL;
       break;
     }
     // other multi output args have one letter
@@ -849,9 +869,9 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                             argtype->varTypeName);
             return NOTOK;
           }
-          outargs[i] = args[n++];
+          outTmp[i] = args[n++];
         } else // otherwise set it to NULL
-          outargs[i] = NULL;
+          outTmp[i] = NULL;
       }
       break; // no further output expected
     }
@@ -867,8 +887,8 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                             argtype->varTypeName);
             return NOTOK;
           }
-          outargs[i] = args[n++];
-        } else outargs[i] = NULL;
+          outTmp[i] = args[n++];
+        } else outTmp[i] = NULL;
       }
       break;
     }
@@ -886,9 +906,9 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                             argtype->varTypeName);
             return NOTOK;
           }
-          outargs[i] = args[n++];
+          outTmp[i] = args[n++];
         } else {
-          outargs[i] = NULL;
+          outTmp[i] = NULL;
         }
       }
       break;
@@ -908,8 +928,8 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                             CS_VAR_TYPE_I.varTypeName, argtype->varTypeName);
             return NOTOK;
           }
-          outargs[i] = args[n++];
-        } else outargs[i] = NULL;
+          outTmp[i] = args[n++];
+        } else outTmp[i] = NULL;
       }
       break;
     }
@@ -931,8 +951,8 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
             return NOTOK;
           }
 
-          outargs[i] = args[n++];
-        } else outargs[i] = NULL;
+          outTmp[i] = args[n++];
+        } else outTmp[i] = NULL;
       }
       break;
     }
@@ -949,8 +969,8 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                             argtype->varTypeName);
             return NOTOK;
           }
-          outargs[i] = args[n++];
-        } else outargs[i] = NULL;
+          outTmp[i] = args[n++];
+        } else outTmp[i] = NULL;
       }
       break;
     }
@@ -965,8 +985,8 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                             argtype->varTypeName);
             return NOTOK;
           }
-          outargs[i] = args[n++];
-        } else outargs[i] = NULL;
+          outTmp[i] = args[n++];
+        } else outTmp[i] = NULL;
       }
       break;
     }
@@ -1036,7 +1056,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
     // skip array type chars
     while(types[0] == '[' && types[1] == ']') types += 2;
     }
-    outargs[i++] = args[n++];
+    outTmp[i++] = args[n++];
   }
   // n is the outarg count
   if(n != no) {
@@ -1051,7 +1071,6 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
   types = ep->intypes;
   // opcode input args located after after outargs
   inargs = outargs + i;
-  snap->inargp = inargs;
   i = 0;  // set inarg count to 0
   while(*types != '\0') {
     // now deal with multiple inargs
@@ -1064,7 +1083,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
           csound->Message(csound, Str("missing %s inarg %d"), opname, n - no);
           return NOTOK;
         }
-        inargs[i] = args[n];
+        inTmp[i] = args[n];
       }
       break; // no further inputs expected
     }
@@ -1086,7 +1105,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                           CS_VAR_TYPE_I.varTypeName, argtype->varTypeName);
           return NOTOK;
         }
-        inargs[i] = args[n];
+        inTmp[i] = args[n];
       }
       break;
     }
@@ -1110,7 +1129,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                           argtype->varTypeName);
           return NOTOK;
         }
-        inargs[i] = args[n];
+        inTmp[i] = args[n];
       }
       break;
     }
@@ -1127,7 +1146,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                           opname, i+1,CS_VAR_TYPE_I.varTypeName, argtype->varTypeName);
           return NOTOK;
         }
-        inargs[i] = args[n];
+        inTmp[i] = args[n];
       }
       break;
     }
@@ -1143,7 +1162,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                           opname, i+1,CS_VAR_TYPE_A.varTypeName, argtype->varTypeName);
           return NOTOK;
         }
-        inargs[i] = args[n];
+        inTmp[i] = args[n];
       }
       break;
     }
@@ -1161,7 +1180,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                           opname, i+1,CS_VAR_TYPE_K.varTypeName, argtype->varTypeName);
           return NOTOK;
         }
-        inargs[i] = args[n];
+        inTmp[i] = args[n];
       }
       break;
     }
@@ -1177,7 +1196,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                           opname, i+1,CS_VAR_TYPE_S.varTypeName, argtype->varTypeName);
           return NOTOK;
         }
-        inargs[i] = args[n];
+        inTmp[i] = args[n];
       }
       break;
     }
@@ -1204,7 +1223,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
 
           return NOTOK;
         }
-        inargs[i] = args[n];
+        inTmp[i] = args[n];
       }
       break;
     }
@@ -1224,7 +1243,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                         argtype->varTypeName);
         return NOTOK;
       }
-      inargs[i++] = args[n++];
+      inTmp[i++] = args[n++];
       types++;
     }
     else if(*types == 'T') {
@@ -1242,7 +1261,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                         CS_VAR_TYPE_S.varTypeName,argtype->varTypeName);
         return NOTOK;
       }
-      inargs[i++] = args[n++];
+      inTmp[i++] = args[n++];
       types++;
     }
     else if(*types == 'U') {
@@ -1261,12 +1280,12 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                         argtype->varTypeName);
         return NOTOK;
       }
-      inargs[i++] = args[n++];
+      inTmp[i++] = args[n++];
       types++;
     }
     // any type, but an array of any type is checked as an array below
     else if(*types == '.' && *(types+1) != '[') {
-      inargs[i++] = args[n++];
+      inTmp[i++] = args[n++];
       types++;
     }
     // now deal with optional types
@@ -1277,7 +1296,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
       int32_t hasArg = (n < no + 1 + ni && args[n] != NULL);
       opt += hasArg ? 0 : 1;
       // connect arg if passed, else lookup const
-      inargs[i++] = hasArg ? args[n++] :
+      inTmp[i++] = hasArg ? args[n++] :
         set_constant(csound, "0", 0);
       types++;
     }
@@ -1298,10 +1317,10 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                           CS_VAR_TYPE_K.varTypeName,argtype->varTypeName);
           return NOTOK;
         }
-        inargs[i++] = args[n++];
+        inTmp[i++] = args[n++];
       }
       else {
-        inargs[i++] = set_constant(csound, "0", 0);
+        inTmp[i++] = set_constant(csound, "0", 0);
         opt++;
       }
       types++;
@@ -1322,10 +1341,10 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                           CS_VAR_TYPE_K.varTypeName,argtype->varTypeName);
           return NOTOK;
         }
-        inargs[i++] = args[n++];
+        inTmp[i++] = args[n++];
       }
       else {
-        inargs[i++] = set_constant(csound, "1", 1);
+        inTmp[i++] = set_constant(csound, "1", 1);
         opt++;
       }
       types++;
@@ -1343,10 +1362,10 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                           opname, i+1,CS_VAR_TYPE_I.varTypeName, argtype->varTypeName);
           return NOTOK;
         }
-        inargs[i++] = args[n++];
+        inTmp[i++] = args[n++];
       }
       else {
-        inargs[i++] = set_constant(csound, "10", 10);
+        inTmp[i++] = set_constant(csound, "10", 10);
         opt++;
       }
       types++;
@@ -1367,10 +1386,10 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                           argtype->varTypeName);
           return NOTOK;
         }
-        inargs[i++] = args[n++];
+        inTmp[i++] = args[n++];
       }
       else {
-        inargs[i++] = set_constant(csound, ".5", 0.5);
+        inTmp[i++] = set_constant(csound, ".5", 0.5);
         opt++;
       }
       types++;
@@ -1391,10 +1410,10 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                           argtype->varTypeName);
           return NOTOK;
         }
-        inargs[i++] = args[n++];
+        inTmp[i++] = args[n++];
       }
       else {
-        inargs[i++] = set_constant(csound, "-1", -1);
+        inTmp[i++] = set_constant(csound, "-1", -1);
         opt++;
       }
       types++;
@@ -1412,10 +1431,10 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                           opname, i+1,CS_VAR_TYPE_I.varTypeName, argtype->varTypeName);
           return NOTOK;
         }
-        inargs[i++] = args[n++];
+        inTmp[i++] = args[n++];
       }
       else {
-        inargs[i++] = set_constant(csound, "127", 127);
+        inTmp[i++] = set_constant(csound, "127", 127);
         opt++;
       }
       types++;
@@ -1433,7 +1452,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                         opname, i+1,argtype->varTypeName);
         return NOTOK;
       }
-      inargs[i++] = args[n++];
+      inTmp[i++] = args[n++];
       types++;
     }
     else if(*types == 'i' && *(types+1) !=  '[') {
@@ -1448,7 +1467,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
                         opname, i+1,argtype->varTypeName);
         return NOTOK;
       }
-      inargs[i++] = args[n++];
+      inTmp[i++] = args[n++];
       types++;
     }
     else {
@@ -1531,7 +1550,7 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
         // skip array type chars
         while(types[0] == '[' && types[1] == ']') types += 2;
       }
-      inargs[i++] = args[n++];
+      inTmp[i++] = args[n++];
     }
   }
   // check that input args match.
@@ -1546,6 +1565,30 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
     return NOTOK;
   }
 
+  if(plan != NULL) {
+    for(n = 0; n < no; n++) plan->out[n] = outTmp[n];
+    for(n = 0; n < i; n++) plan->in[n] = inTmp[n];
+    plan->outBase = outargs;
+    plan->inBase = inargs;
+    plan->inCount = i;
+  }
+  return OK;
+}
+
+static void setup_args_commit(CSOUND *csound, OPCODEOBJ *obj, OPDS *h,
+                              int32_t no, int32_t ni,
+                              OPCODE_SNAPSHOT *snap,
+                              const OPCODE_ARGPLAN *plan) {
+  OPDS *dataspace = snap->dataspace;
+  TEXT *t = &(dataspace->optext->t);
+  int32_t n;
+  (void) csound;
+  // commit validated bindings: only mutate live state after full success
+  opcode_dataspace_invalidate_binding(dataspace);
+  for(n = 0; n < no; n++) plan->outBase[n] = plan->out[n];
+  for(n = 0; n < plan->inCount; n++) plan->inBase[n] = plan->in[n];
+  snap->outargp = plan->outBase;
+  snap->inargp = plan->inBase;
   // set argcount for opcode, and connect TEXT args: outlist marks a
   // dataspace a call has bound
   t->outArgCount = no;
@@ -1556,7 +1599,16 @@ static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *arg
   t->inlist->count = ni = t->inArgCount = ni;
   t->inlist->arg[0] = (char *) t->inArgs;
   opcode_dataspace_publish_binding(obj, dataspace, h->insdshead,
-                                   outargs, inargs);
+                                   plan->outBase, plan->inBase);
+}
+
+static int32_t setup_args(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float *args[],
+                    const CS_TYPE **cstypes, int32_t no, int32_t ni,
+                    OPCODE_SNAPSHOT *snap){
+  OPCODE_ARGPLAN plan;
+  if(setup_args_plan(csound, obj, h, args, cstypes, no, ni, snap, &plan) != OK)
+    return NOTOK;
+  setup_args_commit(csound, obj, h, no, ni, snap, &plan);
   return OK;
 }
 
@@ -3980,14 +4032,9 @@ int32_t opcode_object_perf(CSOUND *csound, OPRUN *p) {
   set_line_num_and_loc(snap.dataspace, p);
   if(check_consistency(&snap, p->h.insdshead, pargs,
                        p->OUTOCOUNT, p->INOCOUNT - 1) != OK) {
-    ATOMIC_SET(opcode_dataspace_header(snap.dataspace)->needs_rebind, 1);
-    rebindEpoch = ATOMIC_GET(opcode_dataspace_header(snap.dataspace)->callback_epoch);
-    rebindStarted = 1;
-    if(snap.udo_flag)
-      user_opcode_rebind_constants((UOPCODE *) snap.dataspace,
-                                   pargs + p->OUTOCOUNT + 1, p->INOCOUNT - 1);
-    if(setup_args(csound, obj, &(p->h), pargs, NULL, p->OUTOCOUNT,
-                  p->INOCOUNT - 1, &snap) != OK) {
+    OPCODE_ARGPLAN plan;
+    if(setup_args_plan(csound, obj, &(p->h), pargs, NULL, p->OUTOCOUNT,
+                       p->INOCOUNT - 1, &snap, &plan) != OK) {
       result = csound->PerfError(csound, &(p->h), Str("mismatching arguments\n"
                            "for opcode obj %s\t"
                            "outypes: %s\tintypes: %s\n"),
@@ -3996,6 +4043,14 @@ int32_t opcode_object_perf(CSOUND *csound, OPRUN *p) {
                            snap.dataspace->optext->t.oentry->intypes);
       goto done;
     }
+    ATOMIC_SET(opcode_dataspace_header(snap.dataspace)->needs_rebind, 1);
+    rebindEpoch = ATOMIC_GET(opcode_dataspace_header(snap.dataspace)->callback_epoch);
+    rebindStarted = 1;
+    if(snap.udo_flag)
+      user_opcode_rebind_constants((UOPCODE *) snap.dataspace,
+                                   pargs + p->OUTOCOUNT + 1, p->INOCOUNT - 1);
+    setup_args_commit(csound, obj, &(p->h), p->OUTOCOUNT,
+                      p->INOCOUNT - 1, &snap, &plan);
     // setp overrides must be in the slots before the UDO body is rewired
     opcode_dataspace_restore_setp(snap.dataspace, snap.inargp);
     if(snap.udo_flag &&
@@ -4116,14 +4171,9 @@ int32_t opcode_run_perf(CSOUND *csound, OPRUN *p) {
   set_line_num_and_loc(snap.dataspace, p);
   if(check_consistency(&snap, p->h.insdshead, pargs,
                        p->OUTOCOUNT, p->INOCOUNT - 1) != OK) {
-    ATOMIC_SET(opcode_dataspace_header(snap.dataspace)->needs_rebind, 1);
-    rebindEpoch = ATOMIC_GET(opcode_dataspace_header(snap.dataspace)->callback_epoch);
-    rebindStarted = 1;
-    if(snap.udo_flag)
-      user_opcode_rebind_constants((UOPCODE *) snap.dataspace,
-                                   pargs + p->OUTOCOUNT + 1, p->INOCOUNT - 1);
-    if(setup_args(csound, obj, &(p->h), pargs, NULL, p->OUTOCOUNT,
-                   p->INOCOUNT - 1, &snap) != OK) {
+    OPCODE_ARGPLAN plan;
+    if(setup_args_plan(csound, obj, &(p->h), pargs, NULL, p->OUTOCOUNT,
+                       p->INOCOUNT - 1, &snap, &plan) != OK) {
       result = csound->PerfError(csound, &(p->h), Str("mismatching arguments\n"
                            "for opcode obj %s\t"
                            "outypes: %s\tintypes: %s\n"),
@@ -4132,6 +4182,14 @@ int32_t opcode_run_perf(CSOUND *csound, OPRUN *p) {
                            snap.dataspace->optext->t.oentry->intypes);
       goto done;
     }
+    ATOMIC_SET(opcode_dataspace_header(snap.dataspace)->needs_rebind, 1);
+    rebindEpoch = ATOMIC_GET(opcode_dataspace_header(snap.dataspace)->callback_epoch);
+    rebindStarted = 1;
+    if(snap.udo_flag)
+      user_opcode_rebind_constants((UOPCODE *) snap.dataspace,
+                                   pargs + p->OUTOCOUNT + 1, p->INOCOUNT - 1);
+    setup_args_commit(csound, obj, &(p->h), p->OUTOCOUNT,
+                      p->INOCOUNT - 1, &snap, &plan);
     opcode_dataspace_restore_setp(snap.dataspace, snap.inargp);
     if(snap.udo_flag &&
        user_opcode_rebind_args(csound, (UOPCODE *) snap.dataspace) != OK) {
@@ -4570,6 +4628,13 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
     if(initOnlyNoop) goto array_perf_done;
     set_line_num_and_loc(snap.dataspace, p);
     if(check_consistency(&snap, p->h.insdshead, args, no, ni) != OK) {
+      OPCODE_ARGPLAN plan;
+      if(setup_args_plan(csound, obj, &p->h, args, types, no, ni, &snap, &plan) != OK) {
+        result = csound->PerfError(csound, &(p->h),
+                          Str("mismatching arguments for opcode obj %s\n"),
+                          snap.dataspace->optext->t.oentry->opname);
+        goto array_perf_done;
+      }
       ATOMIC_SET(opcode_dataspace_header(snap.dataspace)->needs_rebind, 1);
       rebindEpoch = ATOMIC_GET(
         opcode_dataspace_header(snap.dataspace)->callback_epoch);
@@ -4577,12 +4642,7 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
       if(snap.udo_flag)
         user_opcode_rebind_constants((UOPCODE *) snap.dataspace,
                                      args + no + 1, ni);
-      if(setup_args(csound, obj, &p->h, args, types, no, ni, &snap) != OK) {
-        result = csound->PerfError(csound, &(p->h),
-                          Str("mismatching arguments for opcode obj %s\n"),
-                          snap.dataspace->optext->t.oentry->opname);
-        goto array_perf_done;
-      }
+      setup_args_commit(csound, obj, &p->h, no, ni, &snap, &plan);
       opcode_dataspace_restore_setp(snap.dataspace, snap.inargp);
       if(snap.udo_flag &&
          user_opcode_rebind_args(csound, (UOPCODE *) snap.dataspace) != OK) {
