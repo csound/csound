@@ -178,7 +178,7 @@ int32_t assign(CSOUND *csound, ASSIGN *p)
   return OK;
 }
 
-int32_t aassign(CSOUND *csound, ASSIGN *p, int32_t islocal)
+static int32_t aassign(CSOUND *csound, ASSIGN *p, int32_t islocal)
 {
   IGN(csound);
   uint32_t nsmps = CS_KSMPS;
