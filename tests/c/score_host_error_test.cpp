@@ -4,8 +4,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <string>
@@ -2113,5 +2115,207 @@ TEST(HostLineEvents, AnAllocationThatFailsAsTheStartOpensLineInputFailsIt)
     EXPECT_EQ(0, host.csound->oparms->Linein);
     ASSERT_EQ(CSOUND_SUCCESS, csoundSpinTryLock(&host.csound->line_event_spinlock));
     csoundSpinUnLock(&host.csound->line_event_spinlock);
+}
+
+/* A message callback that sends one line back when an allocation fails: the
+   reentry that deadlocked while line_event_spinlock was held. */
+struct ReentryState {
+    std::mutex mutex;
+    std::string said;
+    std::atomic<bool> reentered{false};
+
+    std::string text()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return said;
+    }
+};
+
+void reenterOnAllocationFailure(CSOUND *csound, int32_t, const char *format,
+                                va_list args)
+{
+    char text[256];
+    vsnprintf(text, sizeof text, format, args);
+    auto *state = static_cast<ReentryState *>(csoundGetHostData(csound));
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->said += text;
+    }
+    if (strstr(text, "memory allocate failure") != nullptr &&
+        !state->reentered.exchange(true)) {
+        csound->InputMessage(csound, "i 1 0 0\n");
+    }
+}
+
+class DeadlockWatchdog {
+public:
+    DeadlockWatchdog() : watcher([this] {
+        const auto from = std::chrono::steady_clock::now();
+        while (!done.load()) {
+            if (std::chrono::steady_clock::now() - from >
+                std::chrono::seconds(10)) {
+                std::fputs("score_host_error_test: the case hung\n", stderr);
+                std::_Exit(1);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }) {}
+    ~DeadlockWatchdog()
+    {
+        done = true;
+        watcher.join();
+    }
+
+private:
+    std::atomic<bool> done{false};
+    std::thread watcher;
+};
+
+void *(*reallocThatWorks)(CSOUND *, void *, size_t);
+void *failingReallocPtr = nullptr;
+std::atomic<size_t> failingReallocSize{0};
+
+void *failReallocOnce(CSOUND *csound, void *ptr, size_t size)
+{
+    if (ptr == failingReallocPtr && size == failingReallocSize.load()) {
+        failingReallocPtr = nullptr;
+        failingReallocSize = 0;
+        csound->ErrorMsg(csound, Str("Realloc failed: "));
+        csound->ErrorMsg(csound, Str("memory allocate failure for %zu \n"),
+                         size);
+        csound->LongJmp(csound, CSOUND_MEMORY);
+    }
+    return reallocThatWorks(csound, ptr, size);
+}
+
+TEST(HostLineEvents, AHostAllocationFailureLetsACallbackSendALine)
+{
+    DeadlockWatchdog watchdog;
+    ReentryState state;
+    Host host;
+    ASSERT_NO_FATAL_FAILURE(host.start());
+    csoundSetHostData(host.csound, &state);
+    csoundSetMessageCallback(host.csound, reenterOnAllocationFailure);
+    callocThatWorks = host.csound->Calloc;
+    host.csound->Calloc = failOnce;
+    failingSize = sizeof(cs_float) * (PMAX + 1);
+    host.csound->InputMessage(host.csound, "i 1 0 0\n");
+    host.csound->Calloc = callocThatWorks;
+    EXPECT_EQ(0u, failingSize.load()) << "the allocation was not made";
+    EXPECT_TRUE(state.reentered.load()) << state.text();
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSpinTryLock(&host.csound->line_event_spinlock))
+        << state.text();
+    csoundSpinUnLock(&host.csound->line_event_spinlock);
+    host.perform(1);
+    EXPECT_EQ(1, host.played()) << state.text();
+    csoundSetMessageCallback(host.csound, nullptr);
+    csoundSetHostData(host.csound, nullptr);
+}
+
+TEST(HostLineEvents, ALongLineAllocationFailureLetsACallbackSendALine)
+{
+    DeadlockWatchdog watchdog;
+    ReentryState state;
+    const TempFile file("csound-failing-growth-", ".sco");
+    std::ofstream(file.name, std::ios::binary)
+        << ";" << std::string(40000, 'x') << "\n"
+        << "i 1 0 0\n";
+    Host host;
+    csoundSetOption(host.csound, ("-L\"" + file.name + "\"").c_str());
+    ASSERT_NO_FATAL_FAILURE(host.start());
+    csoundSetHostData(host.csound, &state);
+    csoundSetMessageCallback(host.csound, reenterOnAllocationFailure);
+    reallocThatWorks = host.csound->ReAlloc;
+    host.csound->ReAlloc = failReallocOnce;
+    failingReallocPtr = host.csound->lineventStatics.Linebuf;
+    failingReallocSize = host.csound->lineventStatics.linebufsiz * 2;
+    host.perform(8);
+    host.csound->ReAlloc = reallocThatWorks;
+    EXPECT_EQ(nullptr, failingReallocPtr) << "the growth was not attempted";
+    EXPECT_TRUE(state.reentered.load()) << state.text();
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSpinTryLock(&host.csound->line_event_spinlock))
+        << state.text();
+    csoundSpinUnLock(&host.csound->line_event_spinlock);
+    EXPECT_EQ(2, host.played()) << state.text();
+    csoundSetMessageCallback(host.csound, nullptr);
+    csoundSetHostData(host.csound, nullptr);
+}
+
+TEST(HostLineEvents, AWorkBufferFailureLetsACallbackSendALine)
+{
+    DeadlockWatchdog watchdog;
+    ReentryState state;
+    const std::string note = "i 1 0 0\n";
+    const std::string padded = "i 1 0 0" + std::string(1220, ' ') + "\n";
+    const TempFile file("csound-failing-work-", ".sco");
+    std::ofstream(file.name, std::ios::binary) << padded << note;
+    Host host;
+    csoundSetOption(host.csound, ("-L\"" + file.name + "\"").c_str());
+    ASSERT_NO_FATAL_FAILURE(host.start());
+    csoundSetHostData(host.csound, &state);
+    csoundSetMessageCallback(host.csound, reenterOnAllocationFailure);
+    callocThatWorks = host.csound->Calloc;
+    host.csound->Calloc = failOnce;
+    reallocThatWorks = host.csound->ReAlloc;
+    host.csound->ReAlloc = failReallocOnce;
+    failingSize = padded.size() + note.size() + 1;
+    failingReallocSize = padded.size() + note.size() + 1;
+    failingReallocPtr = host.csound->line_event_work;
+    host.perform(8);
+    host.csound->Calloc = callocThatWorks;
+    host.csound->ReAlloc = reallocThatWorks;
+    EXPECT_TRUE((failingSize.load() == 0) != (failingReallocSize.load() == 0))
+        << "the allocation was not made";
+    EXPECT_TRUE(state.reentered.load()) << state.text();
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSpinTryLock(&host.csound->line_event_spinlock))
+        << state.text();
+    csoundSpinUnLock(&host.csound->line_event_spinlock);
+    EXPECT_EQ(3, host.played()) << state.text();
+    csoundSetMessageCallback(host.csound, nullptr);
+    csoundSetHostData(host.csound, nullptr);
+}
+
+/* A score read's own message callback sends a line whose allocation fails:
+   the resulting long jump unwinds through score_read_unwind, skipping the
+   line-event landing, so the deferral depth must be restored there. */
+void reenterOnScoreReadMessage(CSOUND *csound, int32_t, const char *format,
+                               va_list args)
+{
+    char text[256];
+    vsnprintf(text, sizeof text, format, args);
+    auto *state = static_cast<ReentryState *>(csoundGetHostData(csound));
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->said += text;
+    }
+    if (!state->reentered.exchange(true)) {
+        failingSize = sizeof(cs_float) * (PMAX + 1);
+        csound->InputMessage(csound, "i 1 0 0\n");
+    }
+}
+
+TEST(HostLineEvents, ScoreReaderUnwindRestoresMessageDeferral)
+{
+    DeadlockWatchdog watchdog;
+    ReentryState state;
+    Host host;
+    ASSERT_NO_FATAL_FAILURE(host.start());
+    callocThatWorks = host.csound->Calloc;
+    host.csound->Calloc = failOnce;
+    csoundSetHostData(host.csound, &state);
+    csoundSetMessageCallback(host.csound, reenterOnScoreReadMessage);
+    csoundEventString(host.csound, "nonsense\n", 0);
+    host.csound->Calloc = callocThatWorks;
+    EXPECT_EQ(0u, failingSize.load()) << "the allocation was not made";
+    EXPECT_TRUE(state.reentered.load()) << state.text();
+    const std::string before = state.text();
+    csoundMessage(host.csound, "after unwinding\n");
+    EXPECT_NE(std::string::npos, state.text().find("after unwinding"))
+        << before;
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSpinTryLock(&host.csound->line_event_spinlock))
+        << state.text();
+    csoundSpinUnLock(&host.csound->line_event_spinlock);
+    csoundSetMessageCallback(host.csound, nullptr);
+    csoundSetHostData(host.csound, nullptr);
 }
 } // namespace

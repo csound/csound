@@ -24,6 +24,58 @@
 
 extern void (*msgcallback_)(CSOUND *, int32_t, const char *, va_list);
 void score_read_unwind(CSOUND *csound);
+
+#if defined(_MSC_VER)
+#define MSG_DEFER_LOCAL __declspec(thread)
+#elif defined(BARE_METAL)
+#define MSG_DEFER_LOCAL
+#else
+#define MSG_DEFER_LOCAL _Thread_local
+#endif
+
+#define MSG_DEFER_SLOTS 4
+#define MSG_DEFER_SIZE 256
+
+typedef struct {
+  int32_t attr;
+  char text[MSG_DEFER_SIZE];
+} msg_defer_entry_t;
+
+static MSG_DEFER_LOCAL int32_t msg_defer_depth;
+static MSG_DEFER_LOCAL int32_t msg_defer_count;
+static MSG_DEFER_LOCAL msg_defer_entry_t msg_defer_entries[MSG_DEFER_SLOTS];
+
+void message_defer_begin(void)
+{
+  if (msg_defer_depth == 0)
+    msg_defer_count = 0;
+  msg_defer_depth++;
+}
+
+void message_defer_end(CSOUND *csound)
+{
+  msg_defer_entry_t entries[MSG_DEFER_SLOTS];
+  int32_t count;
+  if (msg_defer_depth == 0)
+    return;
+  msg_defer_depth--;
+  if (msg_defer_depth != 0)
+    return;
+  count = msg_defer_count;
+  msg_defer_count = 0;
+  if (count > MSG_DEFER_SLOTS)
+    count = MSG_DEFER_SLOTS;
+  memcpy(entries, msg_defer_entries, sizeof(msg_defer_entry_t) * (size_t) count);
+  for (int32_t i = 0; i < count; i++)
+    csoundMessageS(csound, entries[i].attr, "%s", entries[i].text);
+}
+
+void message_defer_reset(void)
+{
+  msg_defer_depth = 0;
+  msg_defer_count = 0;
+}
+
 void csoundDefaultMessageCallback(CSOUND *csound, int32_t attr,
                                          const char *format, va_list args) {
 #if defined(WIN32)
@@ -103,6 +155,14 @@ void csoundDefaultMessageCallback(CSOUND *csound, int32_t attr,
  void csoundMessageV(CSOUND *csound, int32_t attr, const char *format,
                            va_list args) {
   if (!(csound->oparms->msglevel & CS_NOMSG)) {
+    if (msg_defer_depth > 0) {
+      if (msg_defer_count < MSG_DEFER_SLOTS) {
+        msg_defer_entry_t *entry = &msg_defer_entries[msg_defer_count++];
+        entry->attr = attr;
+        vsnprintf(entry->text, sizeof(entry->text), format, args);
+      }
+      return;
+    }
     CSOUND_MESSAGE_CALLBACK callback = csoundLoadMessageCallback(csound);
     if (callback) {
       callback(csound, attr, format, args);

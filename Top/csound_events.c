@@ -96,8 +96,12 @@ static SCORE_READ_LOCAL SCORE_READ *score_read;
 
 /* Does not return if this thread is reading a score for this instance. */
 void score_read_unwind(CSOUND *csound) {
-  if (score_read != NULL && score_read->csound == csound)
+  if (score_read != NULL && score_read->csound == csound) {
+    /* This jump skips any line-event landing on this thread, so let go of
+       the line-event lock and drop its deferred messages here. */
+    line_event_unlock_on_jump(csound);
     longjmp(score_read->target, 1);
+  }
 }
 
 int32_t csoundReadScore(CSOUND *csound, const char *str) {

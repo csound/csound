@@ -66,6 +66,10 @@ extern "C" {
   CS_PRINTF2  void csoundErrorMsg(CSOUND *, const char *, ...);
   void csoundErrorMsgS(CSOUND *, int32_t attr, const char *, ...);
   void csoundErrMsgV(CSOUND *, const char *, const char *, va_list);
+  void message_defer_begin(void);
+  void message_defer_end(CSOUND *);
+  void message_defer_reset(void);
+  void line_event_unlock_on_jump(CSOUND *);
   CS_NORETURN void csoundLongJmp(CSOUND *, int32_t retval);
   /* Passes on a jump that setjmp gives as n, as longjmp(exitjmp, n) did:
      to the innermost API call on this thread, or to exitjmp. For a frame
