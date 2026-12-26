@@ -37,26 +37,27 @@ static int32_t copy_leaf(const TREE *arg)
 }
 
 /* Do not search parent/global pools. A local name with an explicit type need
-   not start with 'i', so use its resolved type rather than its spelling. */
-static int32_t copy_local_scalar(CSOUND *csound, CS_VAR_POOL *pool, TREE *arg)
+   not start with its rate, so use its resolved type rather than its spelling. */
+static int32_t copy_local(CSOUND *csound, CS_VAR_POOL *pool, TREE *arg,
+                          const CS_TYPE *type)
 {
-    if (!copy_leaf(arg) || arg->type != T_IDENT || !pool) return 0;
+    if (!copy_leaf(arg) || !pool ||
+        (arg->type != T_IDENT && arg->type != T_TYPED_IDENT)) return 0;
     CS_VARIABLE *var = cs_hash_table_get(csound, pool->table, arg->value->lexeme);
-    return var && var->varType == &CS_VAR_TYPE_I && var->dimensions == 0;
+    return var && var->varType == type && var->dimensions == 0;
 }
 
 static int32_t copy_scalar_input(CSOUND *csound, CS_VAR_POOL *pool, TREE *arg)
 {
     return copy_leaf(arg) && (arg->type == INTEGER_TOKEN ||
            arg->type == NUMBER_TOKEN || is_pfield_name(arg->value->lexeme) ||
-           copy_local_scalar(csound, pool, arg));
+           copy_local(csound, pool, arg, &CS_VAR_TYPE_I));
 }
 
 static void count_copy_references(CSOUND *csound, CS_HASH_TABLE *uses, TREE *args)
 {
     for (; args; args = args->next) {
-      if (args->value && args->value->lexeme &&
-          !strncmp(args->value->lexeme, "#i", 2)) {
+      if (args->value && args->value->lexeme && args->value->lexeme[0] == '#') {
         int32_t *count = cs_hash_table_get(csound, uses, args->value->lexeme);
         if (!count) {
           count = csound->Calloc(csound, sizeof(*count));
@@ -69,13 +70,63 @@ static void count_copy_references(CSOUND *csound, CS_HASH_TABLE *uses, TREE *arg
     }
 }
 
+/* Init-only addition, subtraction or multiplication, then an init-only copy. */
+static int32_t copy_init_pair(CSOUND *csound, CS_VAR_POOL *pool,
+                              const TREE *node, const TREE *copy)
+{
+    const OENTRY *producer = node->markup, *consumer = copy->markup;
+    return !producer->perf && !producer->deinit &&
+        !consumer->perf && !consumer->deinit &&
+        (consumer->init == (SUBR)assign || consumer->init == (SUBR)minit) &&
+        producer->outypes && !strcmp(producer->outypes, "i") &&
+        producer->intypes && !strcmp(producer->intypes, "ii") &&
+        (producer->init == (SUBR)addkk || producer->init == (SUBR)subkk ||
+         producer->init == (SUBR)mulkk) &&
+        copy_scalar_input(csound, pool, node->right) &&
+        copy_scalar_input(csound, pool, node->right->next) &&
+        !node->right->next->next;
+}
+
+/* These built-ins read their inputs before overwriting them and complete
+   the whole operation, even when UDO arguments alias. Operators such as
+   apow can fail partway through a block and must keep their temporary. */
+static const OENTRY *copy_perf_pair(const TREE *node, const TREE *copy, char rate)
+{
+    const OENTRY *producer = node->markup, *consumer = copy->markup;
+    if (producer->init || producer->deinit || consumer->init || consumer->deinit ||
+        !producer->outypes || !producer->intypes) return NULL;
+    if (rate == 'k') {
+      if ((consumer->perf != (SUBR)assign && consumer->perf != (SUBR)minit) ||
+          strcmp(producer->outypes, "k") || strcmp(producer->intypes, "kk"))
+        return NULL;
+      SUBR perf = producer->perf;
+      return perf == (SUBR)addkk || perf == (SUBR)subkk || perf == (SUBR)mulkk ||
+             perf == (SUBR)divkk || perf == (SUBR)modkk ? producer : NULL;
+    }
+    if (rate != 'a' ||
+        (consumer->perf != (SUBR)laassign && consumer->perf != (SUBR)gaassign) ||
+        strcmp(producer->outypes, "a")) return NULL;
+
+    /* Normal arithmetic clears inactive samples like laassign. A gaassign
+       leaves them intact, even if a later CSD enables sample accuracy. */
+    for (const OENTRY *entry = aop_preserve_inactive_entries;
+         entry->opname; ++entry) {
+      if (producer->perf == entry->perf && producer->dsblksiz == entry->dsblksiz &&
+          !strcmp(producer->intypes, entry->intypes))
+        return consumer->perf == (SUBR)gaassign ? entry : producer;
+    }
+    return NULL;
+}
+
 /* This runs after overload resolution. The earlier expression-expansion helper
-   still handles strings; extending it to scalars would bypass these checks. */
-static void remove_scalar_copies(CSOUND *csound, TREE *root)
+   still handles strings; extending it to numbers would bypass these checks.
+   Leave instr 0 alone. Leave i-rate work in UDOs alone too: setksmps and the
+   other rate settings check which operations come before them. */
+static void remove_copies(CSOUND *csound, TREE *root)
 {
     for (TREE *scope = root; scope; scope = scope->next) {
-      /* UDO arguments may alias caller storage. Leave UDOs and instr 0 alone. */
-      if (scope->type != INSTR_TOKEN || !scope->markup) continue;
+      if ((scope->type != INSTR_TOKEN && scope->type != UDO_TOKEN) ||
+          !scope->markup) continue;
       CS_VAR_POOL *pool = scope->markup;
       CS_HASH_TABLE *uses = cs_hash_table_create(csound);
       for (TREE *node = scope->right; node; node = node->next) {
@@ -84,32 +135,36 @@ static void remove_scalar_copies(CSOUND *csound, TREE *root)
       }
       for (TREE *node = scope->right; node && node->next; node = node->next) {
         TREE *copy = node->next;
-        OENTRY *producer = node->markup, *consumer = copy->markup;
         TREE *temp = node->left, *dest = copy->left;
         if (node->type != T_OPCALL || copy->type != T_ASSIGNMENT ||
-            !producer || !consumer || producer->perf || producer->deinit ||
-            consumer->perf || consumer->deinit ||
-            (consumer->init != (SUBR)assign && consumer->init != (SUBR)minit) ||
-            !producer->outypes || strcmp(producer->outypes, "i") ||
-            !producer->intypes || strcmp(producer->intypes, "ii") ||
-            (producer->init != (SUBR)addkk && producer->init != (SUBR)subkk &&
-             producer->init != (SUBR)mulkk) ||
-            !copy_local_scalar(csound, pool, temp) || temp->next ||
-            strncmp(temp->value->lexeme, "#i", 2) ||
-            !copy_local_scalar(csound, pool, dest) || dest->next ||
-            dest->value->lexeme[0] == '#' ||
+            !node->markup || !copy->markup ||
+            !copy_leaf(temp) || temp->next || temp->value->lexeme[0] != '#' ||
+            !copy_leaf(dest) || dest->next || dest->value->lexeme[0] == '#' ||
             !copy_leaf(copy->right) || copy->right->next ||
-            strcmp(temp->value->lexeme, copy->right->value->lexeme) ||
-            !copy_scalar_input(csound, pool, node->right) ||
-            !copy_scalar_input(csound, pool, node->right->next) ||
-            node->right->next->next) continue;
+            strcmp(temp->value->lexeme, copy->right->value->lexeme)) continue;
+        char rate = temp->value->lexeme[1];
+        const CS_TYPE *type = rate == 'i' ? &CS_VAR_TYPE_I :
+            rate == 'k' ? &CS_VAR_TYPE_K : rate == 'a' ? &CS_VAR_TYPE_A : NULL;
+        if (!type || !copy_local(csound, pool, temp, type) ||
+            !copy_local(csound, pool, dest, type)) continue;
         int32_t *count = cs_hash_table_get(csound, uses, temp->value->lexeme);
         if (!count || *count != 2) continue; /* one definition, one read */
 
-        /* These three built-ins read both operands before storing the result,
-           including iValue = iValue + 1. Keep the producer's resolved callback
-           and location and the destination leaf's metadata. Only its output
-           binding changes; the unused temporary's pool slot stays allocated. */
+        /* Move the destination leaf with its metadata. Its old temporary's
+           pool slot stays allocated unless a later pass removes it. */
+        if (rate == 'i') {
+          if (scope->type != INSTR_TOKEN ||
+              !copy_init_pair(csound, pool, node, copy)) continue;
+        }
+        else {
+          const OENTRY *entry = copy_perf_pair(node, copy, rate);
+          if (!entry) continue;
+          node->markup = (void *)entry;
+          /* Expressions can carry the following line. Keep a breakpoint
+             on the assignment attached to the operation that writes it. */
+          node->line = copy->line;
+          node->locn = copy->locn;
+        }
         node->left = dest;
         copy->left = NULL;
         node->next = copy->next;
@@ -120,12 +175,6 @@ static void remove_scalar_copies(CSOUND *csound, TREE *root)
       cs_hash_table_mfree_complete(csound, uses);
     }
 }
-
-/* Private resolved entry. No registration, new public opcode or ABI member. */
-static const OENTRY audio_mul_add_entry = {
-    "##muladd.aka", sizeof(AUDIO_MUL_ADD), 0, "a", "aka",
-    NULL, (SUBR)audio_mul_add, NULL, NULL, 0
-};
 
 static CS_VARIABLE *fusion_local(CSOUND *csound, CS_VAR_POOL *pool,
                                 TREE *arg, const CS_TYPE *type)
@@ -909,7 +958,7 @@ static void prune_unused_temporaries(CSOUND *csound, TREE *root,
 TREE *csound_orc_optimize(CSOUND *csound, TREE *root, TYPE_TABLE *types)
 {
     int32_t *selection = csoundQueryGlobalVariable(csound, "__orc_optimizer");
-    int32_t passes = selection ? *selection : CSOUND_OPT_LEGACY;
+    int32_t passes = selection ? *selection : CSOUND_OPT_DEFAULT;
     int32_t dump = csoundGetDebug(csound) & DEBUG_OPTIMIZER;
     if (dump) {
       csound->Message(csound, "ORC-OPT before phase=provisional\n");
@@ -919,8 +968,9 @@ TREE *csound_orc_optimize(CSOUND *csound, TREE *root, TYPE_TABLE *types)
     if (passes & CSOUND_OPT_CONSTANT_FOLDING)
       root = fold_scalar_literals(csound, root, types->instr0LocalPool);
     if (passes & CSOUND_OPT_CSE) reuse_scalar_expressions(csound, root);
-    if (passes & CSOUND_OPT_COPY_REMOVAL) remove_scalar_copies(csound, root);
+    /* Fusion matches generated results, so it runs before they get their name. */
     if (passes & CSOUND_OPT_AUDIO_MUL_ADD) fuse_audio_mul_add(csound, root);
+    if (passes & CSOUND_OPT_COPY_REMOVAL) remove_copies(csound, root);
     if (passes & CSOUND_OPT_UNUSED_TEMPORARY_REMOVAL)
       prune_unused_temporaries(csound, root, types);
     if (dump) {

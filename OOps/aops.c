@@ -178,7 +178,7 @@ int32_t assign(CSOUND *csound, ASSIGN *p)
   return OK;
 }
 
-int32_t aassign(CSOUND *csound, ASSIGN *p, int32_t islocal)
+static int32_t aassign(CSOUND *csound, ASSIGN *p, int32_t islocal)
 {
   IGN(csound);
   uint32_t nsmps = CS_KSMPS;
@@ -510,15 +510,10 @@ int32_t modkk(CSOUND *csound, AOP *p)
     if (LIKELY(nsmps!=1)) {                                             \
       cs_float   *r, a, *b;                                                \
       uint32_t offset = p->h.insdshead->ksmps_offset;                   \
-      uint32_t early  = p->h.insdshead->ksmps_no_end;                   \
       r = p->r;                                                         \
       a = *p->a;                                                        \
       b = p->b;                                                         \
-      if (UNLIKELY(offset)) memset(r, '\0', offset*sizeof(cs_float));      \
-      if (UNLIKELY(early)) {                                            \
-        nsmps -= early;                                                 \
-        memset(&r[nsmps], '\0', early*sizeof(cs_float));                   \
-      }                                                                 \
+      nsmps = aop_output_end(&p->h, r, offset, nsmps);                  \
       for (n=offset; n<nsmps; n++)                                      \
         r[n] = a OP b[n];                                               \
       return OK;                                                        \
@@ -540,17 +535,12 @@ int32_t modka(CSOUND *csound, AOP *p)
   IGN(csound);
   cs_float   *r, a, *b;
   uint32_t offset = p->h.insdshead->ksmps_offset;
-  uint32_t early  = p->h.insdshead->ksmps_no_end;
   uint32_t n, nsmps = CS_KSMPS;
 
   r = p->r;
   a = *p->a;
   b = p->b;
-  if (UNLIKELY(offset)) memset(r, '\0', offset*sizeof(cs_float));
-  if (UNLIKELY(early)) {
-    nsmps -= early;
-    memset(&r[nsmps], '\0', early*sizeof(cs_float));
-  }
+  nsmps = aop_output_end(&p->h, r, offset, nsmps);
   for (n=offset; n<nsmps; n++)
     r[n] = MOD(a, b[n]);
   return OK;
@@ -563,16 +553,10 @@ int32_t modka(CSOUND *csound, AOP *p)
     if (LIKELY(nsmps != 1)) {                           \
       cs_float   *r, *a, b;                                \
       uint32_t offset = p->h.insdshead->ksmps_offset;   \
-      uint32_t early  = p->h.insdshead->ksmps_no_end;   \
       r = p->r;                                         \
       a = p->a;                                         \
       b = *p->b;                                        \
-      if (UNLIKELY(offset))                             \
-        memset(r, '\0', offset*sizeof(cs_float));          \
-      if (UNLIKELY(early)) {                            \
-        nsmps -= early;                                 \
-        memset(&r[nsmps], '\0', early*sizeof(cs_float));   \
-      }                                                 \
+      nsmps = aop_output_end(&p->h, r, offset, nsmps);  \
       for (n=offset; n<nsmps; n++)                      \
         r[n] = a[n] OP b;                               \
       return OK;                                        \
@@ -593,18 +577,12 @@ int32_t divak(CSOUND *csound, AOP *p) {
   if (LIKELY(nsmps != 1)) {
     cs_float   *r, *a;
     uint32_t offset = p->h.insdshead->ksmps_offset;
-    uint32_t early  = p->h.insdshead->ksmps_no_end;
     r = p->r;
     a = p->a;
     b = *p->b;
     if (UNLIKELY(b==FL(0.0)))
       csound->Warning(csound, Str("Division by zero\n"));
-    if (UNLIKELY(offset))
-      memset(r, '\0', offset*sizeof(cs_float));
-    if (UNLIKELY(early)) {
-      nsmps -= early;
-      memset(&r[nsmps], '\0', early*sizeof(cs_float));
-    }
+    nsmps = aop_output_end(&p->h, r, offset, nsmps);
     for (n=offset; n<nsmps; n++)
       r[n] = a[n] / b;
     return OK;
@@ -623,17 +601,12 @@ int32_t modak(CSOUND *csound, AOP *p)
   IGN(csound);
   cs_float   *r, *a, b;
   uint32_t offset = p->h.insdshead->ksmps_offset;
-  uint32_t early  = p->h.insdshead->ksmps_no_end;
   uint32_t n, nsmps = CS_KSMPS;
 
   r = p->r;
   a = p->a;
   b = *p->b;
-  if (UNLIKELY(offset)) memset(r, '\0', offset*sizeof(cs_float));
-  if (UNLIKELY(early)) {
-    nsmps -= early;
-    memset(&r[nsmps], '\0', early*sizeof(cs_float));
-  }
+  nsmps = aop_output_end(&p->h, r, offset, nsmps);
   for (n=offset; n<nsmps; n++)
     r[n] = MOD(a[n], b);
   return OK;
@@ -646,15 +619,10 @@ int32_t modak(CSOUND *csound, AOP *p)
     uint32_t n, nsmps = CS_KSMPS;                                       \
     if (LIKELY(nsmps!=1)) {                                             \
       uint32_t offset = p->h.insdshead->ksmps_offset;                   \
-      uint32_t early  = p->h.insdshead->ksmps_no_end;                   \
       r = p->r;                                                         \
       a = p->a;                                                         \
       b = p->b;                                                         \
-      if (UNLIKELY(offset)) memset(r, '\0', offset*sizeof(cs_float));      \
-      if (UNLIKELY(early)) {                                            \
-        nsmps -= early;                                                 \
-        memset(&r[nsmps], '\0', early*sizeof(cs_float));                   \
-      }                                                                 \
+      nsmps = aop_output_end(&p->h, r, offset, nsmps);                  \
       for (n=offset; n<nsmps; n++)                                      \
         r[n] = a[n] OP b[n];                                            \
       return OK;                                                        \
@@ -680,15 +648,10 @@ int32_t divaa(CSOUND *csound, AOP *p)
   uint32_t n, nsmps = CS_KSMPS;
   if (LIKELY(nsmps!=1)) {
     uint32_t offset = p->h.insdshead->ksmps_offset;
-    uint32_t early  = p->h.insdshead->ksmps_no_end;
     r = p->r;
     a = p->a;
     b = p->b;
-    if (UNLIKELY(offset)) memset(r, '\0', offset*sizeof(cs_float));
-    if (UNLIKELY(early)) {
-      nsmps -= early;
-      memset(&r[nsmps], '\0', early*sizeof(cs_float));
-    }
+    nsmps = aop_output_end(&p->h, r, offset, nsmps);
     for (n=offset; n<nsmps; n++ ) {
       cs_float bb = b[n];
       if (UNLIKELY(bb==FL(0.0) && err==0)) {
@@ -712,17 +675,12 @@ int32_t modaa(CSOUND *csound, AOP *p)
   cs_float   *r, *a, *b;
   IGN(csound);
   uint32_t offset = p->h.insdshead->ksmps_offset;
-  uint32_t early  = p->h.insdshead->ksmps_no_end;
   uint32_t n, nsmps = CS_KSMPS;
 
   r = p->r;
   a = p->a;
   b = p->b;
-  if (UNLIKELY(offset)) memset(r, '\0', offset*sizeof(cs_float));
-  if (UNLIKELY(early)) {
-    nsmps -= early;
-    memset(&r[nsmps], '\0', early*sizeof(cs_float));
-  }
+  nsmps = aop_output_end(&p->h, r, offset, nsmps);
   for (n=offset; n<nsmps; n++)
     r[n] = MOD(a[n], b[n]);
   return OK;

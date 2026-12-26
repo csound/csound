@@ -27,13 +27,14 @@ point `CSOUND7RC` at an empty file instead of `/dev/null`. Avoid a local
 to `BUILD.md`; record additional flags. This project normally enables fast-math
 through `USE_COMPILER_OPTIMIZATIONS`; `RelWithDebInfo` alone is not a strict build.
 
-Per-engine options (experimental):
+Each engine starts with `legacy` and `copy-removal`. Named options add passes
+to the current selection. To reproduce the earlier default, use
+`--optimize=none --optimize-legacy`.
 
-- `--optimize=none` disables every named optimizer pass, including `legacy`.
+- `--optimize=none` disables every named optimizer pass.
 - `--optimize=legacy` or `--optimize-legacy` enables the existing TREE pass.
-  This is the default.
 - `--optimize=constant-folding` or `--optimize-constant-folding` enables constant folding.
-- `--optimize=copy-removal` or `--optimize-copy-removal` enables scalar copy removal.
+- `--optimize=copy-removal` or `--optimize-copy-removal` enables copy removal.
 - `--optimize=legacy,copy-removal` enables both named passes.
 - `--optimize=audio-mul-add` or `--optimize-audio-mul-add` enables audio multiply-then-add.
 - `--optimize=legacy,constant-folding` enables both named passes.
@@ -45,9 +46,8 @@ Per-engine options (experimental):
   after expression rewrites. It leaves named variables and UDO pools alone.
 - `--optimize=legacy,copy-removal,unused-temporary-removal` enables all three.
 
-Named lists and individual flags add to the current selection. Options take effect
-in command-line order. Use `--optimize=none` first to select a pass without the
-legacy optimizer. `all` and `none` must appear alone after `--optimize=`.
+Options take effect in command-line order. Use `--optimize=none` first to select
+a pass without the defaults. `all` and `none` must appear alone after `--optimize=`.
 Unknown names, missing names and empty list entries produce an option error. A
 bad name anywhere in a list leaves the selection unchanged. Pass names select
 which transformations run, not their execution order.
@@ -86,8 +86,10 @@ the selection. The old `orc_opt_passes` configuration variable is no longer used
 `audio_gain_mix.orc` is a small synth example of `aInput * kGain + aOther`.
 The pass combines only adjacent generated operations with the built-in `mulak`
 and `addaa` callbacks. The intermediate must have one reader, and the output must
-have its own storage. It leaves UDOs, global audio inputs, other rate combinations,
-shared intermediates and uncertain bindings unchanged.
+initially have its own storage. Fusion runs before copy removal, which can then
+direct the fused result to a local variable, even one used as an input. Fusion
+leaves UDOs, global audio inputs, other rate combinations, shared intermediates
+and uncertain bindings unchanged.
 
 The private kernel still rounds after multiplication and then adds. It does not
 use an FMA or the `mac` family. CMake disables contraction and fast-math for
@@ -102,9 +104,8 @@ inspecting generated temporaries or stepping through each generated operation.
 This removes a dispatch and the intermediate audio buffer write/read. It does
 not reclaim the unused buffer allocation. Compare `legacy` with
 `legacy,audio-mul-add` at small and large block sizes. The Python benchmark
-helpers retain numeric result labels, with 1 for legacy, 33 for legacy plus
-fusion, and 47 for all five passes (legacy, constant folding, copy removal, CSE
-and audio multiply-add).
+helpers use 1 for legacy alone, 33 for legacy plus fusion, and 37 for the
+default passes plus fusion.
 
 ```sh
 CSOUND7RC=/dev/null python3 tests/benchmarks/optimizer_bench.py \
@@ -251,31 +252,48 @@ identical flags, omitting `--passes` (older libraries lack the control). The def
 argument counts are 8/64/256/1024. Compare raw trials and absolute latency; do not
 infer scalability from a single small instrument or treat noisy CI timings as gates.
 
-## Scalar copy removal
+## Copy removal
 
-`--optimize=copy-removal` adds copy removal to the default `legacy` pass.
-Use `--optimize=none --optimize-copy-removal` to run copy removal alone.
+Copy removal runs by default, with the `legacy` pass. Use `--optimize=none` to
+turn both off, or `--optimize=none --optimize-copy-removal` to run it alone.
 
-The pass lets built-in i-rate addition, subtraction and multiplication write a
-local scalar destination directly when the next operation copies their generated
-result there. The result must have exactly one use. This runs after overload
-resolution and leaves plugins, UDOs, globals, other rates and structured values
-alone. It does not change arithmetic order or remove temporary variable slots.
-Default compilation remains `--optimize=legacy`.
+An assignment such as `kOut = kA * kB` compiles to an operation that writes a
+generated variable, then a copy into `kOut`. This pass lets the operation write
+`kOut` directly. The pass runs after overload resolution and requires exactly
+one read of the generated result.
 
-`--optimize=all` includes this experimental pass. The recorded macOS runs
-showed a 26–32% slowdown in the 32-addition workload, although that machine
-was also running other tasks. Those results need a repeat on an idle machine.
-The large workload improved on both hosts, and the Linux 32-addition workload
-also improved. Keep the pass opt-in and measure your own workload before
-enabling it.
+- At i-rate it handles addition, subtraction and multiplication in instruments.
+- At k-rate and a-rate it also handles division and modulo in both instruments
+  and UDOs. A fused audio multiply-then-add can also write directly.
+
+The destination must be a local variable of the same rate. The compiler keeps
+the copy in these cases.
+
+- globals, array elements, struct members and the branches of a ternary
+- assignments that also convert the rate, such as `aOut = kIn + 1`
+- `^`, which can stop with an error part way through an audio block, audio
+  comparisons, plugins and overloads of the operators
+- i-rate work in UDOs, since `setksmps` and the other rate settings check the
+  operations before them
+
+The audio operation keeps the assignment's behavior outside the active part
+of a block. A sample-accurate local assignment (`=.l`) clears those samples.
+An ordinary assignment (`=.a`) preserves them, even if a later CSD enables
+`--sample-accurate` before playback starts.
+
+Copy removal preserves arithmetic order and leaves temporary slots allocated.
+The merged performance opcode takes the assignment's line for breakpoints.
+`CSOUND_OPT_DEFAULT` in `H/csound_orc_optimize.h` lists the default passes.
+
+Earlier macOS measurements showed a 26–32% slowdown for 32 i-rate additions
+on a busy machine. The same workload improved on Linux, and the larger workload
+improved on both hosts. Compare the passes on your target machine.
 
 The native `optimizer_timeline` benchmark measures repeated note starts and audio
 processing in consecutive 1.024-second score windows. Each note lasts 16 blocks
 at 48 kHz with ksmps 64. Three warmup windows precede measurement. The fixture
 generates a chain of local i-rate additions whose final value sets a sine tone's
-frequency. This
-is a synthetic initialization workload, not a prediction for all instruments.
+frequency. This synthetic workload emphasizes initialization costs.
 
 ```sh
 ninja -C build/optimizer optimizer_timeline
