@@ -64,3 +64,6 @@
  * historical behavior. Prefer a supported replacement for new behavior.
  */
 #define _QQ (0x8000)
+
+/* 0x10000 is reserved for AOP_PRESERVE_INACTIVE on private arithmetic
+ * entries in H/aops.h. */

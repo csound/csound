@@ -33,12 +33,7 @@ int32_t audio_mul_add(CSOUND *csound, AUDIO_MUL_ADD *p)
     /* Match mulak/addaa, including their ksmps=1 path. */
     if (count != 1) {
       offset = p->h.insdshead->ksmps_offset;
-      uint32_t early = p->h.insdshead->ksmps_no_end;
-      if (offset) memset(p->out, 0, offset * sizeof(cs_float));
-      if (early) {
-        count -= early;
-        memset(p->out + count, 0, early * sizeof(cs_float));
-      }
+      count = aop_output_end(&p->h, p->out, offset, count);
     }
     for (uint32_t n = offset; n < count; n++) {
       /* CMake disables contraction for this source. Other build systems, or

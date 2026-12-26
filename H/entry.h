@@ -75,8 +75,7 @@
 #define S(x)    sizeof(x)
 
 int32_t ihold(CSOUND *, void *), turnoff(CSOUND *, void *);
-int32_t gaassign(CSOUND *, void *), rassign(CSOUND *, void *);
-int32_t aassign(CSOUND *, void *), laassign(CSOUND *, void *);
+int32_t rassign(CSOUND *, void *);
 int32_t init(CSOUND *, void *), ainit(CSOUND *, void *);
 int32_t mainit(CSOUND *, void *);
 /* int32_t tinit(CSOUND *, void *), tassign(CSOUND *, void *); */
@@ -87,8 +86,6 @@ int32_t eq(CSOUND *, void *), ne(CSOUND *, void *);
 int32_t and(CSOUND *, void *), or(CSOUND *, void *);
 int32_t b_not(CSOUND *, void*);
 int32_t conval(CSOUND *, void *), aconval(CSOUND *, void *);
-int32_t divkk(CSOUND *, void *);
-int32_t modkk(CSOUND *, void *);
 int32_t addka(CSOUND *, void *), subka(CSOUND *, void *);
 int32_t mulka(CSOUND *, void *), divka(CSOUND *, void *);
 int32_t modka(CSOUND *, void *);

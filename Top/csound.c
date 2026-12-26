@@ -2362,7 +2362,7 @@ static void reset(CSOUND *csound) {
   {
     csoundCreateGlobalVariable(csound, "__orc_optimizer", sizeof(int32_t));
     int32_t *passes = csoundQueryGlobalVariable(csound, "__orc_optimizer");
-    *passes = CSOUND_OPT_LEGACY;
+    *passes = CSOUND_OPT_DEFAULT;
   }
   max_len = 256; /* should be the same as in csoundCore.h */
   csoundCreateConfigurationVariable(
