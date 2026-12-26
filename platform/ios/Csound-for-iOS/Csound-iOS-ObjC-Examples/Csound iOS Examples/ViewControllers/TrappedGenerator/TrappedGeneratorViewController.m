@@ -28,6 +28,7 @@
 // Shared across instances: disk renders outlive the controller that started them,
 // and they all write to the same file. Only touched on the main thread.
 static BOOL sIsRendering = NO;
+static BOOL sLastRenderSucceeded = NO;
 
 @interface TrappedGeneratorViewController () {
     NSString *localFilePath;
@@ -62,9 +63,19 @@ static BOOL sIsRendering = NO;
     [player pause];
     player = nil;
     sIsRendering = YES;
+    sLastRenderSucceeded = NO;
 
-    // Remove any previous output so completion can tell whether this render wrote a file
-    [[NSFileManager defaultManager] removeItemAtPath:localFilePath error:nil];
+    NSError *error = nil;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:localFilePath] &&
+        ![[NSFileManager defaultManager] removeItemAtPath:localFilePath error:&error]) {
+        sIsRendering = NO;
+        NSLog(@"Could not remove previous output: %@", error);
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Render Failed" message:@"Could not remove the previous trapped.wav. Please try again." preferredStyle:UIAlertControllerStyleAlert];
+        UIAlertAction *defaultAction = [UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil];
+        [alert addAction:defaultAction];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
 
     self.csound = [[CsoundObj alloc] init];
 
@@ -75,7 +86,7 @@ static BOOL sIsRendering = NO;
 - (IBAction)play:(id)sender {
     // Checked on each tap rather than cached: the render may have been started, and
     // finished, by a previous instance of this screen that receives the completion.
-    BOOL hasRendered = !sIsRendering && [[NSFileManager defaultManager] fileExistsAtPath:localFilePath];
+    BOOL hasRendered = !sIsRendering && sLastRenderSucceeded;
 
     if(hasRendered) {
         // AVPlayer loads the file asynchronously, so this is safe on the main thread
@@ -121,13 +132,15 @@ static BOOL sIsRendering = NO;
 #pragma mark CsoundObjListener
 
 - (void)csoundObjCompleted:(CsoundObj *)csoundObj {
-    
+    CsoundObjDiskRenderResult result = csoundObj.diskRenderResult;
+    if (result == CsoundObjDiskRenderResultNone) {
+        return;
+    }
+
     // Hop over to the main thread safely
     dispatch_async(dispatch_get_main_queue(), ^{
         sIsRendering = NO;
-        
-        // Completion fires even if Csound failed to compile, so check the file was written
-        BOOL succeeded = [[NSFileManager defaultManager] fileExistsAtPath:self->localFilePath];
+        sLastRenderSucceeded = (result == CsoundObjDiskRenderResultSucceeded);
 
         // If this controller is no longer on screen (e.g. the user navigated away while
         // the render was in flight), there's nowhere to present the alert.
@@ -135,8 +148,23 @@ static BOOL sIsRendering = NO;
             return;
         }
 
-        NSString *title = succeeded ? @"Render Complete" : @"Render Failed";
-        NSString *message = succeeded ? @"File generated as trapped.wav in application Documents Folder." : @"Csound could not render trapped.csd. Check the console for details.";
+        NSString *title = (result == CsoundObjDiskRenderResultSucceeded) ? @"Render Complete" : @"Render Failed";
+        NSString *message = nil;
+        switch (result) {
+            case CsoundObjDiskRenderResultSucceeded:
+                message = @"File generated as trapped.wav in application Documents Folder.";
+                break;
+            case CsoundObjDiskRenderResultCompileFailed:
+                message = @"Csound could not compile trapped.csd. Check the console for details.";
+                break;
+            case CsoundObjDiskRenderResultStartFailed:
+                message = @"Csound could not start performance. Check the console for details.";
+                break;
+            case CsoundObjDiskRenderResultPerformanceFailed:
+            case CsoundObjDiskRenderResultNone:
+                message = @"Csound failed while performing trapped.csd. Check the console for details.";
+                break;
+        }
 
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
         UIAlertAction *defaultAction = [UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil];

@@ -56,6 +56,14 @@ typedef struct {
 
 @class CsoundObj;
 
+typedef NS_ENUM(NSInteger, CsoundObjDiskRenderResult) {
+  CsoundObjDiskRenderResultNone = 0,
+  CsoundObjDiskRenderResultSucceeded,
+  CsoundObjDiskRenderResultCompileFailed,
+  CsoundObjDiskRenderResultStartFailed,
+  CsoundObjDiskRenderResultPerformanceFailed
+};
+
 @protocol CsoundBinding <NSObject>
 - (void)setup:(CsoundObj *)csoundObj;
 @optional
@@ -77,6 +85,7 @@ typedef struct {
 @interface CsoundObj : NSObject
 
 @property (nonatomic, strong) NSURL *outputURL;
+@property (assign, readonly) CsoundObjDiskRenderResult diskRenderResult;
 @property (assign) BOOL midiInEnabled;
 @property (assign) BOOL useAudioInput;
 
