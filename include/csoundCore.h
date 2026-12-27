@@ -1803,9 +1803,9 @@ struct CSOUND_ {
   /** @name Compiler */
   /**@{ */
   TREE* (*parseOrc)(CSOUND *csound, const char *str);
-  int32_t (*csoundCompileTree)(CSOUND *csound, TREE *root, int32_t async);
-  void (*csoundDeleteTree)(CSOUND *csound, TREE *tree);
-  int32_t (*csoundCompileOrc)(CSOUND *csound, const char *str, int32_t async);
+  int32_t (*compileTree)(CSOUND *csound, TREE *root, int32_t async);
+  void (*deleteTree)(CSOUND *csound, TREE *tree);
+  int32_t (*compileOrc)(CSOUND *csound, const char *str, int32_t async);
 
   /**@}*/
   /** @name Placeholders
