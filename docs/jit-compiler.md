@@ -382,6 +382,11 @@ be safe are a list of names in `jit_voices.c`, checked against the dependency
 flags in `interlocks.h`. It holds about 130 common ones. Adding to it is easy, but an
 opcode with hidden shared state would change the output without any error.
 
+A plugin or host can add its own version of a listed opcode, such as
+`limit.mine`, and that one can do anything. So `jit_create` records the init and
+perf functions behind the listed names once Csound has registered its own opcodes
+and before anything else can add more. Only those functions count as safe.
+
 **Which notes.** `kperf` takes notes of the same instrument that follow each other in
 the active list, up to 64 at once. They need the global `ksmps`, above 1. A note that
 starts or ends inside the block runs its own UDO call, and so does one that is left
@@ -703,8 +708,8 @@ builds, so leave the entitlement decision until after it.
 8. **Instruments:** every loop that performs them, tied and reused notes,
    redefinition while a note plays, `-j`, and the debugger.
 9. **Several notes:** 1 to 131 notes, notes that take different branches or start,
-   end and fail at different times, globals and tables that rule grouping out, and
-   random UDOs.
+   end and fail at different times, globals and tables that rule grouping out,
+   plugin opcodes with the names of built-in ones, and random UDOs.
 10. **Arrays:** each kind of element and index, arrays that grow, shrink or are shared
     with a slice, and errors, with their messages. The tests count how often
     the opcodes themselves run, so a check that always fails shows up.

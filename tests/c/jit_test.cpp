@@ -6,6 +6,8 @@
 #include "gtest/gtest.h"
 extern "C" {
 #include "jit.h"
+#include "interlocks.h"
+#include "aops.h"
 #include "../../Engine/jit/jit_arm64_encode.h"
 }
 #include <atomic>
@@ -104,12 +106,14 @@ struct Program {
     int ksmps = 64, blocks = 40, channels = 1;
     Step step = nullptr;
     bool bare = false; // udo is the whole orchestra after the header
+    Setup before = nullptr; // runs before the orchestra is compiled
 };
 
 // The samples, and at the end how many warnings of a zero divisor there were.
 std::vector<uint64_t> render(const Program &program, int mode,
                              const Setup &setup = nullptr) {
     Engine cs = engine(mode, "-m4 " + program.options); // with warnings
+    if (program.before) program.before(cs.get());
     std::ostringstream orc;
     orc << "sr = 48000\nksmps = " << program.ksmps << "\nnchnls = "
         << program.channels << "\n0dbfs = 1\n"
@@ -634,6 +638,30 @@ TEST(Jit, GlobalsAsXinVariables) {
                 if (local[0] && local[9] == '1')
                     EXPECT_NE("(none)", reason(program.udo, "sample loop"));
             }
+}
+
+// An init-only overload that keeps a pointer, for a later opcode to write to.
+cs_float *kept;
+TEST(Jit, PluginOverloadOfInitKeepsAPointer) {
+    struct Keep { OPDS h; cs_float *variable; STRINGDAT *name; };
+    struct Poke { OPDS h; cs_float *result, *by; };
+    Program program{"opcode Test,k,k\n kx xin\n ks init 0.5\n init ks, \"keep\"\n"
+                    " ks = ks * 0.5 + kx\n kn poke_kept kx\n ks = ks + kn\n xout ks\nendop\n",
+                    "k1 line 0.1, 0.1, 0.9\nk2 Test k1\nout a(k2)"};
+    program.before = [](CSOUND *cs) {
+        EXPECT_EQ(0, csoundAppendOpcode(cs, "init.keep", sizeof(Keep), 0, "", "kS",
+            [](CSOUND *, void *op) -> int32_t {
+                kept = static_cast<Keep *>(op)->variable;
+                return OK;
+            }, nullptr, nullptr));
+        EXPECT_EQ(0, csoundAppendOpcode(cs, "poke_kept", sizeof(Poke), 0, "k", "k", nullptr,
+            [](CSOUND *, void *op) -> int32_t {
+                *kept += *static_cast<Poke *>(op)->by;
+                *static_cast<Poke *>(op)->result = 0.125;
+                return OK;
+            }, nullptr));
+    };
+    checkJit(program);
 }
 
 TEST(Jit, IsOffUnlessAskedFor) {
@@ -2068,6 +2096,70 @@ TEST(JitVoices, HeldAndTiedNotes) {
     checkVoices({svf, "tigoto skip\nskip:\na1 oscili 0.5, 330 + p4\na1 Test a1, 0.2, p5\nout a1",
                  "i1.1 0 -0.01 10 0.1\ni1.2 0 -0.01 20 0.2\ni1.3 0 0.04 30 0.3\n"
                  "i1.1 0.01 0.02 40 0.4\ni-1.2 0.02 0\n"});
+}
+
+// Overloads from a plugin or host can do anything, whatever their names.
+TEST(JitVoices, PluginOverloadsRunOneNoteAtATime) {
+    struct Probe { OPDS h; cs_float *result, *in; };
+    struct Sink { OPDS h; cs_float *in; };
+    static cs_float seen;
+    const SUBR probe = [](CSOUND *, void *op) -> int32_t {
+        auto *p = static_cast<Probe *>(op);
+        *p->result = p->h.insdshead->spout[0] + *p->in; // what earlier notes put out
+        return OK;
+    };
+    for (int flags : {0, IR, IW, OBJW, VIEWW}) {
+        SCOPED_TRACE(flags);
+        Program program{svf, "k1 limit p5\na1 oscili 0.5 + k1, 330 + p4\n"
+                             "a1 Test a1, 0.2, p5\nout a1", notes(5)};
+        program.before = [&](CSOUND *cs) {
+            EXPECT_EQ(0, csoundAppendOpcode(cs, "limit.probe", sizeof(Probe), flags, "k", "k",
+                                            nullptr, probe, nullptr));
+        };
+        checkVoices(program, false);
+    }
+    // one named like an output opcode, after the call
+    Program output{svf, "a1 oscili 0.5 + p5, 330 + p4\nk1 limit p5, 0, 1\na1 Test a1, 0.2, p5\n"
+                        "outx k1, \"sink\"\nout a1", notes(5)};
+    output.before = [&](CSOUND *cs) {
+        EXPECT_EQ(0, csoundAppendOpcode(cs, "outx.sink", sizeof(Sink) + sizeof(void *), 0, "",
+                                        "kS", nullptr, [](CSOUND *, void *op) -> int32_t {
+            seen += *static_cast<Sink *>(op)->in;
+            return OK;
+        }, nullptr));
+    };
+    checkVoices(output, false);
+    // the built-in opcodes of those names are still trusted
+    Program same = output;
+    same.body = "a1 oscili 0.5 + p5, 330 + p4\nk1 limit p5, 0, 1\na1 Test a1, k1, p5\nout a1";
+    checkVoices(same);
+}
+
+// All that the instrument needs is Csound's own, in each form it can take.
+TEST(JitVoices, BuiltInOpcodesAroundTheCall) {
+    for (const char *body : {
+             "a1 oscili 0.5, 330 + p4\na1 Test a1, 0.2, p5\nout a1",
+             "a1 vco2 0.5, 330 + p4\nk1 limit p5, 0, 0.5\na1 Test a1, k1, p5\nouts a1, a1",
+             "a1 oscili 0.5, 330 + p4\nk1 madsr 0.01, 0.01, 0.5, 0.01\na2 = a1 * k1 + a1\n"
+             "a2 limit a2, -0.4, 0.4\na1 Test a2, 0.2, p5\nk2 rms a1\noutch 1, a1 * k2",
+             "a1 oscili 0.5, 330 + p4\na1 moogladder a1, 2000, 0.4\na1 butterlp a1, 3000\n"
+             "a1 Test a1, 0.2, p5\na1, a2 pan2 a1, 0.3\nouts a1, a2"}) {
+        SCOPED_TRACE(body);
+        Program program{svf, body, notes(5)};
+        program.channels = 2;
+        checkVoices(program);
+    }
+    // the optimizer puts one opcode in that is never registered
+    Program fused{svf, "a1 oscili 0.5, 330 + p4\nk1 line 0.1, 0.1, 0.4\na2 = (a1 * k1 + a1) * 0.5\n"
+                       "a1 Test a2, 0.2, p5\nout a1", notes(5), "--optimize-audio-mul-add"};
+    checkVoices(fused);
+    Engine cs = engine(JIT_ON, fused.options);
+    ASSERT_EQ(0, csoundCompileOrc(cs.get(), (fused.udo + "instr 1\n" + fused.body +
+                                             "\nendin\n").c_str(), 0));
+    int found = 0;
+    for (OPTXT *op = findTemplate(cs.get(), "1")->nxtop; op; op = op->nxtop)
+        found += op->t.oentry == &audio_mul_add_entry;
+    EXPECT_EQ(1, found);
 }
 
 TEST(JitVoices, CallsInBranchesRunOnTheirOwn) {

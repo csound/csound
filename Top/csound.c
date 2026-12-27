@@ -2270,6 +2270,9 @@ static void reset(CSOUND *csound) {
     if (UNLIKELY(err == CSOUND_ERROR))
       csound->Die(csound, Str("Failed during csoundInitStaticModules\n"));
 #endif
+#ifdef USE_JIT
+    jit_create(csound); /* private state for --enable-jit, which is off */
+#endif
 #ifndef BARE_METAL
     csoundCreateGlobalVariable(csound, "_MODULES",
                                (size_t)MAX_MODULES * sizeof(MODULE_INFO *));
@@ -2370,10 +2373,6 @@ static void reset(CSOUND *csound) {
     int32_t *passes = csoundQueryGlobalVariable(csound, "__orc_optimizer");
     *passes = CSOUND_OPT_DEFAULT;
   }
-#ifdef USE_JIT
-  /* Private state for --enable-jit: zero, so JIT_OFF. */
-  csoundCreateGlobalVariable(csound, "__jit", sizeof(JIT_STATE));
-#endif
   max_len = 256; /* should be the same as in csoundCore.h */
   csoundCreateConfigurationVariable(
       csound, "mute_tracks", &(csound->midiGlobals->muteTrackList[0]),

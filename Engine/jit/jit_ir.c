@@ -735,9 +735,10 @@ static int32_t lower_call(CSOUND *csound, JIR *ir, const TEXT *op,
    another opcode or a host to use later. */
 static void lower_init_only(CSOUND *csound, JIR *ir, const TEXT *op) {
   const char *name = op->oentry->opname;
-  if (!strcmp(name, "xin") || !strcmp(name, "xout") ||
-      !strcmp(name, "setksmps") || !strcmp(name, "init") ||
-      !strncmp(name, "init.", 5))
+  if (jit_is_builtin(csound, op->oentry) &&
+      (!strcmp(name, "xin") || !strcmp(name, "xout") ||
+       !strcmp(name, "setksmps") || !strcmp(name, "init") ||
+       !strncmp(name, "init.", 5)))
     return;
   expose(csound, ir, op->inArgs);
   expose(csound, ir, op->outArgs);

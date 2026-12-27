@@ -207,6 +207,10 @@ uint32_t *jit_arm64_emit_voices(CSOUND *csound, JIR *ir, int32_t voices,
    for a UDO whether they could run it in any order, in jit->local. */
 void jit_voices_plan(CSOUND *csound, JIT_TEMPLATE *jit);
 
+/* Whether this is one of Csound's own opcodes that the compiler knows by name.
+   Plugins and hosts can add overloads with the same names. */
+int32_t jit_is_builtin(CSOUND *csound, const OENTRY *entry);
+
 void *jit_code_alloc(const uint32_t *code, size_t length, size_t *mapped);
 void jit_code_free(void *code, size_t mapped);
 

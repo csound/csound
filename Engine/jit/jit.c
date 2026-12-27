@@ -315,6 +315,11 @@ void jit_free_template(CSOUND *csound, const INSTRTXT *instr) {
 
 void jit_free_all(CSOUND *csound) {
   JIT_STATE *state = jit_state(csound);
+  if (state != NULL) {
+    csound->Free(csound, state->builtins);
+    state->builtins = NULL;
+    state->builtinCount = 0;
+  }
   while (state != NULL && state->all != NULL) {
     JIT_TEMPLATE *next = state->all->next;
     state->all->instr->jit = NULL;

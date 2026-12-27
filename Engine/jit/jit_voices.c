@@ -57,6 +57,71 @@ static const char *const output_opcodes[] = {
     "out", "outall", "outc", "outch", "outh", "outo", "outq", "outs", "outs1",
     "outs2", "outx"};
 
+/* Others that the compiler knows by name. */
+static const char *const init_opcodes[] = {"init", "setksmps", "xin", "xout"};
+
+static int compare_builtins(const void *first, const void *second) {
+  const JIT_BUILTIN *a = first, *b = second;
+  uintptr_t x = (uintptr_t)a->perf, y = (uintptr_t)b->perf;
+  if (x == y) {
+    x = (uintptr_t)a->init;
+    y = (uintptr_t)b->init;
+  }
+  return (x > y) - (x < y);
+}
+
+/* Add the opcodes with these names to state->builtins, if there is one, and
+   in any case to its count. */
+static void add_builtins(CSOUND *csound, JIT_STATE *state,
+                         const char *const *names, size_t count) {
+  for (size_t i = 0; i < count; i++)
+    for (const CONS_CELL *cell = cs_hash_table_get(csound, csound->opcodes,
+                                                   (char *)names[i]);
+         cell != NULL; cell = cell->next, state->builtinCount++) {
+      const OENTRY *entry = cell->value;
+      if (state->builtins != NULL)
+        state->builtins[state->builtinCount] =
+            (JIT_BUILTIN){entry->init, entry->perf};
+    }
+}
+
+void jit_create(CSOUND *csound) {
+  /* what the engine puts in place of a registered opcode */
+  const JIT_BUILTIN unregistered[] = {
+      {ochn, out_single},
+      {audio_mul_add_entry.init, audio_mul_add_entry.perf}};
+  const size_t others = sizeof(unregistered) / sizeof(unregistered[0]);
+  csoundCreateGlobalVariable(csound, "__jit", sizeof(JIT_STATE));
+  JIT_STATE *state = csoundQueryGlobalVariable(csound, "__jit");
+  if (state == NULL)
+    return;
+  for (int32_t pass = 0; pass < 2; pass++) { /* count, then fill */
+    if (pass > 0)
+      state->builtins = csound->Calloc(
+          csound, (state->builtinCount + others) * sizeof(JIT_BUILTIN));
+    state->builtinCount = 0;
+    add_builtins(csound, state, local_opcodes,
+                 sizeof(local_opcodes) / sizeof(local_opcodes[0]));
+    add_builtins(csound, state, output_opcodes,
+                 sizeof(output_opcodes) / sizeof(output_opcodes[0]));
+    add_builtins(csound, state, init_opcodes,
+                 sizeof(init_opcodes) / sizeof(init_opcodes[0]));
+  }
+  memcpy(state->builtins + state->builtinCount, unregistered,
+         sizeof(unregistered));
+  state->builtinCount += others;
+  qsort(state->builtins, state->builtinCount, sizeof(JIT_BUILTIN),
+        compare_builtins);
+}
+
+int32_t jit_is_builtin(CSOUND *csound, const OENTRY *entry) {
+  const JIT_STATE *state = csoundQueryGlobalVariable(csound, "__jit");
+  const JIT_BUILTIN key = {entry->init, entry->perf};
+  return state != NULL && state->builtins != NULL &&
+         bsearch(&key, state->builtins, state->builtinCount,
+                 sizeof(JIT_BUILTIN), compare_builtins) != NULL;
+}
+
 /* What an opcode is to the notes around its own. */
 typedef enum {
   NOTHING,  /* it has no perf function */
@@ -79,10 +144,11 @@ static const OPCODINFO *udo_of(const TEXT *op) {
   return op->oentry->useropinfo;
 }
 
-static REACH reach_of(const TEXT *op) {
+static REACH reach_of(CSOUND *csound, const TEXT *op) {
   const OENTRY *entry = op->oentry;
   /* Csound's own list of what is shared, but for tables that are read. */
-  const int32_t shared = ZR | ZW | TW | _CR | _CW | SK | WR | WI | UNDEFINED;
+  const int32_t shared = ZR | ZW | TW | _CR | _CW | SK | WR | WI | UNDEFINED |
+                         IR | IW | OBJW | VIEWW;
   if (udo_of(op) != NULL)
     return LOCAL_UDO;
   if (entry->perf == NULL)
@@ -90,6 +156,8 @@ static REACH reach_of(const TEXT *op) {
   if (entry->perf == (SUBR)kgoto || entry->perf == (SUBR)kcgoto ||
       entry->perf == (SUBR)kngoto)
     return LOCAL;
+  if (!jit_is_builtin(csound, entry))
+    return OTHER;
   if ((entry->flags & shared) == 0 &&
       is_named(entry->opname, local_opcodes,
                sizeof(local_opcodes) / sizeof(local_opcodes[0])))
@@ -152,7 +220,7 @@ static PLACED_OP *place_ops(CSOUND *csound, const INSTRTXT *instr,
        op = op->nxtop) {
     ops[n].op = &op->t;
     ops[n].offset = offset;
-    ops[n++].reach = is_label(&op->t) ? NOTHING : reach_of(&op->t);
+    ops[n++].reach = is_label(&op->t) ? NOTHING : reach_of(csound, &op->t);
     offset += (int32_t)op->t.oentry->dsblksiz;
   }
   *count = n;

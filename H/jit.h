@@ -124,11 +124,22 @@ typedef struct jit_template {
   size_t stepMemorySize;
 } JIT_TEMPLATE;
 
+/* What makes an opcode one of Csound's own, whatever its name. */
+typedef struct {
+  SUBR init, perf;
+} JIT_BUILTIN;
+
 /* The "__jit" engine variable. */
 typedef struct {
   int32_t mode;
   JIT_TEMPLATE *all;
+  JIT_BUILTIN *builtins; /* those that the compiler knows by name, sorted */
+  size_t builtinCount;
 } JIT_STATE;
+
+/* Create the engine variable. Call when all of Csound's own opcodes have been
+   registered, and before a plugin or a host can add any. */
+void jit_create(CSOUND *csound);
 
 /* The code for an initialised UDO call, or NULL if it must be interpreted.
    loop is 1 if its perf function is useropcd_local_ksmps. The arguments of
