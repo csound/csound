@@ -25,8 +25,9 @@
 
 /* Condition codes as the hardware numbers them. Flipping the low bit gives
    the opposite, including for unordered comparisons. */
-enum { A64_EQ = 0, A64_NE = 1, A64_LO = 3, A64_MI = 4, A64_VC = 7,
-       A64_LS = 9, A64_GE = 10, A64_GT = 12 };
+enum { A64_EQ = 0, A64_NE = 1, A64_HS = 2, A64_LO = 3, A64_MI = 4, A64_VC = 7,
+       A64_LS = 9, A64_GE = 10, A64_GT = 12,
+       A64_LE = 13 };
 
 #define A64_3(base, m, n, d) \
   ((uint32_t)(base) | (uint32_t)(m) << 16 | (uint32_t)(n) << 5 | (uint32_t)(d))
@@ -37,9 +38,18 @@ enum { A64_EQ = 0, A64_NE = 1, A64_LO = 3, A64_MI = 4, A64_VC = 7,
 #define A64_FMUL(d, n, m) A64_3(0x1E600800u, m, n, d)
 #define A64_FDIV(d, n, m) A64_3(0x1E601800u, m, n, d)
 #define A64_FMOV(d, n) A64_3(0x1E604000u, 0, n, d)
+#define A64_FZERO(d) (0x9E6703E0u | (uint32_t)(d))
 #define A64_FCMP(n, m) A64_3(0x1E602000u, m, n, 0)
 #define A64_FCSEL(d, n, m, cond) \
   (A64_3(0x1E600C00u, m, n, d) | (uint32_t)(cond) << 12)
+
+/* Two doubles at a time */
+#define A64_FADD_2D(d, n, m) A64_3(0x4E60D400u, m, n, d)
+#define A64_FSUB_2D(d, n, m) A64_3(0x4EE0D400u, m, n, d)
+#define A64_FMUL_2D(d, n, m) A64_3(0x6E60DC00u, m, n, d)
+#define A64_DUP_2D(d, n) A64_3(0x4E080400u, 0, n, d)
+#define A64_LDR_Q_X(t, n, m) A64_3(0x3CE06800u, m, n, t)
+#define A64_STR_Q_X(t, n, m) A64_3(0x3CA06800u, m, n, t)
 
 /* Loads and stores. OFF is in bytes and must fit the scaled 12-bit field. */
 #define A64_MEM(base, t, n, scaled) \
@@ -59,6 +69,7 @@ enum { A64_EQ = 0, A64_NE = 1, A64_LO = 3, A64_MI = 4, A64_VC = 7,
 #define A64_LDR_W_X(t, n, m) A64_3(0xB8606800u, m, n, t)
 #define A64_STR_W_X(t, n, m) A64_3(0xB8206800u, m, n, t)
 #define A64_LDR_X_X(t, n, m) A64_3(0xF8606800u, m, n, t)
+#define A64_STR_XZR_X(n, m) A64_3(0xF8206800u, m, n, 31)
 #define A64_LDR_D_LSL3(t, n, m) A64_3(0xFC607800u, m, n, t)
 #define A64_STR_D_LSL3(t, n, m) A64_3(0xFC207800u, m, n, t)
 #define A64_PAIR(base, t, t2, n, off) \

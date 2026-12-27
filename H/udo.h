@@ -25,6 +25,8 @@ typedef struct {                /* IV - Sep 8 2002: new structure: UOPCODE */
     UDO_OUTPUT_SNAPSHOT *output_snapshots;
     cs_float **output_work;
     int32_t isolate_outputs;
+    /* compiled code for the body, or NULL: see native_udo.h */
+    const void *native;
     /* special case: the argument list is stored at the end of the */
     /* opcode data structure */
     cs_float         *ar[1];

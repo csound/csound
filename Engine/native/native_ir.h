@@ -32,6 +32,14 @@ typedef enum {
   NIR_LOAD_INPUT,                      /* dst = sample of argument */
   NIR_STORE_OUTPUT,                    /* sample of argument = a */
   NIR_CALL,                            /* run the opcode at offset arg */
+  /* Audio in blocks. Between the loop marks only audio loads and stores and
+     ADD, SUB and MUL appear, and they run for every active sample. */
+  NIR_SPLAT,                           /* dst = a, for use in a loop */
+  NIR_LOOP_BEGIN, NIR_LOOP_END,
+  NIR_LOAD_AUDIO,                      /* dst = this sample of value arg */
+  NIR_STORE_AUDIO,                     /* this sample of value arg = a */
+  NIR_CLEAR_EDGES,                     /* zero value arg's inactive samples */
+  NIR_FIRST_SAMPLE,                    /* dst = first active one of arg, or 0 */
   NIR_LABEL,
   NIR_MAY_JUMP,                        /* the call before can jump to arg */
   NIR_JUMP, NIR_JUMP_IF, NIR_JUMP_IF_NOT
@@ -41,7 +49,8 @@ typedef enum { NIR_BLOCK, NIR_SAMPLE } NIR_RATE;
 
 typedef enum {
   NIR_CONSTANT,   /* number */
-  NIR_MEMORY,     /* offset from lclbas: a local, or opcode state */
+  NIR_MEMORY,     /* a variable, or opcode state */
+  NIR_AUDIO,      /* a block of samples, named only by an op's arg */
   NIR_TEMPORARY   /* lives within one sample, never stored */
 } NIR_KIND;
 
@@ -51,7 +60,13 @@ typedef struct {
   int32_t exposed;   /* a called opcode can read or write it */
   int32_t output;    /* the caller reads it from memory */
   int32_t inMemory;  /* load for every use and store every result */
-  int32_t offset;    /* bytes from lclbas */
+  int32_t shared;    /* other names or instances can reach the storage */
+  int32_t written;   /* audio: an op here writes it */
+  /* Where it is: at offset bytes from lclbas or, if slot is not -1, where the
+     opcode argument pointer at that offset points. */
+  int32_t offset;
+  int32_t slot;
+  const void *key;   /* the variable, for one found through a slot */
   cs_float number;
   const char *name;  /* borrowed, or NULL */
   int32_t first, last; /* op range, or -1 if no op names it */
@@ -68,6 +83,17 @@ typedef struct {
 } NIR_INSTR;
 
 typedef struct {
+  NIR_OP op;
+  int32_t dst, a, b;
+  int32_t clear;     /* the opcode zeroes inactive samples */
+} NIR_AUDIO_OP;
+
+enum { NIR_MAX_FUSED = 64 };
+
+typedef struct {
+  int32_t shape;
+  const INSTRTXT *instr;
+  int32_t byReference; /* xin and xout variables can be the caller's */
   NIR_VALUE *values;
   int32_t valueCount, valueSpace;
   NIR_INSTR *code;
@@ -75,11 +101,19 @@ typedef struct {
   int32_t labelCount;
   int32_t calls;     /* number of NIR_CALL */
   int32_t reinit;    /* a call can rerun the init pass of this instance */
+  int32_t sharedWrites; /* a shared variable is written */
+  NIR_AUDIO_OP pending[NIR_MAX_FUSED]; /* audio ops that will share a loop */
+  int32_t pendingCount;
+  NATIVE_BINDING *bindings;
+  int32_t bindingCount, bindingSpace;
   char reason[160];  /* why the UDO was rejected */
 } NIR;
 
 /* Returns 1 on success, or 0 with ir->reason set. Free either way. */
-int32_t native_ir_build(CSOUND *csound, NIR *ir, INSTRTXT *instr);
+int32_t native_ir_build(CSOUND *csound, NIR *ir, INSTRTXT *instr,
+                        int32_t shape);
+/* Whether every call has one-sample blocks, from a constant setksmps 1. */
+int32_t native_ir_sets_one_sample(const INSTRTXT *instr);
 void native_ir_free(CSOUND *csound, NIR *ir);
 void native_ir_dump(CSOUND *csound, const NIR *ir);
 int32_t native_ir_reject(NIR *ir, const char *format, ...);

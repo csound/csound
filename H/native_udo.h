@@ -38,34 +38,71 @@ typedef struct {
   UOPCODE *udo;
   INSDS *ip;
   cs_float *lclbas;
-  cs_float **ar;     /* the caller's arguments */
-  uint64_t sample;   /* in: the first to run. out: the last one started */
-  uint64_t end;      /* must be above sample */
-  uint64_t spinStep; /* bytes of spin in one sample */
-  int32_t error;     /* what the failing opcode returned */
+  int32_t error;       /* what the failing opcode returned */
+  /* NATIVE_SAMPLE_LOOP */
+  cs_float **ar;       /* the caller's arguments */
+  uint64_t sample;     /* in: the first to run. out: the last one started */
+  uint64_t end;        /* must be above sample */
+  uint64_t spinStep;   /* bytes of spin in one sample */
+  /* NATIVE_ANY_BLOCK: the active part of the block, in bytes */
+  uint64_t firstByte;
+  uint64_t endByte;
+  uint64_t blockBytes;
+  uint64_t edges;      /* not 0 if part of the block is inactive */
 } NATIVE_UDO_FRAME;
 
 enum {
   NATIVE_UDO_DONE = 0,
   /* An opcode moved ip->pds or stopped the instance. The interpreter must
-     finish this sample, from ip->pds->nxtp on. */
+     finish this cycle, from ip->pds->nxtp on. */
   NATIVE_UDO_RESUME = 1,
-  NATIVE_UDO_ERROR = 2 /* an opcode failed, which ends this sample's chain */
+  NATIVE_UDO_ERROR = 2 /* an opcode failed, which ends this cycle's chain */
 };
 typedef int32_t (*NATIVE_UDO_FN)(NATIVE_UDO_FRAME *frame);
+
+/* What a piece of code runs. */
+enum {
+  /* Every sample of the caller's block, for setksmps 1. Reads the caller's
+     inputs and writes its audio outputs. */
+  NATIVE_SAMPLE_LOOP,
+  /* The opcode chain once, for a block of one sample. */
+  NATIVE_ONE_SAMPLE,
+  /* The opcode chain once, for a block of any size. */
+  NATIVE_ANY_BLOCK,
+  NATIVE_SHAPES
+};
+
+/* An argument pointer in an opcode struct that the code relies on. */
+typedef struct {
+  int32_t slot;    /* offset of the pointer from lclbas, in bytes */
+  int32_t offset;  /* the pointer must be lclbas plus this, unless it is -1 */
+  int32_t leader;  /* the binding it must equal, which can be itself */
+  int32_t written; /* the code writes through it */
+} NATIVE_BINDING;
+
+typedef struct {
+  NATIVE_UDO_FN fn;  /* NULL if this shape was not compiled */
+  int32_t loop;      /* it is a NATIVE_SAMPLE_LOOP */
+  int32_t calls;     /* it calls opcodes */
+  int32_t bindingCount;
+  NATIVE_BINDING *bindings;
+} NATIVE_CODE;
 
 /* Code for one UDO template. Offsets in it hold for that template only. */
 typedef struct native_udo {
   struct native_udo *next;
   const INSTRTXT *instr;
   int32_t poolSize;
-  int32_t calls;     /* it calls opcodes, and keeps kcounter, spin and spout
-                        up to date for them */
-  NATIVE_UDO_FN fn;
+  NATIVE_CODE shapes[NATIVE_SHAPES];
   void *code;
   size_t codeSize;   /* bytes mapped */
-  size_t codeLength; /* bytes of instructions */
 } NATIVE_UDO;
+
+/* The code for an initialised call, or NULL if it must be interpreted. loop is
+   1 if its perf function is useropcd_local_ksmps. The arguments of the
+   opcodes must not be rewired after this. */
+const NATIVE_CODE *native_udo_bind(const OPCODINFO *info, const INSDS *ip,
+                                   int32_t loop);
 
 /* Call once the template's variable offsets are final. Does nothing unless
    the option is on, and leaves UDOs it cannot compile to the interpreter. */
@@ -75,6 +112,6 @@ void native_udo_free_all(CSOUND *csound, OPCODINFO *info);
 
 /* C for the same IR, as a function named native_udo, or NULL. Free the
    result with csound->Free. The tests use it as a reference. */
-char *native_udo_c_source(CSOUND *csound, INSTRTXT *instr);
+char *native_udo_c_source(CSOUND *csound, INSTRTXT *instr, int32_t shape);
 
 #endif

@@ -1,18 +1,20 @@
 # Native UDO compiler
 
-Status: steps 1 and 2 below are implemented, experimental and off by default. The
+Status: steps 1 to 3 below are implemented, experimental and off by default. The
 later steps are plans. Written 26 December 2026 against `b1896aea6`.
 
 Csound turns some UDOs into machine code itself, without LLVM, clang or
-any other compiler at run time. It covers UDOs that use `setksmps 1`, on arm64
+any other compiler at run time. It covers UDOs at any block size, on arm64
 macOS. Everything else keeps running in the interpreter.
 
 Step 1, the spike, asked whether a small in-tree code generator can get most of
 the speed of compiled C while matching the interpreter exactly. It can. Step 2
 lets a compiled UDO use any opcode, by calling the ones that have no native
-version.
+version. Step 3 drops the `setksmps 1` requirement, and accepts any argument types.
 
 ## Results
+
+### `setksmps 1`
 
 Apple M3 Pro, the filter described below, ns per voice-sample. Each range is the
 fastest to slowest of five runs of four voices.
@@ -28,9 +30,6 @@ earlier session. Native code can win here because clang turned the clamp into a
 conditional select, which every sample waits for, while ours branches and this
 test never takes the clamp. Don't expect it to beat clang in general.
 
-Output is bit-identical to the interpreter in every test, including 800 random
-UDOs, half of them with opcode calls.
-
 UDOs that call opcodes gain less, because the calls themselves still cost the
 same. At `ksmps` 64, two sets of five runs:
 
@@ -43,11 +42,46 @@ same. At `ksmps` 64, two sets of five runs:
 The last one gains because the calls skip the interpreter's own work for each
 sample, such as copying inputs and outputs.
 
-Compiling the filter costs about 8 microseconds.
+Compiling the filter, which has two of the shapes described below, costs about 17 microseconds.
 
-Of the UDOs in the command-line test files that use `setksmps 1`, 57 now compile.
-With the spike it was 11. The rest have array or struct arguments, or more than
-one `xout`. These are test files, so they say little about real pieces.
+### Other block sizes
+
+UDOs without `setksmps`, ns per voice-sample. Each range covers five runs of eight UDO
+calls in one instrument, alternating between interpreted and native, and the last
+column compares the medians. Other programs were running, so small differences mean
+little.
+
+| UDO body | Style | `ksmps` | Interpreter | Native | Faster |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 10 audio operations | old | 1 | 42.5 to 46.0 | 16.9 to 17.8 | 2.5 times |
+| | old | 10 | 6.1 to 11.9 | 4.0 to 5.8 | 1.6 times |
+| | old | 64 | 3.2 to 3.7 | 1.6 to 1.8 | 2.2 times |
+| | new | 1 | 70.7 to 84.3 | 21.1 to 23.3 | 3.2 times |
+| | new | 10 | 7.3 to 7.6 | 3.2 to 3.4 | 2.2 times |
+| | new | 64 | 3.4 to 3.5 | 1.2 | 2.9 times |
+| 4 audio operations, `tone` and `butterlp` | old | 1 | 29.1 to 30.2 | 23.2 to 24.1 | 1.2 times |
+| | old | 10 | 9.6 to 9.9 | 9.3 to 9.7 | 1.0 times |
+| | old | 64 | 8.8 to 9.6 | 8.3 to 8.7 | 1.1 times |
+| | new | 1 | 47.9 to 52.7 | 28.1 to 30.5 | 1.7 times |
+| | new | 10 | 10.7 to 12.0 | 9.4 to 10.4 | 1.2 times |
+| | new | 64 | 10.0 to 10.1 | 8.7 to 8.8 | 1.1 times |
+| k-rate code and 1 audio operation | old | 1 | 33.6 to 35.0 | 17.0 to 17.5 | 2.0 times |
+| | old | 10 | 4.8 to 5.6 | 3.1 to 3.2 | 1.7 times |
+| | old | 64 | 1.1 to 1.2 | 0.7 to 0.8 | 1.4 times |
+| | new | 1 | 55.8 to 56.8 | 21.4 to 23.1 | 2.4 times |
+| | new | 10 | 5.6 to 6.1 | 2.5 to 3.6 | 2.1 times |
+| | new | 64 | 0.9 to 1.1 | 0.6 to 0.7 | 1.7 times |
+
+The gain is smaller than with `setksmps 1`, because the interpreter already does a
+whole block for each opcode. A UDO that spends its time inside large opcodes
+gains almost nothing. At `ksmps` 1, much of what is left is the work around each
+UDO call, which these shapes leave alone.
+
+Every UDO with performance code in the command-line test files now compiles: 636
+of them, in 339 files. 57 of those get the fast `setksmps 1` loop.
+
+Output is bit-identical to the interpreter in every test, including 2,000 random
+UDOs.
 
 ## Where this is going
 
@@ -57,17 +91,16 @@ small. They are not requirements of the design.
 
 | Limit today | Intended design |
 | --- | --- |
-| `setksmps 1` only | Any block size, with or without `setksmps` |
 | UDOs only | Whole instruments too |
-| Scalar inputs and outputs, one `xout` | Any argument types |
-| Globals and p-fields only through opcode calls | Read and written directly |
+| With `setksmps 1`, the fast loop needs scalar arguments and one `xout` | Any arguments |
+| `a(k)` and most audio divisions are opcode calls above a block size of 1 | Compiled |
 | arm64 macOS | Other platforms through new backends |
 
 The planned order is:
 
 1. **Spike (done):** `setksmps 1`, supported opcodes only.
 2. **Mixed code (done):** call any other opcode from compiled code.
-3. **Any block size, for all UDOs:** group neighbouring a-rate operations into
+3. **Any block size, for all UDOs (done):** group neighbouring a-rate operations into
    shared loops, without changing the order that k-rate code sees. Handle notes
    that start or end inside a block, use SIMD for a-rate loops, and cover the
    by-copy and by-reference call paths.
@@ -106,6 +139,8 @@ than the results above.
 
 ## What changes at run time
 
+This section follows the `setksmps 1` filter. "Any block size" below covers the rest.
+
 The filter's body, after overload resolution and copy removal, has 12
 performance opcodes:
 
@@ -132,7 +167,7 @@ variables back in the same place.
 ```mermaid
 flowchart TD
   subgraph C[When the orchestra compiles]
-    A[Resolved opcode chain] --> B{setksmps 1, scalar arguments?}
+    A[Resolved opcode chain] --> B{Can this shape be compiled?}
     B -- yes --> D[IR] --> E[Fixed registers] --> F[arm64 code]
   end
   subgraph P[Every block]
@@ -147,17 +182,60 @@ flowchart TD
   F --> I
 ```
 
+## Any block size
+
+A UDO is compiled into up to three *shapes*. They share one piece of executable
+memory.
+
+| Shape | What it runs | Used when |
+| --- | --- | --- |
+| Sample loop | All of the caller's samples, with its own input and output | `setksmps 1`, scalar arguments |
+| One sample | The opcode chain once | The local block is 1, any other case |
+| Any block | The opcode chain once | The local block is larger |
+
+The last two replace only the opcode chain. The C functions around it,
+`useropcd_local_ksmps`, `useropcd_pass_by_copy` and `useropcd_pass_by_ref`, still
+copy inputs and outputs, change sample rates and handle note bounds. That is why
+these shapes take any argument types.
+
+**Audio loops.** Neighbouring a-rate operations share one loop, two samples at a
+time with NEON, then one more if the block is odd. A k-rate operation can move
+ahead of a pending audio loop, unless the loop reads what it writes. Branches,
+labels and opcode calls end the loop. A compiler temporary used only inside one
+loop is never written to memory.
+
+**Notes that start or end inside a block.** The loops run from the first active
+sample to the last. After it, each audio result has its inactive samples set to
+zero, if the opcode does that. Globals keep theirs, as in the interpreter.
+
+**Variables the UDO doesn't own.** A by-reference UDO works on its caller's
+variables, and the engine points each opcode's arguments there. Compiled code
+finds these, plus globals and p-fields, through the argument pointers of an
+opcode that uses them. Two names can then mean the same memory. So at init, and
+again after an opcode object rebinds its arguments, `native_udo_bind` checks that
+
+- every pointer is where the code expects it,
+- each variable has the same address in all opcodes that use it, and
+- no two variables share an address if the code writes either one.
+
+If a check fails, that instance is interpreted.
+
+**What stays an opcode call.** The interpreter's `a(k)` and audio division are
+compiled with `-ffast-math`, which can change their arithmetic for larger blocks.
+To keep the same bits, compiled code calls those opcodes. Dividing by a constant
+power of two is the exception, since multiplying by its reciprocal is exact.
+
 ## Hooking into the engine
 
 ### The branch goes inside `useropcd_local_ksmps`
 
-The existing function (`Engine/udo.c:2849`) keeps its setup and its tail. Only
-the sample loop between them gets an alternative:
+The existing function (in `Engine/udo.c`) keeps its setup and its tail. Only
+the sample loop between them gets an alternative. This is the sample loop shape:
 
 ```c
 do {
   if (native != NULL) {
-    status = run_native_udo(csound, p, native, &ofs, g_ksmps, &error);
+    status = run_native_loop(csound, p, native, &ofs, g_ksmps, &error);
     if (status == NATIVE_UDO_DONE) break;
     native = NULL;             /* the interpreter finishes this block */
     opstart = /* the opcode to go on from */;
@@ -167,11 +245,15 @@ do {
 } while (...);
 ```
 
+For the other shapes, `run_native_cycle` runs just before the interpreter's own
+loop over the opcodes, in all three functions. It returns the opcode the
+interpreter should go on from, or none if the chain is done.
+
 We must not put a new function in `h.perf`. `udo_callee` recognises UDO calls by
 comparing `h.perf` with the known functions, and uses that to advance clocks for
 skipped cycles. A new pointer there would be silently missed.
 
-Keeping the setup and tail also settles sample accuracy. At a local block of 1,
+Keeping the setup and tail also settles sample accuracy here. At a local block of 1,
 the outer loop already handles note starts and ends through its bounds, and the
 tail clears the inactive samples. Compiled code only sees a start and an end.
 
@@ -188,14 +270,15 @@ instances, and it can exist before the first note.
 Each one belongs to a single template, because variable offsets differ between
 definitions. A call only uses code whose template matches its own, so a note that
 is still playing an old definition keeps its old code after a live recompile.
-`free_instrtxt` frees a template's code with it. No public struct changes.
+`free_instrtxt` frees a template's code with it. `UOPCODE` holds the code
+chosen for that call. No public struct changes.
 
 ### Which thread compiles
 
 Variable offsets are only final after `instr_prep` and
 `csoundRecalculateVarPoolMemory`, so compilation follows them. On a live recompile
 that is part of merging the new definitions, which can happen on the audio thread
-for an asynchronous compile. At about 8 microseconds for the filter this is small, but it
+for an asynchronous compile. At about 17 microseconds for the filter this is small, but it
 includes a system call to map memory. Before this is more than an experiment, move
 it to the compiling thread, which means settling the offsets before the merge.
 
@@ -215,26 +298,22 @@ These have native versions. Match on the `perf` function pointer, as
 | Branches | `kgoto`, `kcgoto`, `kngoto`, forward and backward |
 
 Any other performance opcode is called. So is one from the table if an argument
-is not a scalar local or a constant, such as a global or a p-field.
+has no number or audio type it can reach directly, such as an array element. At
+block sizes above 1, so are `interp` and audio division, as described above.
 
 Init-only opcodes still run in the interpreter at init. That covers `init`,
 `xin`, `xout`, `setksmps` and i-rate maths.
 
-The UDO as a whole must meet these conditions:
+Every UDO that this one calls must be defined, not just declared, and there must be
+performance code to run. The sample loop shape also needs the constant
+`setksmps 1`, scalar arguments and one `xout` at most.
 
-- `setksmps` has the constant value 1.
-- Inputs and outputs are scalar numbers, and there is one `xout` at most.
-- Every UDO it calls is defined, not just declared.
+At run time a call uses compiled code if
 
-And for each call:
-
-- The local block is 1, and the parent's is larger. Local and parent sample
-  rates are equal, which is already the condition for this function.
-- No output snapshot is active, meaning no output overlaps another.
-- The debugger is off, because it needs to step through opcodes.
-
-A parent block of 1 takes `useropcd_pass_by_copy` and stays interpreted. That
-is part of step 3.
+- the pointer checks above passed,
+- the debugger is off, because it needs to step through opcodes, and
+- for the sample loop, no output snapshot is active, meaning no output overlaps
+  another.
 
 ## Calling opcodes
 
@@ -267,7 +346,7 @@ between its first and last use. Otherwise the interpreter might need it.
 
 **Upkeep.** Opcodes can read `kcounter`, `spin` and `spout`, so code with calls
 updates them for every sample. Code without calls leaves them alone, and
-`run_native_udo` adds the samples to `kcounter` at the end.
+`run_native_loop` adds the samples to `kcounter` at the end.
 
 **Inputs.** Without calls, a k-rate input that the body doesn't write is loaded
 once per block. With calls it is loaded for every sample, since an opcode might
@@ -298,7 +377,7 @@ operations in the same order.
 
 Csound is built with `-ffast-math`, so the interpreter's own rounding can depend
 on the compiler. At larger blocks, for example, `divak` is compiled as a
-multiply by the reciprocal. The one-sample path used here divides. The bitwise
+multiply by the reciprocal, while the one-sample path divides. The bitwise
 tests therefore compare against the same build on the same machine.
 
 ## The compiler
@@ -314,14 +393,13 @@ tests therefore compare against the same build on the same machine.
 
 **IR.** A flat list over numbered values: `load_input`, `store_output`, `move`,
 `add`, `sub`, `mul`, `div`, `finite_or`, comparisons, logic, `call`, `label`,
-`may_jump`, `jump`, `jump_if` and `jump_if_not`. `may_jump` makes no code. It
-records where the call before it can jump, for the analysis. Values are `cs_float` or boolean. There is no SSA form.
+`may_jump`, `jump`, `jump_if` and `jump_if_not`. Audio loops add `loop_begin`,
+`loop_end`, `load_audio`, `store_audio`, `splat`, `clear_edges` and
+`first_sample`. `may_jump` makes no code. It
+records where the call before it can jump, for the analysis. Values are `cs_float`, boolean or audio. There is no SSA form.
 
 Each operation is marked as per-block or per-sample, taken from the rate of the
-opcode it came from. With `setksmps 1` both run once per sample, so for
-now it only records the mark and prints it in the text dump. Larger blocks need it to
-decide what goes inside a sample loop, and adding it later would mean reworking
-the IR.
+opcode it came from. With a block of 1 both run once per sample.
 
 **Registers.** Temporaries hold a register between their first and last use. Named
 locals and constants keep one for the whole loop. If there are too few, the
@@ -375,15 +453,15 @@ builds, so leave the entitlement decision until after it.
 - `USE_NATIVE_UDO`, a CMake option, off by default. It needs arm64 macOS and
   double precision.
 - `--native-udo`, a command-line option, off by default.
-- `--verbose=0x200` also prints, for each UDO, whether it was compiled or the
-  first reason it was not, plus its IR.
+- `--verbose=0x200` also prints, for each shape of a UDO, whether it was compiled
+  or the first reason it was not, plus its IR.
 
 ## Tests
 
 1. **Encoder:** compare each instruction form with bytes from the system
    assembler.
 2. **Same output:** run each case interpreted, through C and through arm64, and
-   compare bits. Cover parent blocks of 2, 10, 64 and 128.
+   compare bits. Cover blocks of 1, 2, 7, 64 and more, on every call path.
 3. **Engine behaviour:** notes that start and end inside a block, overlapping
    notes, `reinit`, `turnoff`, ties, in-place calls, NaN and infinity, and
    redefining a UDO while a note plays.
@@ -392,9 +470,11 @@ builds, so leave the entitlement decision until after it.
    UDOs, input and output channels, and more values than registers.
 5. **Fallback:** the main rejection reasons, the debugger, and executable
    memory forced to fail.
-6. **Random UDOs:** generate bodies with a fixed seed, with and without calls,
-   and compare bits.
-7. **Existing suites:** run them with the option on and off.
+6. **Random UDOs:** generate bodies with a fixed seed for each shape, with and
+   without calls, old and new style, and compare bits.
+7. **Aliasing:** the same variable passed twice, outputs into inputs, and a global
+   passed as an argument.
+8. **Existing suites:** run them with the option on and off.
 
 ## Continue or stop
 

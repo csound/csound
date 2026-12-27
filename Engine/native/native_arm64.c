@@ -32,6 +32,8 @@ enum { FRAME = 19, LOCALS, ARGS, SAMPLE, STOP, ENGINE, INSTANCE, OPCODE, UDO,
        SCRATCH_D = 31 };
 /* Code without calls uses the same names less this, so x0 to x4. */
 enum { LEAF_SHIFT = 19 };
+/* In audio loops x17 is the sample's offset and x15 the end, both in bytes. */
+enum { INDEX = 17, LOOP_END = 15 };
 
 /* Registers in the order they are handed out. */
 enum { FP_REGS = 29, SAVED_FP_REGS = 8, GENERAL_REGS = 10 };
@@ -90,10 +92,40 @@ static void put_number(CODE *out, int32_t reg, uint32_t number) {
     put(out, A64_MOVK(reg, number >> 16, 16));
 }
 
+/* Load the pointer that is offset bytes from lclbas. */
+static void put_slot(CODE *out, int32_t reg, int32_t offset) {
+  int32_t base = LOCALS - out->shift;
+  if (offset <= 4095 * 8) {
+    put(out, A64_LDR_X(reg, base, offset));
+  } else {
+    put_number(out, reg, (uint32_t)offset);
+    put(out, A64_LDR_X_X(reg, base, reg));
+  }
+}
+
+/* The address of a value's memory. */
+static void put_address(CODE *out, int32_t reg, const NIR_VALUE *value) {
+  int32_t base = LOCALS - out->shift;
+  if (value->slot >= 0) {
+    put_slot(out, reg, value->slot);
+  } else if (value->offset < 4096) {
+    put(out, A64_ADD_IMM(reg, base, value->offset));
+  } else {
+    put_number(out, reg, (uint32_t)value->offset);
+    put(out, A64_ADD_X(reg, base, reg));
+  }
+}
+
 /* Load or store a value's memory through register t. */
 static void put_local(CODE *out, const NIR_VALUE *value, int32_t t,
                       int32_t store) {
   int32_t off = value->offset, base = LOCALS - out->shift;
+  int32_t index = value->isBool && t == SCRATCH_X ? SCRATCH_Y : SCRATCH_X;
+  if (value->slot >= 0) {
+    put_slot(out, index, value->slot);
+    base = index;
+    off = 0;
+  }
   if (off <= (value->isBool ? 4095 * 4 : 4095 * 8)) {
     if (value->isBool)
       put(out, store ? A64_STR_W(t, base, off) : A64_LDR_W(t, base, off));
@@ -101,7 +133,6 @@ static void put_local(CODE *out, const NIR_VALUE *value, int32_t t,
       put(out, store ? A64_STR_D(t, base, off) : A64_LDR_D(t, base, off));
     return;
   }
-  int32_t index = value->isBool && t == SCRATCH_X ? SCRATCH_Y : SCRATCH_X;
   put_number(out, index, (uint32_t)off);
   if (value->isBool)
     put(out, store ? A64_STR_W_X(t, base, index) : A64_LDR_W_X(t, base, index));
@@ -203,8 +234,31 @@ static int32_t *try_allocate(NIR *ir, int32_t *pointers, int32_t *fpLimit,
         best->reg = take(fp_order, FP_REGS, used[0]);
     }
   }
+  int32_t begin = 0;
   for (int32_t at = 0; at < ir->codeCount; at++) {
     const NIR_INSTR *in = &ir->code[at];
+    if (in->op == NIR_LOOP_BEGIN) {
+      /* Audio pointers get what general registers are free for this loop. */
+      begin = at;
+      for (int32_t i = at + 1; ir->code[i].op != NIR_LOOP_END; i++) {
+        if (ir->code[i].op != NIR_LOAD_AUDIO && ir->code[i].op != NIR_STORE_AUDIO)
+          continue;
+        int32_t j = at + 1;
+        while (pointers[j] < 0 || ir->code[j].arg != ir->code[i].arg)
+          if (++j >= i) break;
+        pointers[i] = j < i ? pointers[j]
+                            : take(general_order, GENERAL_REGS, used[1]);
+      }
+      continue;
+    }
+    if (in->op == NIR_LOOP_END) {
+      for (int32_t i = begin + 1; i < at; i++)
+        if (pointers[i] >= 0) used[1][pointers[i]] = 0;
+      for (int32_t i = 0; i < ir->valueCount; i++)
+        if (ir->values[i].kind == NIR_TEMPORARY && ir->values[i].last == at)
+          used[0][ir->values[i].reg] = 0;
+      continue;
+    }
     const int32_t operands[3] = {in->a, in->b, in->dst};
     /* Inputs are read before the result is written, so a result can take the
        register of an input that ends here. */
@@ -307,6 +361,115 @@ static void put_call(CODE *out, int32_t offset) {
   put_to(out, A64_CBZ_W(SCRATCH_X, 0), resume_exit(out));
 }
 
+/* The samples of an audio loop, two at a time or one. */
+static void put_loop_body(CODE *out, int32_t begin, const int32_t *pointers,
+                          int32_t two) {
+  const NIR *ir = out->ir;
+  for (int32_t i = begin + 1; ir->code[i].op != NIR_LOOP_END; i++) {
+    const NIR_INSTR *in = &ir->code[i];
+    int32_t d = in->dst >= 0 ? ir->values[in->dst].reg : 0;
+    int32_t a = in->a >= 0 ? ir->values[in->a].reg : 0;
+    int32_t b = in->b >= 0 ? ir->values[in->b].reg : 0;
+    int32_t pointer = pointers[i];
+    if (in->arg >= 0 && pointer < 0) {
+      pointer = SCRATCH_X;
+      put_address(out, pointer, &ir->values[in->arg]);
+    }
+    switch (in->op) {
+    case NIR_LOAD_AUDIO:
+      put(out, two ? A64_LDR_Q_X(d, pointer, INDEX)
+                   : A64_LDR_D_X(d, pointer, INDEX));
+      break;
+    case NIR_STORE_AUDIO:
+      put(out, two ? A64_STR_Q_X(a, pointer, INDEX)
+                   : A64_STR_D_X(a, pointer, INDEX));
+      break;
+    case NIR_ADD:
+      put(out, two ? A64_FADD_2D(d, a, b) : A64_FADD(d, a, b));
+      break;
+    case NIR_SUB:
+      put(out, two ? A64_FSUB_2D(d, a, b) : A64_FSUB(d, a, b));
+      break;
+    default:
+      put(out, two ? A64_FMUL_2D(d, a, b) : A64_FMUL(d, a, b));
+    }
+  }
+}
+
+/* A forward branch whose distance end_skip fills in. */
+static size_t put_skip(CODE *out, uint32_t branch) {
+  put(out, branch);
+  return out->count - 1;
+}
+static void end_skip(CODE *out, size_t from) {
+  out->code[from] |= A64_IMM19(out->count - from);
+}
+
+static void put_audio_loop(CODE *out, int32_t begin, const int32_t *pointers) {
+  const NIR *ir = out->ir;
+  int32_t frame = FRAME - out->shift;
+  for (int32_t i = begin + 1; ir->code[i].op != NIR_LOOP_END; i++) {
+    int32_t first = pointers[i] >= 0;
+    for (int32_t j = begin + 1; j < i; j++)
+      if (pointers[j] == pointers[i]) first = 0;
+    if (first)
+      put_address(out, pointers[i], &ir->values[ir->code[i].arg]);
+  }
+  put(out, A64_LDR_X(INDEX, frame, offsetof(NATIVE_UDO_FRAME, firstByte)));
+  put(out, A64_LDR_X(LOOP_END, frame, offsetof(NATIVE_UDO_FRAME, endByte)));
+  /* pairs, while index <= end - 16 */
+  put(out, A64_SUB_IMM(LOOP_END, LOOP_END, 16));
+  put(out, A64_CMP_X(INDEX, LOOP_END));
+  size_t none = put_skip(out, A64_B_COND(A64_GT, 0));
+  size_t loop = out->count;
+  put_loop_body(out, begin, pointers, 1);
+  put(out, A64_ADD_IMM(INDEX, INDEX, 16));
+  put(out, A64_CMP_X(INDEX, LOOP_END));
+  put(out, A64_B_COND(A64_LE, (int64_t)loop - (int64_t)out->count));
+  end_skip(out, none);
+  /* at most one more */
+  put(out, A64_ADD_IMM(LOOP_END, LOOP_END, 16));
+  put(out, A64_CMP_X(INDEX, LOOP_END));
+  size_t even = put_skip(out, A64_B_COND(A64_GE, 0));
+  put_loop_body(out, begin, pointers, 0);
+  end_skip(out, even);
+}
+
+/* Zero from the offset in SCRATCH_X up to the one in SCRATCH_Y. */
+static void put_zeros(CODE *out, int32_t pointer) {
+  put(out, A64_CMP_X(SCRATCH_X, SCRATCH_Y));
+  put(out, A64_B_COND(A64_HS, 4));
+  put(out, A64_STR_XZR_X(pointer, SCRATCH_X));
+  put(out, A64_ADD_IMM(SCRATCH_X, SCRATCH_X, 8));
+  put(out, A64_B(-4));
+}
+
+static void put_clear_edges(CODE *out, const NIR_VALUE *value) {
+  int32_t frame = FRAME - out->shift, pointer = LOOP_END;
+  put(out, A64_LDR_X(SCRATCH_X, frame, offsetof(NATIVE_UDO_FRAME, edges)));
+  size_t whole = put_skip(out, A64_CBZ_X(SCRATCH_X, 0));
+  put_address(out, pointer, value);
+  put(out, A64_MOVZ(SCRATCH_X, 0, 0));
+  put(out, A64_LDR_X(SCRATCH_Y, frame, offsetof(NATIVE_UDO_FRAME, firstByte)));
+  put_zeros(out, pointer);
+  put(out, A64_LDR_X(SCRATCH_X, frame, offsetof(NATIVE_UDO_FRAME, endByte)));
+  put(out, A64_LDR_X(SCRATCH_Y, frame, offsetof(NATIVE_UDO_FRAME, blockBytes)));
+  put_zeros(out, pointer);
+  end_skip(out, whole);
+}
+
+static void put_first_sample(CODE *out, int32_t d, const NIR_VALUE *value) {
+  int32_t frame = FRAME - out->shift, pointer = LOOP_END;
+  put(out, A64_FZERO(d));
+  put(out, A64_LDR_X(SCRATCH_X, frame, offsetof(NATIVE_UDO_FRAME, firstByte)));
+  put(out, A64_LDR_X(SCRATCH_Y, frame, offsetof(NATIVE_UDO_FRAME, endByte)));
+  put(out, A64_CMP_X(SCRATCH_X, SCRATCH_Y));
+  size_t empty = put_skip(out, A64_B_COND(A64_HS, 0));
+  put_address(out, pointer, value);
+  put(out, A64_LDR_D_X(d, pointer, SCRATCH_X));
+  end_skip(out, empty);
+}
+
 static void put_operation(CODE *out, int32_t i, const int32_t *pointers) {
   const NIR *ir = out->ir;
   const NIR_INSTR *in = &ir->code[i];
@@ -353,6 +516,13 @@ static void put_operation(CODE *out, int32_t i, const int32_t *pointers) {
                             SAMPLE - out->shift));
     break;
   case NIR_CALL: put_call(out, in->arg); break;
+  case NIR_SPLAT: put(out, A64_DUP_2D(d, a)); break;
+  case NIR_CLEAR_EDGES:
+    put_clear_edges(out, &ir->values[in->arg]);
+    break;
+  case NIR_FIRST_SAMPLE:
+    put_first_sample(out, d, &ir->values[in->arg]);
+    break;
   case NIR_MAY_JUMP: break;
   case NIR_LABEL: out->labels[in->arg] = out->count; break;
   case NIR_JUMP: put_to(out, A64_B(0), in->arg); break;
@@ -391,6 +561,7 @@ static void put_frame_load(CODE *out, int32_t reg, size_t offset) {
 static void put_code(CODE *out, const int32_t *pointers) {
   const NIR *ir = out->ir;
   int32_t sample = SAMPLE - out->shift, fp = 0;
+  int32_t repeats = ir->shape == NATIVE_SAMPLE_LOOP;
   for (int32_t i = 0; i < ir->valueCount; i++)
     if (!ir->values[i].isBool && ir->values[i].reg >= 8 &&
         ir->values[i].reg <= 15)
@@ -401,24 +572,27 @@ static void put_code(CODE *out, const int32_t *pointers) {
     put_frame_load(out, ENGINE, offsetof(NATIVE_UDO_FRAME, csound));
     put_frame_load(out, INSTANCE, offsetof(NATIVE_UDO_FRAME, ip));
     put_frame_load(out, UDO, offsetof(NATIVE_UDO_FRAME, udo));
-    put_frame_load(out, SPIN_STEP, offsetof(NATIVE_UDO_FRAME, spinStep));
+    if (repeats)
+      put_frame_load(out, SPIN_STEP, offsetof(NATIVE_UDO_FRAME, spinStep));
   }
   put_frame_load(out, LOCALS, offsetof(NATIVE_UDO_FRAME, lclbas));
-  put_frame_load(out, ARGS, offsetof(NATIVE_UDO_FRAME, ar));
-  put_frame_load(out, SAMPLE, offsetof(NATIVE_UDO_FRAME, sample));
-  put_frame_load(out, STOP, offsetof(NATIVE_UDO_FRAME, end));
+  if (repeats) {
+    put_frame_load(out, ARGS, offsetof(NATIVE_UDO_FRAME, ar));
+    put_frame_load(out, SAMPLE, offsetof(NATIVE_UDO_FRAME, sample));
+    put_frame_load(out, STOP, offsetof(NATIVE_UDO_FRAME, end));
+  }
   for (int32_t i = 0; i < ir->valueCount; i++)
     if (ir->values[i].kind != NIR_TEMPORARY && ir->values[i].reg >= 0)
       put_load(out, i, ir->values[i].reg);
   for (int32_t i = 0; i < ir->codeCount; i++) {
-    if (pointers[i] >= 0)
+    if (pointers[i] >= 0 && ir->code[i].op < NIR_CALL)
       put_argument(out, pointers[i], ir->code[i].arg);
     if (native_ir_hoisted(ir, &ir->code[i]))
       put_operation(out, i, pointers);
   }
 
   size_t loop = out->count;
-  if (ir->calls) {
+  if (repeats && ir->calls) {
     put(out, A64_LDR_X(SCRATCH_X, INSTANCE, offsetof(INSDS, kcounter)));
     put(out, A64_ADD_IMM(SCRATCH_X, SCRATCH_X, 1));
     put(out, A64_STR_X(SCRATCH_X, INSTANCE, offsetof(INSDS, kcounter)));
@@ -426,12 +600,15 @@ static void put_code(CODE *out, const int32_t *pointers) {
   for (int32_t i = 0; i < ir->codeCount; i++) {
     if (native_ir_hoisted(ir, &ir->code[i]))
       continue;
-    if (put_compare_and_branch(out, i))
+    if (ir->code[i].op == NIR_LOOP_BEGIN) {
+      put_audio_loop(out, i, pointers);
+      while (ir->code[i].op != NIR_LOOP_END) i++;
+    } else if (put_compare_and_branch(out, i))
       i++;
     else
       put_operation(out, i, pointers);
   }
-  if (ir->calls) {
+  if (repeats && ir->calls) {
     put(out, A64_LDR_X(SCRATCH_X, INSTANCE, offsetof(INSDS, spout)));
     put(out, A64_ADD_IMM(SCRATCH_X, SCRATCH_X, sizeof(cs_float)));
     put(out, A64_STR_X(SCRATCH_X, INSTANCE, offsetof(INSDS, spout)));
@@ -439,9 +616,11 @@ static void put_code(CODE *out, const int32_t *pointers) {
     put(out, A64_ADD_X(SCRATCH_X, SCRATCH_X, SPIN_STEP));
     put(out, A64_STR_X(SCRATCH_X, INSTANCE, offsetof(INSDS, spin)));
   }
-  put(out, A64_ADD_IMM(sample, sample, 1));
-  put(out, A64_CMP_X(sample, STOP - out->shift));
-  put(out, A64_B_COND(A64_LO, (int64_t)loop - (int64_t)out->count));
+  if (repeats) {
+    put(out, A64_ADD_IMM(sample, sample, 1));
+    put(out, A64_CMP_X(sample, STOP - out->shift));
+    put(out, A64_B_COND(A64_LO, (int64_t)loop - (int64_t)out->count));
+  }
 
   if (ir->calls) { /* the exits meet with the status in OPCODE */
     put(out, A64_MOVZ(OPCODE, NATIVE_UDO_DONE, 0));

@@ -104,6 +104,7 @@ static int32_t add_value(CSOUND *csound, NIR *ir, NIR_KIND kind,
   memset(value, 0, sizeof(*value));
   value->kind = kind;
   value->isBool = isBool;
+  value->slot = -1;
   value->name = name;
   value->first = value->last = value->reg = -1;
   return ir->valueCount++;
@@ -126,38 +127,105 @@ static int32_t constant_value(CSOUND *csound, NIR *ir, cs_float number) {
   return value;
 }
 
+/* A place at a fixed offset from lclbas. */
 static int32_t memory_value(CSOUND *csound, NIR *ir, int32_t offset,
                             int32_t isBool, const char *name) {
   for (int32_t i = 0; i < ir->valueCount; i++)
-    if (ir->values[i].kind == NIR_MEMORY && ir->values[i].offset == offset)
+    if (ir->values[i].kind == NIR_MEMORY && !ir->values[i].shared &&
+        ir->values[i].offset == offset)
       return i;
   int32_t value = add_value(csound, ir, NIR_MEMORY, isBool, name);
   ir->values[value].offset = offset;
   return value;
 }
 
-/* The value an argument names, or -1 if it is not a scalar local or a finite
-   constant. */
+static int32_t names_variable(const ARG *arg, const CS_VARIABLE *var) {
+  int32_t count = 0;
+  for (; arg != NULL; arg = arg->next)
+    count += (arg->type == ARG_LOCAL || arg->type == ARG_GLOBAL) &&
+             arg->argPtr == var;
+  return count;
+}
+
+/* How often the body names a variable, or only its xin and xout. */
+static int32_t count_names(const INSTRTXT *instr, const CS_VARIABLE *var,
+                           int32_t ioOnly) {
+  int32_t count = 0;
+  for (const OPTXT *op = instr->nxtop; op != NULL; op = op->nxtop) {
+    if (ioOnly && strcmp(op->t.oentry->opname, "xin") &&
+        strcmp(op->t.oentry->opname, "xout"))
+      continue;
+    count += names_variable(op->t.inArgs, var);
+    count += names_variable(op->t.outArgs, var);
+  }
+  return count;
+}
+
+/* Record that the pointer at slot leads to this value. */
+static void bind_value(CSOUND *csound, NIR *ir, int32_t value, int32_t slot) {
+  NIR_VALUE *v = &ir->values[value];
+  int32_t leader = ir->bindingCount;
+  if (v->shared && v->slot < 0)
+    v->slot = slot;
+  for (int32_t i = 0; i < ir->bindingCount; i++) {
+    if (ir->bindings[i].slot == slot)
+      return;
+    if (v->shared && ir->bindings[i].slot == v->slot)
+      leader = i;
+  }
+  ir->bindings = grow(csound, ir->bindings, ir->bindingCount,
+                      &ir->bindingSpace, sizeof(NATIVE_BINDING));
+  ir->bindings[ir->bindingCount++] =
+      (NATIVE_BINDING){slot, v->shared ? -1 : v->offset, leader, 0};
+}
+
+/* The value an argument names, or -1 if it is not a scalar, audio or a finite
+   constant. slot is where the opcode keeps its pointer, or -1 if the code will
+   not use it. */
 static int32_t argument_value(CSOUND *csound, NIR *ir, const ARG *arg,
-                              int32_t isBool) {
-  if (arg == NULL || arg->argPtr == NULL || arg->structPath != NULL)
+                              int32_t isBool, int32_t slot) {
+  if (arg == NULL || arg->structPath != NULL)
     return -1;
   if (arg->type == ARG_CONSTANT) {
     const CS_VAR_MEM *constant = arg->argPtr;
     return isBool || !isfinite(constant->value)
                ? -1 : constant_value(csound, ir, constant->value);
   }
-  if (arg->type != ARG_LOCAL)
-    return -1;
   const CS_VARIABLE *var = arg->argPtr;
-  const CS_TYPE *type = var->varType;
-  if (isBool ? type != &CS_VAR_TYPE_B && type != &CS_VAR_TYPE_b
-             : type != &CS_VAR_TYPE_A && type != &CS_VAR_TYPE_K &&
-               type != &CS_VAR_TYPE_I && type != &CS_VAR_TYPE_R)
+  const void *key = var;
+  int32_t audio = 0, shared = 1, value;
+  if (arg->type == ARG_PFIELD) {
+    if (isBool)
+      return -1;
+    key = (const char *)ir->instr + arg->index; /* unique to the p-field */
+    var = NULL;
+  } else if ((arg->type == ARG_LOCAL || arg->type == ARG_GLOBAL) &&
+             var != NULL) {
+    const CS_TYPE *type = var->varType;
+    if (isBool ? type != &CS_VAR_TYPE_B && type != &CS_VAR_TYPE_b
+               : type != &CS_VAR_TYPE_A && type != &CS_VAR_TYPE_K &&
+                 type != &CS_VAR_TYPE_I && type != &CS_VAR_TYPE_R)
+      return -1;
+    audio = type == &CS_VAR_TYPE_A && ir->shape == NATIVE_ANY_BLOCK;
+    shared = arg->type == ARG_GLOBAL ||
+             (ir->byReference && count_names(ir->instr, var, 1));
+  } else {
     return -1;
-  return memory_value(csound, ir,
-                      var->memBlockIndex * (int32_t)sizeof(cs_float), isBool,
-                      var->varName);
+  }
+  for (value = 0; value < ir->valueCount; value++)
+    if (ir->values[value].key == key)
+      break;
+  if (value == ir->valueCount) {
+    value = add_value(csound, ir, audio ? NIR_AUDIO : NIR_MEMORY, isBool,
+                      var != NULL ? var->varName : "(p-field)");
+    ir->values[value].key = key;
+    ir->values[value].shared = shared;
+    if (!shared)
+      ir->values[value].offset = var->memBlockIndex * (int32_t)sizeof(cs_float);
+  }
+  if (slot >= 0)
+    bind_value(csound, ir, value, slot);
+  return value;
 }
 
 static int32_t reject_argument(NIR *ir, const char *op, const ARG *arg) {
@@ -191,6 +259,119 @@ static int32_t find_label(const INSTRTXT *instr, const char *name) {
   return -1;
 }
 
+/* Emit the pending audio ops as one loop. They all work sample by sample on
+   whole blocks, so running them together for each sample gives what running
+   them one after another does. */
+static void flush_audio(CSOUND *csound, NIR *ir) {
+  int32_t count = ir->pendingCount, known = 0;
+  struct { int32_t value, temporary; } now[NIR_MAX_FUSED * 3];
+  if (count == 0)
+    return;
+  for (int32_t i = 0; i < count; i++) { /* scalars are the same throughout */
+    const int32_t operands[2] = {ir->pending[i].a, ir->pending[i].b};
+    for (int32_t j = 0; j < 2; j++) {
+      int32_t k = 0;
+      if (operands[j] < 0 || ir->values[operands[j]].kind == NIR_AUDIO)
+        continue;
+      while (k < known && now[k].value != operands[j]) k++;
+      if (k < known)
+        continue;
+      now[known].value = operands[j];
+      now[known].temporary = add_value(csound, ir, NIR_TEMPORARY, 0, NULL);
+      emit(csound, ir, NIR_SPLAT, NIR_BLOCK, now[known].temporary, operands[j],
+           -1, -1);
+      known++;
+    }
+  }
+  emit(csound, ir, NIR_LOOP_BEGIN, NIR_SAMPLE, -1, -1, -1, -1);
+  for (int32_t i = 0; i < count; i++) {
+    const NIR_AUDIO_OP *op = &ir->pending[i];
+    int32_t operands[2] = {op->a, op->b}, k, result;
+    for (int32_t j = 0; j < 2; j++) {
+      if (operands[j] < 0)
+        continue;
+      for (k = 0; k < known && now[k].value != operands[j]; k++);
+      if (k == known) {
+        now[known].value = operands[j];
+        now[known].temporary = add_value(csound, ir, NIR_TEMPORARY, 0, NULL);
+        emit(csound, ir, NIR_LOAD_AUDIO, NIR_SAMPLE, now[known].temporary, -1,
+             -1, operands[j]);
+        known++;
+      }
+      operands[j] = now[k].temporary;
+    }
+    if (op->op == NIR_MOVE) {
+      result = operands[0];
+    } else {
+      result = add_value(csound, ir, NIR_TEMPORARY, 0, NULL);
+      emit(csound, ir, op->op, NIR_SAMPLE, result, operands[0], operands[1],
+           -1);
+    }
+    for (k = 0; k < known && now[k].value != op->dst; k++);
+    now[k].value = op->dst;
+    now[k].temporary = result;
+    known += k == known;
+
+    /* Store the last value it gets here, unless it is a compiler temporary
+       that nothing outside this loop names. */
+    int32_t names = 0, first = -1, last = -1;
+    for (int32_t j = 0; j < count; j++) {
+      const NIR_AUDIO_OP *other = &ir->pending[j];
+      int32_t reads = (other->a == op->dst) + (other->b == op->dst);
+      if (first < 0 && (reads || other->dst == op->dst))
+        first = reads ? count : j;
+      if (other->dst == op->dst) last = j;
+      names += reads + (other->dst == op->dst);
+    }
+    const NIR_VALUE *dst = &ir->values[op->dst];
+    if (last == i && (dst->name[0] != '#' || dst->shared || first == count ||
+                      names != count_names(ir->instr, dst->key, 0)))
+      emit(csound, ir, NIR_STORE_AUDIO, NIR_SAMPLE, -1, result, -1, op->dst);
+  }
+  emit(csound, ir, NIR_LOOP_END, NIR_SAMPLE, -1, -1, -1, -1);
+  int32_t end = ir->codeCount;
+  for (int32_t i = end - 1; ir->code[i].op != NIR_LOOP_BEGIN; i--) {
+    int32_t clear = 0;
+    if (ir->code[i].op != NIR_STORE_AUDIO)
+      continue;
+    for (int32_t j = 0; j < count; j++)
+      clear |= ir->pending[j].dst == ir->code[i].arg && ir->pending[j].clear;
+    if (clear)
+      emit(csound, ir, NIR_CLEAR_EDGES, NIR_BLOCK, -1, -1, -1,
+           ir->code[i].arg);
+  }
+  ir->pendingCount = 0;
+}
+
+static void add_audio(CSOUND *csound, NIR *ir, NIR_AUDIO_OP op) {
+  /* Leave registers for the results: each different operand needs one. */
+  enum { MAX_OPERANDS = 14 };
+  int32_t seen[NIR_MAX_FUSED * 3], count = 0;
+  for (int32_t i = 0; i <= ir->pendingCount; i++) {
+    const NIR_AUDIO_OP *other = i < ir->pendingCount ? &ir->pending[i] : &op;
+    const int32_t names[3] = {other->dst, other->a, other->b};
+    for (int32_t j = 0; j < 3; j++) {
+      int32_t k = 0;
+      while (k < count && seen[k] != names[j]) k++;
+      if (names[j] >= 0 && k == count) seen[count++] = names[j];
+    }
+  }
+  if (ir->pendingCount == NIR_MAX_FUSED || count > MAX_OPERANDS)
+    flush_audio(csound, ir);
+  ir->pending[ir->pendingCount++] = op;
+  ir->values[op.dst].written = 1;
+}
+
+/* A block-rate op can move ahead of pending audio ops, since it reads no
+   audio, unless they read what it writes. */
+static void before_scalar(CSOUND *csound, NIR *ir, int32_t dst) {
+  for (int32_t i = 0; i < ir->pendingCount; i++)
+    if (ir->pending[i].a == dst || ir->pending[i].b == dst) {
+      flush_audio(csound, ir);
+      return;
+    }
+}
+
 /* One step of interp, in its order. */
 static void lower_interp(CSOUND *csound, NIR *ir, int32_t dst, int32_t x,
                          int32_t stateOffset) {
@@ -213,10 +394,20 @@ static void lower_interp(CSOUND *csound, NIR *ir, int32_t dst, int32_t x,
   emit(csound, ir, NIR_MOVE, NIR_BLOCK, prev, x, -1, -1);
 }
 
+/* x / y as x * (1 / y), if that is exact. */
+static int32_t exact_reciprocal(CSOUND *csound, NIR *ir, int32_t y) {
+  int exponent;
+  if (ir->values[y].kind != NIR_CONSTANT ||
+      fabs(frexp((double)ir->values[y].number, &exponent)) != 0.5 ||
+      abs(exponent) > 100)
+    return -1;
+  return constant_value(csound, ir, FL(1.0) / ir->values[y].number);
+}
+
 /* Returns 0, having emitted nothing, if there is no native version of this
    opcode or not for these arguments. */
-static int32_t lower_native(CSOUND *csound, NIR *ir, const INSTRTXT *instr,
-                            const TEXT *op, int32_t stateOffset) {
+static int32_t lower_native(CSOUND *csound, NIR *ir, const TEXT *op,
+                            int32_t stateOffset) {
   const ARG *a = op->inArgs, *b = a != NULL ? a->next : NULL;
   size_t i;
   for (i = 0; i < sizeof(kernels) / sizeof(kernels[0]); i++)
@@ -226,17 +417,22 @@ static int32_t lower_native(CSOUND *csound, NIR *ir, const INSTRTXT *instr,
     return 0;
 
   int32_t kernel = kernels[i].kernel, dst = -1, x = -1, y = -1;
+  int32_t blocks = ir->shape == NATIVE_ANY_BLOCK;
+  int32_t audio = blocks && kernels[i].rate == NIR_SAMPLE;
+  const int32_t pointer = (int32_t)sizeof(cs_float *);
+  int32_t outSlot = stateOffset + (int32_t)sizeof(OPDS), inSlot;
   NIR_OP code = kernels[i].op;
   if (kernel == KERNEL_BRANCH) {
     if (code != NIR_JUMP) {
-      if ((x = argument_value(csound, ir, a, 1)) < 0)
+      if ((x = argument_value(csound, ir, a, 1, outSlot)) < 0)
         return 0;
       a = b;
     }
-    int32_t label =
-        a != NULL && a->type == ARG_LABEL ? find_label(instr, a->argPtr) : -1;
+    int32_t label = a != NULL && a->type == ARG_LABEL
+                        ? find_label(ir->instr, a->argPtr) : -1;
     if (label < 0)
       return 0;
+    flush_audio(csound, ir);
     emit(csound, ir, code, NIR_BLOCK, -1, x, -1, label);
     return 1;
   }
@@ -247,22 +443,49 @@ static int32_t lower_native(CSOUND *csound, NIR *ir, const INSTRTXT *instr,
   int32_t boolOut = boolIn || kernel == KERNEL_COMPARE;
   if (op->outArgCount != 1 ||
       /* downsamp takes an option that a block of one makes no use of */
-      (op->inArgCount != (two ? 2 : 1) && kernel != KERNEL_DOWNSAMP &&
-       kernel != KERNEL_INTERP))
+      (op->inArgCount != (two ? 2 : 1) &&
+       (blocks || (kernel != KERNEL_DOWNSAMP && kernel != KERNEL_INTERP))))
     return 0;
-  if ((x = argument_value(csound, ir, a, boolIn)) < 0 ||
-      (two && (y = argument_value(csound, ir, b, boolIn)) < 0))
+  /* With -ffast-math, the compiler of the interpreter can turn this ramp into
+     other arithmetic. Only the opcode itself gives the same bits. */
+  if (blocks && kernel == KERNEL_INTERP)
     return 0;
+  inSlot = outSlot +
+           pointer * (kernels[i].perf == (SUBR)minit ? ASSIGNM_MAX : 1);
+  if ((x = argument_value(csound, ir, a, boolIn, inSlot)) < 0 ||
+      (two && (y = argument_value(csound, ir, b, boolIn, inSlot + pointer)) < 0))
+    return 0;
+  if (code == NIR_DIV && audio) { /* the same goes for division */
+    if ((y = exact_reciprocal(csound, ir, y)) < 0)
+      return 0;
+    code = NIR_MUL;
+  }
   /* The interpreter warns when it divides by zero. */
   if (code == NIR_DIV && (ir->values[y].kind != NIR_CONSTANT ||
                           ir->values[y].number == FL(0.0)))
     return 0;
-  if ((dst = argument_value(csound, ir, op->outArgs, boolOut)) < 0)
+  if ((dst = argument_value(csound, ir, op->outArgs, boolOut, outSlot)) < 0)
     return 0;
-  if (kernel == KERNEL_INTERP)
+
+  int32_t first = blocks && kernel == KERNEL_DOWNSAMP;
+  if ((ir->values[dst].kind == NIR_AUDIO) != audio ||
+      (!audio && ((ir->values[x].kind == NIR_AUDIO) != first ||
+                  (y >= 0 && ir->values[y].kind == NIR_AUDIO))))
+    return 0;
+  if (audio) {
+    int32_t keeps = kernels[i].perf == (SUBR)gaassign ||
+                    (kernel == KERNEL_BINARY &&
+                     (op->oentry->flags & AOP_PRESERVE_INACTIVE));
+    add_audio(csound, ir, (NIR_AUDIO_OP){code, dst, x, y, !keeps});
+  } else if (first) {
+    flush_audio(csound, ir);
+    emit(csound, ir, NIR_FIRST_SAMPLE, NIR_BLOCK, dst, -1, -1, x);
+  } else if (kernel == KERNEL_INTERP) {
     lower_interp(csound, ir, dst, x, stateOffset);
-  else
+  } else {
+    before_scalar(csound, ir, dst);
     emit(csound, ir, code, kernels[i].rate, dst, x, y, -1);
+  }
   return 1;
 }
 
@@ -271,9 +494,9 @@ static int32_t lower_native(CSOUND *csound, NIR *ir, const INSTRTXT *instr,
 static int32_t expose(CSOUND *csound, NIR *ir, const ARG *arg) {
   int32_t audio = 0;
   for (; arg != NULL; arg = arg->next) {
-    int32_t value = argument_value(csound, ir, arg, 0);
+    int32_t value = argument_value(csound, ir, arg, 0, -1);
     if (value < 0)
-      value = argument_value(csound, ir, arg, 1);
+      value = argument_value(csound, ir, arg, 1, -1);
     if (value < 0)
       continue;
     ir->values[value].exposed = 1;
@@ -285,11 +508,12 @@ static int32_t expose(CSOUND *csound, NIR *ir, const ARG *arg) {
 }
 
 /* Any other opcode runs as it does in the interpreter. */
-static int32_t lower_call(CSOUND *csound, NIR *ir, const INSTRTXT *instr,
-                          const TEXT *op, int32_t stateOffset) {
+static int32_t lower_call(CSOUND *csound, NIR *ir, const TEXT *op,
+                          int32_t stateOffset) {
   /* the size of its block is not known until it is defined */
   if (op->oentry->flags & UNDEFINED)
     return native_ir_reject(ir, "%s is not defined yet", op->oentry->opname);
+  flush_audio(csound, ir);
   int32_t audio = expose(csound, ir, op->inArgs);
   audio |= expose(csound, ir, op->outArgs);
   emit(csound, ir, NIR_CALL, audio ? NIR_SAMPLE : NIR_BLOCK, -1, -1, -1,
@@ -300,7 +524,7 @@ static int32_t lower_call(CSOUND *csound, NIR *ir, const INSTRTXT *instr,
   for (const ARG *arg = op->inArgs; arg != NULL; arg = arg->next) {
     if (arg->type != ARG_LABEL)
       continue;
-    int32_t label = find_label(instr, arg->argPtr);
+    int32_t label = find_label(ir->instr, arg->argPtr);
     if (label < 0)
       return native_ir_reject(ir, "%s has no label", op->oentry->opname);
     emit(csound, ir, NIR_MAY_JUMP, NIR_BLOCK, -1, -1, -1, label);
@@ -329,7 +553,7 @@ static int32_t lower_inputs(CSOUND *csound, NIR *ir, const OPCODINFO *info,
     if (type == NULL || arg == NULL)
       return native_ir_reject(ir, "xin does not match the inputs");
     int32_t before = ir->valueCount;
-    int32_t local = argument_value(csound, ir, arg, 0);
+    int32_t local = argument_value(csound, ir, arg, 0, -1);
     if (local < 0)
       return reject_argument(ir, "xin", arg);
     if (ir->valueCount == before || ir->values[local].kind != NIR_MEMORY)
@@ -348,6 +572,17 @@ static int32_t lower_inputs(CSOUND *csound, NIR *ir, const OPCODINFO *info,
                      : native_ir_reject(ir, "xin does not match the inputs");
 }
 
+/* The caller copies outputs from the variables that xout names. */
+static void keep_outputs(CSOUND *csound, NIR *ir, const ARG *arg) {
+  for (; arg != NULL; arg = arg->next) {
+    int32_t value = argument_value(csound, ir, arg, 0, -1);
+    if (value < 0)
+      value = argument_value(csound, ir, arg, 1, -1);
+    if (value >= 0)
+      ir->values[value].output = 1;
+  }
+}
+
 static int32_t lower_outputs(CSOUND *csound, NIR *ir, const OPCODINFO *info,
                              const TEXT *xout) {
   const CS_VARIABLE *type = info->out_arg_pool->head;
@@ -359,9 +594,9 @@ static int32_t lower_outputs(CSOUND *csound, NIR *ir, const OPCODINFO *info,
         type->varType != &CS_VAR_TYPE_I)
       return native_ir_reject(ir, "output %d is not a scalar number",
                               (int)i + 1);
-    int32_t value = argument_value(csound, ir, arg, 0);
+    int32_t value = argument_value(csound, ir, arg, 0, -1);
     if (type->varType == &CS_VAR_TYPE_A) {
-      if (value < 0)
+      if (value < 0 || ir->values[value].shared)
         return reject_argument(ir, "xout", arg);
       emit(csound, ir, NIR_STORE_OUTPUT, NIR_SAMPLE, -1, value, -1, i);
     } else if (value >= 0) { /* the caller's tail copies it from memory */
@@ -374,6 +609,7 @@ static int32_t lower_outputs(CSOUND *csound, NIR *ir, const OPCODINFO *info,
 }
 
 static void find_ranges(NIR *ir) {
+  int32_t begin = 0;
   for (int32_t i = 0; i < ir->codeCount; i++) {
     const NIR_INSTR *in = &ir->code[i];
     const int32_t used[3] = {in->a, in->b, in->dst};
@@ -385,6 +621,12 @@ static void find_ranges(NIR *ir) {
       if (j < 2) value->uses++;
       else value->defs++;
     }
+    /* What a loop reads must last until its last pass. */
+    if (in->op == NIR_LOOP_BEGIN)
+      begin = i;
+    for (int32_t v = 0; in->op == NIR_LOOP_END && v < ir->valueCount; v++)
+      if (ir->values[v].first < begin && ir->values[v].last > begin)
+        ir->values[v].last = i;
   }
 }
 
@@ -405,7 +647,7 @@ static void find_stale(CSOUND *csound, const NIR *ir, uint8_t *stale) {
       if (settled && in->a >= 0 && !state[in->a]) stale[in->a] = 1;
       if (settled && in->b >= 0 && !state[in->b]) stale[in->b] = 1;
       if (in->dst >= 0) state[in->dst] = 1;
-      if (in->op < NIR_LABEL) continue;
+      if (in->op < NIR_LABEL) continue; /* the rest name labels */
       uint8_t *label = labels + size * (size_t)in->arg;
       for (size_t v = 0; v < size; v++) {
         if (in->op == NIR_LABEL) {
@@ -443,7 +685,7 @@ static void place_values(CSOUND *csound, NIR *ir) {
       continue;
     int32_t temporary = value->name != NULL && value->name[0] == '#' &&
                         value->defs > 0 && !stale[v] && !value->exposed &&
-                        !value->output;
+                        !value->output && !value->shared;
     for (int32_t i = value->first + 1; temporary && i < value->last; i++)
       if (ir->code[i].op == NIR_CALL ||
           (ir->code[i].op == NIR_LABEL && labels[ir->code[i].arg] == LOOPED))
@@ -451,23 +693,51 @@ static void place_values(CSOUND *csound, NIR *ir) {
     if (temporary)
       value->kind = NIR_TEMPORARY;
     else
-      value->inMemory = value->exposed || ir->reinit;
+      /* Opcodes, and in a loop the caller's inputs, can be other names for
+         what is shared. Otherwise native_udo_bind rules that out. */
+      value->inMemory = value->exposed || ir->reinit ||
+                        (value->shared &&
+                         (ir->calls || (value->defs > 0 &&
+                                        ir->shape == NATIVE_SAMPLE_LOOP)));
+    if (value->shared && value->defs > 0)
+      ir->sharedWrites = 1;
   }
+  for (int32_t i = 0; i < ir->bindingCount; i++)
+    for (int32_t v = 0; v < ir->valueCount; v++)
+      if (ir->values[v].shared && ir->values[v].slot == ir->bindings[i].slot)
+        ir->bindings[i].written = ir->values[v].defs > 0 ||
+                                  ir->values[v].written;
   csound->Free(csound, stale);
   csound->Free(csound, labels);
 }
 
 int32_t native_ir_hoisted(const NIR *ir, const NIR_INSTR *in) {
   return in->op == NIR_LOAD_INPUT && in->rate == NIR_BLOCK && !ir->calls &&
-         ir->values[in->dst].defs == 1;
+         !ir->sharedWrites && ir->values[in->dst].defs == 1;
 }
 
-int32_t native_ir_build(CSOUND *csound, NIR *ir, INSTRTXT *instr) {
+int32_t native_ir_sets_one_sample(const INSTRTXT *instr) {
+  int32_t one = 0;
+  for (const OPTXT *node = instr->nxtop; node != NULL; node = node->nxtop) {
+    const ARG *arg = node->t.inArgs;
+    if (node->t.oentry != NULL && node->t.oentry->opname != NULL &&
+        !strcmp(node->t.oentry->opname, "setksmps"))
+      one = arg != NULL && arg->type == ARG_CONSTANT &&
+            ((const CS_VAR_MEM *)arg->argPtr)->value == FL(1.0);
+  }
+  return one;
+}
+
+int32_t native_ir_build(CSOUND *csound, NIR *ir, INSTRTXT *instr,
+                        int32_t shape) {
   const OPCODINFO *info = instr->opcode_info;
   const TEXT *xin = NULL, *xout = NULL;
   const CS_VAR_POOL *pool = instr->varPool;
-  int32_t oneSample = 0;
+  int32_t loop = shape == NATIVE_SAMPLE_LOOP;
   memset(ir, 0, sizeof(*ir));
+  ir->shape = shape;
+  ir->instr = instr;
+  ir->byReference = info->newStyle;
 
   for (OPTXT *node = instr->nxtop; node != NULL; node = node->nxtop) {
     const TEXT *op = &node->t;
@@ -475,22 +745,21 @@ int32_t native_ir_build(CSOUND *csound, NIR *ir, INSTRTXT *instr) {
       return native_ir_reject(ir, "an opcode is unresolved");
     const char *name = op->oentry->opname;
     if (!strcmp(name, "xin")) {
-      if (xin != NULL) return native_ir_reject(ir, "more than one xin");
+      if (xin != NULL && loop)
+        return native_ir_reject(ir, "more than one xin");
       xin = op;
     } else if (!strcmp(name, "xout")) {
-      if (xout != NULL) return native_ir_reject(ir, "more than one xout");
+      if (xout != NULL && loop)
+        return native_ir_reject(ir, "more than one xout");
       xout = op;
-    } else if (!strcmp(name, "setksmps")) {
-      const ARG *arg = op->inArgs;
-      oneSample = arg != NULL && arg->type == ARG_CONSTANT &&
-                  ((const CS_VAR_MEM *)arg->argPtr)->value == FL(1.0);
+    } else if (!strcmp(name, "setksmps") || !strcmp(name, "oversample") ||
+               !strcmp(name, "undersample")) {
+      ir->byReference = 0; /* as udo_call_is_pass_by_ref has it */
     } else if (is_label(op)) {
       ir->labelCount++;
     }
   }
-  if (!oneSample)
-    return native_ir_reject(ir, "it does not use setksmps 1");
-  if (!lower_inputs(csound, ir, info, xin))
+  if (loop && !lower_inputs(csound, ir, info, xin))
     return 0;
 
   /* The opcode memory layout that instantiate() lays out after the locals. */
@@ -499,16 +768,25 @@ int32_t native_ir_build(CSOUND *csound, NIR *ir, INSTRTXT *instr) {
   int32_t label = 0;
   for (OPTXT *node = instr->nxtop; node != NULL && !is_end(&node->t);
        node = node->nxtop) {
-    if (is_label(&node->t))
+    if (is_label(&node->t)) {
+      flush_audio(csound, ir);
       emit(csound, ir, NIR_LABEL, NIR_BLOCK, -1, -1, -1, label++);
-    else if (node->t.oentry->perf == NULL)
+    } else if (node->t.oentry->perf == NULL) {
+      if (!loop && !strcmp(node->t.oentry->opname, "xout"))
+        keep_outputs(csound, ir, node->t.inArgs);
       lower_init_only(csound, ir, &node->t);
-    else if (!lower_native(csound, ir, instr, &node->t, stateOffset) &&
-             !lower_call(csound, ir, instr, &node->t, stateOffset))
+    } else if (!lower_native(csound, ir, &node->t, stateOffset) &&
+               !lower_call(csound, ir, &node->t, stateOffset)) {
       return 0;
+    }
     stateOffset += (int32_t)node->t.oentry->dsblksiz;
   }
-  if (!lower_outputs(csound, ir, info, xout) || ir->reason[0] != '\0')
+  flush_audio(csound, ir);
+  if (loop && !lower_outputs(csound, ir, info, xout))
+    return 0;
+  if (!loop && ir->codeCount == label)
+    native_ir_reject(ir, "it has no performance code");
+  if (ir->reason[0] != '\0')
     return 0;
   find_ranges(ir);
   place_values(csound, ir);
@@ -518,8 +796,10 @@ int32_t native_ir_build(CSOUND *csound, NIR *ir, INSTRTXT *instr) {
 void native_ir_free(CSOUND *csound, NIR *ir) {
   csound->Free(csound, ir->values);
   csound->Free(csound, ir->code);
+  csound->Free(csound, ir->bindings);
   ir->values = NULL;
   ir->code = NULL;
+  ir->bindings = NULL;
 }
 
 static void dump_value(CSOUND *csound, const NIR *ir, int32_t index) {
@@ -537,13 +817,17 @@ void native_ir_dump(CSOUND *csound, const NIR *ir) {
   static const char *names[] = {
       "move", "add", "sub", "mul", "div", "finite_or", "gt", "ge", "lt", "le",
       "eq", "ne", "and", "or", "not", "load_input", "store_output", "call",
+      "splat", "loop_begin", "loop_end", "load_audio", "store_audio",
+      "clear_edges", "first_sample",
       "label", "may_jump", "jump", "jump_if", "jump_if_not"};
   for (int32_t i = 0; i < ir->codeCount; i++) {
     const NIR_INSTR *in = &ir->code[i];
     csound->Message(csound, "  %-6s %s",
                     in->rate == NIR_SAMPLE ? "sample" : "block",
                     names[in->op]);
-    if (in->arg >= 0) csound->Message(csound, " @%d", (int)in->arg);
+    int32_t audio = in->op >= NIR_LOAD_AUDIO && in->op <= NIR_FIRST_SAMPLE;
+    if (audio) dump_value(csound, ir, in->arg);
+    else if (in->arg >= 0) csound->Message(csound, " @%d", (int)in->arg);
     dump_value(csound, ir, in->dst);
     if (in->dst >= 0 && in->a >= 0) csound->Message(csound, " <-");
     dump_value(csound, ir, in->a);

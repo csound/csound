@@ -2163,6 +2163,9 @@ int32_t user_opcode_rebind_args(CSOUND *csound, UOPCODE *p) {
                     plan->perf_entries, plan->perf_count);
   XOUT *xout = udo_find_xout(p->ip);
   if (xout != NULL) udo_bind_output_sources(p, xout, 1);
+#ifdef USE_NATIVE_UDO
+  p->native = native_udo_bind(udoinfo, p->ip, 0);
+#endif
 
   /* Nested pass-by-ref UDOs wired their own bodies to these locations
      at init, so they need the same update.  Every UDO call has an init
@@ -2306,6 +2309,7 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
   INSTANCE_INIT_RESULT initResult;
   OPCODINFO    *inm;
   OPCOD_IOBUFS *buf = p->buf;
+  p->native = NULL;
   /* Entered after a jump, by a caller that goes on (an Opcode[] loop): no
      opcode runs, and nothing is taken or allocated. */
   if (init_jump_pending(csound))
@@ -2689,6 +2693,10 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
   }
   publish_note_timing(csound, parent_ip, lcurip, &inherited, release,
                       keep_longer);
+#ifdef USE_NATIVE_UDO
+  p->native = native_udo_bind(inm, lcurip,
+                              p->h.perf == (SUBR)useropcd_local_ksmps);
+#endif
   // debug msg
    if (UNLIKELY(csound->oparms->odebug))
     csound->Message(csound, "EXTRATIM=> cur(%p): %d, parent(%p): %d\n",
@@ -2852,21 +2860,17 @@ static void udo_pass_cycles(CSOUND *csound, INSDS *ip, int32_t cycles,
                             const UDO_WALK *up);
 
 #ifdef USE_NATIVE_UDO
-/* Compiled code that can run this call's one-sample local blocks, or NULL. */
-static const NATIVE_UDO *find_native_udo(CSOUND *csound, const UOPCODE *p)
+/* Compiled code of this call that can run now, or NULL. */
+static const NATIVE_CODE *find_native_udo(CSOUND *csound, const UOPCODE *p,
+                                          int32_t loop)
 {
-  const INSDS *ip = p->ip;
-  const NATIVE_UDO *native = p->buf->opcode_info->native;
-  if (native == NULL || ip->ksmps != 1 || csound->csdebug_data != NULL ||
-      ip->nxtp == NULL || !ATOMIC_GET8(ip->actflg))
+  const NATIVE_CODE *native = p->native;
+  if (native == NULL || native->loop != loop || csound->csdebug_data != NULL ||
+      !ATOMIC_GET8(p->ip->actflg))
     return NULL;
-  /* A note keeps its own template after the UDO is redefined. */
-  while (native != NULL && native->instr != ip->instr)
-    native = native->next;
-  if (native == NULL || native->poolSize != ip->instr->varPool->poolSize)
-    return NULL;
+  /* a loop writes the caller's outputs itself, without snapshots */
   for (const UDO_OUTPUT_SNAPSHOT *snapshot = p->output_snapshots;
-       snapshot != NULL; snapshot = snapshot->next)
+       loop && snapshot != NULL; snapshot = snapshot->next)
     if (snapshot->active)
       return NULL;
   return native;
@@ -2874,16 +2878,17 @@ static const NATIVE_UDO *find_native_udo(CSOUND *csound, const UOPCODE *p)
 
 /* Run samples from *sample to end - 1. If the status is not NATIVE_UDO_DONE,
    *sample is the one that is still unfinished. */
-static int32_t run_native_udo(CSOUND *csound, UOPCODE *p,
-                              const NATIVE_UDO *native, int32_t *sample,
-                              int32_t end, int32_t *error)
+static int32_t run_native_loop(CSOUND *csound, UOPCODE *p,
+                               const NATIVE_CODE *native, int32_t *sample,
+                               int32_t end, int32_t *error)
 {
   INSDS *ip = p->ip;
   if (end <= *sample)
     end = *sample + 1; /* the interpreter always runs one local block */
   NATIVE_UDO_FRAME frame = {
-    csound, p, ip, ip->lclbas, p->ar, (uint64_t)*sample, (uint64_t)end,
-    (uint64_t)csound->inchnls * sizeof(cs_float), OK};
+    .csound = csound, .udo = p, .ip = ip, .lclbas = ip->lclbas, .ar = p->ar,
+    .sample = (uint64_t)*sample, .end = (uint64_t)end,
+    .spinStep = (uint64_t)csound->inchnls * sizeof(cs_float)};
   int32_t status;
   if (native->calls) {
     OPCODE_EXECUTION execution;
@@ -2897,6 +2902,29 @@ static int32_t run_native_udo(CSOUND *csound, UOPCODE *p,
   *sample = (int32_t)frame.sample;
   *error = frame.error;
   return status;
+}
+
+/* Run the opcode chain once with compiled code, if there is any. Returns the
+   error of the opcode that failed. *next is the opcode for the interpreter to
+   go on from, or NULL if the chain is over. */
+static int32_t run_native_cycle(CSOUND *csound, UOPCODE *p, OPDS **next)
+{
+  const NATIVE_CODE *native = find_native_udo(csound, p, 0);
+  INSDS *ip = p->ip;
+  if (native == NULL)
+    return OK;
+  uint64_t size = ip->ksmps, first = 0, end = size;
+  if (size != 1) { /* opcodes ignore the bounds of a block of one */
+    first = ip->ksmps_offset;
+    end -= ip->ksmps_no_end;
+  }
+  NATIVE_UDO_FRAME frame = {
+    .csound = csound, .udo = p, .ip = ip, .lclbas = ip->lclbas,
+    .firstByte = first * sizeof(cs_float), .endByte = end * sizeof(cs_float),
+    .blockBytes = size * sizeof(cs_float), .edges = first | (size - end)};
+  int32_t status = native->fn(&frame);
+  *next = status == NATIVE_UDO_RESUME && p->ip != NULL ? ip->pds->nxtp : NULL;
+  return frame.error;
 }
 #endif
 
@@ -2942,14 +2970,14 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
     this_instr->ksmps_no_end = 0;
     ofs = start;
 #ifdef USE_NATIVE_UDO
-    const NATIVE_UDO *native = find_native_udo(csound, p);
+    const NATIVE_CODE *native = find_native_udo(csound, p, 1);
 #endif
     do {
 #ifdef USE_NATIVE_UDO
       if (native != NULL) {
         int32_t error;
-        int32_t status = run_native_udo(csound, p, native, &ofs, g_ksmps,
-                                        &error);
+        int32_t status = run_native_loop(csound, p, native, &ofs, g_ksmps,
+                                         &error);
         if (status == NATIVE_UDO_DONE)
           break;
         if (error > 0 && p->ip != NULL)
@@ -3035,6 +3063,10 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
         OPCODE_EXECUTION execution;
         int32_t error = OK;
         opcode_execution_enter(csound, &execution, OPCODE_PERF, this_instr, NULL);
+#ifdef USE_NATIVE_UDO
+        error = run_native_cycle(csound, p, &opstart);
+        if (opstart != NULL)
+#endif
         do {
           if (UNLIKELY(!ATOMIC_GET8(this_instr->actflg))) break;
           this_instr->pds = opstart;
@@ -3276,6 +3308,10 @@ int32_t useropcd_pass_by_copy(CSOUND *csound, UOPCODE *p)
       else {
         OPCODE_EXECUTION execution;
         opcode_execution_enter(csound, &execution, OPCODE_PERF, this_instr, NULL);
+#ifdef USE_NATIVE_UDO
+        error = run_native_cycle(csound, p, &opstart);
+        if (opstart != NULL)
+#endif
         do {
           if (UNLIKELY(!ATOMIC_GET8(this_instr->actflg))) break;
           this_instr->pds = opstart;
@@ -3408,6 +3444,15 @@ int32_t useropcd_pass_by_ref(CSOUND *csound, UOPCODE *p)
   OPCODE_EXECUTION execution;
   opcode_execution_enter(csound, &execution, OPCODE_PERF, p->ip, NULL);
   caller_ip->pds->insdshead->pds = NULL;
+#ifdef USE_NATIVE_UDO
+  OPDS *next = caller_ip->pds;
+  INSDS *body = p->ip;
+  error = run_native_cycle(csound, p, &next);
+  body->pds = NULL;
+  if (next != NULL)
+    caller_ip->pds = next;
+  if (next != NULL)
+#endif
   do {
     OPDS *opstart;
     OPDS *jump;

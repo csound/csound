@@ -43,14 +43,31 @@ static void put(TEXT_BUFFER *out, const char *format, ...) {
   out->length += (size_t)length;
 }
 
-typedef struct { char text[40]; } OPERAND;
+typedef struct { char text[64]; } OPERAND;
+
+/* The address of a variable. */
+static OPERAND address(const NIR *ir, int32_t index) {
+  const NIR_VALUE *v = &ir->values[index];
+  OPERAND result;
+  snprintf(result.text, sizeof(result.text),
+           v->slot >= 0 ? "PTR(l, %d)" : "l + %d",
+           (int)(v->slot >= 0 ? v->slot : v->offset));
+  return result;
+}
+
+static OPERAND place(const NIR *ir, int32_t index) {
+  OPERAND result;
+  snprintf(result.text, sizeof(result.text), "%s(%s, 0)",
+           ir->values[index].isBool ? "INT" : "REAL",
+           address(ir, index).text);
+  return result;
+}
 
 static OPERAND operand(const NIR *ir, int32_t index) {
   const NIR_VALUE *v = &ir->values[index];
   OPERAND result;
   if (v->inMemory)
-    snprintf(result.text, sizeof(result.text), "%s(l, %d)",
-             v->isBool ? "INT" : "REAL", (int)v->offset);
+    return place(ir, index);
   else
     snprintf(result.text, sizeof(result.text), "v%d", (int)index);
   return result;
@@ -84,6 +101,10 @@ char *native_c_emit(CSOUND *csound, const NIR *ir) {
             "  int32_t status = 0, error = 0;\n"
             "  char *l = PTR(f, %d), *csound = PTR(f, %d);\n",
       FRAME_FIELD(lclbas), FRAME_FIELD(csound));
+  put(&out, "  uint64_t i, first = COUNT(f, %d), last = COUNT(f, %d);\n",
+      FRAME_FIELD(firstByte), FRAME_FIELD(endByte));
+  put(&out, "  uint64_t size = COUNT(f, %d), edges = COUNT(f, %d);\n",
+      FRAME_FIELD(blockBytes), FRAME_FIELD(edges));
   put(&out, "  char *ip = PTR(f, %d), *udo = PTR(f, %d);\n", FRAME_FIELD(ip),
       FRAME_FIELD(udo));
   put(&out, "  real **ar = (real **)PTR(f, %d);\n", FRAME_FIELD(ar));
@@ -99,15 +120,15 @@ char *native_c_emit(CSOUND *csound, const NIR *ir) {
     else if (v->kind == NIR_TEMPORARY)
       put(&out, "  %s v%d = 0;\n", type, (int)i);
     else
-      put(&out, "  %s v%d = %s(l, %d);\n", type, (int)i,
-          v->isBool ? "INT" : "REAL", (int)v->offset);
+      put(&out, "  %s v%d = %s;\n", type, (int)i, place(ir, i).text);
   }
   for (int32_t i = 0; i < ir->codeCount; i++)
     if (native_ir_hoisted(ir, &ir->code[i]))
       put(&out, "  %s = *ar[%d];\n", operand(ir, ir->code[i].dst).text,
           (int)ir->code[i].arg);
   put(&out, "  do {\n");
-  if (ir->calls)
+  int32_t loop = ir->shape == NATIVE_SAMPLE_LOOP;
+  if (loop && ir->calls)
     put(&out, "    COUNT(ip, %d)++;\n", INSTANCE_FIELD(kcounter));
   for (int32_t i = 0; i < ir->codeCount; i++) {
     const NIR_INSTR *in = &ir->code[i];
@@ -138,6 +159,31 @@ char *native_c_emit(CSOUND *csound, const NIR *ir) {
     case NIR_CALL:
       put_call(&out, in->arg);
       break;
+    case NIR_SPLAT:
+      put(&out, "    %s = %s;\n", dst.text, a.text);
+      break;
+    case NIR_LOOP_BEGIN:
+      put(&out, "    for (i = first; i < last; i += sizeof(real)) {\n");
+      break;
+    case NIR_LOOP_END:
+      put(&out, "    }\n");
+      break;
+    case NIR_LOAD_AUDIO:
+      put(&out, "    %s = REAL(%s, i);\n", dst.text,
+          address(ir, in->arg).text);
+      break;
+    case NIR_STORE_AUDIO:
+      put(&out, "    REAL(%s, i) = %s;\n", address(ir, in->arg).text, a.text);
+      break;
+    case NIR_CLEAR_EDGES:
+      put(&out, "    for (i = 0; edges && i < size; i += sizeof(real))\n"
+                "      if (i < first || i >= last) REAL(%s, i) = 0;\n",
+          address(ir, in->arg).text);
+      break;
+    case NIR_FIRST_SAMPLE:
+      put(&out, "    %s = first < last ? REAL(%s, first) : 0;\n", dst.text,
+          address(ir, in->arg).text);
+      break;
     case NIR_MAY_JUMP:
       break;
     case NIR_LABEL:
@@ -156,19 +202,19 @@ char *native_c_emit(CSOUND *csound, const NIR *ir) {
           b.text);
     }
   }
-  if (ir->calls) {
+  if (loop && ir->calls) {
     put(&out, "    PTR(ip, %d) += sizeof(real);\n", INSTANCE_FIELD(spout));
     put(&out, "    PTR(ip, %d) += COUNT(f, %d);\n", INSTANCE_FIELD(spin),
         FRAME_FIELD(spinStep));
   }
-  put(&out, "  } while (++n < end);\n  goto out;\n"
+  put(&out, loop ? "  } while (++n < end);\n" : "  } while (0);\n");
+  put(&out, "  goto out;\n"
             "failed: status = %d; goto out;\nresume: status = %d;\nout:;\n",
       NATIVE_UDO_ERROR, NATIVE_UDO_RESUME);
   for (int32_t i = 0; i < ir->valueCount; i++) {
     const NIR_VALUE *v = &ir->values[i];
     if (v->kind == NIR_MEMORY && v->defs > 0 && !v->inMemory)
-      put(&out, "  %s(l, %d) = v%d;\n", v->isBool ? "INT" : "REAL",
-          (int)v->offset, (int)i);
+      put(&out, "  %s = v%d;\n", place(ir, i).text, (int)i);
   }
   put(&out, "  COUNT(f, %d) = n;\n  INT(f, %d) = error;\n",
       FRAME_FIELD(sample), FRAME_FIELD(error));

@@ -58,11 +58,12 @@ INSTRTXT *udoTemplate(CSOUND *cs, const char *name) {
     return nullptr;
 }
 
-// Counts what compiled code did: whole blocks, and samples handed over.
-std::atomic<int> nativeBlocks{0}, resumed{0}, failed{0};
-NATIVE_UDO_FN countedCode = nullptr;
-int32_t counted(NATIVE_UDO_FRAME *frame) {
-    int32_t status = countedCode(frame);
+// Counts what compiled code did: runs that finished, and ones handed over.
+std::atomic<int> nativeBlocks{0}, resumed{0}, failed{0}, shapeRuns[NATIVE_SHAPES];
+NATIVE_UDO_FN countedCode[NATIVE_SHAPES];
+template <int shape> int32_t counted(NATIVE_UDO_FRAME *frame) {
+    int32_t status = countedCode[shape](frame);
+    ++shapeRuns[shape];
     if (status == NATIVE_UDO_DONE) ++nativeBlocks;
     else if (status == NATIVE_UDO_RESUME) ++resumed;
     else ++failed;
@@ -70,8 +71,12 @@ int32_t counted(NATIVE_UDO_FRAME *frame) {
 }
 void countBlocks(NATIVE_UDO *native) {
     ASSERT_NE(nullptr, native);
-    countedCode = native->fn;
-    native->fn = counted;
+    const NATIVE_UDO_FN counters[] = {counted<0>, counted<1>, counted<2>};
+    for (int i = 0; i < NATIVE_SHAPES; ++i) {
+        countedCode[i] = native->shapes[i].fn;
+        if (countedCode[i]) native->shapes[i].fn = counters[i];
+        shapeRuns[i] = 0;
+    }
     nativeBlocks = resumed = failed = 0;
 }
 
@@ -171,12 +176,15 @@ bool haveSystemCompiler() {
 void useGeneratedC(CSOUND *cs, const char *name) {
     NATIVE_UDO *native = nativeCode(cs, name);
     ASSERT_NE(nullptr, native);
-    char *source = native_udo_c_source(cs, udoTemplate(cs, name));
-    ASSERT_NE(nullptr, source);
-    native->fn = reinterpret_cast<NATIVE_UDO_FN>(
-        systemCompile(source, "c", "native_udo"));
-    ASSERT_NE(nullptr, native->fn) << source;
-    cs->Free(cs, source);
+    for (int shape = 0; shape < NATIVE_SHAPES; ++shape) {
+        if (!native->shapes[shape].fn) continue;
+        char *source = native_udo_c_source(cs, udoTemplate(cs, name), shape);
+        ASSERT_NE(nullptr, source);
+        native->shapes[shape].fn = reinterpret_cast<NATIVE_UDO_FN>(
+            systemCompile(source, "c", "native_udo"));
+        ASSERT_NE(nullptr, native->shapes[shape].fn) << source;
+        cs->Free(cs, source);
+    }
 }
 
 // Interpreter against machine code, which must really have run.
@@ -205,14 +213,15 @@ void checkBoth(const Program &program, const char *name = "Test") {
     EXPECT_EQ(handed, resumed + failed);
 }
 
-std::string reason(const std::string &udo, const char *name = "Test") {
+// What the compiler says about one shape of a UDO.
+std::string reason(const std::string &udo, const char *shape,
+                   const char *name = "Test") {
     Engine cs = engine(NATIVE_UDO_ON, "--verbose=0x200");
     EXPECT_EQ(0, csoundCompileOrc(cs.get(),
         ("sr=48000\nksmps=64\nnchnls=1\n0dbfs=1\ngkGlobal init 1\n" + udo).c_str(), 0))
         << messages(cs.get());
-    EXPECT_EQ(nullptr, nativeCode(cs.get(), name));
     const std::string log = messages(cs.get());
-    const std::string start = std::string("NATIVE-UDO ") + name + " interpreted: ";
+    const std::string start = std::string("NATIVE-UDO ") + name + " not compiled for " + shape + ": ";
     const size_t at = log.find(start);
     if (at == std::string::npos) return "(none)";
     return log.substr(at + start.size(), log.find('\n', at) - at - start.size());
@@ -240,7 +249,9 @@ const char *svfBody = "a1 oscili 0.5, 330 + p4\nk1 line 0.1, 0.1, 0.4\n"
 
 // A random UDO made only of operations that have native code, or with calls to
 // other opcodes, loops, globals and p-fields among them.
-std::string randomUdo(unsigned seed, bool calls) {
+enum Style { CLASSIC, NEW_STYLE };
+std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
+                      int setksmps = 1) {
     std::mt19937 random(seed);
     auto pick = [&](int n) { return static_cast<int>(random() % n); };
     const std::vector<std::string> k = {"k1", "k2", "k3", "k4", "kin", "kp"};
@@ -269,9 +280,15 @@ std::string randomUdo(unsigned seed, bool calls) {
         return text;
     };
     std::ostringstream udo;
-    udo << "gkShared init 0.2\ngiSine ftgen 0, 0, 64, 10, 1\n"
-           "opcode Test,ak,ak\n setksmps 1\n ain,kp xin\n k1 init 0.1\n"
-           " k2 init -0.2\n k3 init 0\n k4 init 0.3\n a2 init 0\n kin = k(ain)\n";
+    udo << "gkShared init 0.2\ngiSine ftgen 0, 0, 64, 10, 1\n";
+    const std::string rate =
+        setksmps ? " setksmps " + std::to_string(setksmps) + "\n" : "";
+    if (style == CLASSIC)
+        udo << "opcode Test,ak,ak\n" << rate << " ain,kp xin\n";
+    else
+        udo << "opcode Test(ain:a, kp:k):(a,k)\n" << rate;
+    udo << " k1 init 0.1\n k2 init -0.2\n k3 init 0\n k4 init 0.3\n a2 init 0\n"
+           " a3 init 0.1\n kin = k(ain)\n";
     auto assign = [&](const char *indent) {
         udo << indent << k[pick(pick(5) ? 4 : 6)] << " = " << expression(1 + pick(3)) << "\n";
     };
@@ -304,7 +321,23 @@ std::string randomUdo(unsigned seed, bool calls) {
                 << expression(2) << "\nskip" << id << ":\n";
         }
     };
+    const std::vector<std::string> audio = {"a2", "a3", "ain"};
+    auto audioStatement = [&] {
+        const std::string to = audio[pick(3)], x = audio[pick(3)], y = audio[pick(3)];
+        switch (pick(7)) {
+        case 0: udo << " " << to << " = " << x << " * " << k[pick(6)] << " + " << y << " * 0.5\n"; break;
+        case 1: udo << " " << to << " = (" << x << " - " << y << ") / 4\n"; break;
+        case 2: udo << " " << to << " = " << x << " / 3 + " << k[pick(6)] << " * 0.25\n"; break;
+        case 3: udo << " " << to << " = a(" << k[pick(6)] << ") * 0.5 - " << x << " * " << y << "\n"; break;
+        case 4: udo << " " << k[pick(4)] << " = k(" << x << " * 0.5) + " << k[pick(6)] << " * 0.5\n"; break;
+        case 5: udo << " " << to << " = " << number() << " - " << x << " * (" << expression(1) << ")\n"; break;
+        default:
+            udo << " if " << condition() << " then\n  " << to << " = " << x << " * "
+                << number() << " + " << y << "\n endif\n";
+        }
+    };
     for (int i = 0, n = 3 + pick(6); i < n; ++i) {
+        if (setksmps != 1 && pick(2)) { audioStatement(); continue; }
         if (calls && pick(3)) { call(i); continue; }
         switch (pick(5)) {
         case 0:
@@ -327,7 +360,9 @@ std::string randomUdo(unsigned seed, bool calls) {
     for (int i = 0; i < 4; ++i)
         udo << " if " << k[i] << " > 1 then\n  " << k[i] << " = 0.7\n elseif "
             << k[i] << " < -1 then\n  " << k[i] << " = -0.6\n endif\n";
-    udo << " aout = a(k1 + k2*0.5) + a2 + k3\n xout aout, k4\nendop\n";
+    if (calls || setksmps != 1)
+        udo << " a2 limit a2, -1, 1\n a3 limit a3, -1, 1\n";
+    udo << " aout = a(k1 + k2*0.5) + a2 + k3 + a3\n xout aout, k4\nendop\n";
     return udo.str();
 }
 const char *randomBody = "a1 oscili 0.7, 523\nk1 line -1, 0.1, 1\n"
@@ -373,6 +408,16 @@ TEST(NativeUdo, InstructionsMatchTheSystemAssembler) {
         {"b.ls .+8", A64_B_COND(A64_LS, 2)},
         {"cbz w16, .+12", A64_CBZ_W(16, 3)},
         {"cbnz w5, .+12", A64_CBNZ_W(5, 3)},
+        {"fadd v1.2d, v18.2d, v30.2d", A64_FADD_2D(1, 18, 30)},
+        {"fsub v1.2d, v18.2d, v30.2d", A64_FSUB_2D(1, 18, 30)},
+        {"fmul v1.2d, v18.2d, v30.2d", A64_FMUL_2D(1, 18, 30)},
+        {"dup v17.2d, v6.d[0]", A64_DUP_2D(17, 6)},
+        {"ldr q17, [x5, x16]", A64_LDR_Q_X(17, 5, 16)},
+        {"str q17, [x5, x16]", A64_STR_Q_X(17, 5, 16)},
+        {"str xzr, [x5, x16]", A64_STR_XZR_X(5, 16)},
+        {"fmov d17, xzr", A64_FZERO(17)},
+        {"b.hs .+16", A64_B_COND(A64_HS, 4)},
+        {"b.le .-20", A64_B_COND(A64_LE, -5)},
         {"cbz x16, .+12", A64_CBZ_X(16, 3)},
         {"str x26, [x25, #24]", A64_STR_X(26, 25, 24)},
         {"ldrb w16, [x25, #4095]", A64_LDRB_W(16, 25, 4095)},
@@ -422,28 +467,63 @@ TEST(NativeUdo, GeneratedCMatches) {
 
 // Seeds are independent, so CTest can run these shards at the same time.
 class NativeUdoRandom : public testing::TestWithParam<int> {};
-void checkRandom(int shard, bool calls) {
+struct Kind { bool calls; Style style; int setksmps; };
+void checkRandom(int shard, const std::vector<Kind> &kinds, int shape) {
     int blocks = 0;
     for (int i = 0; i < 50; ++i) {
         const unsigned seed = shard * 1000 + i;
-        Program program{randomUdo(seed, calls), randomBody};
+        const Kind &kind = kinds[i % kinds.size()];
+        Program program{randomUdo(seed, kind.calls, kind.style, kind.setksmps), randomBody};
         program.channels = 2;
         program.blocks = 12;
-        SCOPED_TRACE("seed " + std::to_string(seed) + "\n" + program.udo);
+        if (shape == NATIVE_ONE_SAMPLE) {
+            program.ksmps = 1;
+            program.blocks = 500;
+        } else if (shape == NATIVE_ANY_BLOCK && !kind.setksmps) {
+            const int sizes[] = {2, 7, 10, 64, 128, 33};
+            program.ksmps = sizes[(i / 3) % 6];
+            program.blocks = 768 / program.ksmps + 1;
+        }
+        if (i % 4 == 0) { // starts and ends inside blocks
+            program.options = "--sample-accurate";
+            program.score = "i1 0.00031 0.005\ni1 0.0021 0.0073\ni1 0.0105 0.00004\n";
+        }
+        if (i % 5 == 0) // outputs into the inputs, or a global for an input
+            program.body = i % 2 ? "a1 oscili 0.7, 523\nk1 line -1, 0.1, 1\n"
+                                   "a1, k1 Test a1, k1\nouts a1, a(k1)"
+                                 : "a1 oscili 0.7, 523\ngkShared line -1, 0.1, 1\n"
+                                   "a2, k2 Test a1, gkShared\nouts a2, a1*a(k2)";
+        SCOPED_TRACE("seed " + std::to_string(seed) + " ksmps " +
+                     std::to_string(program.ksmps) + "\n" + program.udo);
         const auto expected = render(program, NATIVE_UDO_OFF);
         const auto actual = render(program, NATIVE_UDO_ON, [](CSOUND *cs) {
             countBlocks(nativeCode(cs, "Test"));
         });
         if (testing::Test::HasFatalFailure()) return;
-        EXPECT_GT(nativeBlocks + resumed, 0);
-        blocks += nativeBlocks;
+        blocks += shapeRuns[shape];
         expectSame(expected, actual);
         if (testing::Test::HasFailure()) return;
     }
-    EXPECT_GT(blocks, 50 * 12 / 2);
+    EXPECT_GT(blocks, 50 * 6);
 }
-TEST_P(NativeUdoRandom, MatchesTheInterpreter) { checkRandom(GetParam(), false); }
-TEST_P(NativeUdoRandom, MatchesTheInterpreterWithCalls) { checkRandom(GetParam(), true); }
+TEST_P(NativeUdoRandom, SampleLoop) {
+    checkRandom(GetParam(), {{false, CLASSIC, 1}}, NATIVE_SAMPLE_LOOP);
+}
+TEST_P(NativeUdoRandom, SampleLoopWithCalls) {
+    checkRandom(GetParam(), {{true, CLASSIC, 1}, {true, NEW_STYLE, 1}}, NATIVE_SAMPLE_LOOP);
+}
+TEST_P(NativeUdoRandom, OneSample) {
+    checkRandom(GetParam(), {{false, CLASSIC, 0}, {true, NEW_STYLE, 0}, {true, CLASSIC, 0},
+                             {false, NEW_STYLE, 0}}, NATIVE_ONE_SAMPLE);
+}
+TEST_P(NativeUdoRandom, AnyBlock) {
+    checkRandom(GetParam(), {{false, CLASSIC, 0}, {false, NEW_STYLE, 0}, {false, CLASSIC, 16}},
+                NATIVE_ANY_BLOCK);
+}
+TEST_P(NativeUdoRandom, AnyBlockWithCalls) {
+    checkRandom(GetParam(), {{true, CLASSIC, 0}, {true, NEW_STYLE, 0}, {true, NEW_STYLE, 4}},
+                NATIVE_ANY_BLOCK);
+}
 INSTANTIATE_TEST_SUITE_P(Seeds, NativeUdoRandom, testing::Range(1, 9));
 
 TEST(NativeUdo, NotesStartAndEndInsideBlocks) {
@@ -587,15 +667,17 @@ TEST(NativeUdo, InterpretsWhenItMust) {
     EXPECT_EQ(0, nativeBlocks);
 }
 
-TEST(NativeUdo, ReportsWhyItInterprets) {
+TEST(NativeUdo, ReportsWhatItCannotCompile) {
     EXPECT_NE(std::string::npos,
-              reason("opcode Test,a,a\nain xin\nxout ain*2\nendop\n").find("setksmps 1"));
+              reason("opcode Test,a,ak[]\nsetksmps 1\nain,kx[] xin\nxout ain*kx[0]\nendop\n",
+                     "sample loop").find("xin uses kx"));
     EXPECT_NE(std::string::npos,
-              reason("opcode Test,a,ak[]\nsetksmps 1\nain,kx[] xin\nxout ain*kx[0]\nendop\n")
-                  .find("xin uses kx"));
+              reason("declare Later(kin:k):(k)\nopcode Test,a,a\nain xin\n"
+                     "kx = Later(1)\nxout ain*kx\nendop\n", "any block")
+                  .find("Later is not defined yet"));
     EXPECT_NE(std::string::npos,
-              reason("declare Later(kin:k):(k)\nopcode Test,a,a\nsetksmps 1\nain xin\n"
-                     "kx = Later(1)\nxout ain*kx\nendop\n").find("Later is not defined yet"));
+              reason("opcode Test,i,i\nix xin\nxout ix*2\nendop\n", "any block")
+                  .find("no performance code"));
 }
 
 // ---- code that calls other opcodes
@@ -774,6 +856,159 @@ TEST(NativeUdo, ManyThreadsWithCalls) {
                     "outch p5, a1", score, "-j4"};
     program.channels = 24;
     checkNative(program);
+}
+
+// ---- blocks of more than one sample
+
+// The same body on every call path and at several block sizes.
+void checkBlocks(const std::string &body, const std::string &call = callBody) {
+    const std::string classic = "gkGlobal init 0.3\ngaBus init 0\nopcode Test,a,ak\n";
+    const std::string modern = "gkGlobal init 0.3\ngaBus init 0\nopcode Test(ain:a,kx:k):(a)\n";
+    for (const std::string &udo : {classic + "ain,kx xin\n" + body + "\nendop\n",
+                                   modern + body + "\nendop\n"})
+        for (int ksmps : {1, 2, 7, 64}) {
+            SCOPED_TRACE(udo + "ksmps " + std::to_string(ksmps));
+            Program program{udo, call, "i1 0.0003 0.02\ni1 0.0071 0.00733\n",
+                            "--sample-accurate"};
+            program.ksmps = ksmps;
+            program.blocks = 1500 / ksmps;
+            if (ksmps == 7) checkBoth(program);
+            else checkNative(program);
+            EXPECT_GT(shapeRuns[ksmps == 1 ? NATIVE_ONE_SAMPLE : NATIVE_ANY_BLOCK], 0);
+            if (testing::Test::HasFailure()) return;
+        }
+}
+
+TEST(NativeUdo, BlocksOfAudioArithmetic) {
+    checkBlocks("a2 = ain*kx + ain*ain - 0.25\na3 = a2/8 - kx\na3 = 2 - a3*a2\n"
+                "a4 = a3\nxout a4 + a2");
+    checkBlocks("as init 0\nas = as*0.5 + ain*kx\nxout as");
+}
+
+TEST(NativeUdo, BlocksKeepTheOrderThatControlCodeSees) {
+    checkBlocks("ka init 0.5\na2 = ain*ka\nka = ka*0.9 + kx*0.1\na3 = ain*ka\n"
+                "kb = k(a2)\nka = ka + kb*0.01\nxout a2 - a3*ka");
+    checkBlocks("a2 = ain*0.5\nif kx > 0.3 then\n a2 = a2 + ain*kx\nelse\n a2 = kx - a2\n"
+                "endif\nki = 0\nwhile ki < 3 do\n a2 = a2*0.9 + ain*ki\n ki += 1\nod\nxout a2");
+}
+
+TEST(NativeUdo, BlocksWithCallsBetween) {
+    checkBlocks("af tone ain*kx, 500\na2 = af*0.5 + ain\nky portk kx, 0.01\n"
+                "a3 butterlp a2*ky, 2000\nxout a3 + a2*gkGlobal + a(ky)");
+}
+
+TEST(NativeUdo, BlocksReachGlobalsAndPfields) {
+    checkBlocks("gaBus = gaBus*0.5 + ain*kx\ngkGlobal = gkGlobal*0.9 + kx*0.1\n"
+                "xout gaBus*gkGlobal + p1*0.01 + ain/sr");
+}
+
+// Opcodes zero the samples of a local before and after the note, but keep
+// those of a global.
+TEST(NativeUdo, BlocksTreatTheSamplesOutsideTheNoteAsOpcodesDo) {
+    for (const char *to : {"a2", "gaBus"}) {
+        const std::string name = to;
+        checkBlocks("a2 init 1\n" + name + " = ain*kx + 0.5\nk1 vaget 0, " + name +
+                    "\nk2 vaget ksmps-1, " + name + "\nxout " + name + " + a(k1)*0.3 + a(k2)*0.2");
+    }
+}
+
+TEST(NativeUdo, BlocksWithMoreThanFitsInRegisters) {
+    std::string body;
+    for (int i = 0; i < 40; ++i) {
+        const std::string n = std::to_string(i);
+        body += "as" + n + " = ain*" + n + "." + n + " + kx*" + n + "\n";
+        if (i > 2) body += "as" + n + " = as" + n + "*as" + std::to_string(i / 2) + "*0.01 - as" +
+                           std::to_string(i - 1) + "\n";
+    }
+    checkBlocks(body + "xout as39*0.0001 + as7*kx");
+}
+
+TEST(NativeUdo, BlocksByReferenceShareTheCallersVariables) {
+    const std::string udo = "gkGlobal init 0.3\nopcode Test(ax:a,ay:a,kx:k):(a,a)\n"
+                            "kx = kx*0.5 + 0.1\nax = ax*kx\naz = ax - ay\ngkGlobal = kx\n"
+                            "xout ax, az\nendop\n";
+    const char *setup = "a1 oscili 0.5, 330\na2 oscili 0.4, 550\nk1 line 0.1, 0.1, 0.9\n";
+    for (const char *call : {"a3, a4 = Test(a1, a2, k1)\nouts a3 + a1, a4 + a(k1)",
+                             "a1, a2 = Test(a1, a2, k1)\nouts a1, a2 + a(k1)",
+                             "a2, a1 = Test(a1, a2, k1)\nouts a1, a2",
+                             "a1, a3 = Test(a1, a1, k1)\nouts a1, a3",
+                             "a3, a4 = Test(a1, a1, gkGlobal)\nouts a3 + a1, a4 + a(gkGlobal)",
+                             "a3, a4 = Test(a1, a2, 0.5)\nouts a3, a4"}) {
+        SCOPED_TRACE(call);
+        for (int ksmps : {1, 16}) {
+            Program program{udo, std::string(setup) + call};
+            program.channels = 2;
+            program.ksmps = ksmps;
+            program.blocks = 640 / ksmps;
+            const auto expected = render(program, NATIVE_UDO_OFF);
+            EXPECT_TRUE(notSilent(expected));
+            expectSame(expected, render(program, NATIVE_UDO_ON, [](CSOUND *cs) {
+                countBlocks(nativeCode(cs, "Test"));
+            }));
+            // one variable under two names, one of them written: interpreted
+            const std::string text = call;
+            if (text.find("gkGlobal") != std::string::npos) EXPECT_EQ(0, nativeBlocks);
+            else if (text.find("(a1, a1") == std::string::npos) EXPECT_GT(nativeBlocks, 0);
+        }
+    }
+}
+
+TEST(NativeUdo, BlocksTakeAnyTypesOfArguments) {
+    const char *body = "a1 oscili 0.5, 330\nkv[] fillarray 0.1, 0.5\naa[] init 2\naa[0] = a1\n"
+                       "aa[1] = a1*0.5\nab[], kw[] Test aa, kv, \"text\"\nout ab[0] - ab[1]*kw[1]";
+    for (const char *rate : {"", "setksmps 1\n", "setksmps 8\n"}) {
+        SCOPED_TRACE(rate);
+        checkNative({std::string("opcode Test,a[]k[],a[]k[]S\n") + rate +
+                     "ain[],kin[],Sx xin\naout[] init 2\nkl strlenk Sx\nkm = kin[0]*kl + 0.5\n"
+                     "aout[0] = ain[0]*km\naout[1] = ain[1] - km\nkin[1] = km\n"
+                     "xout aout, kin\nendop\n", body});
+    }
+}
+
+TEST(NativeUdo, BlocksWithOtherSampleRates) {
+    for (const char *rate : {"oversample 2", "oversample 4", "undersample 2"}) {
+        SCOPED_TRACE(rate);
+        for (bool modern : {false, true})
+            checkNative({(modern ? "opcode Test(ain:a,kx:k):(a)\n" + std::string(rate) + "\n"
+                                 : "opcode Test,a,ak\n" + std::string(rate) + "\nain,kx xin\n") +
+                         "ky portk kx, 0.01\na2 = ain*ky + ain*ain\nxout a2*0.5\nendop\n",
+                         callBody, "i1 0.0003 0.02\ni1 0.0071 0.00733\n", "--sample-accurate"});
+    }
+}
+
+TEST(NativeUdo, BlocksThatJumpFailOrStop) {
+    for (const char *what : {"timout 0.003, 0.004, over\na2 = a2*0.5\nover:",
+                             "if kc == 9 then\n turnoff\nendif",
+                             "if kc == 9 then\n turnoff2 p1, 0, 0\nendif",
+                             "kv[] fillarray 1, 2\nkz = kv[kc == 9 ? 5 : 1]",
+                             "if kc == 9 then\n reinit again\nendif\nagain:\n"
+                             "ke linseg 0, 0.002, 1\nrireturn\na2 = a2*ke"}) {
+        SCOPED_TRACE(what);
+        checkBlocks("kc init 0\nkc += 1\na2 = ain*kx + 0.1\n" + std::string(what) +
+                    "\na3 = a2*0.5 + kx\nxout a3");
+    }
+}
+
+TEST(NativeUdo, BlocksOneUdoInsideAnother) {
+    const std::string inner = "opcode Pole(ain:a,kc:k):(a)\nsetksmps 1\nky init 0\n"
+                              "ky = ky*kc + k(ain)*(1-kc)\nxout a(ky)\nendop\n"
+                              "opcode Gain(ain:a,kg:k):(a)\nxout ain*kg\nendop\n";
+    const std::string one = "opcode Test(ain:a,kx:k):(a)\nsetksmps 1\n"
+                            "a2 = Pole(ain, kx)\na3 = Gain(a2, kx)\nxout a2 - a3\nendop\n";
+    const std::string any = "opcode Test(ain:a,kx:k):(a)\n"
+                            "a2 = Pole(ain, kx)\na3 = Gain(a2, kx)\nxout a2 - a3\nendop\n";
+    for (const char *name : {"Pole", "Gain", "Test"}) {
+        SCOPED_TRACE(name);
+        checkNative({inner + one, callBody}, name);
+        checkNative({inner + any, callBody}, name);
+    }
+}
+
+TEST(NativeUdo, BlocksThroughOpcodeObjects) {
+    checkNative({"opcode Test(ain:a,kx:k):(a)\na2 = ain*kx + 0.1\nxout a2*kx\nendop\n",
+                 "a1 oscili 0.5, 330\na2 oscili 0.4, 550\nk1 line 0.1, 0.1, 0.9\n"
+                 "obj:Opcode create Test\nkc init 0\nkc += 1\nif kc % 2 == 0 then\n"
+                 " a3 run obj, a1, k1\nelse\n a3 run obj, a2, k1\nendif\nout a3"});
 }
 
 } // namespace
