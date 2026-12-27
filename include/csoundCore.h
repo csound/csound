@@ -1801,8 +1801,8 @@ struct CSOUND_ {
 
   /** @name Compiler */
   /**@{ */
-  /*
-      NOTE to early 7.1.0-betas(<= 7.1.0-beta1)-supporting plugins
+  /**
+     NOTE to early 7.1.0-beta(<= 7.1.0-beta1)-supporting plugins
      check each callback you need for NULL. A plugin can return
      NOTOK from csoundModuleCreate if a required callback is missing
   */
