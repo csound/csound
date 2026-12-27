@@ -469,7 +469,8 @@ has no number or audio type it can reach directly, such as a member of a struct.
 block sizes above 1, so are `interp`, and division and functions of audio, as described above.
 
 Init-only opcodes still run in the interpreter at init. That covers `init`,
-`xin`, `xout`, `setksmps` and i-rate maths.
+`xin`, `xout`, `setksmps` and i-rate maths. A UDO whose `xin` names a global has no
+sample loop. With `setksmps 1` it runs compiled code one sample at a time.
 
 Every UDO that this one calls must be defined, not just declared, and there must be
 performance code to run. The sample loop shape also needs the constant
@@ -697,8 +698,8 @@ builds, so leave the entitlement decision until after it.
    debugger, and executable memory forced to fail.
 6. **Random UDOs and instruments:** generate bodies with a fixed seed for each
    shape, with and without calls, old and new style, and compare bits.
-7. **Aliasing:** the same variable passed twice, outputs into inputs, and a global
-   passed as an argument.
+7. **Aliasing:** the same variable passed twice, outputs into inputs, a global
+   passed as an argument, and a global that `xin` writes.
 8. **Instruments:** every loop that performs them, tied and reused notes,
    redefinition while a note plays, `-j`, and the debugger.
 9. **Several notes:** 1 to 131 notes, notes that take different branches or start,

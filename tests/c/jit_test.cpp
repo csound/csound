@@ -310,7 +310,9 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
     if (style == INSTRUMENT)
         udo << "instr 1\n" << rate << " ain oscili 0.7, 523\n kp line -1, 0.1, 1\n";
     else if (style == CLASSIC)
-        udo << "opcode Test,ak,ak\n" << rate << " ain,kp xin\n";
+        udo << "opcode Test,ak,ak\n" << rate
+            << (calls && seed % 6 == 3 ? " ain,gkShared xin\n kp portk gkShared, 0.001\n"
+                                       : " ain,kp xin\n");
     else
         udo << "opcode Test(ain:a, kp:k):(a,k)\n" << rate;
     udo << " k1 init 0.1\n k2 init -0.2\n k3 init 0\n k4 init 0.3\n a2 init 0\n"
@@ -595,6 +597,43 @@ TEST(Jit, CodeTooLongForItsBranches) {
     const std::string log = messages(cs.get());
     EXPECT_NE(std::string::npos, log.find("JIT Test for up to 4 voices")) << log.substr(0, 500);
     EXPECT_EQ(std::string::npos, log.find("JIT Test runs one voice at a time"));
+}
+
+TEST(Jit, GlobalsAsXinVariables) {
+    const std::string start = "gkIn init 0\ngiIn init 0\ngaIn init 0\n"
+                              "opcode Inner,k,0\n setksmps 1\n xout gkIn * 2\nendop\n";
+    const std::string k = "gkIn xin\n", play = "k1 line 0.1, 0.1, 0.9\nk2 Test k1\n";
+    struct { const char *what; std::string types, body, instrument; } cases[] = {
+        {"only an opcode reads it", "k,k", k + " ky portk gkIn, 0.01\n xout ky\n", "out a(k2)"},
+        {"an opcode and inline code", "k,k",
+         k + " ky portk gkIn, 0.01\n ky = ky + gkIn\n xout ky\n", "out a(k2)"},
+        {"only inline code", "k,k", k + " ky = gkIn * 0.5\n xout ky\n", "out a(k2)"},
+        {"only a UDO inside", "k,k", k + " ky Inner\n xout ky\n", "out a(k2)"},
+        {"only the caller", "k,k", k + " ky = 0.5\n xout ky\n", "out a(k2 + gkIn)"},
+        {"an output", "k,k", k + " xout gkIn\n", "out a(k2 + gkIn)"},
+        {"next to locals", "k,kk", "ka, gkIn xin\n ky portk gkIn, 0.01\n xout ky + ka\n",
+         "k3 Test k1, k1 * 2\nout a(k3)"},
+        {"at init", "k,i", "giIn xin\n ky portk giIn, 0.01\n xout ky\n",
+         "k3 Test 0.3\nout a(k3)"},
+        {"audio", "k,a", "gaIn xin\n ky downsamp gaIn\n ay tone gaIn, 900\n xout ky + k(ay)\n",
+         "a1 oscili 0.5, 330\nk3 Test a1\nout a(k3)"},
+    };
+    for (const auto &c : cases)
+        for (const char *local : {"setksmps 1\n", "setksmps 4\n", ""})
+            for (int ksmps : {1, 64}) {
+                if (local[0] && local[9] == '4' && ksmps == 1) continue;
+                if (!strcmp(c.what, "audio") && local[0]) continue; // not allowed
+                SCOPED_TRACE(std::string(c.what) + " " + local + std::to_string(ksmps));
+                const bool own = c.instrument[0] == 'k' || c.instrument[0] == 'a';
+                Program program{start + "opcode Test," + c.types + "\n" + local + c.body + "endop\n",
+                                (own ? std::string("k1 line 0.1, 0.1, 0.9\n") : play) + c.instrument};
+                program.ksmps = ksmps;
+                const auto expected = render(program, JIT_OFF);
+                EXPECT_TRUE(notSilent(expected));
+                expectSame(expected, render(program, JIT_ON));
+                if (local[0] && local[9] == '1')
+                    EXPECT_NE("(none)", reason(program.udo, "sample loop"));
+            }
 }
 
 TEST(Jit, IsOffUnlessAskedFor) {

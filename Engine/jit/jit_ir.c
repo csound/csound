@@ -753,7 +753,8 @@ static int32_t lower_inputs(CSOUND *csound, JIR *ir, const OPCODINFO *info,
       return jit_ir_reject(ir, "xin does not match the inputs");
     int32_t before = ir->valueCount;
     int32_t local = argument_value(csound, ir, arg, 0, -1);
-    if (local < 0)
+    /* a global that only opcodes read has no pointer here to bind */
+    if (local < 0 || ir->values[local].shared)
       return reject_argument(ir, "xin", arg);
     if (ir->valueCount == before || ir->values[local].kind != JIR_MEMORY)
       return jit_ir_reject(ir, "xin repeats a variable");
