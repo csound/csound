@@ -1798,14 +1798,13 @@ struct CSOUND_ {
       A nonzero result requires a matching 0 on the same thread before any
       other engine access. Never invoke host or opcode code during a wait. */
   int32_t (*SetOutputWait)(CSOUND *, int32_t);
-  
 
   /** @name Compiler */
   /**@{ */
   /*
       NOTE to early 7.1.0-betas(<= 7.1.0-beta1)-supporting plugins
      check each callback you need for NULL. A plugin can return
-     NOTOK from csoundModuleCreate if a required callback is
+     NOTOK from csoundModuleCreate if a required callback is missing
   */
   TREE* (*parseOrc)(CSOUND *csound, const char *str);
   int32_t (*compileTree)(CSOUND *csound, TREE *root, int32_t async);
