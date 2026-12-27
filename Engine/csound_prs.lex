@@ -68,10 +68,11 @@ static int expand_macroa(CSOUND*, MACRO*, yyscan_t);
 #define YY_EXTRA_TYPE  PRS_PARM *
 #define PARM    yyget_extra(yyscanner)
 
-/* Every buffer here is a string, and input() gives 0 at its end only once: a
-   loop that reads on reached flex's read of a NULL yyin. The scanner's own read
-   at the end pops the buffer, so a read after that one is the error. flex's
-   fatal errors, such as a push-back overflow, exit the process, and are too. */
+/* Every buffer here is a string, and input() gives 0 at its end. What a read
+   after that one does depends on flex: 2.6.4 comes to YY_INPUT, where the
+   second such read is an error, and 2.7 gives 0 again, for ever. So a loop on
+   input() must stop at a 0 itself. flex's fatal errors, such as a push-back
+   overflow, exit the process, and are errors here too. */
 static void prs_fatal(yyscan_t, const char *);
 static int prs_past_end(yyscan_t);
 static void prs_push_buffer(CSOUND *, yyscan_t);
@@ -547,7 +548,9 @@ HEXLITERAL      0[xX]({HEX}+\.?{HEX}*|\.{HEX}+)([pP][-+]?[0-9]+)?
              PARM->repeat_sect_depth = PARM->repeat_index;
              do {
                c = input(yyscanner);
-             } while (isblank(c) || c=='\0');
+             } while (isblank(c));
+             if (UNLIKELY(c=='\0'))
+               prs_fatal(yyscanner, "unexpected EOF!!");
              PARM->repeat_sect_cnt = read_digits(yyscanner, &c);
              if (UNLIKELY(PARM->repeat_sect_cnt <= 0
                           || !isspace(c))) {
@@ -640,6 +643,8 @@ HEXLITERAL      0[xX]({HEX}+\.?{HEX}*|\.{HEX}+)([pP][-+]?[0-9]+)?
               corfile_putc(csound, 's', PARM->cf);
               while (1) {
                 int c = input(yyscanner);
+                if (UNLIKELY(c=='\0'))
+                  prs_fatal(yyscanner, "unexpected EOF!!");
                 corfile_putc(csound, c, PARM->cf);
                 if (c=='\n') break;
               }
@@ -780,6 +785,9 @@ static void do_comment(yyscan_t yyscanner)         /* Skip until * and / chars *
     case EOF:
     ERR:
       PARM->end_pending = 1;
+      return;
+    case '\0':
+      prs_fatal(yyscanner, "unexpected EOF!!");
       return;
     default:
       goto TOP;
