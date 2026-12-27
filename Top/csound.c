@@ -1142,7 +1142,7 @@ static CS_NORETURN void api_call_jump(API_CALL *call, int32_t n)
     api_call_end(call);
     csoundLongJmp(csound, CSOUND_EXITJMP_SUCCESS - (n != 0 ? n : 1));
   }
-  longjmp(call->target, n);
+  API_CALL_LONGJMP(call->target, n);
 }
 
 /* The top API frame belongs to this thread and instance. Keep the render
