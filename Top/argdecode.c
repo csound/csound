@@ -23,7 +23,7 @@
 #include "soundio.h"
 #include "csound_orc_optimize.h"
 #ifdef USE_JIT
-#include "native_udo.h"
+#include "jit.h"
 #endif
 #include "new_opts.h"
 #include "csmodule.h"
@@ -1101,10 +1101,10 @@ static int32_t decode_long(CSOUND *csound, char *s, int32_t argc, char **argv) {
   }
 #ifdef USE_JIT
   else if (!strcmp(s, "enable-jit")) {
-    NATIVE_STATE *state = csoundQueryGlobalVariable(csound, "__native_udo");
+    JIT_STATE *state = csoundQueryGlobalVariable(csound, "__jit");
     if (UNLIKELY(state == NULL))
-      dieu(csound, Str("native UDO settings are unavailable\n"));
-    state->mode = NATIVE_UDO_ON;
+      dieu(csound, Str("JIT settings are unavailable\n"));
+    state->mode = JIT_ON;
     return 1;
   }
 #endif

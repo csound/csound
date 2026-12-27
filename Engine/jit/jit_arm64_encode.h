@@ -1,5 +1,5 @@
 /*
-  native_arm64_encode.h: the arm64 instructions the native UDO backend uses.
+  jit_arm64_encode.h: the arm64 instructions the JIT backend uses.
 
   This file is part of Csound.
 
@@ -18,8 +18,8 @@
   Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
 */
 
-#ifndef NATIVE_ARM64_ENCODE_H
-#define NATIVE_ARM64_ENCODE_H
+#ifndef JIT_ARM64_ENCODE_H
+#define JIT_ARM64_ENCODE_H
 
 #include <stdint.h>
 

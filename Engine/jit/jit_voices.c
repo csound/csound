@@ -1,5 +1,5 @@
 /*
-  native_voices.c: run the notes of one instrument together.
+  jit_voices.c: run the notes of one instrument together.
 
   This file is part of Csound.
 
@@ -18,7 +18,7 @@
   Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
 */
 
-#include "native_ir.h"
+#include "jit_ir.h"
 #include "entry.h"
 #include "interlocks.h"
 
@@ -178,8 +178,8 @@ static int32_t can_join(const PLACED_OP *op) {
   if (op->reach != LOCAL_UDO || op->spanned > 0)
     return 0;
   const INSTRTXT *body = udo_of(op->op)->ip;
-  return body != NULL && body->native != NULL &&
-         body->native->shapes[NATIVE_SAMPLE_LOOP].voices[0] != NULL;
+  return body != NULL && body->jit != NULL &&
+         body->jit->shapes[JIT_SAMPLE_LOOP].voices[0] != NULL;
 }
 
 /* The number of opcodes up to and with the last call that notes can run
@@ -210,25 +210,25 @@ static int32_t shared_part(const PLACED_OP *ops, int32_t count) {
 
 /* Compile the opcodes from up to but not including to. Returns 0 if they need
    the interpreter, and leaves the code empty if they do nothing. */
-static int32_t compile_part(CSOUND *csound, NATIVE_UDO *native,
+static int32_t compile_part(CSOUND *csound, JIT_TEMPLATE *jit,
                             const PLACED_OP *ops, int32_t from, int32_t to,
-                            NATIVE_CODE *result, uint32_t **all, size_t *total) {
+                            JIT_CODE *result, uint32_t **all, size_t *total) {
   int32_t runs = 0;
   size_t count = 0;
-  NIR ir;
+  JIR ir;
   for (int32_t i = from; i < to; i++)
     runs |= ops[i].reach != NOTHING;
   if (!runs)
     return 1;
   uint32_t *code = NULL;
-  if (native_ir_build_part(csound, &ir, native->instr, NATIVE_ANY_BLOCK, from,
-                           to))
-    code = native_arm64_emit(csound, &ir, &count);
+  if (jit_ir_build_part(csound, &ir, jit->instr, JIT_ANY_BLOCK, from,
+                        to))
+    code = jit_arm64_emit(csound, &ir, &count);
   if (code != NULL) {
     *all = csound->ReAlloc(csound, *all, (*total + count) * sizeof(uint32_t));
     memcpy(*all + *total, code, count * sizeof(uint32_t));
     /* the place, counted from 1, until it is mapped */
-    result->fn = (NATIVE_UDO_FN)(uintptr_t)(*total + 1);
+    result->fn = (JIT_FN)(uintptr_t)(*total + 1);
     result->calls = ir.calls;
     result->bindings = ir.bindings;
     result->bindingCount = ir.bindingCount;
@@ -236,23 +236,23 @@ static int32_t compile_part(CSOUND *csound, NATIVE_UDO *native,
     *total += count;
   }
   csound->Free(csound, code);
-  native_ir_free(csound, &ir);
+  jit_ir_free(csound, &ir);
   return code != NULL;
 }
 
-void native_voices_plan(CSOUND *csound, NATIVE_UDO *native) {
+void jit_voices_plan(CSOUND *csound, JIT_TEMPLATE *jit) {
   int32_t count = 0, local = 1, last, from = 0, step = 0, joins = 0;
-  int32_t known = native->shapes[NATIVE_ANY_BLOCK].fn != NULL;
+  int32_t known = jit->shapes[JIT_ANY_BLOCK].fn != NULL;
   uint32_t *all = NULL;
   size_t total = 0;
-  PLACED_OP *ops = place_ops(csound, native->instr, &count);
+  PLACED_OP *ops = place_ops(csound, jit->instr, &count);
   if (ops == NULL)
     return;
-  native->localCallCount = 0;
+  jit->localCallCount = 0;
   for (int32_t i = 0; i < count; i++) {
     if (ops[i].reach == OTHER) {
       if (known && (csoundGetDebug(csound) & DEBUG_OPTIMIZER))
-        csound->Message(csound, "NATIVE-UDO notes cannot run together: "
+        csound->Message(csound, "JIT notes cannot run together: "
                         "%s can reach outside its note\n",
                         ops[i].op->oentry->opname);
       known = 0;
@@ -262,10 +262,10 @@ void native_voices_plan(CSOUND *csound, NATIVE_UDO *native) {
          names_global(ops[i].op->outArgs)))
       local = 0; /* a UDO in another is not looked into */
   }
-  if (native->instr->opcode_info != NULL) {
+  if (jit->instr->opcode_info != NULL) {
     /* what has code for several voices is local whatever its opcodes */
-    native->local =
-        local || native->shapes[NATIVE_SAMPLE_LOOP].voices[0] != NULL;
+    jit->local =
+        local || jit->shapes[JIT_SAMPLE_LOOP].voices[0] != NULL;
     csound->Free(csound, ops);
     return;
   }
@@ -273,42 +273,42 @@ void native_voices_plan(CSOUND *csound, NATIVE_UDO *native) {
   last = known ? shared_part(ops, count) : 0;
   for (int32_t i = 0; i < count; i++) {
     joins += i < last && can_join(&ops[i]);
-    native->localCallCount += ops[i].reach == LOCAL_UDO;
+    jit->localCallCount += ops[i].reach == LOCAL_UDO;
   }
   if (last > 0) {
-    native->steps =
-        csound->Calloc(csound, ((size_t)joins + 1) * sizeof(NATIVE_STEP));
-    native->localCalls = csound->Calloc(
-        csound, (size_t)native->localCallCount * sizeof(int32_t));
-    native->localCallCount = 0;
+    jit->steps =
+        csound->Calloc(csound, ((size_t)joins + 1) * sizeof(JIT_STEP));
+    jit->localCalls = csound->Calloc(
+        csound, (size_t)jit->localCallCount * sizeof(int32_t));
+    jit->localCallCount = 0;
     for (int32_t i = 0; i < count; i++)
       if (ops[i].reach == LOCAL_UDO)
-        native->localCalls[native->localCallCount++] = ops[i].offset;
+        jit->localCalls[jit->localCallCount++] = ops[i].offset;
     int32_t done = 1;
     for (int32_t i = 0; done && i < last; i++) {
       if (!can_join(&ops[i]))
         continue;
-      done = compile_part(csound, native, ops, from, i,
-                          &native->steps[step].code, &all, &total);
-      native->steps[step++].call = ops[i].offset;
+      done = compile_part(csound, jit, ops, from, i,
+                          &jit->steps[step].code, &all, &total);
+      jit->steps[step++].call = ops[i].offset;
       from = i + 1;
     }
-    done = done && compile_part(csound, native, ops, from, count,
-                                &native->steps[step].code, &all, &total);
-    native->steps[step++].call = -1;
-    native->stepCount = step;
+    done = done && compile_part(csound, jit, ops, from, count,
+                                &jit->steps[step].code, &all, &total);
+    jit->steps[step++].call = -1;
+    jit->stepCount = step;
     if (done && total > 0)
-      native->stepMemory = native_code_alloc(all, total * sizeof(uint32_t),
-                                             &native->stepMemorySize);
+      jit->stepMemory = jit_code_alloc(all, total * sizeof(uint32_t),
+                                       &jit->stepMemorySize);
     for (int32_t i = 0; i < step; i++)
-      if (native->steps[i].code.fn != NULL)
-        native->steps[i].code.fn = (NATIVE_UDO_FN)(
-            (uint32_t *)native->stepMemory +
-            ((uintptr_t)native->steps[i].code.fn - 1));
-    if (!done || (total > 0 && native->stepMemory == NULL))
-      native_voices_free(csound, native);
+      if (jit->steps[i].code.fn != NULL)
+        jit->steps[i].code.fn = (JIT_FN)(
+            (uint32_t *)jit->stepMemory +
+            ((uintptr_t)jit->steps[i].code.fn - 1));
+    if (!done || (total > 0 && jit->stepMemory == NULL))
+      jit_voices_free(csound, jit);
     else if (csoundGetDebug(csound) & DEBUG_OPTIMIZER)
-      csound->Message(csound, "NATIVE-UDO notes run %d of %d opcodes, "
+      csound->Message(csound, "JIT notes run %d of %d opcodes, "
                       "with %d calls, together\n", (int)last, (int)count,
                       (int)joins);
   }
@@ -316,17 +316,17 @@ void native_voices_plan(CSOUND *csound, NATIVE_UDO *native) {
   csound->Free(csound, ops);
 }
 
-void native_voices_free(CSOUND *csound, NATIVE_UDO *native) {
-  for (int32_t i = 0; i < native->stepCount; i++)
-    csound->Free(csound, native->steps[i].code.bindings);
-  if (native->stepMemory != NULL)
-    native_code_free(native->stepMemory, native->stepMemorySize);
-  csound->Free(csound, native->steps);
-  csound->Free(csound, native->localCalls);
-  native->steps = NULL;
-  native->localCalls = NULL;
-  native->stepMemory = NULL;
-  native->stepCount = native->localCallCount = 0;
+void jit_voices_free(CSOUND *csound, JIT_TEMPLATE *jit) {
+  for (int32_t i = 0; i < jit->stepCount; i++)
+    csound->Free(csound, jit->steps[i].code.bindings);
+  if (jit->stepMemory != NULL)
+    jit_code_free(jit->stepMemory, jit->stepMemorySize);
+  csound->Free(csound, jit->steps);
+  csound->Free(csound, jit->localCalls);
+  jit->steps = NULL;
+  jit->localCalls = NULL;
+  jit->stepMemory = NULL;
+  jit->stepCount = jit->localCallCount = 0;
 }
 
 static UOPCODE *call_at(const INSDS *ip, int32_t offset) {
@@ -335,55 +335,55 @@ static UOPCODE *call_at(const INSDS *ip, int32_t offset) {
 
 /* Whether this note can run in steps now. */
 static int32_t runs_in_steps(CSOUND *csound, const INSDS *ip) {
-  const NATIVE_UDO *native = ip->instr->native;
-  if (native == NULL || native->stepCount == 0 ||
+  const JIT_TEMPLATE *jit = ip->instr->jit;
+  if (jit == NULL || jit->stepCount == 0 ||
       ATOMIC_GET(ip->init_done) != 1 || !ATOMIC_GET8(ip->actflg) ||
       ip->nxtp == NULL || ip->ksmps != csound->ksmps || ip->ksmps == 1 ||
-      native->poolSize != ip->instr->varPool->poolSize)
+      jit->poolSize != ip->instr->varPool->poolSize)
     return 0;
   /* The UDOs may have been defined anew since the steps were made. */
-  for (int32_t i = 0; i < native->localCallCount; i++) {
-    const UOPCODE *call = call_at(ip, native->localCalls[i]);
-    if (call->ip == NULL || call->ip->instr->native == NULL ||
-        !call->ip->instr->native->local)
+  for (int32_t i = 0; i < jit->localCallCount; i++) {
+    const UOPCODE *call = call_at(ip, jit->localCalls[i]);
+    if (call->ip == NULL || call->ip->instr->jit == NULL ||
+        !call->ip->instr->jit->local)
       return 0;
   }
   return 1;
 }
 
-int32_t native_voices_find(CSOUND *csound, INSDS *ip, INSDS **voices) {
+int32_t jit_voices_find(CSOUND *csound, INSDS *ip, INSDS **voices) {
   int32_t count = 0;
   const INSTRTXT *instr = ip->instr;
-  if (instr->native == NULL || instr->native->stepCount == 0 ||
+  if (instr->jit == NULL || instr->jit->stepCount == 0 ||
       csound->csdebug_data != NULL)
     return 0;
-  for (; count < NATIVE_MAX_VOICES && ip != NULL && ip->instr == instr &&
+  for (; count < JIT_MAX_VOICES && ip != NULL && ip->instr == instr &&
          runs_in_steps(csound, ip); ip = ip->nxtact)
     voices[count++] = ip;
   return count;
 }
 
-void native_voices_run(CSOUND *csound, INSDS **voices, int32_t count,
-                       OPCODE_EXECUTION *execution) {
-  const NATIVE_UDO *native = voices[0]->instr->native;
-  INSDS *running[NATIVE_MAX_VOICES]; /* the notes still in step */
-  OPDS *next[NATIVE_MAX_VOICES] = {NULL}; /* where the interpreter goes on */
-  int32_t errors[NATIVE_MAX_VOICES];
-  UOPCODE *calls[NATIVE_MAX_VOICES];
-  int32_t at[NATIVE_MAX_VOICES], left = count, step;
+void jit_voices_run(CSOUND *csound, INSDS **voices, int32_t count,
+                    OPCODE_EXECUTION *execution) {
+  const JIT_TEMPLATE *jit = voices[0]->instr->jit;
+  INSDS *running[JIT_MAX_VOICES]; /* the notes still in step */
+  OPDS *next[JIT_MAX_VOICES] = {NULL}; /* where the interpreter goes on */
+  int32_t errors[JIT_MAX_VOICES];
+  UOPCODE *calls[JIT_MAX_VOICES];
+  int32_t at[JIT_MAX_VOICES], left = count, step;
   for (int32_t i = 0; i < count; i++) {
     running[i] = voices[i];
     at[i] = i;
   }
-  for (step = 0; native->steps[step].call >= 0; step++) {
-    const NATIVE_STEP *now = &native->steps[step];
+  for (step = 0; jit->steps[step].call >= 0; step++) {
+    const JIT_STEP *now = &jit->steps[step];
     int32_t kept = 0;
     for (int32_t i = 0; i < left; i++) {
       INSDS *ip = running[i];
       int32_t error = OK, v = at[i];
       execution->instrument = ip;
       if (now->code.fn != NULL)
-        error = native_udo_run(csound, &now->code, NULL, ip, &next[v]);
+        error = jit_run(csound, &now->code, NULL, ip, &next[v]);
       if (error != OK || next[v] != NULL || !ATOMIC_GET8(ip->actflg))
         continue;
       calls[kept] = call_at(ip, now->call);
@@ -413,9 +413,9 @@ void native_voices_run(CSOUND *csound, INSDS **voices, int32_t count,
     execution->instrument = ip;
     if (i < left && at[i] == v) {
       i++;
-      if (native->steps[step].code.fn != NULL && ATOMIC_GET8(ip->actflg))
-        error = native_udo_run(csound, &native->steps[step].code, NULL, ip,
-                               &next[v]);
+      if (jit->steps[step].code.fn != NULL && ATOMIC_GET8(ip->actflg))
+        error = jit_run(csound, &jit->steps[step].code, NULL, ip,
+                        &next[v]);
     }
     while (error == OK && next[v] != NULL && ATOMIC_GET8(ip->actflg)) {
       ip->pds = next[v];

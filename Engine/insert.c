@@ -39,7 +39,7 @@
 #include "csound_orc_compile.h"
 #include "opcode.h"
 #ifdef USE_JIT
-#include "native_udo.h"
+#include "jit.h"
 #endif
 #include <inttypes.h>
 
@@ -4066,7 +4066,7 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
   if (UNLIKELY(nxtopds > opdslim))
     csoundDie(csound, Str("inconsistent opds total\n"));
 #ifdef USE_JIT
-  native_instr_check(ip);
+  jit_instr_check(ip);
 #endif
 
   if (link) {

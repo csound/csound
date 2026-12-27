@@ -25,7 +25,7 @@
 #include "cs_par_base.h"
 #include "opcode.h"
 #ifdef USE_JIT
-#include "native_udo.h"
+#include "jit.h"
 #endif
 
 int32_t dag_get_task(CSOUND *csound, int32_t index, int32_t numThreads,
@@ -65,7 +65,7 @@ static inline int32_t node_perf_instance(CSOUND *csound, INSDS *insds,
   if (insds->ksmps == csound->ksmps) {
     insds->kcounter = csound->kcounter;
 #ifdef USE_JIT
-    native_instr_run(csound, insds, 1, &opstart, &error);
+    jit_instr_run(csound, insds, 1, &opstart, &error);
 #endif
     /* The chain belongs to insds; callbacks may redirect its pds. */
     while (error == 0 && opstart != NULL &&
@@ -103,8 +103,8 @@ static inline int32_t node_perf_instance(CSOUND *csound, INSDS *insds,
       opstart = (OPDS *)insds;
 #ifdef USE_JIT
       if (error == 0)
-        i += incr * native_instr_run(csound, insds, (n - i) / incr, &opstart,
-                                     &error);
+        i += incr * jit_instr_run(csound, insds, (n - i) / incr, &opstart,
+                                  &error);
 #endif
       while (error == 0 && opstart != NULL &&
              (opstart = opstart->nxtp) != NULL) {
@@ -308,7 +308,7 @@ static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
     OPDS *opstart = (OPDS *)ip;
     if (ip->ksmps == csound->ksmps) {
 #ifdef USE_JIT
-      native_instr_run(csound, ip, 1, &opstart, &error);
+      jit_instr_run(csound, ip, 1, &opstart, &error);
 #endif
       /* Keep the owner, but reread pds after callbacks for jumps. */
       while (error == 0 && opstart != NULL &&
@@ -347,8 +347,8 @@ static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
         local_opstart = (OPDS *)ip;
 #ifdef USE_JIT
         if (inner_error == 0)
-          i += incr * native_instr_run(csound, ip, (n - i) / incr,
-                                       &local_opstart, &inner_error);
+          i += incr * jit_instr_run(csound, ip, (n - i) / incr,
+                                    &local_opstart, &inner_error);
 #endif
         while (inner_error == 0 && local_opstart != NULL &&
                (local_opstart = local_opstart->nxtp) != NULL &&
@@ -372,14 +372,14 @@ static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
 static INSDS *kperf_run_voices(CSOUND *csound, INSDS *ip, INSDS **next,
                                cs_double time_end,
                                OPCODE_EXECUTION *execution) {
-  INSDS *voices[NATIVE_MAX_VOICES];
-  int32_t count = native_voices_find(csound, ip, voices);
+  INSDS *voices[JIT_MAX_VOICES];
+  int32_t count = jit_voices_find(csound, ip, voices);
   if (count < 2)
     return NULL;
   *next = voices[count - 1]->nxtact;
   for (int32_t i = 0; i < count; i++)
     kperf_begin_instance(csound, voices[i], time_end);
-  native_voices_run(csound, voices, count, execution);
+  jit_voices_run(csound, voices, count, execution);
   for (int32_t i = 0; i < count; i++) {
     voices[i]->ksmps_offset = 0;
     voices[i]->ksmps_no_end = 0;

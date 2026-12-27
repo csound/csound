@@ -23,7 +23,7 @@
 
 #include "udo.h"
 #ifdef USE_JIT
-#include "native_udo.h"
+#include "jit.h"
 #endif
 #include "opcode.h"
 #include "Opcodes/biquad.h"
@@ -2161,7 +2161,7 @@ int32_t user_opcode_rebind_args(CSOUND *csound, UOPCODE *p) {
   XOUT *xout = udo_find_xout(p->ip);
   if (xout != NULL) udo_bind_output_sources(p, xout, 1);
 #ifdef USE_JIT
-  p->native = native_udo_bind(p->ip, 0);
+  p->jit = jit_bind(p->ip, 0);
 #endif
 
   /* Nested pass-by-ref UDOs wired their own bodies to these locations
@@ -2306,7 +2306,7 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
   INSTANCE_INIT_RESULT initResult;
   OPCODINFO    *inm;
   OPCOD_IOBUFS *buf = p->buf;
-  p->native = NULL;
+  p->jit = NULL;
   /* Entered after a jump, by a caller that goes on (an Opcode[] loop): no
      opcode runs, and nothing is taken or allocated. */
   if (init_jump_pending(csound))
@@ -2691,7 +2691,7 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
   publish_note_timing(csound, parent_ip, lcurip, &inherited, release,
                       keep_longer);
 #ifdef USE_JIT
-  p->native = native_udo_bind(lcurip, p->h.perf == (SUBR)useropcd_local_ksmps);
+  p->jit = jit_bind(lcurip, p->h.perf == (SUBR)useropcd_local_ksmps);
 #endif
   // debug msg
    if (UNLIKELY(csound->oparms->odebug))
@@ -2857,11 +2857,11 @@ static void udo_pass_cycles(CSOUND *csound, INSDS *ip, int32_t cycles,
 
 #ifdef USE_JIT
 /* Compiled code of this call that can run now, or NULL. */
-static const NATIVE_CODE *find_native_udo(CSOUND *csound, const UOPCODE *p,
-                                          int32_t loop)
+static const JIT_CODE *find_jit_code(CSOUND *csound, const UOPCODE *p,
+                                     int32_t loop)
 {
-  const NATIVE_CODE *native = p->native;
-  if (native == NULL || native->loop != loop || csound->csdebug_data != NULL ||
+  const JIT_CODE *jit = p->jit;
+  if (jit == NULL || jit->loop != loop || csound->csdebug_data != NULL ||
       !ATOMIC_GET8(p->ip->actflg))
     return NULL;
   /* a loop writes the caller's outputs itself, without snapshots */
@@ -2869,30 +2869,30 @@ static const NATIVE_CODE *find_native_udo(CSOUND *csound, const UOPCODE *p,
        loop && snapshot != NULL; snapshot = snapshot->next)
     if (snapshot->active)
       return NULL;
-  return native;
+  return jit;
 }
 
-/* Run samples from *sample to end - 1. If the status is not NATIVE_UDO_DONE,
+/* Run samples from *sample to end - 1. If the status is not JIT_DONE,
    *sample is the one that is still unfinished. */
-static int32_t run_native_loop(CSOUND *csound, UOPCODE *p,
-                               const NATIVE_CODE *native, int32_t *sample,
-                               int32_t end, int32_t *error)
+static int32_t run_jit_loop(CSOUND *csound, UOPCODE *p,
+                            const JIT_CODE *jit, int32_t *sample,
+                            int32_t end, int32_t *error)
 {
   INSDS *ip = p->ip;
   if (end <= *sample)
     end = *sample + 1; /* the interpreter always runs one local block */
-  NATIVE_UDO_FRAME frame = {
+  JIT_FRAME frame = {
     .csound = csound, .udo = p, .ip = ip, .lclbas = ip->lclbas, .ar = p->ar,
     .sample = (uint64_t)*sample, .end = (uint64_t)end,
     .spinStep = (uint64_t)csound->inchnls * sizeof(cs_float)};
   int32_t status;
-  if (native->calls) {
+  if (jit->calls) {
     OPCODE_EXECUTION execution;
     opcode_execution_enter(csound, &execution, OPCODE_PERF, ip, NULL);
-    status = native->fn(&frame);
+    status = jit->fn(&frame);
     opcode_execution_leave(&execution);
   } else {
-    status = native->fn(&frame);
+    status = jit->fn(&frame);
     ip->kcounter += (uint64_t)(end - *sample);
   }
   *sample = (int32_t)frame.sample;
@@ -2900,11 +2900,11 @@ static int32_t run_native_loop(CSOUND *csound, UOPCODE *p,
   return status;
 }
 
-/* native_udo_run for this call, if it has code. */
-static int32_t run_native_cycle(CSOUND *csound, UOPCODE *p, OPDS **next)
+/* jit_run for this call, if it has code. */
+static int32_t run_jit_cycle(CSOUND *csound, UOPCODE *p, OPDS **next)
 {
-  const NATIVE_CODE *native = find_native_udo(csound, p, 0);
-  return native != NULL ? native_udo_run(csound, native, p, p->ip, next) : OK;
+  const JIT_CODE *jit = find_jit_code(csound, p, 0);
+  return jit != NULL ? jit_run(csound, jit, p, p->ip, next) : OK;
 }
 #endif
 
@@ -3031,22 +3031,22 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
     this_instr->ksmps_no_end = 0;
     ofs = start;
 #ifdef USE_JIT
-    const NATIVE_CODE *native = find_native_udo(csound, p, 1);
+    const JIT_CODE *jit = find_jit_code(csound, p, 1);
 #endif
     do {
 #ifdef USE_JIT
-      if (native != NULL) {
+      if (jit != NULL) {
         int32_t error;
-        int32_t status = run_native_loop(csound, p, native, &ofs, g_ksmps,
-                                         &error);
-        if (status == NATIVE_UDO_DONE)
+        int32_t status = run_jit_loop(csound, p, jit, &ofs, g_ksmps,
+                                      &error);
+        if (status == JIT_DONE)
           break;
         if (error > 0 && p->ip != NULL)
           return error;
         /* The interpreter finishes the sample, and the block with it: an
            opcode that jumped is likely to jump at the next sample too. */
-        native = NULL;
-        opstart = status == NATIVE_UDO_RESUME && p->ip != NULL ?
+        jit = NULL;
+        opstart = status == JIT_RESUME && p->ip != NULL ?
           this_instr->pds->nxtp : NULL;
         goto run_chain;
       }
@@ -3125,7 +3125,7 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
         int32_t error = OK;
         opcode_execution_enter(csound, &execution, OPCODE_PERF, this_instr, NULL);
 #ifdef USE_JIT
-        error = run_native_cycle(csound, p, &opstart);
+        error = run_jit_cycle(csound, p, &opstart);
         if (opstart != NULL)
 #endif
         do {
@@ -3205,28 +3205,28 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
 
 #ifdef USE_JIT
 /* The code this call can run with others that have it too, or NULL. */
-static const NATIVE_CODE *find_native_voices(CSOUND *csound, const UOPCODE *p)
+static const JIT_CODE *find_jit_voices(CSOUND *csound, const UOPCODE *p)
 {
   const INSDS *caller = p->h.insdshead;
   if (p->h.perf != (SUBR)useropcd_local_ksmps || p->ip == NULL ||
       caller->ksmps_offset != 0 || caller->ksmps_no_end != 0 ||
       !ATOMIC_GET(p->ip->init_done))
     return NULL;
-  const NATIVE_CODE *native = find_native_udo(csound, p, 1);
-  return native != NULL && native->voices[0] != NULL ? native : NULL;
+  const JIT_CODE *jit = find_jit_code(csound, p, 1);
+  return jit != NULL && jit->voices[0] != NULL ? jit : NULL;
 }
 
 void useropcd_run_voices(CSOUND *csound, UOPCODE **calls, int32_t count,
                          int32_t *errors, OPCODE_EXECUTION *execution)
 {
-  NATIVE_UDO_FRAME frames[NATIVE_MOST_LANES];
-  const NATIVE_CODE *native = NULL;
-  int32_t joined[NATIVE_MAX_VOICES], left = 0;
+  JIT_FRAME frames[JIT_MOST_LANES];
+  const JIT_CODE *jit = NULL;
+  int32_t joined[JIT_MAX_VOICES], left = 0;
   for (int32_t i = 0; i < count; i++) {
-    const NATIVE_CODE *found = find_native_voices(csound, calls[i]);
-    if (native == NULL)
-      native = found;
-    if (found != NULL && found == native)
+    const JIT_CODE *found = find_jit_voices(csound, calls[i]);
+    if (jit == NULL)
+      jit = found;
+    if (found != NULL && found == jit)
       joined[left++] = i;
   }
   /* The ones that are left without company run as usual. */
@@ -3240,8 +3240,8 @@ void useropcd_run_voices(CSOUND *csound, UOPCODE **calls, int32_t count,
     errors[i] = calls[i]->h.perf(csound, calls[i]);
   }
   for (int32_t from = 0, size; from < groups; from += size) {
-    int32_t which = NATIVE_VOICE_SIZES - 1;
-    while (2 << which > groups - from || native->voices[which] == NULL)
+    int32_t which = JIT_VOICE_SIZES - 1;
+    while (2 << which > groups - from || jit->voices[which] == NULL)
       which--;
     size = 2 << which;
     for (int32_t i = 0; i < size; i++) {
@@ -3253,11 +3253,11 @@ void useropcd_run_voices(CSOUND *csound, UOPCODE **calls, int32_t count,
       ip->ksmps_offset = 0;
       ip->ksmps_no_end = 0;
       ip->kcounter += CS_KSMPS;
-      frames[i] = (NATIVE_UDO_FRAME){
+      frames[i] = (JIT_FRAME){
         .csound = csound, .udo = p, .ip = ip, .lclbas = ip->lclbas,
         .ar = p->ar, .end = CS_KSMPS};
     }
-    native->voices[which](frames);
+    jit->voices[which](frames);
     for (int32_t i = 0; i < size; i++) {
       UOPCODE *p = calls[joined[from + i]];
       execution->instrument = p->h.insdshead;
@@ -3372,7 +3372,7 @@ int32_t useropcd_pass_by_copy(CSOUND *csound, UOPCODE *p)
         OPCODE_EXECUTION execution;
         opcode_execution_enter(csound, &execution, OPCODE_PERF, this_instr, NULL);
 #ifdef USE_JIT
-        error = run_native_cycle(csound, p, &opstart);
+        error = run_jit_cycle(csound, p, &opstart);
         if (opstart != NULL)
 #endif
         do {
@@ -3510,7 +3510,7 @@ int32_t useropcd_pass_by_ref(CSOUND *csound, UOPCODE *p)
 #ifdef USE_JIT
   OPDS *next = caller_ip->pds;
   INSDS *body = p->ip;
-  error = run_native_cycle(csound, p, &next);
+  error = run_jit_cycle(csound, p, &next);
   body->pds = NULL;
   if (next != NULL)
     caller_ip->pds = next;
@@ -3958,18 +3958,18 @@ int32_t subinstrset(CSOUND *csound, SUBINST *p){
 }
 
 #ifdef USE_JIT
-/* native_instr_run for a subinstrument. While its opcodes run, the caller's
+/* jit_instr_run for a subinstrument. While its opcodes run, the caller's
    pds stays at the subinstr call. Leaves it at the opcode that the
    interpreter goes on from, or NULL. */
-static int32_t run_native_subinstr(CSOUND *csound, SUBINST *p, OPDS *call,
-                                   int32_t cycles, int32_t *error)
+static int32_t run_jit_subinstr(CSOUND *csound, SUBINST *p, OPDS *call,
+                                int32_t cycles, int32_t *error)
 {
   INSDS *ip = p->ip;
   if (ip == NULL)
     return 0;
   OPDS *first = CS_PDS, *last = (OPDS *) ip;
   CS_PDS = call;
-  int32_t more = native_instr_run(csound, ip, cycles, &last, error);
+  int32_t more = jit_instr_run(csound, ip, cycles, &last, error);
   CS_PDS = last == (OPDS *) ip ? first : last != NULL ? last->nxtp : NULL;
   if (last != (OPDS *) ip)
     ip->pds = NULL;
@@ -4010,7 +4010,7 @@ int32_t subinstr(CSOUND *csound, SUBINST *p)
     ip->kcounter++;
     CS_PDS = (OPDS *) (ip->nxtp);
 #ifdef USE_JIT
-    run_native_subinstr(csound, p, saved_pds, 1, &error);
+    run_jit_subinstr(csound, p, saved_pds, 1, &error);
 #endif
     if (CS_PDS != NULL) {
       CS_PDS->insdshead->pds = NULL;
@@ -4053,8 +4053,8 @@ int32_t subinstr(CSOUND *csound, SUBINST *p)
       ip->kcounter++;
       CS_PDS = (OPDS *) (ip->nxtp);
 #ifdef USE_JIT
-      i += incr * run_native_subinstr(csound, p, saved_pds, (n - i) / incr,
-                                      &error);
+      i += incr * run_jit_subinstr(csound, p, saved_pds, (n - i) / incr,
+                                   &error);
 #endif
       if (CS_PDS != NULL) {
         CS_PDS->insdshead->pds = NULL;

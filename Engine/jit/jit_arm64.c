@@ -1,5 +1,5 @@
 /*
-  native_arm64.c: arm64 code for the native IR.
+  jit_arm64.c: arm64 code for the JIT IR.
 
   This file is part of Csound.
 
@@ -18,7 +18,7 @@
   Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
 */
 
-#include "native_arm64_code.h"
+#include "jit_arm64_code.h"
 #include <stddef.h>
 
 /* The frame is in x0 on entry. x16, x17 and d29 to d31 are scratch, and x18
@@ -61,7 +61,7 @@ static void put_slot(CODE *out, int32_t reg, int32_t offset) {
 }
 
 /* The address of a value's memory. */
-static void put_address(CODE *out, int32_t reg, const NIR_VALUE *value) {
+static void put_address(CODE *out, int32_t reg, const JIR_VALUE *value) {
   int32_t base = LOCALS - out->shift;
   if (value->slot >= 0) {
     put_slot(out, reg, value->slot);
@@ -74,7 +74,7 @@ static void put_address(CODE *out, int32_t reg, const NIR_VALUE *value) {
 }
 
 /* Load or store a value's memory through register t. */
-static void put_local(CODE *out, const NIR_VALUE *value, int32_t t,
+static void put_local(CODE *out, const JIR_VALUE *value, int32_t t,
                       int32_t store) {
   int32_t off = value->offset, base = LOCALS - out->shift;
   int32_t index = value->isBool && t == SCRATCH_X ? SCRATCH_Y : SCRATCH_X;
@@ -98,8 +98,8 @@ static void put_local(CODE *out, const NIR_VALUE *value, int32_t t,
 }
 
 static void put_load(CODE *out, int32_t index, int32_t t) {
-  const NIR_VALUE *value = &out->ir->values[index];
-  if (value->kind == NIR_CONSTANT)
+  const JIR_VALUE *value = &out->ir->values[index];
+  if (value->kind == JIR_CONSTANT)
     put_to(out, A64_LDR_D_LITERAL(t, 0), constant_label(out, index));
   else
     put_local(out, value, t, 0);
@@ -110,7 +110,7 @@ static void put_load(CODE *out, int32_t index, int32_t t) {
 static int32_t operand(CODE *out, int32_t index, int32_t fp, int32_t general) {
   if (index < 0)
     return 0;
-  const NIR_VALUE *value = &out->ir->values[index];
+  const JIR_VALUE *value = &out->ir->values[index];
   if (value->reg >= 0)
     return value->reg;
   int32_t t = value->isBool ? general : fp;
@@ -138,7 +138,7 @@ static int32_t audio(CODE *out, int32_t pointer, int32_t index) {
 
 /* How much a register saves. Going through memory costs most for a value that
    is written, since the next sample waits for it. */
-static int32_t weight(const NIR_VALUE *value) {
+static int32_t weight(const JIR_VALUE *value) {
   return value->uses + 2 * value->defs;
 }
 
@@ -154,15 +154,15 @@ static int32_t take(const uint8_t *order, int32_t count, uint8_t *used) {
 /* Give registers to at most fpLimit and generalLimit values and pointers that
    outlive a sample, best ones first, and to every temporary from its first op
    to its last. Returns NULL, or the limit to lower for want of registers. */
-static int32_t *try_allocate(NIR *ir, int32_t *pointers, int32_t *fpLimit,
+static int32_t *try_allocate(JIR *ir, int32_t *pointers, int32_t *fpLimit,
                              int32_t *generalLimit) {
   uint8_t used[2][32] = {{0}};
   int32_t general = 0;
   for (int32_t i = 0; i < ir->codeCount; i++) {
-    const NIR_INSTR *in = &ir->code[i];
+    const JIR_INSTR *in = &ir->code[i];
     pointers[i] = -1;
-    if ((in->op == NIR_LOAD_INPUT || in->op == NIR_STORE_OUTPUT) &&
-        in->rate == NIR_SAMPLE && general < *generalLimit) {
+    if ((in->op == JIR_LOAD_INPUT || in->op == JIR_STORE_OUTPUT) &&
+        in->rate == JIR_SAMPLE && general < *generalLimit) {
       pointers[i] = take(general_order, GENERAL_REGS, used[1]);
       general++;
     }
@@ -172,10 +172,10 @@ static int32_t *try_allocate(NIR *ir, int32_t *pointers, int32_t *fpLimit,
   for (int32_t isBool = 0; isBool < 2; isBool++) {
     int32_t left = isBool ? *generalLimit - general : *fpLimit;
     for (; left > 0; left--) {
-      NIR_VALUE *best = NULL;
+      JIR_VALUE *best = NULL;
       for (int32_t i = 0; i < ir->valueCount; i++) {
-        NIR_VALUE *value = &ir->values[i];
-        if (value->kind != NIR_TEMPORARY && value->first >= 0 &&
+        JIR_VALUE *value = &ir->values[i];
+        if (value->kind != JIR_TEMPORARY && value->first >= 0 &&
             value->reg < 0 && !value->inMemory && value->isBool == isBool &&
             (best == NULL || weight(value) > weight(best)))
           best = value;
@@ -193,12 +193,12 @@ static int32_t *try_allocate(NIR *ir, int32_t *pointers, int32_t *fpLimit,
   }
   int32_t begin = 0;
   for (int32_t at = 0; at < ir->codeCount; at++) {
-    const NIR_INSTR *in = &ir->code[at];
-    if (in->op == NIR_LOOP_BEGIN) {
+    const JIR_INSTR *in = &ir->code[at];
+    if (in->op == JIR_LOOP_BEGIN) {
       /* Audio pointers get what general registers are free for this loop. */
       begin = at;
-      for (int32_t i = at + 1; ir->code[i].op != NIR_LOOP_END; i++) {
-        if (ir->code[i].op != NIR_LOAD_AUDIO && ir->code[i].op != NIR_STORE_AUDIO)
+      for (int32_t i = at + 1; ir->code[i].op != JIR_LOOP_END; i++) {
+        if (ir->code[i].op != JIR_LOAD_AUDIO && ir->code[i].op != JIR_STORE_AUDIO)
           continue;
         int32_t j = at + 1;
         while (pointers[j] < 0 || ir->code[j].arg != ir->code[i].arg)
@@ -208,12 +208,12 @@ static int32_t *try_allocate(NIR *ir, int32_t *pointers, int32_t *fpLimit,
       }
       continue;
     }
-    if (in->op == NIR_LOOP_END) {
+    if (in->op == JIR_LOOP_END) {
       for (int32_t i = begin + 1; i < at; i++) {
         const int32_t read[2] = {ir->code[i].a, ir->code[i].b};
         if (pointers[i] >= 0) used[1][pointers[i]] = 0;
         for (int32_t j = 0; j < 2; j++)
-          if (read[j] >= 0 && ir->values[read[j]].kind == NIR_TEMPORARY &&
+          if (read[j] >= 0 && ir->values[read[j]].kind == JIR_TEMPORARY &&
               ir->values[read[j]].last == at)
             used[0][ir->values[read[j]].reg] = 0;
       }
@@ -223,13 +223,13 @@ static int32_t *try_allocate(NIR *ir, int32_t *pointers, int32_t *fpLimit,
     /* Inputs are read before the result is written, so a result can take the
        register of an input that ends here. */
     for (int32_t j = 0; j < 3; j++) {
-      const NIR_VALUE *value = operands[j] < 0 ? NULL : &ir->values[operands[j]];
-      if (value != NULL && value->kind == NIR_TEMPORARY && value->last == at &&
+      const JIR_VALUE *value = operands[j] < 0 ? NULL : &ir->values[operands[j]];
+      if (value != NULL && value->kind == JIR_TEMPORARY && value->last == at &&
           value->first != at)
         used[value->isBool][value->reg] = 0;
     }
-    NIR_VALUE *result = in->dst < 0 ? NULL : &ir->values[in->dst];
-    if (result == NULL || result->kind != NIR_TEMPORARY || result->first != at)
+    JIR_VALUE *result = in->dst < 0 ? NULL : &ir->values[in->dst];
+    if (result == NULL || result->kind != JIR_TEMPORARY || result->first != at)
       continue;
     result->reg = result->isBool ? take(general_order, GENERAL_REGS, used[1])
                                  : take(fp_order, FP_REGS, used[0]);
@@ -241,24 +241,24 @@ static int32_t *try_allocate(NIR *ir, int32_t *pointers, int32_t *fpLimit,
   return NULL;
 }
 
-static int32_t allocate(NIR *ir, int32_t *pointers) {
+static int32_t allocate(JIR *ir, int32_t *pointers) {
   int32_t fpLimit = ir->calls ? SAVED_FP_REGS : FP_REGS;
   int32_t generalLimit = ir->calls ? 0 : GENERAL_REGS;
   int32_t *over;
   while ((over = try_allocate(ir, pointers, &fpLimit, &generalLimit)) != NULL)
     if (--*over < 0)
-      return native_ir_reject(ir, "an expression needs too many registers");
+      return jit_ir_reject(ir, "an expression needs too many registers");
   return 1;
 }
 
-static int32_t condition(NIR_OP op) { /* false when either side is NaN,
+static int32_t condition(JIR_OP op) { /* false when either side is NaN,
                                          except for != */
   switch (op) {
-  case NIR_GT: return A64_GT;
-  case NIR_GE: return A64_GE;
-  case NIR_LT: return A64_MI;
-  case NIR_LE: return A64_LS;
-  case NIR_EQ: return A64_EQ;
+  case JIR_GT: return A64_GT;
+  case JIR_GE: return A64_GE;
+  case JIR_LT: return A64_MI;
+  case JIR_LE: return A64_LS;
+  case JIR_EQ: return A64_EQ;
   default:     return A64_NE;
   }
 }
@@ -326,9 +326,9 @@ static void put_call(CODE *out, int32_t offset) {
 /* The samples of an audio loop, two at a time or one. */
 static void put_loop_body(CODE *out, int32_t begin, const int32_t *pointers,
                           int32_t two) {
-  const NIR *ir = out->ir;
-  for (int32_t i = begin + 1; ir->code[i].op != NIR_LOOP_END; i++) {
-    const NIR_INSTR *in = &ir->code[i];
+  const JIR *ir = out->ir;
+  for (int32_t i = begin + 1; ir->code[i].op != JIR_LOOP_END; i++) {
+    const JIR_INSTR *in = &ir->code[i];
     int32_t d = in->dst >= 0 ? ir->values[in->dst].reg : 0;
     int32_t a = in->a >= 0 ? ir->values[in->a].reg : 0;
     int32_t b = in->b >= 0 ? ir->values[in->b].reg : 0;
@@ -338,18 +338,18 @@ static void put_loop_body(CODE *out, int32_t begin, const int32_t *pointers,
       put_address(out, pointer, &ir->values[in->arg]);
     }
     switch (in->op) {
-    case NIR_LOAD_AUDIO:
+    case JIR_LOAD_AUDIO:
       put(out, two ? A64_LDR_Q_X(d, pointer, INDEX)
                    : A64_LDR_D_X(d, pointer, INDEX));
       break;
-    case NIR_STORE_AUDIO:
+    case JIR_STORE_AUDIO:
       put(out, two ? A64_STR_Q_X(a, pointer, INDEX)
                    : A64_STR_D_X(a, pointer, INDEX));
       break;
-    case NIR_ADD:
+    case JIR_ADD:
       put(out, two ? A64_FADD_2D(d, a, b) : A64_FADD(d, a, b));
       break;
-    case NIR_SUB:
+    case JIR_SUB:
       put(out, two ? A64_FSUB_2D(d, a, b) : A64_FSUB(d, a, b));
       break;
     default:
@@ -368,17 +368,17 @@ static void end_skip(CODE *out, size_t from) {
 }
 
 static void put_audio_loop(CODE *out, int32_t begin, const int32_t *pointers) {
-  const NIR *ir = out->ir;
+  const JIR *ir = out->ir;
   int32_t frame = FRAME - out->shift;
-  for (int32_t i = begin + 1; ir->code[i].op != NIR_LOOP_END; i++) {
+  for (int32_t i = begin + 1; ir->code[i].op != JIR_LOOP_END; i++) {
     int32_t first = pointers[i] >= 0;
     for (int32_t j = begin + 1; j < i; j++)
       if (pointers[j] == pointers[i]) first = 0;
     if (first)
       put_address(out, pointers[i], &ir->values[ir->code[i].arg]);
   }
-  put(out, A64_LDR_X(INDEX, frame, offsetof(NATIVE_UDO_FRAME, firstByte)));
-  put(out, A64_LDR_X(LOOP_END, frame, offsetof(NATIVE_UDO_FRAME, endByte)));
+  put(out, A64_LDR_X(INDEX, frame, offsetof(JIT_FRAME, firstByte)));
+  put(out, A64_LDR_X(LOOP_END, frame, offsetof(JIT_FRAME, endByte)));
   /* pairs, while index <= end - 16 */
   put(out, A64_SUB_IMM(LOOP_END, LOOP_END, 16));
   put(out, A64_CMP_X(INDEX, LOOP_END));
@@ -406,25 +406,25 @@ static void put_zeros(CODE *out, int32_t pointer) {
   put(out, A64_B(-4));
 }
 
-static void put_clear_edges(CODE *out, const NIR_VALUE *value) {
+static void put_clear_edges(CODE *out, const JIR_VALUE *value) {
   int32_t frame = FRAME - out->shift, pointer = LOOP_END;
-  put(out, A64_LDR_X(SCRATCH_X, frame, offsetof(NATIVE_UDO_FRAME, edges)));
+  put(out, A64_LDR_X(SCRATCH_X, frame, offsetof(JIT_FRAME, edges)));
   size_t whole = put_skip(out, A64_CBZ_X(SCRATCH_X, 0));
   put_address(out, pointer, value);
   put(out, A64_MOVZ(SCRATCH_X, 0, 0));
-  put(out, A64_LDR_X(SCRATCH_Y, frame, offsetof(NATIVE_UDO_FRAME, firstByte)));
+  put(out, A64_LDR_X(SCRATCH_Y, frame, offsetof(JIT_FRAME, firstByte)));
   put_zeros(out, pointer);
-  put(out, A64_LDR_X(SCRATCH_X, frame, offsetof(NATIVE_UDO_FRAME, endByte)));
-  put(out, A64_LDR_X(SCRATCH_Y, frame, offsetof(NATIVE_UDO_FRAME, blockBytes)));
+  put(out, A64_LDR_X(SCRATCH_X, frame, offsetof(JIT_FRAME, endByte)));
+  put(out, A64_LDR_X(SCRATCH_Y, frame, offsetof(JIT_FRAME, blockBytes)));
   put_zeros(out, pointer);
   end_skip(out, whole);
 }
 
-static void put_first_sample(CODE *out, int32_t d, const NIR_VALUE *value) {
+static void put_first_sample(CODE *out, int32_t d, const JIR_VALUE *value) {
   int32_t frame = FRAME - out->shift, pointer = LOOP_END;
   put(out, A64_FZERO(d));
-  put(out, A64_LDR_X(SCRATCH_X, frame, offsetof(NATIVE_UDO_FRAME, firstByte)));
-  put(out, A64_LDR_X(SCRATCH_Y, frame, offsetof(NATIVE_UDO_FRAME, endByte)));
+  put(out, A64_LDR_X(SCRATCH_X, frame, offsetof(JIT_FRAME, firstByte)));
+  put(out, A64_LDR_X(SCRATCH_Y, frame, offsetof(JIT_FRAME, endByte)));
   put(out, A64_CMP_X(SCRATCH_X, SCRATCH_Y));
   size_t empty = put_skip(out, A64_B_COND(A64_HS, 0));
   put_address(out, pointer, value);
@@ -433,63 +433,63 @@ static void put_first_sample(CODE *out, int32_t d, const NIR_VALUE *value) {
 }
 
 static void put_operation(CODE *out, int32_t i, const int32_t *pointers) {
-  const NIR *ir = out->ir;
-  const NIR_INSTR *in = &ir->code[i];
-  const NIR_VALUE *result = in->dst >= 0 ? &ir->values[in->dst] : NULL;
+  const JIR *ir = out->ir;
+  const JIR_INSTR *in = &ir->code[i];
+  const JIR_VALUE *result = in->dst >= 0 ? &ir->values[in->dst] : NULL;
   /* b first: loading it can need x16 */
   int32_t b = operand(out, in->b, SCRATCH_B, SCRATCH_Y);
   int32_t a = operand(out, in->a, SCRATCH_A, SCRATCH_X);
   int32_t d = result == NULL ? 0 : result->reg >= 0 ? result->reg
               : result->isBool ? SCRATCH_X : SCRATCH_A;
   switch (in->op) {
-  case NIR_MOVE:
+  case JIR_MOVE:
     if (result->reg < 0) d = a; /* store the source itself */
     else if (d != a) put(out, A64_FMOV(d, a));
     break;
-  case NIR_ADD: put(out, A64_FADD(d, a, b)); break;
-  case NIR_SUB: put(out, A64_FSUB(d, a, b)); break;
-  case NIR_MUL: put(out, A64_FMUL(d, a, b)); break;
-  case NIR_DIV: put(out, A64_FDIV(d, a, b)); break;
-  case NIR_FINITE_OR: /* a - a is NaN unless a is finite */
+  case JIR_ADD: put(out, A64_FADD(d, a, b)); break;
+  case JIR_SUB: put(out, A64_FSUB(d, a, b)); break;
+  case JIR_MUL: put(out, A64_FMUL(d, a, b)); break;
+  case JIR_DIV: put(out, A64_FDIV(d, a, b)); break;
+  case JIR_FINITE_OR: /* a - a is NaN unless a is finite */
     put(out, A64_FSUB(SCRATCH_D, a, a));
     put(out, A64_FCMP(SCRATCH_D, SCRATCH_D));
     put(out, A64_FCSEL(d, a, b, A64_VC));
     break;
-  case NIR_AND:
-  case NIR_OR:
+  case JIR_AND:
+  case JIR_OR:
     put(out, A64_CMP_W0(a));
-    put(out, in->op == NIR_AND ? A64_CCMP_W0(b, 4, A64_NE)
+    put(out, in->op == JIR_AND ? A64_CCMP_W0(b, 4, A64_NE)
                                : A64_CCMP_W0(b, 0, A64_EQ));
     put(out, A64_CSET_W(d, A64_NE));
     break;
-  case NIR_NOT:
+  case JIR_NOT:
     put(out, A64_CMP_W0(a));
     put(out, A64_CSET_W(d, A64_EQ));
     break;
-  case NIR_LOAD_INPUT: {
+  case JIR_LOAD_INPUT: {
     int32_t from = audio(out, pointers[i], in->arg);
-    put(out, in->rate == NIR_BLOCK
+    put(out, in->rate == JIR_BLOCK
                  ? A64_LDR_D(d, from, 0)
                  : A64_LDR_D_LSL3(d, from, SAMPLE - out->shift));
     break;
   }
-  case NIR_STORE_OUTPUT:
+  case JIR_STORE_OUTPUT:
     put(out, A64_STR_D_LSL3(a, audio(out, pointers[i], in->arg),
                             SAMPLE - out->shift));
     break;
-  case NIR_CALL: put_call(out, in->arg); break;
-  case NIR_SPLAT: put(out, A64_DUP_2D(d, a)); break;
-  case NIR_CLEAR_EDGES:
+  case JIR_CALL: put_call(out, in->arg); break;
+  case JIR_SPLAT: put(out, A64_DUP_2D(d, a)); break;
+  case JIR_CLEAR_EDGES:
     put_clear_edges(out, &ir->values[in->arg]);
     break;
-  case NIR_FIRST_SAMPLE:
+  case JIR_FIRST_SAMPLE:
     put_first_sample(out, d, &ir->values[in->arg]);
     break;
-  case NIR_MAY_JUMP: break;
-  case NIR_LABEL: out->labels[in->arg] = out->count; break;
-  case NIR_JUMP: put_to(out, A64_B(0), in->arg); break;
-  case NIR_JUMP_IF: put_to(out, A64_CBNZ_W(a, 0), in->arg); break;
-  case NIR_JUMP_IF_NOT: put_to(out, A64_CBZ_W(a, 0), in->arg); break;
+  case JIR_MAY_JUMP: break;
+  case JIR_LABEL: out->labels[in->arg] = out->count; break;
+  case JIR_JUMP: put_to(out, A64_B(0), in->arg); break;
+  case JIR_JUMP_IF: put_to(out, A64_CBNZ_W(a, 0), in->arg); break;
+  case JIR_JUMP_IF_NOT: put_to(out, A64_CBZ_W(a, 0), in->arg); break;
   default: /* comparison */
     put(out, A64_FCMP(a, b));
     put(out, A64_CSET_W(d, condition(in->op)));
@@ -500,18 +500,18 @@ static void put_operation(CODE *out, int32_t i, const int32_t *pointers) {
 
 /* Compare and branch on the flags, when only the branch reads the result. */
 static int32_t put_compare_and_branch(CODE *out, int32_t i) {
-  const NIR *ir = out->ir;
-  const NIR_INSTR *in = &ir->code[i], *next = in + 1;
-  if (in->op < NIR_GT || in->op > NIR_NE || i + 1 == ir->codeCount ||
-      ir->values[in->dst].kind != NIR_TEMPORARY ||
+  const JIR *ir = out->ir;
+  const JIR_INSTR *in = &ir->code[i], *next = in + 1;
+  if (in->op < JIR_GT || in->op > JIR_NE || i + 1 == ir->codeCount ||
+      ir->values[in->dst].kind != JIR_TEMPORARY ||
       ir->values[in->dst].uses != 1 || next->a != in->dst ||
-      (next->op != NIR_JUMP_IF && next->op != NIR_JUMP_IF_NOT))
+      (next->op != JIR_JUMP_IF && next->op != JIR_JUMP_IF_NOT))
     return 0;
   int32_t b = operand(out, in->b, SCRATCH_B, SCRATCH_Y);
   int32_t a = operand(out, in->a, SCRATCH_A, SCRATCH_X);
   int32_t cond = condition(in->op);
   put(out, A64_FCMP(a, b));
-  put_to(out, A64_B_COND(next->op == NIR_JUMP_IF ? cond : cond ^ 1, 0),
+  put_to(out, A64_B_COND(next->op == JIR_JUMP_IF ? cond : cond ^ 1, 0),
          next->arg);
   return 1;
 }
@@ -521,9 +521,9 @@ static void put_frame_load(CODE *out, int32_t reg, size_t offset) {
 }
 
 static void put_code(CODE *out, const int32_t *pointers) {
-  const NIR *ir = out->ir;
+  const JIR *ir = out->ir;
   int32_t sample = SAMPLE - out->shift, fp = 0;
-  int32_t repeats = ir->shape == NATIVE_SAMPLE_LOOP;
+  int32_t repeats = ir->shape == JIT_SAMPLE_LOOP;
   for (int32_t i = 0; i < ir->valueCount; i++)
     if (!ir->values[i].isBool && ir->values[i].reg >= 8 &&
         ir->values[i].reg <= 15)
@@ -531,25 +531,25 @@ static void put_code(CODE *out, const int32_t *pointers) {
   put_saves(out, fp, 0);
   if (ir->calls) {
     put(out, A64_MOV_X(FRAME, 0));
-    put_frame_load(out, ENGINE, offsetof(NATIVE_UDO_FRAME, csound));
-    put_frame_load(out, INSTANCE, offsetof(NATIVE_UDO_FRAME, ip));
-    put_frame_load(out, UDO, offsetof(NATIVE_UDO_FRAME, udo));
+    put_frame_load(out, ENGINE, offsetof(JIT_FRAME, csound));
+    put_frame_load(out, INSTANCE, offsetof(JIT_FRAME, ip));
+    put_frame_load(out, UDO, offsetof(JIT_FRAME, udo));
     if (repeats)
-      put_frame_load(out, SPIN_STEP, offsetof(NATIVE_UDO_FRAME, spinStep));
+      put_frame_load(out, SPIN_STEP, offsetof(JIT_FRAME, spinStep));
   }
-  put_frame_load(out, LOCALS, offsetof(NATIVE_UDO_FRAME, lclbas));
+  put_frame_load(out, LOCALS, offsetof(JIT_FRAME, lclbas));
   if (repeats) {
-    put_frame_load(out, ARGS, offsetof(NATIVE_UDO_FRAME, ar));
-    put_frame_load(out, SAMPLE, offsetof(NATIVE_UDO_FRAME, sample));
-    put_frame_load(out, STOP, offsetof(NATIVE_UDO_FRAME, end));
+    put_frame_load(out, ARGS, offsetof(JIT_FRAME, ar));
+    put_frame_load(out, SAMPLE, offsetof(JIT_FRAME, sample));
+    put_frame_load(out, STOP, offsetof(JIT_FRAME, end));
   }
   for (int32_t i = 0; i < ir->valueCount; i++)
-    if (ir->values[i].kind != NIR_TEMPORARY && ir->values[i].reg >= 0)
+    if (ir->values[i].kind != JIR_TEMPORARY && ir->values[i].reg >= 0)
       put_load(out, i, ir->values[i].reg);
   for (int32_t i = 0; i < ir->codeCount; i++) {
-    if (pointers[i] >= 0 && ir->code[i].op < NIR_CALL)
+    if (pointers[i] >= 0 && ir->code[i].op < JIR_CALL)
       put_argument(out, pointers[i], ir->code[i].arg);
-    if (native_ir_hoisted(ir, &ir->code[i]))
+    if (jit_ir_hoisted(ir, &ir->code[i]))
       put_operation(out, i, pointers);
   }
 
@@ -560,11 +560,11 @@ static void put_code(CODE *out, const int32_t *pointers) {
     put(out, A64_STR_X(SCRATCH_X, INSTANCE, offsetof(INSDS, kcounter)));
   }
   for (int32_t i = 0; i < ir->codeCount; i++) {
-    if (native_ir_hoisted(ir, &ir->code[i]))
+    if (jit_ir_hoisted(ir, &ir->code[i]))
       continue;
-    if (ir->code[i].op == NIR_LOOP_BEGIN) {
+    if (ir->code[i].op == JIR_LOOP_BEGIN) {
       put_audio_loop(out, i, pointers);
-      while (ir->code[i].op != NIR_LOOP_END) i++;
+      while (ir->code[i].op != JIR_LOOP_END) i++;
     } else if (put_compare_and_branch(out, i))
       i++;
     else
@@ -585,29 +585,29 @@ static void put_code(CODE *out, const int32_t *pointers) {
   }
 
   if (ir->calls) { /* the exits meet with the status in OPCODE */
-    put(out, A64_MOVZ(OPCODE, NATIVE_UDO_DONE, 0));
+    put(out, A64_MOVZ(OPCODE, JIT_DONE, 0));
     put(out, A64_B(5));
     out->labels[error_exit(out)] = out->count;
-    put(out, A64_STR_W(0, FRAME, offsetof(NATIVE_UDO_FRAME, error)));
-    put(out, A64_MOVZ(OPCODE, NATIVE_UDO_ERROR, 0));
+    put(out, A64_STR_W(0, FRAME, offsetof(JIT_FRAME, error)));
+    put(out, A64_MOVZ(OPCODE, JIT_ERROR, 0));
     put(out, A64_B(2));
     out->labels[resume_exit(out)] = out->count;
-    put(out, A64_MOVZ(OPCODE, NATIVE_UDO_RESUME, 0));
-    put(out, A64_STR_X(SAMPLE, FRAME, offsetof(NATIVE_UDO_FRAME, sample)));
+    put(out, A64_MOVZ(OPCODE, JIT_RESUME, 0));
+    put(out, A64_STR_X(SAMPLE, FRAME, offsetof(JIT_FRAME, sample)));
   }
   for (int32_t i = 0; i < ir->valueCount; i++) {
-    const NIR_VALUE *value = &ir->values[i];
-    if (value->kind == NIR_MEMORY && value->defs > 0 && value->reg >= 0)
+    const JIR_VALUE *value = &ir->values[i];
+    if (value->kind == JIR_MEMORY && value->defs > 0 && value->reg >= 0)
       put_local(out, value, value->reg, 1);
   }
-  put(out, ir->calls ? A64_MOV_X(0, OPCODE) : A64_MOVZ(0, NATIVE_UDO_DONE, 0));
+  put(out, ir->calls ? A64_MOV_X(0, OPCODE) : A64_MOVZ(0, JIT_DONE, 0));
   put_saves(out, fp, 1);
   put(out, A64_RET);
 
   if (out->count & 1)
     put(out, 0);
   for (int32_t i = 0; i < ir->valueCount; i++) {
-    if (ir->values[i].kind != NIR_CONSTANT || ir->values[i].first < 0)
+    if (ir->values[i].kind != JIR_CONSTANT || ir->values[i].first < 0)
       continue;
     uint32_t words[2];
     memcpy(words, &ir->values[i].number, sizeof(words));
@@ -617,9 +617,9 @@ static void put_code(CODE *out, const int32_t *pointers) {
   }
 }
 
-uint32_t *native_arm64_emit(CSOUND *csound, NIR *ir, size_t *count) {
+uint32_t *jit_arm64_emit(CSOUND *csound, JIR *ir, size_t *count) {
   if (sizeof(cs_float) != 8) {
-    native_ir_reject(ir, "this build uses single precision");
+    jit_ir_reject(ir, "this build uses single precision");
     return NULL;
   }
   CODE out = {.csound = csound, .ir = ir, .shift = ir->calls ? 0 : LEAF_SHIFT};

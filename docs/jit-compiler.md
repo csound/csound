@@ -1,4 +1,4 @@
-# Native UDO compiler
+# JIT compiler for UDOs and instruments
 
 Status: steps 1 to 5 below are implemented, experimental and off by default.
 Written 26 December 2026 against `b1896aea6`.
@@ -9,7 +9,7 @@ macOS. Everything else keeps running in the interpreter.
 
 Step 1, the spike, asked whether a small in-tree code generator can get most of
 the speed of compiled C while matching the interpreter exactly. It can. Step 2
-lets a compiled UDO use any opcode, by calling the ones that have no native
+lets a compiled UDO use any opcode, by calling the ones that have no inline
 version. Step 3 drops the `setksmps 1` requirement, and accepts any argument types.
 Step 4 compiles whole instruments the same way. Step 5 runs a UDO for up to eight
 notes at a time.
@@ -21,21 +21,21 @@ notes at a time.
 Apple M3 Pro, the filter described below, ns per voice-sample. Each range is the
 fastest to slowest of five runs of four voices.
 
-| `ksmps` | Interpreter | Native |
+| `ksmps` | Interpreter | Compiled |
 | ---: | ---: | ---: |
 | 10 | 37.7 to 38.8 | 5.1 to 5.4 |
 | 64 | 36.9 to 40.6 | 5.4 |
 | 128 | 35.2 to 36.0 | 5.0 to 5.2 |
 
 At 64 that is about 7 times faster. The same filter in C took 6.1 to 6.2 in an
-earlier session. Native code can win here because clang turned the clamp into a
+earlier session. Compiled code can win here because clang turned the clamp into a
 conditional select, which every sample waits for, while ours branches and this
 test never takes the clamp. Don't expect it to beat clang in general.
 
 UDOs that call opcodes gain less, because the calls themselves still cost the
 same. At `ksmps` 64, two sets of five runs:
 
-| UDO body | Interpreter | Native | Faster |
+| UDO body | Interpreter | Compiled | Faster |
 | --- | ---: | ---: | ---: |
 | Filter with `tanh` instead of the clamp: 1 call | 33.1 to 35.0 | 12.4 to 14.2 | 2.6 times |
 | That, plus `portk`, a division and a global: 4 calls | 48.7 to 51.0 | 17.0 to 19.4 | 2.8 times |
@@ -49,11 +49,11 @@ Compiling the filter, which has two of the shapes described below, costs about 1
 ### Other block sizes
 
 UDOs without `setksmps`, ns per voice-sample. Each range covers five runs of eight UDO
-calls in one instrument, alternating between interpreted and native, and the last
+calls in one instrument, alternating between interpreted and compiled, and the last
 column compares the medians. Other programs were running, so small differences mean
 little.
 
-| UDO body | Style | `ksmps` | Interpreter | Native | Faster |
+| UDO body | Style | `ksmps` | Interpreter | Compiled | Faster |
 | --- | --- | ---: | ---: | ---: | ---: |
 | 10 audio operations | old | 1 | 42.5 to 46.0 | 16.9 to 17.8 | 2.5 times |
 | | old | 10 | 6.1 to 11.9 | 4.0 to 5.8 | 1.6 times |
@@ -87,7 +87,7 @@ of them, in 339 files. 57 of those get the fast `setksmps 1` loop.
 Sixteen notes of one instrument, measured the same way. Each includes its
 `oscili` and `out`, which are opcode calls.
 
-| Instrument | `ksmps` | Interpreter | Native | Faster |
+| Instrument | `ksmps` | Interpreter | Compiled | Faster |
 | --- | ---: | ---: | ---: | ---: |
 | The filter, with `setksmps 1` | 64 | 40.2 to 41.9 | 9.0 to 10.4 | 4.5 times |
 | 10 audio operations | 1 | 46.0 to 47.4 | 17.2 to 18.7 | 2.6 times |
@@ -110,9 +110,9 @@ to the start.
 
 One instrument with an `oscili`, the UDO and `out`, at `ksmps` 64. The figures are ns
 per voice-sample for the UDO call alone: the fastest of five runs, less the fastest
-without the call. Native medians were up to 23% higher.
+without the call. Compiled medians were up to 23% higher.
 
-| Notes | Filter, interpreter | Filter, native | Ladder, interpreter | Ladder, native |
+| Notes | Filter, interpreter | Filter, compiled | Ladder, interpreter | Ladder, compiled |
 | ---: | ---: | ---: | ---: | ---: |
 | 1 | 36.6 | 5.2 | 80.4 | 15.3 |
 | 2 | 37.1 | 3.4 | 80.9 | 8.5 |
@@ -264,7 +264,7 @@ zero, if the opcode does that. Globals keep theirs, as in the interpreter.
 variables, and the engine points each opcode's arguments there. Compiled code
 finds these, plus globals and p-fields, through the argument pointers of an
 opcode that uses them. Two names can then mean the same memory. So at init, and
-again after an opcode object rebinds its arguments, `native_udo_bind` checks that
+again after an opcode object rebinds its arguments, `jit_bind` checks that
 
 - every pointer is where the code expects it,
 - each variable has the same address in all opcodes that use it, and
@@ -283,7 +283,7 @@ An instrument is a UDO body without a caller, so it uses the same shapes. In the
 sample loop shape there is no input or output to handle, only the block's clock
 and channels.
 
-`native_instr_run` is the one entry point. Four loops call it just before their
+`jit_instr_run` is the one entry point. Four loops call it just before their
 own loop over the opcodes:
 
 | Loop | Runs |
@@ -302,7 +302,7 @@ Differences from a UDO:
 
 - **Argument pointers never move.** The checks on them run when an instance is
   allocated, not at every init. If one fails, the template's code is dropped.
-- **The debugger** has its own loop, which is not touched. `native_instr_run` also
+- **The debugger** has its own loop, which is not touched. `jit_instr_run` also
   does nothing while a debugger is attached.
 - **Size.** Instruments can be long, so looking up a variable takes the same time
   however many there are. Past 16,384 values, the instrument is interpreted.
@@ -319,13 +319,13 @@ UDOs with a sample loop that calls no opcodes, uses no globals or p-fields and h
 no loops of its own.
 
 **Branches become masks.** Two notes in one register can't take different branches.
-`native_ir_mask` turns a branch into a mask of the notes that take it, runs both
+`jit_ir_mask` turns a branch into a mask of the notes that take it, runs both
 sides, and lets each write change only the notes it applies to. If a branch passes
 over more than eight operations, the code tests whether any note of the pair needs
 them. Running both sides is safe because no compiled operation can fail.
 
 **Notes run in steps.** The UDO call is in the middle of the instrument, so
-`native_voices.c` cuts the instrument at each such call:
+`jit_voices.c` cuts the instrument at each such call:
 
 ```text
 before     note 1, note 2, note 3 ...     one after another
@@ -345,7 +345,7 @@ This changes the order in which opcodes run, so the result must not depend on it
 
 If any opcode could do more, such as write a table, use a channel or a shared random
 sequence, or stop a note, the notes run one by one as before. The opcodes known to
-be safe are a list of names in `native_voices.c`, checked against the dependency
+be safe are a list of names in `jit_voices.c`, checked against the dependency
 flags in `interlocks.h`. It holds about 130 common ones. Adding to it is easy, but an
 opcode with hidden shared state would change the output without any error.
 
@@ -364,10 +364,10 @@ the sample loop between them gets an alternative. This is the sample loop shape:
 
 ```c
 do {
-  if (native != NULL) {
-    status = run_native_loop(csound, p, native, &ofs, g_ksmps, &error);
-    if (status == NATIVE_UDO_DONE) break;
-    native = NULL;             /* the interpreter finishes this block */
+  if (jit != NULL) {
+    status = run_jit_loop(csound, p, jit, &ofs, g_ksmps, &error);
+    if (status == JIT_DONE) break;
+    jit = NULL;                /* the interpreter finishes this block */
     opstart = /* the opcode to go on from */;
     goto run_chain;
   }
@@ -375,7 +375,7 @@ do {
 } while (...);
 ```
 
-For the other shapes, `run_native_cycle` runs just before the interpreter's own
+For the other shapes, `run_jit_cycle` runs just before the interpreter's own
 loop over the opcodes, in all three functions. It returns the opcode the
 interpreter should go on from, or none if the chain is done.
 
@@ -415,7 +415,7 @@ it to the compiling thread, which means settling the offsets before the merge.
 
 ## What compiles
 
-These have native versions. Match on the `perf` function pointer, as
+These become inline code. Match on the `perf` function pointer, as
 `copy_perf_pair` does, not on opcode names.
 
 | Group | Functions |
@@ -477,7 +477,7 @@ between its first and last use. Otherwise the interpreter might need it.
 
 **Upkeep.** Opcodes can read `kcounter`, `spin` and `spout`, so code with calls
 updates them for every sample. Code without calls leaves them alone, and
-`run_native_loop` adds the samples to `kcounter` at the end.
+`run_jit_loop` adds the samples to `kcounter` at the end.
 
 **Inputs.** Without calls, a k-rate input that the body doesn't write is loaded
 once per block. With calls it is loaded for every sample, since an opcode might
@@ -493,7 +493,7 @@ operations in the same order.
   then `fadd` is correct and `fmadd` is not.
 - **`a()` is not a copy.** `a.k` is `interp`, which computes
   `prev + (x - prev)` and keeps `prev` in its opcode struct. It also has a
-  first-call flag and a check for non-finite values. The native version does all
+  first-call flag and a check for non-finite values. The inline code does all
   of this and stores the state back.
 - **Not a number.** `kcgoto` and `kngoto` test a stored result, so a comparison
   with NaN counts as false. The arm64 condition has to be chosen to match.
@@ -513,17 +513,17 @@ tests therefore compare against the same build on the same machine.
 
 ## The compiler
 
-| File in `Engine/native/` | Job |
+| File in `Engine/jit/` | Job |
 | --- | --- |
-| `native_udo.c` | Entry point and ownership |
-| `native_ir.c` | Eligibility, opcode list to IR, what stays in memory, text dump |
-| `native_voices.c` | Which notes can run together, and running them |
-| `native_arm64.c` | IR to arm64 instructions, register choice |
-| `native_arm64_voices.c` | The same for several notes |
-| `native_arm64_code.h` | Code buffer and labels, shared by those two |
-| `native_arm64_encode.h` | Instruction encodings |
-| `native_c.c` | IR to C source, for tests only |
-| `native_mem.c` | Executable memory |
+| `jit.c` | Entry point and ownership |
+| `jit_ir.c` | Eligibility, opcode list to IR, what stays in memory, text dump |
+| `jit_voices.c` | Which notes can run together, and running them |
+| `jit_arm64.c` | IR to arm64 instructions, register choice |
+| `jit_arm64_voices.c` | The same for several notes |
+| `jit_arm64_code.h` | Code buffer and labels, shared by those two |
+| `jit_arm64_encode.h` | Instruction encodings |
+| `jit_c.c` | IR to C source, for tests only |
+| `jit_mem.c` | Executable memory |
 
 **IR.** A flat list over numbered values: `load_input`, `store_output`, `move`,
 `add`, `sub`, `mul`, `div`, `finite_or`, comparisons, logic, `call`, `label`,
@@ -639,13 +639,13 @@ if the speed target is missed after checking the generated loop against clang's.
 
 ## Engine bugs found along the way
 
-Both are in the interpreter, with native code off. They are not fixed on this
+Both are in the interpreter, with the compiler off. They are not fixed on this
 branch, and belong in changes of their own.
 
 - **`turnoff` in a subinstrument crashes.** `subinstr` in `Engine/udo.c` sets the
   subinstrument's `pds` to NULL before each opcode, and `turnoff` follows it.
   Reproduce with an instrument that calls `turnoff` after a few cycles, run by
-  `subinstr`. Native code sets `pds`, so it hides the crash.
+  `subinstr`. Compiled code sets `pds`, so it hides the crash.
 - **Instances run by `perf` with a local `setksmps` write audio to the wrong
   place.** `perf_instance` in `OOps/inst_ops.c` moves `spout` on by
   `nchnls * ksmps` for each local block. It should be `ksmps`, and `inchnls *

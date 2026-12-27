@@ -12,7 +12,7 @@
 - [Instance variables](instance-variables.md)
 - [JSON opcodes](json-opcodes.md)
 - [Memory playback](memplay.md)
-- [Native UDO compiler](native-udo-compiler.md)
+- [JIT compiler for UDOs and instruments](jit-compiler.md)
 
 The `examples/` folder holds sample `.csoundrc` files for Unix and Windows.
 `csound_system_documentation/` holds the system documentation sources.

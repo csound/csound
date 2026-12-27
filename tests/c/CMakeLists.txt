@@ -174,7 +174,7 @@ if(BUILD_TESTS)
     endif()
 
     if(USE_JIT)
-        target_sources(unittests PRIVATE native_udo_test.cpp)
+        target_sources(unittests PRIVATE jit_test.cpp)
     endif()
 
     if(REQUIRE_PTHREADS)

@@ -40,7 +40,7 @@
 #include "namedins.h"
 #include "udo.h"
 #ifdef USE_JIT
-#include "native_udo.h"
+#include "jit.h"
 #endif
 #include "aops.h"
 #include "entry.h"
@@ -1469,7 +1469,7 @@ void free_instrtxt(CSOUND *csound, INSTRTXT *instrtxt) {
   INSTRTXT *ip = instrtxt;
   INSDS *active = ip->instance;
 #ifdef USE_JIT
-  native_udo_free_template(csound, instrtxt);
+  jit_free_template(csound, instrtxt);
 #endif
   while (active != NULL) { /* remove instance memory */
     INSDS *nxt = active->nxtinstance;
@@ -2201,11 +2201,11 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
     instr_prep(csound, current, current_state);
     csoundRecalculateVarPoolMemory(csound, current->varPool);
 #ifdef USE_JIT
-    native_udo_compile(csound, current);
+    jit_compile(csound, current);
 #endif
   }
 #ifdef USE_JIT
-  native_udo_plan(csound, engineState->instxtanchor.nxtinstxt);
+  jit_plan(csound, engineState->instxtanchor.nxtinstxt);
 #endif
   /* now we need to patch up instr order */
   end = current_state->maxinsno;
@@ -2996,11 +2996,11 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
         print_instr(csound, ip, engineState);
       csoundRecalculateVarPoolMemory(csound, ip->varPool);
 #ifdef USE_JIT
-      native_udo_compile(csound, ip);
+      jit_compile(csound, ip);
 #endif
     }
 #ifdef USE_JIT
-    native_udo_plan(csound, engineState->instxtanchor.nxtinstxt);
+    jit_plan(csound, engineState->instxtanchor.nxtinstxt);
 #endif
 
     finish_instr_references(csound, engineState, 1);

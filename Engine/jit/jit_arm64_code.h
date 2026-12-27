@@ -1,5 +1,5 @@
 /*
-  native_arm64_code.h: a buffer of arm64 code with labels, for the backends.
+  jit_arm64_code.h: a buffer of arm64 code with labels, for the backends.
 
   This file is part of Csound.
 
@@ -18,11 +18,11 @@
   Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
 */
 
-#ifndef NATIVE_ARM64_CODE_H
-#define NATIVE_ARM64_CODE_H
+#ifndef JIT_ARM64_CODE_H
+#define JIT_ARM64_CODE_H
 
-#include "native_ir.h"
-#include "native_arm64_encode.h"
+#include "jit_ir.h"
+#include "jit_arm64_encode.h"
 
 typedef struct {
   size_t at;
@@ -31,7 +31,7 @@ typedef struct {
 
 typedef struct {
   CSOUND *csound;
-  NIR *ir;
+  JIR *ir;
   uint32_t *code;
   size_t count, space;
   int32_t shift; /* what to subtract from FRAME to SPIN_STEP */
@@ -75,7 +75,7 @@ static inline uint32_t *finish_code(CODE *out, size_t *count) {
     int64_t distance = (int64_t)out->labels[out->fixups[i].label] -
                        (int64_t)out->fixups[i].at;
     if (distance >= 1 << 18 || distance < -(1 << 18)) { /* the shortest range */
-      native_ir_reject(out->ir, "the code is too long");
+      jit_ir_reject(out->ir, "the code is too long");
       break;
     }
     *branch |= *branch == A64_B(0) ? A64_B(distance) : A64_IMM19(distance);

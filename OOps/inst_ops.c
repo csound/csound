@@ -29,7 +29,7 @@
 #include "csound_type_system.h"
 #include "csound_standard_types.h"
 #ifdef USE_JIT
-#include "native_udo.h"
+#include "jit.h"
 #endif
 #include <inttypes.h>
 
@@ -323,7 +323,7 @@ static int32_t perf_instance(CSOUND *csound, INSDS *ip) {
   ip->kcounter =  engine_kcounter(csound);
   if (ip->ksmps == csound->ksmps) {
 #ifdef USE_JIT
-    native_instr_run(csound, ip, 1, &opstart, &error);
+    jit_instr_run(csound, ip, 1, &opstart, &error);
 #endif
     while (error == 0 && opstart != NULL &&
            (opstart = opstart->nxtp) != NULL && ip->actflg) {
@@ -342,7 +342,7 @@ static int32_t perf_instance(CSOUND *csound, INSDS *ip) {
 #ifdef USE_JIT
       /* one at a time: this loop moves the channels in its own way */
       if (error == 0)
-        native_instr_run(csound, ip, 1, &opstart, &error);
+        jit_instr_run(csound, ip, 1, &opstart, &error);
 #endif
       while (error ==  0 && opstart != NULL &&
              (opstart = opstart->nxtp) != NULL &&

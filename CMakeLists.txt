@@ -1583,16 +1583,16 @@ if(USE_JIT)
         message(FATAL_ERROR
             "USE_JIT needs arm64 macOS and double precision")
     endif()
-    set(native_udo_SRCS
-        Engine/native/native_arm64.c
-        Engine/native/native_arm64_voices.c
-        Engine/native/native_c.c
-        Engine/native/native_ir.c
-        Engine/native/native_mem.c
-        Engine/native/native_udo.c
-        Engine/native/native_voices.c)
-    list(APPEND libcsound_SRCS ${native_udo_SRCS})
-    list(APPEND libcsound_static_SRCS ${native_udo_SRCS})
+    set(jit_SRCS
+        Engine/jit/jit_arm64.c
+        Engine/jit/jit_arm64_voices.c
+        Engine/jit/jit_c.c
+        Engine/jit/jit_ir.c
+        Engine/jit/jit_mem.c
+        Engine/jit/jit.c
+        Engine/jit/jit_voices.c)
+    list(APPEND libcsound_SRCS ${jit_SRCS})
+    list(APPEND libcsound_static_SRCS ${jit_SRCS})
     list(APPEND libcsound_CFLAGS -DUSE_JIT)
 endif()
 

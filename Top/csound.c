@@ -72,7 +72,7 @@
 
 #include "csdebug.h"
 #ifdef USE_JIT
-#include "native_udo.h"
+#include "jit.h"
 #endif
 #include <time.h>
 
@@ -2128,7 +2128,7 @@ static void reset(CSOUND *csound) {
   /* named dynamic "global" variables of Csound instance */
   csoundDeleteAllConfigurationVariables(csound);
 #ifdef USE_JIT
-  native_udo_free_all(csound);
+  jit_free_all(csound);
 #endif
   csoundDeleteAllGlobalVariables(csound);
 
@@ -2371,8 +2371,8 @@ static void reset(CSOUND *csound) {
     *passes = CSOUND_OPT_DEFAULT;
   }
 #ifdef USE_JIT
-  /* Private state for --enable-jit: zero, so NATIVE_UDO_OFF. */
-  csoundCreateGlobalVariable(csound, "__native_udo", sizeof(NATIVE_STATE));
+  /* Private state for --enable-jit: zero, so JIT_OFF. */
+  csoundCreateGlobalVariable(csound, "__jit", sizeof(JIT_STATE));
 #endif
   max_len = 256; /* should be the same as in csoundCore.h */
   csoundCreateConfigurationVariable(

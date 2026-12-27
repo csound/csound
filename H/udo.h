@@ -25,8 +25,8 @@ typedef struct {                /* IV - Sep 8 2002: new structure: UOPCODE */
     UDO_OUTPUT_SNAPSHOT *output_snapshots;
     cs_float **output_work;
     int32_t isolate_outputs;
-    /* compiled code for the body, or NULL: see native_udo.h */
-    const void *native;
+    /* compiled code for the body, or NULL: see jit.h */
+    const void *jit;
     /* special case: the argument list is stored at the end of the */
     /* opcode data structure */
     cs_float         *ar[1];
@@ -140,7 +140,7 @@ int32_t useropcd(CSOUND *, UOPCODE *p);
 int32_t useropcdset(CSOUND *, UOPCODE *p);
 int32_t useropcd_local_ksmps(CSOUND *, UOPCODE*);
 /* The perf functions of these calls of one UDO, from different instances.
-   Those with native code for several voices run together. execution is the
+   Those with compiled code for several voices run together. execution is the
    current one, and errors gets what each returns. */
 void useropcd_run_voices(CSOUND *, UOPCODE **calls, int32_t count,
                          int32_t *errors, OPCODE_EXECUTION *execution);

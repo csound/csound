@@ -1,5 +1,5 @@
 /*
-  native_c.c: C source for a native UDO's IR. The tests compile it to check
+  jit_c.c: C source for the JIT's IR. The tests compile it to check
   the IR apart from the machine code.
 
   This file is part of Csound.
@@ -19,7 +19,7 @@
   Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
 */
 
-#include "native_ir.h"
+#include "jit_ir.h"
 #include <stdarg.h>
 #include <stddef.h>
 
@@ -46,8 +46,8 @@ static void put(TEXT_BUFFER *out, const char *format, ...) {
 typedef struct { char text[64]; } OPERAND;
 
 /* The address of a variable. */
-static OPERAND address(const NIR *ir, int32_t index) {
-  const NIR_VALUE *v = &ir->values[index];
+static OPERAND address(const JIR *ir, int32_t index) {
+  const JIR_VALUE *v = &ir->values[index];
   OPERAND result;
   snprintf(result.text, sizeof(result.text),
            v->slot >= 0 ? "PTR(l, %d)" : "l + %d",
@@ -55,7 +55,7 @@ static OPERAND address(const NIR *ir, int32_t index) {
   return result;
 }
 
-static OPERAND place(const NIR *ir, int32_t index) {
+static OPERAND place(const JIR *ir, int32_t index) {
   OPERAND result;
   snprintf(result.text, sizeof(result.text), "%s(%s, 0)",
            ir->values[index].isBool ? "INT" : "REAL",
@@ -63,8 +63,8 @@ static OPERAND place(const NIR *ir, int32_t index) {
   return result;
 }
 
-static OPERAND operand(const NIR *ir, int32_t index) {
-  const NIR_VALUE *v = &ir->values[index];
+static OPERAND operand(const JIR *ir, int32_t index) {
+  const JIR_VALUE *v = &ir->values[index];
   OPERAND result;
   if (v->inMemory)
     return place(ir, index);
@@ -73,10 +73,10 @@ static OPERAND operand(const NIR *ir, int32_t index) {
   return result;
 }
 
-#define FRAME_FIELD(field) ((int)offsetof(NATIVE_UDO_FRAME, field))
+#define FRAME_FIELD(field) ((int)offsetof(JIT_FRAME, field))
 #define INSTANCE_FIELD(field) ((int)offsetof(INSDS, field))
 
-static void put_call(TEXT_BUFFER *out, const NIR *ir, int32_t offset) {
+static void put_call(TEXT_BUFFER *out, const JIR *ir, int32_t offset) {
   put(out, "    { char *op = l + %d;\n", (int)offset);
   put(out, "      PTR(ip, %d) = op;\n", INSTANCE_FIELD(pds));
   put(out, "      if ((error = ((CALL)PTR(op, %d))(csound, op))) goto failed;\n",
@@ -88,7 +88,7 @@ static void put_call(TEXT_BUFFER *out, const NIR *ir, int32_t offset) {
       INSTANCE_FIELD(pds), INSTANCE_FIELD(actflg));
 }
 
-char *native_c_emit(CSOUND *csound, const NIR *ir) {
+char *jit_c_emit(CSOUND *csound, const JIR *ir) {
   static const char *operators[] = {"", "+", "-", "*", "/", "", ">", ">=",
                                     "<", "<=", "==", "!=", "&&", "||"};
   TEXT_BUFFER out = {csound, NULL, 0, 0};
@@ -99,7 +99,7 @@ char *native_c_emit(CSOUND *csound, const NIR *ir) {
             "#define INT(p, o) (*(int32_t *)((p) + (o)))\n"
             "#define COUNT(p, o) (*(uint64_t *)((p) + (o)))\n"
             "#define PTR(p, o) (*(char **)((p) + (o)))\n");
-  put(&out, "int32_t native_udo(char *f) {\n"
+  put(&out, "int32_t jit_code(char *f) {\n"
             "  int32_t status = 0, error = 0;\n"
             "  char *l = PTR(f, %d), *csound = PTR(f, %d);\n",
       FRAME_FIELD(lclbas), FRAME_FIELD(csound));
@@ -113,91 +113,91 @@ char *native_c_emit(CSOUND *csound, const NIR *ir) {
   put(&out, "  uint64_t n = COUNT(f, %d), end = COUNT(f, %d);\n",
       FRAME_FIELD(sample), FRAME_FIELD(end));
   for (int32_t i = 0; i < ir->valueCount; i++) {
-    const NIR_VALUE *v = &ir->values[i];
+    const JIR_VALUE *v = &ir->values[i];
     const char *type = v->isBool ? "int32_t" : "real";
     if (v->first < 0 || v->inMemory)
       continue;
-    if (v->kind == NIR_CONSTANT)
+    if (v->kind == JIR_CONSTANT)
       put(&out, "  const real v%d = %a;\n", (int)i, (double)v->number);
-    else if (v->kind == NIR_TEMPORARY)
+    else if (v->kind == JIR_TEMPORARY)
       put(&out, "  %s v%d = 0;\n", type, (int)i);
     else
       put(&out, "  %s v%d = %s;\n", type, (int)i, place(ir, i).text);
   }
   for (int32_t i = 0; i < ir->codeCount; i++)
-    if (native_ir_hoisted(ir, &ir->code[i]))
+    if (jit_ir_hoisted(ir, &ir->code[i]))
       put(&out, "  %s = *ar[%d];\n", operand(ir, ir->code[i].dst).text,
           (int)ir->code[i].arg);
   put(&out, "  do {\n");
-  int32_t loop = ir->shape == NATIVE_SAMPLE_LOOP;
+  int32_t loop = ir->shape == JIT_SAMPLE_LOOP;
   if (loop && ir->calls)
     put(&out, "    COUNT(ip, %d)++;\n", INSTANCE_FIELD(kcounter));
   for (int32_t i = 0; i < ir->codeCount; i++) {
-    const NIR_INSTR *in = &ir->code[i];
+    const JIR_INSTR *in = &ir->code[i];
     OPERAND dst = {""}, a = {""}, b = {""};
     if (in->dst >= 0) dst = operand(ir, in->dst);
     if (in->a >= 0) a = operand(ir, in->a);
     if (in->b >= 0) b = operand(ir, in->b);
-    if (native_ir_hoisted(ir, in))
+    if (jit_ir_hoisted(ir, in))
       continue;
     switch (in->op) {
-    case NIR_MOVE:
+    case JIR_MOVE:
       put(&out, "    %s = %s;\n", dst.text, a.text);
       break;
-    case NIR_FINITE_OR:
+    case JIR_FINITE_OR:
       put(&out, "    %s = isfinite(%s) ? %s : %s;\n", dst.text, a.text,
           a.text, b.text);
       break;
-    case NIR_NOT:
+    case JIR_NOT:
       put(&out, "    %s = !%s;\n", dst.text, a.text);
       break;
-    case NIR_LOAD_INPUT:
+    case JIR_LOAD_INPUT:
       put(&out, "    %s = ar[%d][%s];\n", dst.text, (int)in->arg,
-          in->rate == NIR_SAMPLE ? "n" : "0");
+          in->rate == JIR_SAMPLE ? "n" : "0");
       break;
-    case NIR_STORE_OUTPUT:
+    case JIR_STORE_OUTPUT:
       put(&out, "    ar[%d][n] = %s;\n", (int)in->arg, a.text);
       break;
-    case NIR_CALL:
+    case JIR_CALL:
       put_call(&out, ir, in->arg);
       break;
-    case NIR_SPLAT:
+    case JIR_SPLAT:
       put(&out, "    %s = %s;\n", dst.text, a.text);
       break;
-    case NIR_LOOP_BEGIN:
+    case JIR_LOOP_BEGIN:
       put(&out, "    for (i = first; i < last; i += sizeof(real)) {\n");
       break;
-    case NIR_LOOP_END:
+    case JIR_LOOP_END:
       put(&out, "    }\n");
       break;
-    case NIR_LOAD_AUDIO:
+    case JIR_LOAD_AUDIO:
       put(&out, "    %s = REAL(%s, i);\n", dst.text,
           address(ir, in->arg).text);
       break;
-    case NIR_STORE_AUDIO:
+    case JIR_STORE_AUDIO:
       put(&out, "    REAL(%s, i) = %s;\n", address(ir, in->arg).text, a.text);
       break;
-    case NIR_CLEAR_EDGES:
+    case JIR_CLEAR_EDGES:
       put(&out, "    for (i = 0; edges && i < size; i += sizeof(real))\n"
                 "      if (i < first || i >= last) REAL(%s, i) = 0;\n",
           address(ir, in->arg).text);
       break;
-    case NIR_FIRST_SAMPLE:
+    case JIR_FIRST_SAMPLE:
       put(&out, "    %s = first < last ? REAL(%s, first) : 0;\n", dst.text,
           address(ir, in->arg).text);
       break;
-    case NIR_MAY_JUMP:
+    case JIR_MAY_JUMP:
       break;
-    case NIR_LABEL:
+    case JIR_LABEL:
       put(&out, "  L%d:;\n", (int)in->arg);
       break;
-    case NIR_JUMP:
+    case JIR_JUMP:
       put(&out, "    goto L%d;\n", (int)in->arg);
       break;
-    case NIR_JUMP_IF:
-    case NIR_JUMP_IF_NOT:
+    case JIR_JUMP_IF:
+    case JIR_JUMP_IF_NOT:
       put(&out, "    if (%s%s) goto L%d;\n",
-          in->op == NIR_JUMP_IF ? "" : "!", a.text, (int)in->arg);
+          in->op == JIR_JUMP_IF ? "" : "!", a.text, (int)in->arg);
       break;
     default:
       put(&out, "    %s = %s %s %s;\n", dst.text, a.text, operators[in->op],
@@ -212,10 +212,10 @@ char *native_c_emit(CSOUND *csound, const NIR *ir) {
   put(&out, loop ? "  } while (++n < end);\n" : "  } while (0);\n");
   put(&out, "  goto out;\n"
             "failed: status = %d; goto out;\nresume: status = %d;\nout:;\n",
-      NATIVE_UDO_ERROR, NATIVE_UDO_RESUME);
+      JIT_ERROR, JIT_RESUME);
   for (int32_t i = 0; i < ir->valueCount; i++) {
-    const NIR_VALUE *v = &ir->values[i];
-    if (v->kind == NIR_MEMORY && v->defs > 0 && !v->inMemory)
+    const JIR_VALUE *v = &ir->values[i];
+    if (v->kind == JIR_MEMORY && v->defs > 0 && !v->inMemory)
       put(&out, "  %s = v%d;\n", place(ir, i).text, (int)i);
   }
   put(&out, "  COUNT(f, %d) = n;\n  INT(f, %d) = error;\n",
