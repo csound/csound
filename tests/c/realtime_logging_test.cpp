@@ -8,9 +8,11 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -23,6 +25,23 @@ class RealtimeLoggingTests : public ::testing::Test {
   std::atomic<bool> logFromCallback{false};
   std::atomic<long> droppedFromCallback{0};
   std::vector<std::string> messages;
+
+  // Runs in csoundReset, once the worker has exited and before the queue stops.
+  static CSOUND *joining;
+  static std::function<void()> afterWorkerExit;
+  static uintptr_t joinThread(void *thread)
+  {
+    const bool worker = thread == joining->event_insert_thread;
+    const uintptr_t result = csoundJoinThread(thread);
+    if (worker) afterWorkerExit();
+    return result;
+  }
+  void onWorkerExit(std::function<void()> action)
+  {
+    joining = csound;
+    afterWorkerExit = std::move(action);
+    csound->JoinThread = joinThread;
+  }
 
   static RealtimeLoggingTests &host(CSOUND *cs)
   { return *static_cast<RealtimeLoggingTests *>(csoundGetHostData(cs)); }
@@ -101,6 +120,9 @@ class RealtimeLoggingTests : public ::testing::Test {
     return true;
   }
 };
+
+CSOUND *RealtimeLoggingTests::joining = nullptr;
+std::function<void()> RealtimeLoggingTests::afterWorkerExit;
 
 TEST_F(RealtimeLoggingTests, PendingInitDoesNotPrintPollingSegments)
 {
@@ -269,13 +291,13 @@ TEST_F(RealtimeLoggingTests, MessagesAfterTheWorkerStopsArePrinted)
 {
   release();
   ASSERT_TRUE(drain());
-  // As at the end of the score, the worker exits before cleanup joins it.
-  alloc_queue_stop(csound);
-  csoundSleep(50);
-  csoundMessage(csound, "queue-test late 1\n");
-  csoundMessage(csound, "queue-test late 2\n");
-  EXPECT_TRUE(messages.empty());
-  EXPECT_EQ(ATOMIC_GET(csound->message_string_queue_dropped), 0);
+  onWorkerExit([this] {
+    csoundMessage(csound, "queue-test late 1\n");
+    csoundMessage(csound, "queue-test late 2\n");
+    std::lock_guard<std::mutex> lock(messagesMutex);
+    EXPECT_TRUE(messages.empty());
+    EXPECT_EQ(ATOMIC_GET(csound->message_string_queue_dropped), 0);
+  });
   csoundReset(csound);
   ASSERT_EQ(messages.size(), 2u);
   EXPECT_EQ(messages[0], "queue-test late 1\n");
@@ -291,9 +313,15 @@ TEST_F(RealtimeLoggingTests, StopWaitsForAMessageBeingCopied)
   // Stand in for a producer that is preempted halfway through the first.
   ATOMIC_INCR(csound->message_string_queue_lock);
   ATOMIC_SET(queue->published[wp], 0);
+  std::atomic<bool> workerExited{false};
+  onWorkerExit([&workerExited] { workerExited = true; });
   std::thread stop([this] { csoundReset(csound); });
   release();
-  csoundSleep(50);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!workerExited && std::chrono::steady_clock::now() < deadline)
+    csoundSleep(1);
+  EXPECT_TRUE(workerExited);
+  csoundSleep(20);  // only the producer can be holding cleanup back now
   {
     std::lock_guard<std::mutex> lock(messagesMutex);
     EXPECT_TRUE(messages.empty());

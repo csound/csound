@@ -188,23 +188,45 @@ TEST_F(RealtimeLogLockTests, LogPublicationAvoidsPlatformLocks)
 
 TEST_F(RealtimeLogLockTests, OtherProducersDoNotCauseDrops)
 {
+  // Another producer gets in just before each of the three updates this one
+  // makes: to the producer count, the number of messages and the write
+  // position. Each update has to fail once and be tried again.
+  struct OtherProducers {
+    CSOUND *csound;
+    int updates = 0;
+    static void beforeUpdate(void *data)
+    {
+      auto &self = *static_cast<OtherProducers *>(data);
+      switch (++self.updates) {
+      case 1:
+        ATOMIC_INCR(self.csound->message_string_queue_lock);
+        break;
+      case 3:
+        csoundMessage(self.csound, "first log message\n");
+        break;
+      case 5:
+        csoundMessage(self.csound, "second log message\n");
+        break;
+      }
+      csound_test_realtime_before_log_lock(beforeUpdate, data);
+    }
+  } others{csound};
   csound->oparms_.msglevel = 1;
   ASSERT_EQ(realtime_message_queue_start(csound), CSOUND_SUCCESS);
-  ATOMIC_SET(csound->message_string_queue_lock, 1);  // another is copying
-  // One more enters and leaves between this one's look at the count and its
-  // CAS, which then has to be tried again.
-  csound_test_realtime_before_log_lock([](void *data) {
-    csoundMessage(static_cast<CSOUND *>(data), "first log message\n");
-  }, csound);
+  csound_test_realtime_before_log_lock(OtherProducers::beforeUpdate, &others);
   csound_test_realtime_locks_begin();
-  csoundMessage(csound, "second log message\n");
+  csoundMessage(csound, "third log message\n");
   expectNoPlatformLocks();
+  csound_test_realtime_before_log_lock(nullptr, nullptr);
+  EXPECT_EQ(others.updates, 6);
   EXPECT_EQ(ATOMIC_GET(csound->message_string_queue_dropped), 0);
-  EXPECT_EQ(csound->message_string_queue_items, 2);
+  EXPECT_EQ(csound->message_string_queue_items, 3);
   EXPECT_EQ(ATOMIC_GET(csound->message_string_queue_lock), 1);
   ATOMIC_SET(csound->message_string_queue_lock, 0);
-  EXPECT_STREQ(csound->message_string_queue->messages[0].str, "first log message\n");
-  EXPECT_STREQ(csound->message_string_queue->messages[1].str, "second log message\n");
+  const auto *queued = csound->message_string_queue->messages;
+  EXPECT_STREQ(queued[0].str, "first log message\n");
+  EXPECT_STREQ(queued[1].str, "second log message\n");
+  EXPECT_STREQ(queued[2].str, "third log message\n");
 }
 
 TEST_F(RealtimeLogLockTests, QueueBeingReplacedDropsWithoutWaiting)

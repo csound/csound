@@ -820,6 +820,13 @@ static void print_messages(CSOUND *csound, int32_t attr, const char *str)
    csoundSpin* uses os_unfair_lock. Realtime startup requires atomic support. */
 #define MESSAGE_QUEUE_CLOSED (-1)
 
+/* These two keep the type they were released with, to preserve the CSOUND ABI.
+   The atomic operations need volatile long. */
+#define QUEUE_ITEMS(csound) \
+  (*(volatile long *)&(csound)->message_string_queue_items)
+#define QUEUE_WP(csound) \
+  (*(volatile long *)&(csound)->message_string_queue_wp)
+
 /* Never waits: another attempt is needed only when another producer has just
    entered or left. */
 static int32_t message_string_enter(CSOUND *csound)
@@ -863,15 +870,15 @@ static int32_t message_string_reserve(CSOUND *csound, long *slot)
 {
   long items, wp, next;
   do {
-    items = ATOMIC_GET(csound->message_string_queue_items);
+    items = ATOMIC_GET(QUEUE_ITEMS(csound));
     if (items >= MAX_MESSAGE_QUEUE)
       return 0;
     next = items + 1;
-  } while (ATOMIC_CMP_XCH(&csound->message_string_queue_items, next, items));
+  } while (ATOMIC_CMP_XCH(&QUEUE_ITEMS(csound), next, items));
   do {
-    wp = ATOMIC_GET(csound->message_string_queue_wp);
+    wp = ATOMIC_GET(QUEUE_WP(csound));
     next = (wp + 1) % MAX_MESSAGE_QUEUE;
-  } while (ATOMIC_CMP_XCH(&csound->message_string_queue_wp, next, wp));
+  } while (ATOMIC_CMP_XCH(&QUEUE_WP(csound), next, wp));
   *slot = wp;
   return 1;
 }
@@ -910,7 +917,7 @@ static int32_t message_string_dequeue(CSOUND *csound, unsigned long *rp,
   *message = queue->messages[*rp];
   ATOMIC_SET(queue->published[*rp], 0);
   *rp = (*rp + 1) % MAX_MESSAGE_QUEUE;
-  ATOMIC_DECR(csound->message_string_queue_items);
+  ATOMIC_DECR(QUEUE_ITEMS(csound));
   return 1;
 }
 
@@ -943,8 +950,8 @@ int32_t realtime_message_queue_start(CSOUND *csound)
     return CSOUND_ERROR;
   }
   csound->message_string_queue = queue;
-  ATOMIC_SET(csound->message_string_queue_wp, 0);
-  ATOMIC_SET(csound->message_string_queue_items, 0);
+  ATOMIC_SET(QUEUE_WP(csound), 0);
+  ATOMIC_SET(QUEUE_ITEMS(csound), 0);
   ATOMIC_SET(csound->message_string_queue_dropped, 0);
   queue->saved_callback = csoundLoadMessageCallback(csound);
   queue->saved_string_callback = csoundLoadMessageStringCallback(csound);
@@ -972,9 +979,9 @@ void realtime_message_queue_stop(CSOUND *csound)
     return;
   }
   csound->message_string_queue = NULL;
-  long left = ATOMIC_GET(csound->message_string_queue_items);
+  long left = ATOMIC_GET(QUEUE_ITEMS(csound));
   unsigned long rp = (unsigned long)
-    (ATOMIC_GET(csound->message_string_queue_wp) + MAX_MESSAGE_QUEUE - left) %
+    (ATOMIC_GET(QUEUE_WP(csound)) + MAX_MESSAGE_QUEUE - left) %
     MAX_MESSAGE_QUEUE;
   message_string_unlock(csound);
   csoundStoreMessageCallback(csound, queue->saved_callback);
