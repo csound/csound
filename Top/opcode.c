@@ -4559,8 +4559,10 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
     OPCODEOBJ *obj = opcode_array_obj(objects, i);
     OPCODE_SNAPSHOT snap;
     OPCODE_SETP_SLOT *stale = NULL;
-    cs_float *args[VARGMAX] = {0};
-    const CS_TYPE *types[VARGMAX] = {0};
+    /* Only the first argn are set: clearing all of them for each element
+       costs more than running a small opcode. */
+    cs_float *args[VARGMAX];
+    const CS_TYPE *types[VARGMAX];
     long rebindEpoch = 0;
     int32_t rebindStarted = 0, rebound = 0;
     int32_t initOnlyNoop;
@@ -4594,6 +4596,7 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
     }
 
     args[no] = pargs[no];
+    types[no] = NULL;
     for(j = 0; j < argn; j++) {
       CS_VAR_MEM *argmem = i < count && j != no ? slot[i + j*count] : NULL;
       ARRAYDAT *array;
@@ -4632,6 +4635,9 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
     set_line_num_and_loc(snap.dataspace, p);
     if(check_consistency(&snap, p->h.insdshead, args, no, ni) != OK) {
       OPCODE_ARGPLAN plan;
+      /* setup_args_plan can look past the last argument, and must find NULL */
+      memset(args + argn, 0, (size_t) (VARGMAX - argn) * sizeof(*args));
+      memset(types + argn, 0, (size_t) (VARGMAX - argn) * sizeof(*types));
       if(setup_args_plan(csound, obj, &p->h, args, types, no, ni, &snap, &plan) != OK) {
         result = csound->PerfError(csound, &(p->h),
                           Str("mismatching arguments for opcode obj %s\n"),
