@@ -796,6 +796,7 @@ typedef struct {
   cs_float *in[VARGMAX];
   cs_float **outBase;
   cs_float **inBase;
+  int32_t outCount;
   int32_t inCount;
 } OPCODE_ARGPLAN;
 
@@ -1065,12 +1066,13 @@ static int32_t setup_args_plan(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float
                     "expected %d, got %d\n"), opname, no, n);
     return NOTOK;
   }
+  int32_t outSlots = i;
 
   // now check inargs
   n++;    // skip opc obj arg
   types = ep->intypes;
   // opcode input args located after after outargs
-  inargs = outargs + i;
+  inargs = outargs + outSlots;
   i = 0;  // set inarg count to 0
   while(*types != '\0') {
     // now deal with multiple inargs
@@ -1566,10 +1568,11 @@ static int32_t setup_args_plan(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float
   }
 
   if(plan != NULL) {
-    for(n = 0; n < no; n++) plan->out[n] = outTmp[n];
+    for(n = 0; n < outSlots; n++) plan->out[n] = outTmp[n];
     for(n = 0; n < i; n++) plan->in[n] = inTmp[n];
     plan->outBase = outargs;
     plan->inBase = inargs;
+    plan->outCount = outSlots;
     plan->inCount = i;
   }
   return OK;
@@ -1585,7 +1588,7 @@ static void setup_args_commit(CSOUND *csound, OPCODEOBJ *obj, OPDS *h,
   (void) csound;
   // commit validated bindings: only mutate live state after full success
   opcode_dataspace_invalidate_binding(dataspace);
-  for(n = 0; n < no; n++) plan->outBase[n] = plan->out[n];
+  for(n = 0; n < plan->outCount; n++) plan->outBase[n] = plan->out[n];
   for(n = 0; n < plan->inCount; n++) plan->inBase[n] = plan->in[n];
   snap->outargp = plan->outBase;
   snap->inargp = plan->inBase;

@@ -4,7 +4,7 @@ description = "A rejected Opcode object call must not rebind an existing live ca
 [expect]
 exit = 1
 stderr = ["mismatching arguments"]
-output = ["final result: 49", "the next note ran"]
+output = ["mid result: 21", "final result: 49", "the next note ran"]
 output_excludes = ["final result: 19", "Segmentation fault", "AddressSanitizer"]
 </CsTest>
 <CsoundSynthesizer>
@@ -19,10 +19,14 @@ ksmps = 10
 shared@global:Opcode = create(opcoderef("line"))
 
 instr 1
-  result:k run shared, 0, 0.5, 50
+  result:k init -1
   cycle:k timeinstk
+  if cycle == 23 then
+    printks "mid result: %d\n", 0, int(result)
+  endif
+  result run shared, 0, 0.5, 50
   if cycle == 50 then
-    printks "final result: %g\n", 0, result
+    printks "final result: %d\n", 0, int(result)
   endif
 endin
 
@@ -36,7 +40,7 @@ endin
 </CsInstruments>
 <CsScore>
 i 1 0 0.5
-i 2 0.2 0.1
+i 2 0.21 0.1
 i 3 0.7 0.1
 e
 </CsScore>
