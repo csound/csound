@@ -75,10 +75,10 @@ class RealtimeLogLockTests : public ::testing::Test {
       });
     }
   }
-  void dropMessageWhileBusy()
+  void dropMessageWhileClosed()
   {
-    ATOMIC_SET(csound->message_string_queue_lock, 1);
-    csoundMessage(csound, "contended log message\n");
+    ATOMIC_SET(csound->message_string_queue_lock, -1);
+    csoundMessage(csound, "late log message\n");
     ATOMIC_SET(csound->message_string_queue_lock, 0);
   }
 };
@@ -92,23 +92,53 @@ TEST_F(RealtimeLogLockTests, StopDoesNotReportWhenNoMessagesWereDropped)
   EXPECT_TRUE(messages.empty());
 }
 
-TEST_F(RealtimeLogLockTests, StopReportsFullAndBusyDropsOnce)
+TEST_F(RealtimeLogLockTests, StopReportsFullAndClosedDropsOnce)
 {
   captureMessages();
   csound->oparms_.msglevel = CS_WARNMSG;
   ASSERT_EQ(realtime_message_queue_start(csound), CSOUND_SUCCESS);
   for (int i = 0; i < MAX_MESSAGE_QUEUE + 3; ++i)
     csoundMessage(csound, "queued log message\n");
-  dropMessageWhileBusy();
-  dropMessageWhileBusy();
+  dropMessageWhileClosed();
+  dropMessageWhileClosed();
   EXPECT_TRUE(messages.empty());
   EXPECT_EQ(ATOMIC_GET(csound->message_string_queue_dropped), 5);
   realtime_message_queue_stop(csound);
-  ASSERT_EQ(messages.size(), 1u);
-  EXPECT_EQ(messages[0], "5 realtime messages dropped\n");
-  EXPECT_EQ(attributes[0], CSOUNDMSG_WARNING);
+  // What was queued comes first, then the report.
+  ASSERT_EQ(messages.size(), MAX_MESSAGE_QUEUE + 1u);
+  EXPECT_EQ(messages.front(), "queued log message\n");
+  EXPECT_EQ(messages.back(), "5 realtime messages dropped\n");
+  EXPECT_EQ(attributes.back(), CSOUNDMSG_WARNING);
   realtime_message_queue_stop(csound);
-  EXPECT_EQ(messages.size(), 1u);
+  EXPECT_EQ(messages.size(), MAX_MESSAGE_QUEUE + 1u);
+}
+
+TEST_F(RealtimeLogLockTests, StopPrintsWhatTheWorkerLeft)
+{
+  for (bool useStringCallback : {true, false}) {
+    SCOPED_TRACE(useStringCallback);
+    captureMessages(useStringCallback);
+    messages.clear();
+    attributes.clear();
+    csound->oparms_.msglevel = 1;
+    ASSERT_EQ(realtime_message_queue_start(csound), CSOUND_SUCCESS);
+    unsigned long rp = 0;
+    message_string_t message;
+    // Leave messages on both sides of the end of the ring.
+    for (int i = 0; i < MAX_MESSAGE_QUEUE - 2; ++i) {
+      csoundMessage(csound, "printed by the worker\n");
+      ASSERT_EQ(csound_test_realtime_log_dequeue(csound, &rp, &message), 1);
+    }
+    for (int i = 0; i < 5; ++i)
+      csoundMessageS(csound, CSOUNDMSG_REALTIME, "100%% late %d\n", i);
+    EXPECT_TRUE(messages.empty());
+    realtime_message_queue_stop(csound);
+    ASSERT_EQ(messages.size(), 5u);
+    for (int i = 0; i < 5; ++i) {
+      EXPECT_EQ(messages[i], "100% late " + std::to_string(i) + "\n");
+      EXPECT_EQ(attributes[i], CSOUNDMSG_REALTIME);
+    }
+  }
 }
 
 TEST_F(RealtimeLogLockTests, DropReportHonorsWarningMessageLevel)
@@ -116,7 +146,7 @@ TEST_F(RealtimeLogLockTests, DropReportHonorsWarningMessageLevel)
   captureMessages();
   csound->oparms_.msglevel = 1;
   ASSERT_EQ(realtime_message_queue_start(csound), CSOUND_SUCCESS);
-  dropMessageWhileBusy();
+  dropMessageWhileClosed();
   realtime_message_queue_stop(csound);
   EXPECT_EQ(ATOMIC_GET(csound->message_string_queue_dropped), 1);
   EXPECT_TRUE(messages.empty());
@@ -133,7 +163,7 @@ TEST_F(RealtimeLogLockTests, RestoredCallbacksCanLogAndStopAgain)
     auto stringCallback = csound->csoundMessageStringCallback;
     auto callback = csound->csoundMessageCallback_;
     ASSERT_EQ(realtime_message_queue_start(csound), CSOUND_SUCCESS);
-    dropMessageWhileBusy();
+    dropMessageWhileClosed();
     reenterOnReport = true;
     realtime_message_queue_stop(csound);
     ASSERT_EQ(messages.size(), 2u);
@@ -152,20 +182,42 @@ TEST_F(RealtimeLogLockTests, LogPublicationAvoidsPlatformLocks)
   csound_test_realtime_locks_begin();
   csoundMessage(csound, "queued log message\n");
   expectNoPlatformLocks();
-  EXPECT_EQ(csound->message_string_queue_items, 1u);
+  EXPECT_EQ(csound->message_string_queue_items, 1);
   EXPECT_EQ(ATOMIC_GET(csound->message_string_queue_dropped), 0);
 }
 
-TEST_F(RealtimeLogLockTests, BusyLogQueueDropsWithoutWaiting)
+TEST_F(RealtimeLogLockTests, OtherProducersDoNotCauseDrops)
 {
   csound->oparms_.msglevel = 1;
   ASSERT_EQ(realtime_message_queue_start(csound), CSOUND_SUCCESS);
-  ATOMIC_SET(csound->message_string_queue_lock, 1);
+  ATOMIC_SET(csound->message_string_queue_lock, 1);  // another is copying
+  // One more enters and leaves between this one's look at the count and its
+  // CAS, which then has to be tried again.
+  csound_test_realtime_before_log_lock([](void *data) {
+    csoundMessage(static_cast<CSOUND *>(data), "first log message\n");
+  }, csound);
   csound_test_realtime_locks_begin();
-  csoundMessage(csound, "contended log message\n");
+  csoundMessage(csound, "second log message\n");
   expectNoPlatformLocks();
-  EXPECT_EQ(csound->message_string_queue_items, 0u);
+  EXPECT_EQ(ATOMIC_GET(csound->message_string_queue_dropped), 0);
+  EXPECT_EQ(csound->message_string_queue_items, 2);
+  EXPECT_EQ(ATOMIC_GET(csound->message_string_queue_lock), 1);
+  ATOMIC_SET(csound->message_string_queue_lock, 0);
+  EXPECT_STREQ(csound->message_string_queue->messages[0].str, "first log message\n");
+  EXPECT_STREQ(csound->message_string_queue->messages[1].str, "second log message\n");
+}
+
+TEST_F(RealtimeLogLockTests, QueueBeingReplacedDropsWithoutWaiting)
+{
+  csound->oparms_.msglevel = 1;
+  ASSERT_EQ(realtime_message_queue_start(csound), CSOUND_SUCCESS);
+  ATOMIC_SET(csound->message_string_queue_lock, -1);
+  csound_test_realtime_locks_begin();
+  csoundMessage(csound, "late log message\n");
+  expectNoPlatformLocks();
+  EXPECT_EQ(csound->message_string_queue_items, 0);
   EXPECT_EQ(ATOMIC_GET(csound->message_string_queue_dropped), 1);
+  EXPECT_EQ(ATOMIC_GET(csound->message_string_queue_lock), -1);
   ATOMIC_SET(csound->message_string_queue_lock, 0);
 }
 
@@ -197,7 +249,7 @@ TEST_F(RealtimeLogLockTests, StopBeforePublicationDropsPendingMessage)
   EXPECT_EQ(ATOMIC_GET(csound->message_string_queue_dropped), 1);
 }
 
-TEST_F(RealtimeLogLockTests, LogWorkerYieldsWhilePublicationIsBusy)
+TEST_F(RealtimeLogLockTests, StopYieldsWhileAProducerIsInTheQueue)
 {
   struct WaitingProducer {
     CSOUND *csound;
@@ -205,18 +257,56 @@ TEST_F(RealtimeLogLockTests, LogWorkerYieldsWhilePublicationIsBusy)
   } producer{csound};
   csound->oparms_.msglevel = 1;
   ASSERT_EQ(realtime_message_queue_start(csound), CSOUND_SUCCESS);
-  csoundMessage(csound, "message after contention\n");
   ATOMIC_SET(csound->message_string_queue_lock, 1);
   csound_test_realtime_on_log_wait([](void *data) {
     auto &producer = *static_cast<WaitingProducer *>(data);
     ++producer.waits;
+    EXPECT_NE(producer.csound->message_string_queue, nullptr);
     ATOMIC_SET(producer.csound->message_string_queue_lock, 0);
   }, &producer);
+  realtime_message_queue_stop(csound);
+  EXPECT_EQ(producer.waits, 1);
+  EXPECT_EQ(csound->message_string_queue, nullptr);
+}
+
+TEST_F(RealtimeLogLockTests, MessageBeingCopiedHoldsBackLaterOnes)
+{
+  csound->oparms_.msglevel = 1;
+  ASSERT_EQ(realtime_message_queue_start(csound), CSOUND_SUCCESS);
+  csoundMessage(csound, "first log message\n");
+  csoundMessage(csound, "second log message\n");
+  message_string_queue_t *queue = csound->message_string_queue;
   unsigned long rp = 0;
   message_string_t message;
+  ATOMIC_SET(queue->published[0], 0);
+  EXPECT_EQ(csound_test_realtime_log_dequeue(csound, &rp, &message), 0);
+  EXPECT_EQ(csound->message_string_queue_items, 2);
+  ATOMIC_SET(queue->published[0], 1);
   EXPECT_EQ(csound_test_realtime_log_dequeue(csound, &rp, &message), 1);
-  EXPECT_EQ(producer.waits, 1);
-  EXPECT_STREQ(message.str, "message after contention\n");
+  EXPECT_STREQ(message.str, "first log message\n");
+  EXPECT_EQ(csound_test_realtime_log_dequeue(csound, &rp, &message), 1);
+  EXPECT_STREQ(message.str, "second log message\n");
+  EXPECT_EQ(csound_test_realtime_log_dequeue(csound, &rp, &message), 0);
+  EXPECT_EQ(csound->message_string_queue_items, 0);
+}
+
+TEST_F(RealtimeLogLockTests, SlotsAreReusedInOrder)
+{
+  csound->oparms_.msglevel = 1;
+  ASSERT_EQ(realtime_message_queue_start(csound), CSOUND_SUCCESS);
+  unsigned long rp = 0;
+  message_string_t message;
+  int written = 0, read = 0;
+  while (read < 5 * MAX_MESSAGE_QUEUE) {
+    while (csound->message_string_queue_items < MAX_MESSAGE_QUEUE)
+      csoundMessage(csound, "log message %d\n", written++);
+    for (int i = 0; i < 7; ++i) {
+      ASSERT_EQ(csound_test_realtime_log_dequeue(csound, &rp, &message), 1);
+      ASSERT_EQ(std::string(message.str),
+                "log message " + std::to_string(read++) + "\n");
+    }
+  }
+  EXPECT_EQ(ATOMIC_GET(csound->message_string_queue_dropped), 0);
 }
 
 TEST_F(RealtimeLogLockTests, QueueCanRestartAfterStop)
@@ -224,10 +314,10 @@ TEST_F(RealtimeLogLockTests, QueueCanRestartAfterStop)
   csound->oparms_.msglevel = 1;
   for (int run = 0; run < 3; ++run) {
     ASSERT_EQ(realtime_message_queue_start(csound), CSOUND_SUCCESS);
-    EXPECT_EQ(csound->message_string_queue_items, 0u);
+    EXPECT_EQ(csound->message_string_queue_items, 0);
     EXPECT_EQ(ATOMIC_GET(csound->message_string_queue_dropped), 0);
     csoundMessage(csound, "new performance log message\n");
-    EXPECT_EQ(csound->message_string_queue_items, 1u);
+    EXPECT_EQ(csound->message_string_queue_items, 1);
     realtime_message_queue_stop(csound);
     EXPECT_EQ(csound->message_string_queue, nullptr);
   }

@@ -111,7 +111,7 @@ TEST_F(RealtimeLoggingTests, PendingInitDoesNotPrintPollingSegments)
   csound->cyclesRemaining = 0;
   csound->musmonStatics.segamps = 1;
   csound->musmonStatics.sormsg = 1;
-  const unsigned long queued = csound->message_string_queue_items;
+  const long queued = csound->message_string_queue_items;
   const long dropped = ATOMIC_GET(csound->message_string_queue_dropped);
   csound->maxamp[0] = FL(0.75);
   csound->rngflg = 1;
@@ -130,8 +130,8 @@ TEST_F(RealtimeLoggingTests, RealScoreBoundaryStillPrintsAmplitude)
   csound->evt.opcod = 'e';
   csound->cyclesRemaining = 1;
   csound->musmonStatics.segamps = 1;
-  const unsigned long queued = csound->message_string_queue_items;
-  const unsigned long wp = csound->message_string_queue_wp;
+  const long queued = csound->message_string_queue_items;
+  const long wp = csound->message_string_queue_wp;
   csound->maxamp[0] = FL(0.5);
   ASSERT_EQ(csoundPerformKsmps(csound), 0);
   EXPECT_GT(csound->message_string_queue_items, queued);
@@ -176,7 +176,77 @@ TEST_F(RealtimeLoggingTests, ConcurrentLogWritersPublishWholeMessages)
   EXPECT_EQ(std::adjacent_find(messages.begin(), messages.end()), messages.end());
 }
 
-TEST_F(RealtimeLoggingTests, FinalLogDrainRejectsCallbackEnqueue)
+TEST_F(RealtimeLoggingTests, NothingIsDroppedWhileTheQueueHasRoom)
+{
+  // The worker prints while these write. Each waits for room first, so a
+  // message can only be lost because of what the other threads are doing.
+  constexpr int writers = 4, count = 1500;
+  release();
+  ASSERT_TRUE(drain());
+  std::vector<std::thread> threads;
+  std::atomic<bool> stuck{false};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  for (int writer = 0; writer < writers; ++writer)
+    threads.emplace_back([this, writer, deadline, &stuck] {
+      for (int i = 0; i < count && !stuck; ++i) {
+        while (ATOMIC_GET(csound->message_string_queue_items) >
+               MAX_MESSAGE_QUEUE / 2) {
+          if (std::chrono::steady_clock::now() > deadline) {
+            stuck = true;
+            return;
+          }
+          std::this_thread::yield();
+        }
+        csoundMessage(csound, "queue-test %d:%d\n", writer, i);
+      }
+    });
+  for (auto &thread : threads) thread.join();
+  EXPECT_FALSE(stuck);
+  EXPECT_EQ(ATOMIC_GET(csound->message_string_queue_dropped), 0);
+  csoundReset(csound);
+  std::lock_guard<std::mutex> lock(messagesMutex);
+  EXPECT_EQ(messages.size(), static_cast<size_t>(writers * count));
+  int next[writers] = {0};
+  for (const auto &line : messages) {
+    int writer = -1, index = -1;
+    ASSERT_EQ(std::sscanf(line.c_str(), "queue-test %d:%d", &writer, &index), 2);
+    ASSERT_TRUE(writer >= 0 && writer < writers);
+    ASSERT_EQ(index, next[writer]++) << "writer " << writer;
+  }
+}
+
+TEST_F(RealtimeLoggingTests, WholeMessagesArriveWhileTheQueueOverflows)
+{
+  // Nobody waits for room here, so slots are reused as soon as they are free.
+  constexpr int writers = 4, count = 5000;
+  release();
+  ASSERT_TRUE(drain());
+  std::vector<std::thread> threads;
+  for (int writer = 0; writer < writers; ++writer)
+    threads.emplace_back([this, writer] {
+      for (int i = 0; i < count; ++i) {
+        const std::string text(100 + i % 700, static_cast<char>('a' + writer));
+        csoundMessage(csound, "queue-test %d:%d:%s\n", writer, i, text.c_str());
+      }
+    });
+  for (auto &thread : threads) thread.join();
+  const long dropped = ATOMIC_GET(csound->message_string_queue_dropped);
+  csoundReset(csound);
+  std::lock_guard<std::mutex> lock(messagesMutex);
+  EXPECT_EQ(static_cast<long>(messages.size()) + dropped, writers * count);
+  int last[writers] = {-1, -1, -1, -1};
+  for (const auto &line : messages) {
+    int writer = -1, index = -1, start = 0;
+    ASSERT_EQ(std::sscanf(line.c_str(), "queue-test %d:%d:%n", &writer, &index, &start), 2);
+    ASSERT_TRUE(writer >= 0 && writer < writers);
+    ASSERT_GT(index, last[writer]);
+    last[writer] = index;
+    ASSERT_EQ(line.substr(start),
+              std::string(100 + index % 700, static_cast<char>('a' + writer)) + "\n");
+  }
+}
+
+TEST_F(RealtimeLoggingTests, CallbackMessagesDuringTheFinalDrainArePrinted)
 {
   csoundMessage(csound, "queue-test final\n");
   logFromCallback = true;
@@ -188,9 +258,52 @@ TEST_F(RealtimeLoggingTests, FinalLogDrainRejectsCallbackEnqueue)
   EXPECT_EQ(ATOMIC_GET(csound->event_insert_loop), 0);
   release();
   stop.join();
-  ASSERT_EQ(messages.size(), 1u);
-  EXPECT_EQ(messages.front(), "queue-test final\n");
-  EXPECT_EQ(droppedFromCallback, 2);
+  ASSERT_EQ(messages.size(), 3u);
+  EXPECT_EQ(messages[0], "queue-test final\n");
+  EXPECT_EQ(messages[1], "queue-test reentrant 1\n");
+  EXPECT_EQ(messages[2], "queue-test reentrant 2\n");
+  EXPECT_EQ(droppedFromCallback, 0);
+}
+
+TEST_F(RealtimeLoggingTests, MessagesAfterTheWorkerStopsArePrinted)
+{
+  release();
+  ASSERT_TRUE(drain());
+  // As at the end of the score, the worker exits before cleanup joins it.
+  alloc_queue_stop(csound);
+  csoundSleep(50);
+  csoundMessage(csound, "queue-test late 1\n");
+  csoundMessage(csound, "queue-test late 2\n");
+  EXPECT_TRUE(messages.empty());
+  EXPECT_EQ(ATOMIC_GET(csound->message_string_queue_dropped), 0);
+  csoundReset(csound);
+  ASSERT_EQ(messages.size(), 2u);
+  EXPECT_EQ(messages[0], "queue-test late 1\n");
+  EXPECT_EQ(messages[1], "queue-test late 2\n");
+}
+
+TEST_F(RealtimeLoggingTests, StopWaitsForAMessageBeingCopied)
+{
+  const long wp = csound->message_string_queue_wp;
+  message_string_queue_t *queue = csound->message_string_queue;
+  csoundMessage(csound, "queue-test first\n");
+  csoundMessage(csound, "queue-test second\n");
+  // Stand in for a producer that is preempted halfway through the first.
+  ATOMIC_INCR(csound->message_string_queue_lock);
+  ATOMIC_SET(queue->published[wp], 0);
+  std::thread stop([this] { csoundReset(csound); });
+  release();
+  csoundSleep(50);
+  {
+    std::lock_guard<std::mutex> lock(messagesMutex);
+    EXPECT_TRUE(messages.empty());
+  }
+  ATOMIC_SET(queue->published[wp], 1);
+  ATOMIC_DECR(csound->message_string_queue_lock);
+  stop.join();
+  ASSERT_EQ(messages.size(), 2u);
+  EXPECT_EQ(messages[0], "queue-test first\n");
+  EXPECT_EQ(messages[1], "queue-test second\n");
 }
 
 TEST(MessageFormattingTests, RealtimePreservesTheHostMessageCallback)

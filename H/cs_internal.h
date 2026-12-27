@@ -323,7 +323,7 @@ extern "C" {
     char str[MAX_MESSAGE_STR];
   } message_string_t;
   typedef struct _message_queue_t_ {
-    volatile long accepting;
+    volatile long published[MAX_MESSAGE_QUEUE];   /* the slot can be read */
     message_string_t messages[MAX_MESSAGE_QUEUE];
     void (*output)(CSOUND *, int32_t, const char *);
     void (*saved_string_callback)(CSOUND *, int32_t, const char *);
