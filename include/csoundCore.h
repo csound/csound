@@ -1799,9 +1799,14 @@ struct CSOUND_ {
       other engine access. Never invoke host or opcode code during a wait. */
   int32_t (*SetOutputWait)(CSOUND *, int32_t);
   
-  /**@}*/
+
   /** @name Compiler */
   /**@{ */
+  /*
+      NOTE to early 7.1.0-betas(<= 7.1.0-beta1)-supporting plugins
+     check each callback you need for NULL. A plugin can return
+     NOTOK from csoundModuleCreate if a required callback is
+  */
   TREE* (*parseOrc)(CSOUND *csound, const char *str);
   int32_t (*compileTree)(CSOUND *csound, TREE *root, int32_t async);
   void (*deleteTree)(CSOUND *csound, TREE *tree);
