@@ -2102,7 +2102,6 @@ TEST(JitVoices, HeldAndTiedNotes) {
 TEST(JitVoices, PluginOverloadsRunOneNoteAtATime) {
     struct Probe { OPDS h; cs_float *result, *in; };
     struct Sink { OPDS h; cs_float *in; };
-    static cs_float seen;
     const SUBR probe = [](CSOUND *, void *op) -> int32_t {
         auto *p = static_cast<Probe *>(op);
         *p->result = p->h.insdshead->spout[0] + *p->in; // what earlier notes put out
@@ -2123,10 +2122,8 @@ TEST(JitVoices, PluginOverloadsRunOneNoteAtATime) {
                         "outx k1, \"sink\"\nout a1", notes(5)};
     output.before = [&](CSOUND *cs) {
         EXPECT_EQ(0, csoundAppendOpcode(cs, "outx.sink", sizeof(Sink) + sizeof(void *), 0, "",
-                                        "kS", nullptr, [](CSOUND *, void *op) -> int32_t {
-            seen += *static_cast<Sink *>(op)->in;
-            return OK;
-        }, nullptr));
+                                        "kS", nullptr, [](CSOUND *, void *) -> int32_t { return OK; },
+                                        nullptr));
     };
     checkVoices(output, false);
     // the built-in opcodes of those names are still trusted
