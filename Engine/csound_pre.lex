@@ -855,6 +855,7 @@ void do_comment(yyscan_t yyscanner)              /* Skip until * and / chars */
         goto TOP;
       }
     case EOF:
+    case '\0':
     ERR:
       return;
     default:
