@@ -783,10 +783,8 @@ static void do_comment(yyscan_t yyscanner)         /* Skip until * and / chars *
         goto TOP;
       }
     case EOF:
-    ERR:
-      PARM->end_pending = 1;
-      return;
     case '\0':
+    ERR:
       prs_fatal(yyscanner, "unexpected EOF!!");
       return;
     default:
