@@ -2095,7 +2095,7 @@ arrayreshape(CSOUND *csound, ARRAYRESHAPE *p) {
 
     if (UNLIKELY(csound_array_prepare_opcode_write(
                    csound, a, &p->h, 1,
-                   Str("reshapearray: could not prepare array for writing"))
+                   Str_noop("reshapearray: could not prepare array for writing"))
                  != OK)) {
       return NOTOK;
     }
