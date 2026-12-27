@@ -633,12 +633,15 @@ static const CSOUND cenviron_ = {
     csound_array_ensure_capacity_impl,
     csoundRegisterStruct,
     set_output_wait,
-    /* space for API expansion: 44 slots */
+    csoundParseOrc,
+    csoundCompileTree,
+    csoundDeleteTree,
+    csoundCompileOrc,
+    /* space for API expansion: 40 slots */
     {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
      NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
      NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-     NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-     NULL, NULL, NULL, NULL},
+     NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,},
     /* ------- private data (not to be used by hosts or externals) ------- */
 
     /* -------- Callback pointers preserved by csoundReset() (between the two markers) -------- */

@@ -987,6 +987,9 @@ endif()
 ## MAIN TARGETS ##
 
 set(libcsound_CFLAGS -D__BUILDING_LIBCSOUND)
+# Lets the opcodes inside the library compare built-in type pointers. Plugins
+# must not have it: those types are not exported.
+list(APPEND libcsound_CFLAGS -DCSOUND_BUILTIN_TYPE_CHECKS)
 
 if(APPLE)
     set(_csound_install_interface_include_dir
