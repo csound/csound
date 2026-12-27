@@ -106,9 +106,10 @@ struct Program {
     bool bare = false; // udo is the whole orchestra after the header
 };
 
+// The samples, and at the end how many warnings of a zero divisor there were.
 std::vector<uint64_t> render(const Program &program, int mode,
                              const Setup &setup = nullptr) {
-    Engine cs = engine(mode, program.options);
+    Engine cs = engine(mode, "-m4 " + program.options); // with warnings
     std::ostringstream orc;
     orc << "sr = 48000\nksmps = " << program.ksmps << "\nnchnls = "
         << program.channels << "\n0dbfs = 1\n"
@@ -127,12 +128,17 @@ std::vector<uint64_t> render(const Program &program, int mode,
         for (int i = 0; i < program.ksmps * program.channels; ++i)
             output.push_back(bits(spout[i]));
     }
+    const std::string log = messages(cs.get()), warning = "Division by zero";
+    output.push_back(0);
+    for (size_t at = 0; (at = log.find(warning, at)) != std::string::npos; ++at)
+        ++output.back();
     return output;
 }
 
 void expectSame(const std::vector<uint64_t> &expected,
                 const std::vector<uint64_t> &actual) {
     ASSERT_EQ(expected.size(), actual.size());
+    EXPECT_EQ(expected.back(), actual.back()) << "warnings of a zero divisor";
     for (size_t i = 0; i < expected.size(); ++i)
         if (expected[i] != actual[i]) {
             double e, a;
@@ -143,8 +149,8 @@ void expectSame(const std::vector<uint64_t> &expected,
 }
 
 bool notSilent(const std::vector<uint64_t> &output) {
-    for (uint64_t value : output)
-        if (value << 1) return true;
+    for (size_t i = 0; i + 1 < output.size(); ++i)
+        if (output[i] << 1) return true;
     return false;
 }
 
@@ -273,11 +279,13 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
     std::function<std::string(int)> expression = [&](int depth) -> std::string {
         if (depth == 0) return pick(4) ? k[pick(6)] : number();
         const std::string left = expression(depth - 1), right = expression(pick(depth));
-        switch (pick(5)) {
+        switch (pick(7)) {
         case 0: return "(" + left + " + " + right + ")";
         case 1: return "(" + left + " - " + right + ")";
         case 2: return "(" + left + " * " + right + ")";
         case 3: return "(" + left + " / 3.7)";
+        case 4: return "(" + left + " / " + right + ")";
+        case 5: return "tan(" + left + ")";
         default: return "(" + left + " * 0.5)";
         }
     };
@@ -315,7 +323,10 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
         case 4: udo << " " << to << " = " << from << " * gkShared\n"; break;
         case 5: udo << " gkShared = " << expression(1) << " * 0.1\n"; break;
         case 6: udo << " " << to << " = " << from << " * p1 + timeinstk() * 0.0001\n"; break;
-        case 7: udo << " " << to << " tablei abs(" << from << "), giSine, 1, 0, 1\n"; break;
+        case 7: // the index must be a finite number
+            udo << " kx" << id << " = (abs(" << from << ") < 100 ? " << from << " : 0.3)\n "
+                << to << " tablei abs(kx" << id << "), giSine, 1, 0, 1\n";
+            break;
         case 8:
             udo << " kn" << id << " = 0\n while kn" << id << " < " << 1 + pick(3)
                 << " do\n  " << to << " = " << expression(2) << "\n  kn" << id
@@ -337,7 +348,9 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
     const std::vector<std::string> audio = {"a2", "a3", "ain"};
     auto audioStatement = [&] {
         const std::string to = audio[pick(3)], x = audio[pick(3)], y = audio[pick(3)];
-        switch (pick(7)) {
+        switch (pick(9)) {
+        case 7: udo << " " << to << " = " << x << " / " << (pick(2) ? y : k[pick(6)]) << "\n"; break;
+        case 8: udo << " " << to << " = " << k[pick(6)] << " / tan(" << y << ")\n"; break;
         case 0: udo << " " << to << " = " << x << " * " << k[pick(6)] << " + " << y << " * 0.5\n"; break;
         case 1: udo << " " << to << " = (" << x << " - " << y << ") / 4\n"; break;
         case 2: udo << " " << to << " = " << x << " / 3 + " << k[pick(6)] << " * 0.25\n"; break;
@@ -372,7 +385,9 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
     // Keep the state bounded, so that the values stay informative.
     for (int i = 0; i < 4; ++i)
         udo << " if " << k[i] << " > 1 then\n  " << k[i] << " = 0.7\n elseif "
-            << k[i] << " < -1 then\n  " << k[i] << " = -0.6\n endif\n";
+            << k[i] << " < -1 then\n  " << k[i] << " = -0.6\n elseif !(" << k[i]
+            << " >= -1) then\n  " << k[i] << " = 0.2\n endif\n"; // not a number
+    udo << " if !(k(a2) < 100 && k(a2) > -100) then\n  a2 = ain\n endif\n";
     if (calls || setksmps != 1)
         udo << " a2 limit a2, -1, 1\n a3 limit a3, -1, 1\n";
     udo << " aout = a(k1 + k2*0.5) + a2 + k3 + a3\n xout aout, k4\nendop\n";
@@ -396,6 +411,7 @@ TEST(Jit, InstructionsMatchTheSystemAssembler) {
         {"fdiv d1, d18, d30", A64_FDIV(1, 18, 30)},
         {"fmov d17, d6", A64_FMOV(17, 6)},
         {"fcmp d17, d6", A64_FCMP(17, 6)},
+        {"fcmp d17, #0.0", A64_FCMP_ZERO(17)},
         {"fcsel d1, d18, d30, vc", A64_FCSEL(1, 18, 30, A64_VC)},
         {"ldr d17, [x0, #32760]", A64_LDR_D(17, 0, 32760)},
         {"str d17, [x0, #8]", A64_STR_D(17, 0, 8)},
@@ -434,6 +450,7 @@ TEST(Jit, InstructionsMatchTheSystemAssembler) {
         {"fcmgt v1.2d, v18.2d, v30.2d", A64_FCMGT_2D(1, 18, 30)},
         {"fcmge v1.2d, v18.2d, v30.2d", A64_FCMGE_2D(1, 18, 30)},
         {"fcmeq v1.2d, v18.2d, v30.2d", A64_FCMEQ_2D(1, 18, 30)},
+        {"fcmeq v1.2d, v18.2d, #0.0", A64_FCMEQ_ZERO_2D(1, 18)},
         {"and v1.16b, v18.16b, v30.16b", A64_AND_V(1, 18, 30)},
         {"bic v1.16b, v18.16b, v30.16b", A64_BIC_V(1, 18, 30)},
         {"orr v1.16b, v18.16b, v30.16b", A64_ORR_V(1, 18, 30)},
@@ -470,6 +487,8 @@ TEST(Jit, InstructionsMatchTheSystemAssembler) {
         {"mov x29, sp", A64_ADD_IMM(29, 31, 0)},
         {"add x26, x20, x16", A64_ADD_X(26, 20, 16)},
         {"mov x1, x26", A64_MOV_X(1, 26)},
+        {"cbnz x16, .+12", A64_CBNZ_X(16, 3)},
+        {"neg x1, x16", A64_NEG_X(1, 16)},
         {"blr x16", A64_BLR(16)},
         {"ret", A64_RET},
     };
@@ -612,6 +631,61 @@ TEST(Jit, NotANumberAndInfinity) {
                       "ky = (kcount % 5 == 0 ? log(-1) : 2)\na1 Test kx, ky\nout a1"});
 }
 
+std::string oneSample(const std::string &body, const std::string &types = "a,ak",
+                      const std::string &inputs = "ain,kx xin\n") {
+    return "gkGlobal init 0.3\nopcode Test," + types + "\nsetksmps 1\n" + inputs +
+           body + "\nendop\n";
+}
+const char *callBody = "a1 oscili 0.5, 330\nk1 line 0.1, 0.1, 0.9\n"
+                       "a1 Test a1, k1\nout a1";
+
+// Every form of division, with divisors that are zero at times, and tangents.
+const char *divideBody =
+    " kc init 0\n kc = (kc >= 3 ? -2 : kc + 1)\n kz = kc * 0\n a1 = a(kc)\n a2 = ain / kc\n"
+    " a3 = kx / a1\n a4 = ain / a1\n k1 = kx / kc\n k2 = kc / kz\n k3 = -kx / (kz * -1)\n"
+    " k4 = tan(k1)\n a5 = tan(ain + 1.5)\n kc = kc / 1\n"
+    " if k2 > 0 then\n  k4 = k4 + 0.5\n endif\n if k3 < 0 then\n  k4 = k4 - 0.25\n endif\n"
+    " if k2 == k2 then\n  k4 = k4 * 2\n endif\n"
+    " if kc > 1 then\n  k4 = k4 + tan(kx) / kc\n  k4 = kx / (kc - 2) + k4\n endif\n";
+
+TEST(Jit, DivisionAndTangents) {
+    Program program{std::string("opcode Test,aaaak,ak\n setksmps 1\n ain,kx xin\n") +
+                    divideBody + " xout a2 + a5, a3, a4, a(k4), k1\nendop\n",
+                    "a1 oscili 0.5, 330\nk1 line 0.1, 0.1, 0.9\n"
+                    "a1, a2, a3, a4, k5 Test a1, k1\nout a1, a2, a3, a4, a(k5)"};
+    program.channels = 5;
+    checkBoth(program);
+    EXPECT_GT(render(program, JIT_ON).back(), 1000u);
+    EXPECT_EQ("(none)", reason(program.udo, "sample loop"));
+    // a constant, and warnings turned off
+    program = {oneSample("kx = kx / 0\naout = ain + (kx > 1 ? 0.5 : 0.1)\nxout aout"), callBody};
+    checkBoth(program);
+    program.options = "-m0";
+    checkBoth(program);
+    EXPECT_EQ(0u, render(program, JIT_ON).back());
+}
+
+// Calls to tan and the warning must leave all registers as they were.
+TEST(Jit, DivisionAndTangentsWithManyValues) {
+    for (const char *call : {"", " kt tonek kx, 100\n"})
+        for (int count : {5, 12, 26, 60}) {
+            SCOPED_TRACE(call + std::to_string(count));
+            std::ostringstream udo;
+            udo << "opcode Test,a,ak\n setksmps 1\n ain,kx xin\n kin = k(ain)\n kt = 0.1\n"
+                << call;
+            for (int i = 0; i < count; ++i) {
+                const std::string k = "ks" + std::to_string(i);
+                udo << " " << k << " init 0." << i + 1 << "\n " << k << " = " << k << " * 0.5 + (kx * 0."
+                    << i + 1 << " + tan(kin * " << i << ")) / (kin + kx * 0." << i << ")\n if "
+                    << k << " > 9 || !(" << k << " > -9) then\n  " << k << " = 0." << i << "\n endif\n";
+            }
+            udo << " ksum = kt";
+            for (int i = 0; i < count; ++i) udo << " + ks" << i;
+            udo << "\n xout a(ksum * 0.1)\nendop\n";
+            checkBoth({udo.str(), callBody});
+        }
+}
+
 TEST(Jit, WrittenInputsComeBackEverySample) {
     checkJit({"opcode Test,ak,ak\n setksmps 1\n ain,kx xin\n kx = kx * 0.5\n"
               " kx = kx + 0.25\n ain = ain * kx\n xout ain, kx\nendop\n",
@@ -723,14 +797,6 @@ TEST(Jit, ReportsWhatItCannotCompile) {
 }
 
 // ---- code that calls other opcodes
-
-std::string oneSample(const std::string &body, const std::string &types = "a,ak",
-                      const std::string &inputs = "ain,kx xin\n") {
-    return "gkGlobal init 0.3\nopcode Test," + types + "\nsetksmps 1\n" + inputs +
-           body + "\nendop\n";
-}
-const char *callBody = "a1 oscili 0.5, 330\nk1 line 0.1, 0.1, 0.9\n"
-                       "a1 Test a1, k1\nout a1";
 
 TEST(Jit, OutputsGivenAsExpressions) {
     Program program{"opcode Test,kk,k\nsetksmps 1\nkx xin\nxout kx*2, kx+1\nendop\n",
@@ -1117,6 +1183,10 @@ TEST(JitInstr, OpcodesPfieldsAndState) {
                     "outs a2, a(kc*timeinstk()*0.001)");
 }
 
+TEST(JitInstr, DivisionAndTangents) {
+    checkInstrument(std::string(divideBody) + "outs a2 + a4 + a(k4), a5 + a3 * k1");
+}
+
 TEST(JitInstr, JumpsErrorsAndStops) {
     for (const char *what : {"timout 0.003, 0.004, over\na2 = a2*0.5\nover:",
                              "if kc == 9 then\n turnoff\nendif",
@@ -1390,6 +1460,29 @@ TEST(JitVoices, VoicesTakeDifferentBranches) {
     }
 }
 
+TEST(JitVoices, DivisionAndTangents) {
+    // in all voices, and only in those that take a branch
+    Program program{std::string("opcode Test,aaaak,ak\n setksmps 1\n ain,kx xin\n") +
+                    divideBody + " if kx > 0.3 then\n  k1 = tan(k1) + 1 / kz\n  k4 = k1 / k4\n"
+                    "  k4 = (k4 > 3 ? tan(kc) : kx / kc)\n endif\n"
+                    " xout a2 + a5, a3, a4, a(k4), k1\nendop\n",
+                    "a1 oscili 0.5, 330 + p4\na1, a2, a3, a4, k5 Test a1, p5 + 0.02\n"
+                    "out a1, a2, a3, a4, a(k5)"};
+    program.channels = 5;
+    for (int count : {2, 5, 8, 15}) {
+        SCOPED_TRACE(count);
+        // notes that start apart divide by zero at different samples
+        for (double apart : {0.0, 0.00073}) {
+            program.score = notes(count, apart, 0.01);
+            program.options = apart ? "--sample-accurate" : "";
+            checkVoices(program);
+        }
+    }
+    // the instrument around the call can use them too
+    checkVoices({svf, "a1 oscili 0.5, 330 + p4\nk1 line 0, 0.05, 1\nk1 = tan(k1) / (k1 + p5)\n"
+                      "a1 Test a1, k1 * 0.1, p5\na1 = a1 / (k1 + 1)\nout a1", notes(9)});
+}
+
 TEST(JitVoices, NotANumberInOneVoice) {
     checkVoices({svf, "kcount init 0\nkcount += 1\na1 oscili 0.5, 330 + p4\n"
                       "if kcount == 5 && p4 == 37 then\n a1 = a1 * log(-1)\n"
@@ -1548,6 +1641,7 @@ TEST(JitVoices, MoreValuesThanThereAreRegisters) {
             udo << " ks" << i << " = ks" << i << " * 0.9" << i << " + ks" << (i + 1) % count
                 << " * kf - kin * 0.0" << i + 1 << "\n if ks" << i << " > kq then\n  ks" << i
                 << " = -0.1" << i << "\n endif\n ksum = ksum + ks" << i << "\n";
+        udo << " if kin > kf then\n  ksum = tan(ksum) / kin\n endif\n ksum = ksum / (kin + ks0)\n";
         udo << " xout a(ksum * 0.1)\nendop\n";
         Program program{udo.str(), voiceBody, notes(15)};
         program.blocks = 10;

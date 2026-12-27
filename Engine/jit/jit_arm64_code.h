@@ -23,6 +23,7 @@
 
 #include "jit_ir.h"
 #include "jit_arm64_encode.h"
+#include <stddef.h>
 
 typedef struct {
   size_t at;
@@ -64,6 +65,80 @@ static inline void put_number(CODE *out, int32_t reg, uint32_t number) {
   put(out, A64_MOVZ(reg, number & 0xFFFF, 0));
   if (number >> 16)
     put(out, A64_MOVK(reg, number >> 16, 16));
+}
+
+/* A forward branch whose distance end_skip fills in. */
+static inline size_t put_skip(CODE *out, uint32_t branch) {
+  put(out, branch);
+  return out->count - 1;
+}
+static inline void end_skip(CODE *out, size_t from) {
+  out->code[from] |= A64_IMM19(out->count - from);
+}
+
+/* Registers by number, one bit each. */
+typedef struct {
+  uint32_t x, v;
+} REGISTERS;
+
+/* The stack that saving them takes. If wide, vectors are saved whole. */
+static inline int32_t registers_size(REGISTERS set, int32_t wide) {
+  int32_t size = 0;
+  for (int32_t r = 0; r < 32; r++)
+    size += (set.x >> r & 1) * 8 + (set.v >> r & 1) * (wide ? 16 : 8);
+  return (size + 15) & ~15;
+}
+
+/* Save registers above room bytes of new stack, or restore them, which leaves
+   the stack for the caller to free. */
+static inline void put_registers(CODE *out, REGISTERS set, int32_t wide,
+                                 int32_t room, int32_t restore) {
+  enum { STACK_POINTER = 31 };
+  int32_t at = room, size = room + registers_size(set, wide);
+  if (!restore && size > 0)
+    put(out, A64_SUB_IMM(STACK_POINTER, STACK_POINTER, size));
+  for (int32_t r = 0; r < 32; r++) /* first, as these need alignment */
+    if (set.v >> r & 1) {
+      if (wide)
+        put(out, restore ? A64_LDR_Q(r, STACK_POINTER, at)
+                         : A64_STR_Q(r, STACK_POINTER, at));
+      else
+        put(out, restore ? A64_LDR_D(r, STACK_POINTER, at)
+                         : A64_STR_D(r, STACK_POINTER, at));
+      at += wide ? 16 : 8;
+    }
+  for (int32_t r = 0; r < 32; r++)
+    if (set.x >> r & 1) {
+      put(out, restore ? A64_LDR_X(r, STACK_POINTER, at)
+                       : A64_STR_X(r, STACK_POINTER, at));
+      at += 8;
+    }
+}
+
+/* Call a C function. */
+static inline void put_function(CODE *out, uintptr_t function) {
+  enum { TARGET = 16 };
+  put(out, A64_MOVZ(TARGET, function & 0xFFFF, 0));
+  for (int32_t shift = 16; shift < 64; shift += 16)
+    if (function >> shift & 0xFFFF)
+      put(out, A64_MOVK(TARGET, function >> shift & 0xFFFF, shift));
+  put(out, A64_BLR(TARGET));
+}
+
+/* Warn about a zero divisor in x16 voices. frame is the register with the
+   JIT_FRAME. */
+static inline void put_warning(CODE *out, REGISTERS live, int32_t wide,
+                               int32_t frame) {
+  int32_t size = registers_size(live, wide);
+  put_registers(out, live, wide, 0, 0);
+  if (frame != 0)
+    put(out, A64_MOV_X(0, frame));
+  put(out, A64_MOV_X(1, 16));
+  put(out, A64_LDR_X(0, 0, offsetof(JIT_FRAME, csound)));
+  put_function(out, (uintptr_t)jit_warn_zero_divisor);
+  put_registers(out, live, wide, 0, 1);
+  if (size > 0)
+    put(out, A64_ADD_IMM(31, 31, size));
 }
 
 /* Fill in the distances. Returns the code, or NULL if there is a reason not to

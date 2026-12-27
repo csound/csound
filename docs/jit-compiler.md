@@ -38,7 +38,7 @@ same. At `ksmps` 64, two sets of five runs:
 | UDO body | Interpreter | Compiled | Faster |
 | --- | ---: | ---: | ---: |
 | Filter with `tanh` instead of the clamp: 1 call | 33.1 to 35.0 | 12.4 to 14.2 | 2.6 times |
-| That, plus `portk`, a division and a global: 4 calls | 48.7 to 51.0 | 17.0 to 19.4 | 2.8 times |
+| That, plus `portk`, a division and a global: 3 calls | 50.0 to 53.5 | 15.4 to 18.1 | 3.3 times |
 | Two `tone`, `atone`, `dcblock`: 4 calls, nothing else | 21.4 to 22.6 | 10.4 to 10.7 | 2.1 times |
 
 The last one gains because the calls skip the interpreter's own work for each
@@ -124,6 +124,26 @@ The ladder is four one-pole filters with feedback and a clipped, shaped input. W
 eight notes the filter is 26 times faster than the interpreter, and the ladder 30
 times. Only the UDO gains: the opcodes around it cost what they did before.
 
+### A filter written as a UDO
+
+The low-pass of the `zdf2pole` opcode, rewritten as a UDO with `setksmps 1`. It has a
+division for every sample, and its cutoff changes in every block, which takes a
+`tan`. The figures are ns per voice-sample for the filter alone, at `ksmps` 64: the
+fastest of five runs.
+
+| Version | Notes | Interpreter | Compiled |
+| --- | ---: | ---: | ---: |
+| The opcode, in C | 1 | 8.2 | 8.9 |
+| | 8 | 10.4 | 10.0 |
+| UDO, with `tan` outside | 1 | 57.5 | 11.2 |
+| | 8 | 56.0 | 2.8 |
+| UDO, with `tan` inside | 1 | 82.9 | 12.4 |
+| | 8 | 80.7 | 3.4 |
+
+For one note the UDO is up to 1.5 times slower than the opcode. For eight it is about
+three times faster, since the opcode can't share its work between notes. All of them give
+the same samples.
+
 ### Same output
 
 Output is bit-identical to the interpreter in every test, including 2,000 random
@@ -143,7 +163,7 @@ small. They are not requirements of the design.
 | Limit today | Intended design |
 | --- | --- |
 | In a UDO with `setksmps 1`, the fast loop needs scalar arguments and one `xout` | Any arguments |
-| `a(k)` and most audio divisions are opcode calls above a block size of 1 | Compiled |
+| `a(k)`, `tan` and most divisions of audio are opcode calls above a block size of 1 | Compiled |
 | Notes only share calls to UDOs with `setksmps 1` that call no opcodes | Larger blocks and more opcodes |
 | Notes run one by one with `-j` | Groups for each thread |
 | arm64 macOS | Other platforms through new backends |
@@ -160,8 +180,8 @@ The planned order is:
 5. **Several voices together with SIMD (done):** the largest gain, and the main
    reason to own the code generator.
 
-Per-sample versions of more opcodes, such as variable division,
-`tanh`, tables and oscillators, are speed improvements that can come in any
+Per-sample versions of more opcodes, such as `tanh`, tables and oscillators,
+are speed improvements that can come in any
 order. So can the x86-64 and WebAssembly backends.
 
 Some limits are real. Most of Csound's roughly 1,300 opcode names will probably
@@ -276,6 +296,7 @@ If a check fails, that instance is interpreted.
 compiled with `-ffast-math`, which can change their arithmetic for larger blocks.
 To keep the same bits, compiled code calls those opcodes. Dividing by a constant
 power of two is the exception, since multiplying by its reciprocal is exact.
+`tan` of audio is also a call there.
 
 ## Whole instruments
 
@@ -421,7 +442,8 @@ These become inline code. Match on the `perf` function pointer, as
 | Group | Functions |
 | --- | --- |
 | Arithmetic | `addkk`, `subkk`, `mulkk`, and the `ak`, `ka`, `aa` forms |
-| Division | by a non-zero constant only |
+| Division | `divkk`, and `divak`, `divka`, `divaa` for one sample at a time |
+| Tangent | `tan1`, and `tana` for one sample at a time |
 | Assignment | `assign`, `minit`, `laassign`, `gaassign` with one value |
 | Rate conversion | `downsamp`, `upsamp`, `interp` |
 | Comparison | `gt`, `ge`, `lt`, `le`, `eq`, `ne` on k-rate values |
@@ -430,7 +452,7 @@ These become inline code. Match on the `perf` function pointer, as
 
 Any other performance opcode is called. So is one from the table if an argument
 has no number or audio type it can reach directly, such as an array element. At
-block sizes above 1, so are `interp` and audio division, as described above.
+block sizes above 1, so are `interp`, `tan` and division of audio, as described above.
 
 Init-only opcodes still run in the interpreter at init. That covers `init`,
 `xin`, `xout`, `setksmps` and i-rate maths.
@@ -483,6 +505,23 @@ updates them for every sample. Code without calls leaves them alone, and
 once per block. With calls it is loaded for every sample, since an opcode might
 change the caller's variable if that is a global.
 
+## Calling C functions
+
+Two things in inline code call a C function, not an opcode. These calls can't
+fail or jump, and they can't reach any variable. So the code still counts as having
+no opcode calls, and several notes can run it together.
+
+- **`tan`** calls the same C library function as the opcode, since an
+  approximation would give other bits. With several notes it runs once for each,
+  and not for notes that a branch leaves out.
+- **Division by zero** prints a warning in the interpreter, at every sample where
+  it happens. Compiled code tests the divisor, and the call that warns is out of
+  the way after the loop. Notes that a branch leaves out don't warn. `divka`
+  never warns, so compiled code doesn't either.
+
+A call can overwrite registers, so the code around it saves the ones that still
+hold something that is needed.
+
 ## Matching the interpreter
 
 The target is identical bits, not just close output. That is realistic because
@@ -526,12 +565,12 @@ tests therefore compare against the same build on the same machine.
 | `jit_mem.c` | Executable memory |
 
 **IR.** A flat list over numbered values: `load_input`, `store_output`, `move`,
-`add`, `sub`, `mul`, `div`, `finite_or`, comparisons, logic, `call`, `label`,
-`may_jump`, `jump`, `jump_if` and `jump_if_not`. Audio loops add `loop_begin`,
-`loop_end`, `load_audio`, `store_audio`, `splat`, `clear_edges` and
-`first_sample`. `may_jump` makes no code. It records where the call before it can
-jump, for the analysis. Code for several notes adds `select`, `and_not` and
-`jump_if_none`. Values are `cs_float`, boolean or audio. There is no SSA form.
+`add`, `sub`, `mul`, `div`, `check_divisor`, `tan`, `finite_or`, comparisons,
+logic, `call`, `label`, `may_jump`, `jump`, `jump_if` and `jump_if_not`. Audio
+loops add `loop_begin`, `loop_end`, `load_audio`, `store_audio`, `splat`,
+`clear_edges` and `first_sample`. `may_jump` makes no code. It records where the
+call before it can jump, for the analysis. Code for several notes adds `select`,
+`and_not` and `jump_if_none`. Values are `cs_float`, boolean or audio. There is no SSA form.
 
 Each operation is marked as per-block or per-sample, taken from the rate of the
 opcode it came from. With a block of 1 both run once per sample.
@@ -597,7 +636,7 @@ builds, so leave the entitlement decision until after it.
 1. **Encoder:** compare each instruction form with bytes from the system
    assembler.
 2. **Same output:** run each case interpreted, through C and through arm64, and
-   compare bits. Cover blocks of 1, 2, 7, 64 and more, on every call path.
+   compare bits and the number of warnings about division by zero. Cover blocks of 1, 2, 7, 64 and more, on every call path.
 3. **Engine behaviour:** notes that start and end inside a block, overlapping
    notes, `reinit`, `turnoff`, ties, in-place calls, NaN and infinity, and
    redefining a UDO while a note plays.

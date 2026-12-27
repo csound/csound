@@ -48,9 +48,9 @@ static const char *const local_opcodes[] = {
     "oscili", "pan2", "phasor", "port", "portk", "poscil", "poscil3", "pow",
     "release", "reson", "resonk", "resonr", "resonz", "rezzy", "rms",
     "samphold", "semitone", "sin", "sqrt", "statevar", "table", "table3",
-    "tablei", "tanh", "timeinstk", "timeinsts", "tone", "tonek", "upsamp",
-    "vco2", "vdelay", "vdelay3", "wrap", "xadsr", "zdf_2pole", "zdf_ladder",
-    "zdfladder"};
+    "tablei", "tan", "tanh", "timeinstk", "timeinsts", "tone", "tonek",
+    "upsamp", "vco2", "vdelay", "vdelay3", "wrap", "xadsr", "zdf_2pole",
+    "zdf_ladder", "zdfladder"};
 /* Opcodes that are local but for adding to the output. */
 static const char *const output_opcodes[] = {
     "out", "outall", "outc", "outch", "outh", "outo", "outq", "outs", "outs1",

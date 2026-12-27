@@ -48,6 +48,10 @@ static int32_t resume_exit(const CODE *out) { return out->ir->labelCount + 1; }
 static int32_t constant_label(const CODE *out, int32_t value) {
   return out->ir->labelCount + 2 + value;
 }
+/* Where op i goes to warn about its divisor. The next label is the way back. */
+static int32_t warning_label(const CODE *out, int32_t i) {
+  return constant_label(out, out->ir->valueCount) + 2 * i;
+}
 
 /* Load the pointer that is offset bytes from lclbas. */
 static void put_slot(CODE *out, int32_t reg, int32_t offset) {
@@ -358,15 +362,6 @@ static void put_loop_body(CODE *out, int32_t begin, const int32_t *pointers,
   }
 }
 
-/* A forward branch whose distance end_skip fills in. */
-static size_t put_skip(CODE *out, uint32_t branch) {
-  put(out, branch);
-  return out->count - 1;
-}
-static void end_skip(CODE *out, size_t from) {
-  out->code[from] |= A64_IMM19(out->count - from);
-}
-
 static void put_audio_loop(CODE *out, int32_t begin, const int32_t *pointers) {
   const JIR *ir = out->ir;
   int32_t frame = FRAME - out->shift;
@@ -432,6 +427,56 @@ static void put_first_sample(CODE *out, int32_t d, const JIR_VALUE *value) {
   end_skip(out, empty);
 }
 
+/* The registers that must outlast a function that op i calls. */
+static REGISTERS live_registers(const CODE *out, int32_t i,
+                                const int32_t *pointers) {
+  const JIR *ir = out->ir;
+  REGISTERS live = {0, 0};
+  if (!ir->calls) { /* otherwise these are in registers that calls preserve */
+    for (int32_t r = FRAME; r <= STOP; r++)
+      live.x |= 1u << (r - out->shift);
+    live.x |= 1u << LINK_REGISTER;
+  }
+  for (int32_t j = 0; ir->shape == JIT_SAMPLE_LOOP && j < ir->codeCount; j++)
+    if (pointers[j] >= 0)
+      live.x |= 1u << pointers[j];
+  for (int32_t j = 0; j < ir->valueCount; j++) {
+    const JIR_VALUE *value = &ir->values[j];
+    if (value->reg < 0 || !jit_ir_outlasts(value, i))
+      continue;
+    if (value->isBool)
+      live.x |= 1u << value->reg;
+    else if (value->reg < 8 || value->reg > 15)
+      live.v |= 1u << value->reg;
+  }
+  return live;
+}
+
+static void put_tan(CODE *out, int32_t d, int32_t a, REGISTERS live) {
+  int32_t size = registers_size(live, 0);
+  put_registers(out, live, 0, 0, 0);
+  put(out, A64_FMOV(0, a));
+  put_function(out, (uintptr_t)(cs_float (*)(cs_float))TAN);
+  put(out, A64_FMOV(SCRATCH_D, 0));
+  put_registers(out, live, 0, 0, 1);
+  if (size > 0)
+    put(out, A64_ADD_IMM(STACK, STACK, size));
+  put(out, A64_FMOV(d, SCRATCH_D));
+}
+
+/* The rare case, out of the way after the rest of the code. */
+static void put_warnings(CODE *out, const int32_t *pointers) {
+  for (int32_t i = 0; i < out->ir->codeCount; i++) {
+    if (out->ir->code[i].op != JIR_CHECK_DIVISOR)
+      continue;
+    REGISTERS live = live_registers(out, i, pointers);
+    out->labels[warning_label(out, i)] = out->count;
+    put(out, A64_MOVZ(SCRATCH_X, 1, 0));
+    put_warning(out, live, 0, FRAME - out->shift);
+    put_to(out, A64_B(0), warning_label(out, i) + 1);
+  }
+}
+
 static void put_operation(CODE *out, int32_t i, const int32_t *pointers) {
   const JIR *ir = out->ir;
   const JIR_INSTR *in = &ir->code[i];
@@ -465,6 +510,12 @@ static void put_operation(CODE *out, int32_t i, const int32_t *pointers) {
   case JIR_NOT:
     put(out, A64_CMP_W0(a));
     put(out, A64_CSET_W(d, A64_EQ));
+    break;
+  case JIR_TAN: put_tan(out, d, a, live_registers(out, i, pointers)); break;
+  case JIR_CHECK_DIVISOR:
+    put(out, A64_FCMP_ZERO(a));
+    put_to(out, A64_B_COND(A64_EQ, 0), warning_label(out, i));
+    out->labels[warning_label(out, i) + 1] = out->count;
     break;
   case JIR_LOAD_INPUT: {
     int32_t from = audio(out, pointers[i], in->arg);
@@ -603,6 +654,7 @@ static void put_code(CODE *out, const int32_t *pointers) {
   put(out, ir->calls ? A64_MOV_X(0, OPCODE) : A64_MOVZ(0, JIT_DONE, 0));
   put_saves(out, fp, 1);
   put(out, A64_RET);
+  put_warnings(out, pointers);
 
   if (out->count & 1)
     put(out, 0);
@@ -626,7 +678,7 @@ uint32_t *jit_arm64_emit(CSOUND *csound, JIR *ir, size_t *count) {
   int32_t *pointers =
       csound->Calloc(csound, ((size_t)ir->codeCount + 1) * sizeof(int32_t));
   out.labels = csound->Calloc(
-      csound, (size_t)(ir->labelCount + 2 + ir->valueCount) * sizeof(size_t));
+      csound, (size_t)warning_label(&out, ir->codeCount) * sizeof(size_t));
   if (allocate(ir, pointers))
     put_code(&out, pointers);
   csound->Free(csound, pointers);

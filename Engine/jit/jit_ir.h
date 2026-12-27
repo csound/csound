@@ -29,6 +29,9 @@ typedef enum {
   JIR_FINITE_OR,                       /* dst = isfinite(a) ? a : b */
   JIR_GT, JIR_GE, JIR_LT, JIR_LE, JIR_EQ, JIR_NE,
   JIR_AND, JIR_OR, JIR_NOT,
+  /* These two leave out the voices where b, if it is given, doesn't hold */
+  JIR_TAN,                             /* dst = tan(a) */
+  JIR_CHECK_DIVISOR,                   /* warn if a is zero */
   /* Only in code for several voices, which has no other branches than
      JIR_JUMP_IF_NONE and has a bool for each voice */
   JIR_AND_NOT,                         /* dst = a and not b */
@@ -142,9 +145,19 @@ void jit_ir_free(CSOUND *csound, JIR *ir);
 void jit_ir_dump(CSOUND *csound, const JIR *ir);
 int32_t jit_ir_reject(JIR *ir, const char *format, ...);
 
+/* What JIR_CHECK_DIVISOR calls: warn as division opcodes do, once for each of
+   this many voices. */
+void jit_warn_zero_divisor(CSOUND *csound, int64_t voices);
+
 /* An input that one load before the loop covers: no call can change the
    caller's variable, and nothing else writes the local. */
 int32_t jit_ir_hoisted(const JIR *ir, const JIR_INSTR *in);
+
+/* Whether a register with this value is still needed after op i, other than
+   for its result. */
+static inline int32_t jit_ir_outlasts(const JIR_VALUE *value, int32_t i) {
+  return value->kind != JIR_TEMPORARY || (value->first < i && value->last > i);
+}
 
 char *jit_c_emit(CSOUND *csound, const JIR *ir);
 

@@ -40,6 +40,7 @@ enum { A64_EQ = 0, A64_NE = 1, A64_HS = 2, A64_LO = 3, A64_MI = 4, A64_VC = 7,
 #define A64_FMOV(d, n) A64_3(0x1E604000u, 0, n, d)
 #define A64_FZERO(d) (0x9E6703E0u | (uint32_t)(d))
 #define A64_FCMP(n, m) A64_3(0x1E602000u, m, n, 0)
+#define A64_FCMP_ZERO(n) A64_3(0x1E602008u, 0, n, 0)
 #define A64_FCSEL(d, n, m, cond) \
   (A64_3(0x1E600C00u, m, n, d) | (uint32_t)(cond) << 12)
 
@@ -52,6 +53,7 @@ enum { A64_EQ = 0, A64_NE = 1, A64_HS = 2, A64_LO = 3, A64_MI = 4, A64_VC = 7,
 #define A64_FCMGT_2D(d, n, m) A64_3(0x6EE0E400u, m, n, d)
 #define A64_FCMGE_2D(d, n, m) A64_3(0x6E60E400u, m, n, d)
 #define A64_FCMEQ_2D(d, n, m) A64_3(0x4E60E400u, m, n, d)
+#define A64_FCMEQ_ZERO_2D(d, n) A64_3(0x4EE0D800u, 0, n, d)
 #define A64_AND_V(d, n, m) A64_3(0x4E201C00u, m, n, d)
 #define A64_BIC_V(d, n, m) A64_3(0x4E601C00u, m, n, d)
 #define A64_ORR_V(d, n, m) A64_3(0x4EA01C00u, m, n, d)
@@ -111,6 +113,7 @@ enum { A64_EQ = 0, A64_NE = 1, A64_HS = 2, A64_LO = 3, A64_MI = 4, A64_VC = 7,
 #define A64_SUB_IMM(d, n, imm) A64_MEM(0xD1000000u, d, n, imm)
 #define A64_ADD_X(d, n, m) A64_3(0x8B000000u, m, n, d)
 #define A64_MOV_X(d, m) A64_3(0xAA0003E0u, m, 0, d)
+#define A64_NEG_X(d, m) A64_3(0xCB0003E0u, m, 0, d)
 #define A64_CMP_X(n, m) A64_3(0xEB00001Fu, m, n, 0)
 #define A64_CMP_W0(n) A64_3(0x7100001Fu, 0, n, 0)
 /* compare Wn with 0 if cond holds, otherwise set the flags to nzcv */
@@ -131,6 +134,7 @@ enum { A64_EQ = 0, A64_NE = 1, A64_HS = 2, A64_LO = 3, A64_MI = 4, A64_VC = 7,
 #define A64_CBZ_W(t, off) (0x34000000u | A64_IMM19(off) | (uint32_t)(t))
 #define A64_CBNZ_W(t, off) (0x35000000u | A64_IMM19(off) | (uint32_t)(t))
 #define A64_CBZ_X(t, off) (0xB4000000u | A64_IMM19(off) | (uint32_t)(t))
+#define A64_CBNZ_X(t, off) (0xB5000000u | A64_IMM19(off) | (uint32_t)(t))
 #define A64_BLR(n) (0xD63F0000u | (uint32_t)(n) << 5)
 #define A64_RET 0xD65F03C0u
 

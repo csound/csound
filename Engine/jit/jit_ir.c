@@ -30,8 +30,8 @@
 
 #define MAX_VALUES 16384
 
-enum { KERNEL_BINARY, KERNEL_COMPARE, KERNEL_LOGIC, KERNEL_NOT, KERNEL_MOVE,
-       KERNEL_DOWNSAMP, KERNEL_INTERP, KERNEL_BRANCH };
+enum { KERNEL_BINARY, KERNEL_COMPARE, KERNEL_LOGIC, KERNEL_NOT, KERNEL_MATH,
+       KERNEL_MOVE, KERNEL_DOWNSAMP, KERNEL_INTERP, KERNEL_BRANCH };
 
 /* Match resolved callbacks, not names, so an overload or a plugin opcode
    with a familiar name is never mistaken for one of these. */
@@ -52,9 +52,13 @@ static const struct {
     {(SUBR)addka, KERNEL_BINARY, JIR_ADD, JIR_SAMPLE},
     {(SUBR)subka, KERNEL_BINARY, JIR_SUB, JIR_SAMPLE},
     {(SUBR)mulka, KERNEL_BINARY, JIR_MUL, JIR_SAMPLE},
+    {(SUBR)divka, KERNEL_BINARY, JIR_DIV, JIR_SAMPLE},
     {(SUBR)addaa, KERNEL_BINARY, JIR_ADD, JIR_SAMPLE},
     {(SUBR)subaa, KERNEL_BINARY, JIR_SUB, JIR_SAMPLE},
     {(SUBR)mulaa, KERNEL_BINARY, JIR_MUL, JIR_SAMPLE},
+    {(SUBR)divaa, KERNEL_BINARY, JIR_DIV, JIR_SAMPLE},
+    {(SUBR)tan1, KERNEL_MATH, JIR_TAN, JIR_BLOCK},
+    {(SUBR)tana, KERNEL_MATH, JIR_TAN, JIR_SAMPLE},
     {(SUBR)gt, KERNEL_COMPARE, JIR_GT, JIR_BLOCK},
     {(SUBR)ge, KERNEL_COMPARE, JIR_GE, JIR_BLOCK},
     {(SUBR)lt, KERNEL_COMPARE, JIR_LT, JIR_BLOCK},
@@ -476,6 +480,8 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
      other arithmetic. Only the opcode itself gives the same bits. */
   if (blocks && kernel == KERNEL_INTERP)
     return 0;
+  if (audio && kernel == KERNEL_MATH)
+    return 0;
   inSlot = outSlot +
            pointer * (kernels[i].perf == (SUBR)minit ? ASSIGNM_MAX : 1);
   if ((x = argument_value(csound, ir, a, boolIn, inSlot)) < 0 ||
@@ -486,10 +492,6 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
       return 0;
     code = JIR_MUL;
   }
-  /* The interpreter warns when it divides by zero. */
-  if (code == JIR_DIV && (ir->values[y].kind != JIR_CONSTANT ||
-                          ir->values[y].number == FL(0.0)))
-    return 0;
   if ((dst = argument_value(csound, ir, op->outArgs, boolOut, outSlot)) < 0)
     return 0;
 
@@ -510,6 +512,11 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
     lower_interp(csound, ir, dst, x, stateOffset);
   } else {
     before_scalar(csound, ir, dst);
+    /* The interpreter warns when it divides by zero, but not for divka. */
+    if (code == JIR_DIV && kernels[i].perf != (SUBR)divka &&
+        (ir->values[y].kind != JIR_CONSTANT ||
+         ir->values[y].number == FL(0.0)))
+      emit(csound, ir, JIR_CHECK_DIVISOR, kernels[i].rate, -1, y, -1, -1);
     emit(csound, ir, code, kernels[i].rate, dst, x, y, -1);
   }
   return 1;
@@ -982,6 +989,8 @@ int32_t jit_ir_mask(CSOUND *csound, JIR *ir) {
   ir->codeCount = ir->codeSpace = 0;
   for (int32_t i = 0; i < m.oldCount && ir->reason[0] == '\0'; i++) {
     const JIR_INSTR *in = &m.old[i];
+    int32_t masked = in->op == JIR_TAN || in->op == JIR_CHECK_DIVISOR;
+    int32_t b = masked && m.active >= 0 ? m.active : in->b;
     if (in->op == JIR_LABEL) {
       mask_label(&m, in->arg);
     } else if (m.active == NOBODY) {
@@ -992,13 +1001,13 @@ int32_t jit_ir_mask(CSOUND *csound, JIR *ir) {
                (ir->values[in->dst].kind == JIR_TEMPORARY &&
                 !defined[in->dst])) {
       /* what the other voices get here is never read */
-      emit(csound, ir, in->op, in->rate, in->dst, in->a, in->b, in->arg);
+      emit(csound, ir, in->op, in->rate, in->dst, in->a, b, in->arg);
     } else {
       int32_t result = in->a;
       if (in->op != JIR_MOVE) {
         result = add_value(csound, ir, JIR_TEMPORARY,
                            ir->values[in->dst].isBool, NULL);
-        emit(csound, ir, in->op, in->rate, result, in->a, in->b, in->arg);
+        emit(csound, ir, in->op, in->rate, result, in->a, b, in->arg);
       }
       emit(csound, ir, JIR_SELECT, in->rate, in->dst, result, m.active, -1);
     }
@@ -1041,7 +1050,8 @@ static void dump_value(CSOUND *csound, const JIR *ir, int32_t index) {
 void jit_ir_dump(CSOUND *csound, const JIR *ir) {
   static const char *names[] = {
       "move", "add", "sub", "mul", "div", "finite_or", "gt", "ge", "lt", "le",
-      "eq", "ne", "and", "or", "not", "and_not", "select", "load_input", "store_output", "call",
+      "eq", "ne", "and", "or", "not", "tan", "check_divisor", "and_not",
+      "select", "load_input", "store_output", "call",
       "splat", "loop_begin", "loop_end", "load_audio", "store_audio",
       "clear_edges", "first_sample",
       "label", "may_jump", "jump", "jump_if", "jump_if_not",

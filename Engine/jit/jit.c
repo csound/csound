@@ -24,6 +24,11 @@ static JIT_STATE *jit_state(CSOUND *csound) {
   return csoundQueryGlobalVariable(csound, "__jit");
 }
 
+void jit_warn_zero_divisor(CSOUND *csound, int64_t voices) {
+  for (; voices > 0; voices--)
+    csound->Warning(csound, Str("Division by zero\n"));
+}
+
 /* What to call a template in messages. */
 static void name_template(CSOUND *csound, const INSTRTXT *instr, char *name,
                           size_t size) {

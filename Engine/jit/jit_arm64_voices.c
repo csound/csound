@@ -26,7 +26,7 @@
    What lives longer than that has a register or a place on the stack for each
    pair. x16, x17 and v29 to v31 are scratch, and x18 belongs to the system. */
 enum { FRAMES = 0, SAMPLE = 1, STOP = 2, FIRST_POINTER = 3, POINTERS = 13,
-       SCRATCH_X = 16, SCRATCH_Y = 17,
+       SCRATCH_X = 16, SCRATCH_Y = 17, LINK_REGISTER = 30,
        SCRATCH_A = 29, SCRATCH_B = 30, SCRATCH_D = 31, STACK = 31 };
 
 enum { VECTORS = 29, SAVED_VECTORS = 8, MAX_PAIRS = 4, MAX_STACK = 4080 };
@@ -53,6 +53,12 @@ typedef struct {
 
 static int32_t constant_label(const VOICES *v, int32_t value) {
   return v->code.ir->labelCount * v->pairs + value;
+}
+/* Where op i goes to warn about a divisor of pair p. The next label is the way
+   back. */
+static int32_t warning_label(const VOICES *v, int32_t i, int32_t p) {
+  const JIR *ir = v->code.ir;
+  return constant_label(v, ir->valueCount) + 2 * (ir->codeCount * p + i);
 }
 
 static int32_t take(uint8_t *used) {
@@ -283,6 +289,79 @@ static void put_scatter(VOICES *v, int32_t voice) {
   }
 }
 
+/* The registers that must outlast a function that op i calls. Calls preserve
+   only half of any vector register. */
+static REGISTERS live_registers(const VOICES *v, int32_t i) {
+  const JIR *ir = v->code.ir;
+  REGISTERS live = {1u << FRAMES | 1u << SAMPLE | 1u << STOP |
+                    1u << LINK_REGISTER, 0};
+  for (int32_t j = 0; j < v->pointerCount && j < POINTERS; j++)
+    live.x |= 1u << (FIRST_POINTER + j);
+  for (int32_t j = 0; j < ir->valueCount; j++) {
+    const JIR_VALUE *value = &ir->values[j];
+    if (value->kind == JIR_TEMPORARY) {
+      if (value->reg >= 0 && jit_ir_outlasts(value, i))
+        live.v |= 1u << value->reg;
+    } else {
+      for (int32_t p = 0; v->places[j].reg[0] >= 0 && p < v->pairs; p++)
+        live.v |= 1u << v->places[j].reg[p];
+    }
+  }
+  return live;
+}
+
+/* x16 = less than zero if a mask holds for any voice, or else zero */
+static void put_any(CODE *out, int32_t mask) {
+  put(out, A64_ADDP_D(SCRATCH_D, mask));
+  put(out, A64_FMOV_X_D(SCRATCH_X, SCRATCH_D));
+}
+
+/* For one voice after the other, of those where mask holds if it isn't -1. */
+static void put_tan(CODE *out, int32_t d, int32_t a, int32_t mask,
+                    REGISTERS live) {
+  enum { VALUES = 0, MASK = 16, ROOM = 32 };
+  size_t nobody = 0;
+  if (mask >= 0) {
+    put_any(out, mask);
+    nobody = put_skip(out, A64_CBZ_X(SCRATCH_X, 0));
+  }
+  put_registers(out, live, 1, ROOM, 0);
+  put(out, A64_STR_Q(a, STACK, VALUES));
+  if (mask >= 0)
+    put(out, A64_STR_Q(mask, STACK, MASK));
+  for (int32_t half = 0; half < 2; half++) {
+    size_t not = 0;
+    if (mask >= 0) {
+      put(out, A64_LDR_X(SCRATCH_X, STACK, MASK + half * 8));
+      not = put_skip(out, A64_CBZ_X(SCRATCH_X, 0));
+    }
+    put(out, A64_LDR_D(0, STACK, VALUES + half * 8));
+    put_function(out, (uintptr_t)(cs_float (*)(cs_float))TAN);
+    put(out, A64_STR_D(0, STACK, VALUES + half * 8));
+    if (mask >= 0)
+      end_skip(out, not);
+  }
+  put_registers(out, live, 1, ROOM, 1);
+  put(out, A64_LDR_Q(d, STACK, VALUES));
+  put(out, A64_ADD_IMM(STACK, STACK, ROOM + registers_size(live, 1)));
+  if (mask >= 0)
+    end_skip(out, nobody);
+}
+
+/* The rare case, out of the way after the rest of the code. */
+static void put_warnings(VOICES *v) {
+  CODE *out = &v->code;
+  for (int32_t p = 0; p < v->pairs; p++)
+    for (int32_t i = 0; i < out->ir->codeCount; i++) {
+      if (out->ir->code[i].op != JIR_CHECK_DIVISOR)
+        continue;
+      out->labels[warning_label(v, i, p)] = out->count;
+      put(out, A64_NEG_X(SCRATCH_X, SCRATCH_X));
+      put_warning(out, live_registers(v, i), 1, FRAMES);
+      put_to(out, A64_B(0), warning_label(v, i, p) + 1);
+    }
+}
+
 static void put_operation(VOICES *v, int32_t i, int32_t p) {
   CODE *out = &v->code;
   const JIR *ir = out->ir;
@@ -332,6 +411,17 @@ static void put_operation(VOICES *v, int32_t i, int32_t p) {
       operand(v, in->dst, p, d); /* the other voices keep this */
     put(out, A64_BIT_V(d, a, b));
     break;
+  case JIR_TAN:
+    put_tan(out, d, a, in->b < 0 ? -1 : b, live_registers(v, i));
+    break;
+  case JIR_CHECK_DIVISOR:
+    put(out, A64_FCMEQ_ZERO_2D(SCRATCH_D, a));
+    if (in->b >= 0)
+      put(out, A64_AND_V(SCRATCH_D, SCRATCH_D, b));
+    put_any(out, SCRATCH_D);
+    put_to(out, A64_CBNZ_X(SCRATCH_X, 0), warning_label(v, i, p));
+    out->labels[warning_label(v, i, p) + 1] = out->count;
+    break;
   case JIR_LOAD_INPUT:
     for (int32_t half = 0; half < 2; half++) {
       int32_t from = pointer(v, v->pointers[i] + 2 * p + half);
@@ -351,8 +441,7 @@ static void put_operation(VOICES *v, int32_t i, int32_t p) {
     out->labels[ir->labelCount * p + in->arg] = out->count;
     break;
   case JIR_JUMP_IF_NONE:
-    put(out, A64_ADDP_D(SCRATCH_D, a));
-    put(out, A64_FMOV_X_D(SCRATCH_X, SCRATCH_D));
+    put_any(out, a);
     put_to(out, A64_CBZ_X(SCRATCH_X, 0), ir->labelCount * p + in->arg);
     break;
   default: jit_ir_reject(out->ir, "an op has no code for several voices");
@@ -409,6 +498,7 @@ static void put_code(VOICES *v) {
   if (saves)
     put_saved_vectors(out, 1);
   put(out, A64_RET);
+  put_warnings(v);
 
   if (out->count & 1)
     put(out, 0);
@@ -435,7 +525,7 @@ uint32_t *jit_arm64_emit_voices(CSOUND *csound, JIR *ir, int32_t voices,
   v.pointers =
       csound->Calloc(csound, ((size_t)ir->codeCount + 1) * sizeof(int32_t));
   v.code.labels = csound->Calloc(
-      csound, ((size_t)(ir->labelCount * v.pairs) + values) * sizeof(size_t));
+      csound, (size_t)warning_label(&v, 0, v.pairs) * sizeof(size_t));
   if (allocate(&v))
     put_code(&v);
   csound->Free(csound, v.places);

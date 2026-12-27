@@ -151,6 +151,15 @@ char *jit_c_emit(CSOUND *csound, const JIR *ir) {
     case JIR_NOT:
       put(&out, "    %s = !%s;\n", dst.text, a.text);
       break;
+    case JIR_TAN:
+      put(&out, "    %s = ((real (*)(real))%lluu)(%s);\n", dst.text,
+          (unsigned long long)(uintptr_t)(cs_float (*)(cs_float))TAN, a.text);
+      break;
+    case JIR_CHECK_DIVISOR:
+      put(&out, "    if (%s == 0)\n"
+                "      ((void (*)(char *, int64_t))%lluu)(csound, 1);\n", a.text,
+          (unsigned long long)(uintptr_t)jit_warn_zero_divisor);
+      break;
     case JIR_LOAD_INPUT:
       put(&out, "    %s = ar[%d][%s];\n", dst.text, (int)in->arg,
           in->rate == JIR_SAMPLE ? "n" : "0");
