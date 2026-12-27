@@ -1798,12 +1798,21 @@ struct CSOUND_ {
       A nonzero result requires a matching 0 on the same thread before any
       other engine access. Never invoke host or opcode code during a wait. */
   int32_t (*SetOutputWait)(CSOUND *, int32_t);
+  
+  /**@}*/
+  /** @name Compiler */
+  /**@{ */
+  TREE* (*parseOrc)(CSOUND *csound, const char *str);
+  int32_t (*csoundCompileTree)(CSOUND *csound, TREE *root, int32_t async);
+  void (*csoundDeleteTree)(CSOUND *csound, TREE *tree);
+  int32_t (*csoundCompileOrc)(CSOUND *csound, const char *str, int32_t async);
 
+  /**@}*/
   /** @name Placeholders
       To allow the API to grow while maintaining backward binary compatibility.
    */
   /**@{ */
-  SUBR dummyfn_2[44];
+  SUBR dummyfn_2[40];
   /**@}*/
 #ifdef __BUILDING_LIBCSOUND
   /* ------- private data (not to be used by hosts or externals) ------- */
