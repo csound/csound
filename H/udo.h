@@ -139,6 +139,11 @@ static inline int32_t inargs_match(const char *intypes, const char *inargs) {
 int32_t useropcd(CSOUND *, UOPCODE *p);
 int32_t useropcdset(CSOUND *, UOPCODE *p);
 int32_t useropcd_local_ksmps(CSOUND *, UOPCODE*);
+/* The perf functions of these calls of one UDO, from different instances.
+   Those with native code for several voices run together. execution is the
+   current one, and errors gets what each returns. */
+void useropcd_run_voices(CSOUND *, UOPCODE **calls, int32_t count,
+                         int32_t *errors, OPCODE_EXECUTION *execution);
 int32_t useropcd_pass_by_copy(CSOUND *, UOPCODE*);
 int32_t useropcd_pass_by_ref(CSOUND *, UOPCODE *);
 void free_user_opcode_buffers(CSOUND *, UOPCODE *);

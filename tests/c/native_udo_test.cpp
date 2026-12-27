@@ -430,6 +430,29 @@ TEST(NativeUdo, InstructionsMatchTheSystemAssembler) {
         {"fadd v1.2d, v18.2d, v30.2d", A64_FADD_2D(1, 18, 30)},
         {"fsub v1.2d, v18.2d, v30.2d", A64_FSUB_2D(1, 18, 30)},
         {"fmul v1.2d, v18.2d, v30.2d", A64_FMUL_2D(1, 18, 30)},
+        {"fdiv v1.2d, v18.2d, v30.2d", A64_FDIV_2D(1, 18, 30)},
+        {"fcmgt v1.2d, v18.2d, v30.2d", A64_FCMGT_2D(1, 18, 30)},
+        {"fcmge v1.2d, v18.2d, v30.2d", A64_FCMGE_2D(1, 18, 30)},
+        {"fcmeq v1.2d, v18.2d, v30.2d", A64_FCMEQ_2D(1, 18, 30)},
+        {"and v1.16b, v18.16b, v30.16b", A64_AND_V(1, 18, 30)},
+        {"bic v1.16b, v18.16b, v30.16b", A64_BIC_V(1, 18, 30)},
+        {"orr v1.16b, v18.16b, v30.16b", A64_ORR_V(1, 18, 30)},
+        {"mvn v1.16b, v18.16b", A64_NOT_V(1, 18)},
+        {"bsl v1.16b, v18.16b, v30.16b", A64_BSL_V(1, 18, 30)},
+        {"bit v1.16b, v18.16b, v30.16b", A64_BIT_V(1, 18, 30)},
+        {"addp d1, v18.2d", A64_ADDP_D(1, 18)},
+        {"mov v1.d[1], v18.d[0]", A64_INS_D1(1, 18)},
+        {"mov d1, v18.d[1]", A64_DUP_D1(1, 18)},
+        {"mov v17.d[0], x16", A64_INS_D_X(17, 0, 16)},
+        {"mov v17.d[1], x16", A64_INS_D_X(17, 1, 16)},
+        {"mov x16, v17.d[0]", A64_UMOV_X_D(16, 17, 0)},
+        {"mov x16, v17.d[1]", A64_UMOV_X_D(16, 17, 1)},
+        {"ldr q17, [sp, #4080]", A64_LDR_Q(17, 31, 4080)},
+        {"str q17, [sp, #16]", A64_STR_Q(17, 31, 16)},
+        {"ldr q17, .+16", A64_LDR_Q_LITERAL(17, 4)},
+        {"csetm x16, ne", A64_CSETM_X(16, A64_NE)},
+        {"and w16, w17, #1", A64_AND_W1(16, 17)},
+        {"fmov x16, d31", A64_FMOV_X_D(16, 31)},
         {"dup v17.2d, v6.d[0]", A64_DUP_2D(17, 6)},
         {"ldr q17, [x5, x16]", A64_LDR_Q_X(17, 5, 16)},
         {"str q17, [x5, x16]", A64_STR_Q_X(17, 5, 16)},
@@ -1258,5 +1281,343 @@ TEST_P(NativeInstrRandom, SameSamples) {
     for (int count : runs) EXPECT_GT(count, 100);
 }
 INSTANTIATE_TEST_SUITE_P(Seeds, NativeInstrRandom, testing::Range(1, 9));
+
+// Notes that run together.
+std::atomic<int> together[NATIVE_VOICE_SIZES];
+NATIVE_VOICES_FN countedVoices[NATIVE_VOICE_SIZES];
+template <int which> void countTogether(NATIVE_UDO_FRAME *frames) {
+    countedVoices[which](frames);
+    ++together[which];
+}
+void countVoices(CSOUND *cs, const std::string &name) {
+    const NATIVE_VOICES_FN counters[] = {countTogether<0>, countTogether<1>, countTogether<2>};
+    NATIVE_UDO *native = nativeCode(cs, name);
+    for (int i = 0; i < NATIVE_VOICE_SIZES; ++i) {
+        together[i] = 0;
+        if (!native || !native->shapes[NATIVE_SAMPLE_LOOP].voices[i]) continue;
+        countedVoices[i] = native->shapes[NATIVE_SAMPLE_LOOP].voices[i];
+        native->shapes[NATIVE_SAMPLE_LOOP].voices[i] = counters[i];
+    }
+}
+int runsTogether() { return together[0] + together[1] + together[2]; }
+
+void checkVoices(const Program &program, bool expected = true, const char *name = "Test") {
+    const auto reference = render(program, NATIVE_UDO_OFF);
+    EXPECT_TRUE(notSilent(reference)) << "the test proves nothing";
+    expectSame(reference, render(program, NATIVE_UDO_ON,
+                                 [&](CSOUND *cs) { countVoices(cs, name); }));
+    if (expected) EXPECT_GT(runsTogether(), 0);
+    else EXPECT_EQ(0, runsTogether());
+}
+
+// Notes that differ in p4 and p5, and start in turn.
+std::string notes(int count, double apart = 0, double length = 0.05) {
+    std::ostringstream score;
+    for (int i = 0; i < count; ++i)
+        score << "i1 " << i * apart << " " << length << " " << i * 37 % 200 << " "
+              << 0.05 + i % 7 * 0.15 << "\n";
+    return score.str();
+}
+const char *voiceBody = "a1 oscili 0.5 + p5, 330 + p4\nk1 line 0.1, 0.1, 0.4\n"
+                        "a1 Test a1, k1, p5\nout a1";
+
+TEST(NativeVoices, AnyNumberOfNotes) {
+    for (int count : {1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 23, 64, 65, 70, 131}) {
+        SCOPED_TRACE(count);
+        Program program{svf, voiceBody, notes(count)};
+        program.blocks = 12;
+        checkVoices(program, count > 1);
+        if (count == 15) {
+            EXPECT_EQ(together[0], together[1]);
+            EXPECT_EQ(together[1], together[2]);
+        }
+    }
+}
+
+TEST(NativeVoices, AnyBlockSize) {
+    for (int ksmps : {2, 3, 10, 64, 128}) {
+        SCOPED_TRACE(ksmps);
+        Program program{svf, voiceBody, notes(7)};
+        program.ksmps = ksmps;
+        program.blocks = 2000 / ksmps;
+        checkVoices(program);
+    }
+    Program single{svf, voiceBody, notes(4)};
+    single.ksmps = 1;
+    single.blocks = 200;
+    checkVoices(single, false);
+}
+
+TEST(NativeVoices, NotesComeAndGo) {
+    checkVoices({svf, voiceBody, notes(12, 0.0031, 0.0177)});
+    checkVoices({svf, voiceBody, notes(12, 0.0031, 0.0177), "--sample-accurate"});
+    checkVoices({svf, voiceBody, "i1 0 0.03 1 0.1\ni1 0.001 0.03 2 0.2\ni2 0.002 0.03 3 0.3\n"
+                                 "i1 0.003 0.03 4 0.4\ni1 0.004 0.03 5 0.5\n"});
+}
+
+TEST(NativeVoices, VoicesTakeDifferentBranches) {
+    const std::string start = "opcode Test,ak,ak\n setksmps 1\n ain,kp xin\n k1 init 0\n"
+                              " k2 init 0.3\n k3 init 0\n kin = k(ain)\n";
+    const std::string end = " k1 = k1 * 0.5\n xout a(k1 + k2 * k3), k2\nendop\n";
+    const std::string work = " k1 = k1 * 0.9 + kin\n k2 = k2 * 0.7 - k1 * 0.1\n"
+                             " k3 = k2 * k1 + 0.1\n k1 = k1 - k3 * kin\n k2 = k2 + k3 * 0.2\n";
+    const std::vector<std::string> bodies = {
+        // long enough to be worth passing over
+        " if kin > kp then\n" + work + " endif\n",
+        " if kin > 5 then\n" + work + " endif\n",
+        " if kin > kp then\n" + work + " if k1 > 0 then\n" + work +
+            " elseif k2 > 0.1 then\n k3 = kp\n endif\n endif\n",
+        " if kin > kp then\n k1 = kin\n else\n" + work + " endif\n",
+        " if kin > kp kgoto over\n" + work + "over:\n",
+        " if kin > kp kgoto one\n if kin < -kp kgoto two\n" + work +
+            " kgoto three\none:\n k1 = 0.25\ntwo:\n k2 = k2 * 0.5 + 0.1\nthree:\n",
+        " if kin > 0 kgoto all\n" + work + " if k1 > kp kgoto out\n k3 = 0.4\nall:\n" + work +
+            "out:\n",
+        " kgoto over\n" + work + "over:\n k1 = kin\n kgoto next\nnext:\n k2 = kp\n",
+        // the condition changes under its own branch
+        " if k3 > kp then\n k3 = kin - 1\n k3 = k3 * 0.5\n k1 = k3\n else\n k3 = kin + 0.5\n endif\n",
+        " kb = (kin > kp && k1 < 0.5 || !(k2 > 0.2) ? k1 * 0.5 : kin)\n k1 = kb\n",
+        " k1 = (kin == kp ? 1 : 2)\n k2 = (kin != k1 ? kin : kp)\n k3 = (kin >= kp ? 0.1 : 0.2)\n"
+            " k3 = (kin <= -kp ? k3 : k3 * 2)\n",
+    };
+    for (const std::string &body : bodies) {
+        SCOPED_TRACE(body);
+        Program program{start + body + end,
+                        "a1 oscili 0.7, 523 + p4\nk1 = p5\na1, k2 Test a1, k1\nouts a1, a(k2)",
+                        notes(7, 0.0007)};
+        program.channels = 2;
+        checkVoices(program);
+    }
+}
+
+TEST(NativeVoices, NotANumberInOneVoice) {
+    checkVoices({svf, "kcount init 0\nkcount += 1\na1 oscili 0.5, 330 + p4\n"
+                      "if kcount == 5 && p4 == 37 then\n a1 = a1 * log(-1)\n"
+                      "elseif kcount == 9 && p4 == 74 then\n a1 = a1 * exp(1000)\nendif\n"
+                      "a1 Test a1, 0.2, p5\nout a1", notes(5)});
+}
+
+TEST(NativeVoices, FirstSampleOfTheRampInAudio) {
+    // with this mode it starts at its first value, which only shows if that is
+    // infinite
+    checkVoices({"opcode Test,a,a\n setksmps 1\n ain xin\n k1 = k(ain) * 0.5\n"
+                 " aout interp k1, 0, 1\n xout aout\nendop\n",
+                 "a1 oscili 0.5, 330 + p4\na1 = a1 + (p4 == 37 ? exp(1000) : 0.1)\n"
+                 "a1 Test a1\nouts a1, a1", notes(5)});
+}
+
+TEST(NativeVoices, OpcodesAroundTheCall) {
+    // the ramp of a(k) goes on from one block to the next
+    Program program{svf, "kenv linsegr 0, 0.01, 1, 0.01, 0.3, 0.02, 0\nklfo lfo 0.1, 30\n"
+                         "a1 vco2 0.4, 110 + p4\nif klfo > 0 then\n a1 = a1 * 0.5\nendif\n"
+                         "a1 Test a1, 0.2 + klfo, p5\na2 tone a1, 900\n"
+                         "a2 Test a2, abs(klfo), 0.4\naenv = a(kenv)\n"
+                         "a3 delay a2, 0.002\nouts a2 * aenv, a3 / (2 + klfo)",
+                    notes(9, 0.0013, 0.02)};
+    program.channels = 2;
+    checkVoices(program);
+}
+
+TEST(NativeVoices, SharedVariablesAndTables) {
+    // a send after the call, read by a later instrument
+    const std::string reverb = std::string(svf) +
+        "gaSend init 0\ngkRead init 0.3\ngiSine ftgen 0, 0, 1024, 10, 1\n"
+        "gkSum init 0\nseed 5\ninstr 9\nout gaSend\ngaSend = 0\nendin\n";
+    const std::string tone = "a1 poscil 0.5, 330 + p4, giSine\n";
+    const std::string score = notes(5) + "i9 0 0.05\n";
+    checkVoices({reverb, tone + "a1 Test a1, gkRead, p5\ngaSend += a1 * 0.5\nout a1", score});
+    // what a later note reads before the call, an earlier one writes after it
+    checkVoices({reverb, tone + "k1 = gkSum * 0.1\na1 Test a1 + a(k1), 0.2, p5\n"
+                                "gkSum = gkSum * 0.5 + k(a1)\nout a1", score}, false);
+    checkVoices({reverb, tone + "gkSum = gkSum * 0.5 + p5\na1 Test a1, 0.2 * gkSum, p5\nout a1",
+                 score}, false);
+    checkVoices({reverb, tone + "a1 Test a1 + gaSend, 0.2, p5\ngaSend = a1 * 0.5\nout a1",
+                 score}, false);
+    // opcodes that share a random sequence, a table or a channel
+    checkVoices({reverb, tone + "k1 = rnd(0.1)\na1 Test a1, 0.2 + k1, p5\n"
+                                "k1 = rnd(0.1)\nout a1 * (1 + k1)", score}, false);
+    checkVoices({reverb, tone + "a1 Test a1, 0.2, p5\ntablew k(a1), p4, giSine\nout a1",
+                 score}, false);
+    checkVoices({reverb, tone + "k1 chnget \"x\"\na1 Test a1, 0.2 + k1, p5\n"
+                                "chnset k(a1) * 0.1, \"x\"\nout a1", score}, false);
+}
+
+TEST(NativeVoices, OutputsBeforeTheCall) {
+    checkVoices({svf, "a1 oscili 0.5, 330 + p4\nout a1\na1 Test a1, 0.2, p5\nout a1", notes(5)},
+                false);
+    checkVoices({svf, "a1 oscili 0.5, 330 + p4\na1 Test a1, 0.2, p5\nout a1\n"
+                      "a1 Test a1, 0.1, p5\nout a1", notes(5)});
+}
+
+TEST(NativeVoices, OtherUdosInTheInstrument) {
+    const std::string global = "opcode Other,a,a\n ain xin\n gkCount += 1\n"
+                               " xout ain * (gkCount % 5) * 0.2\nendop\n";
+    const std::string local = "opcode Other,a,a\n ain xin\n k1 linseg 0, 0.02, 1\n"
+                              " a1 tone ain, 2000\n xout a1 * k1\nendop\n";
+    const std::string body = "a1 oscili 0.5, 330 + p4\na1 Other a1\na1 Test a1, 0.2, p5\nout a1";
+    checkVoices({local + svf, body, notes(5)});
+    checkVoices({"gkCount init 0\n" + global + svf, body, notes(5)}, false);
+    // a new definition changes what playing instruments do from their next note on
+    Program program{"gkCount init 0\n" + local + svf, body, notes(3)};
+    program.step = [&](CSOUND *cs, int block) {
+        if (block != 6) return;
+        EXPECT_EQ(0, csoundCompileOrc(cs, global.c_str(), 0));
+        csoundEventString(cs, notes(3).c_str(), 0);
+    };
+    checkVoices(program);
+}
+
+TEST(NativeVoices, UdoDefinedAgainWhileNotesPlay) {
+    std::string second = svf;
+    second.replace(second.find("0.3 then"), 8, "0.1 then");
+    second.replace(second.find("kq*kband"), 8, "kq*klow");
+    Program program{svf, voiceBody, notes(3)};
+    program.step = [&](CSOUND *cs, int block) {
+        if (block == 5 || block == 12) {
+            EXPECT_EQ(0, csoundCompileOrc(cs, second.c_str(), 0));
+            csoundEventString(cs, notes(4, 0.001, 0.01).c_str(), 0);
+        }
+        if (block == 20) {
+            EXPECT_EQ(0, csoundCompileOrc(cs, (second + "instr 1\n" + voiceBody +
+                                               " * 0.5\nendin\n").c_str(), 0));
+            csoundEventString(cs, notes(4, 0.001, 0.01).c_str(), 0);
+        }
+    };
+    checkVoices(program);
+}
+
+TEST(NativeVoices, UdoDefinedTwiceInOneOrchestra) {
+    // notes take the second definition, which the steps were not made for
+    Program program{std::string("opcode Test,a,akk\n ain,kf,kq xin\n xout ain\nendop\ninstr 1\n") +
+                    voiceBody + "\nendin\n" + svf, "", notes(4)};
+    program.bare = true;
+    checkVoices(program, false);
+}
+
+TEST(NativeVoices, SomeStopFailOrJump) {
+    // a failing opcode ends its own note
+    checkVoices({svf, "kcount init 0\nkcount += 1\n"
+                      "k1 lfo 0.1, (kcount == 6 && p4 == 37 ? log(-1) : 5)\n"
+                      "a1 oscili 0.5, 330 + p4\na1 Test a1, 0.2 + k1, p5\nout a1", notes(5)});
+    // ... also between two calls, and after them
+    checkVoices({svf, "kcount init 0\nkcount += 1\na1 oscili 0.5, 330 + p4\na1 Test a1, 0.2, p5\n"
+                      "k1 lfo 0.1, (kcount == 6 && p4 == 37 ? log(-1) : 5)\n"
+                      "a1 Test a1, 0.2 + k1, p5\n"
+                      "k2 lfo 0.1, (kcount == 8 && p4 == 74 ? log(-1) : 5)\nout a1 * (1 + k2)",
+                 notes(5)});
+    // notes that other instruments turn off, with and without a release
+    const std::string off = std::string(svf) + "instr 2\nturnoff2 1, 1, p4\nturnoff\nendin\n";
+    checkVoices({off, "k1 linsegr 1, 0.1, 1, 0.01, 0\na1 oscili k1, 330 + p4\n"
+                      "a1 Test a1, 0.2, p5\nout a1",
+                 notes(5) + "i2 0.01 0.1 1\ni2 0.02 0.1 0\n"});
+    checkVoices({svf, "kcount init 0\nkcount += 1\na1 oscili 0.5, 330 + p4\na1 Test a1, 0.2, p5\n"
+                      "out a1\nif kcount == 7 && p4 == 37 then\n turnoff\nendif", notes(5)}, false);
+}
+
+TEST(NativeVoices, HeldAndTiedNotes) {
+    checkVoices({svf, "tigoto skip\nskip:\na1 oscili 0.5, 330 + p4\na1 Test a1, 0.2, p5\nout a1",
+                 "i1.1 0 -0.01 10 0.1\ni1.2 0 -0.01 20 0.2\ni1.3 0 0.04 30 0.3\n"
+                 "i1.1 0.01 0.02 40 0.4\ni-1.2 0.02 0\n"});
+}
+
+TEST(NativeVoices, CallsInBranchesRunOnTheirOwn) {
+    checkVoices({svf, "a1 oscili 0.5, 330 + p4\nif p4 > 50 then\n a1 Test a1, 0.2, p5\nendif\n"
+                      "out a1", notes(5)}, false);
+    checkVoices({svf, "a1 oscili 0.5, 330 + p4\nif p4 > 50 then\n a1 Test a1, 0.2, p5\nendif\n"
+                      "a1 Test a1, 0.1, p5\nout a1", notes(5)});
+}
+
+TEST(NativeVoices, UdosThatNeedOneVoiceAtATime) {
+    const std::string start = "opcode Test,a,akk\n setksmps 1\n ain,kf,kq xin\n ks init 0\n"
+                              " ks = ks * 0.5 + k(ain) * kf\n";
+    const std::string end = " xout a(ks)\nendop\n";
+    for (std::string body : {" kn = 0\n while kn < 3 do\n ks = ks * 0.9\n kn += 1\n od\n",
+                             " ks = tanh(ks)\n", " gkOut = ks\n", " ks = ks * gkOut\n"}) {
+        SCOPED_TRACE(body);
+        checkVoices({"gkOut init 0.7\n" + start + body + end, voiceBody, notes(5)}, false);
+    }
+}
+
+TEST(NativeVoices, MoreValuesThanThereAreRegisters) {
+    for (int count : {3, 8, 14, 40}) {
+        SCOPED_TRACE(count);
+        std::ostringstream udo;
+        udo << "opcode Test,a,akk\n setksmps 1\n ain,kf,kq xin\n kin = k(ain)\n ksum = 0\n";
+        for (int i = 0; i < count; ++i) udo << " ks" << i << " init 0." << i + 1 << "\n";
+        for (int i = 0; i < count; ++i)
+            udo << " ks" << i << " = ks" << i << " * 0.9" << i << " + ks" << (i + 1) % count
+                << " * kf - kin * 0.0" << i + 1 << "\n if ks" << i << " > kq then\n  ks" << i
+                << " = -0.1" << i << "\n endif\n ksum = ksum + ks" << i << "\n";
+        udo << " xout a(ksum * 0.1)\nendop\n";
+        Program program{udo.str(), voiceBody, notes(15)};
+        program.blocks = 10;
+        checkVoices(program);
+    }
+}
+
+TEST(NativeVoices, ManyAudioArguments) {
+    std::string in, out, udo;
+    for (int i = 1; i <= 9; ++i) {
+        in += (i > 1 ? ",a" : "a") + std::to_string(i);
+        out += (i > 1 ? ", ao" : "ao") + std::to_string(i);
+        udo += " ao" + std::to_string(i) + " = a" + std::to_string(i) + " * 0." +
+               std::to_string(i) + " + a" + std::to_string(i % 9 + 1) + "\n";
+    }
+    std::string body = "a1 oscili 0.5, 330 + p4\n";
+    for (int i = 2; i <= 9; ++i) body += "a" + std::to_string(i) + " = a1 * 0." + std::to_string(i) + "\n";
+    checkVoices({"opcode Test,aaaaaaaaa,aaaaaaaaa\n setksmps 1\n " + in + " xin\n" + udo +
+                 " xout " + out + "\nendop\n",
+                 body + in + " Test " + in + "\nout a1 + a3 * a9", notes(9)});
+}
+
+TEST(NativeVoices, ThreadsAndResets) {
+    // threads take the notes one by one
+    checkVoices({svf, voiceBody, notes(2), "-j3"}, false);
+    Engine cs = engine(NATIVE_UDO_ON);
+    for (int round = 0; round < 3; ++round) {
+        ASSERT_EQ(0, csoundCompileOrc(cs.get(), (std::string("ksmps = 64\n") + svf + "instr 1\n" +
+                                                 voiceBody + "\nendin\n").c_str(), 0));
+        const NATIVE_UDO *native = nativeCode(cs.get(), "1");
+        ASSERT_NE(nullptr, native);
+        EXPECT_EQ(2, native->stepCount);
+        csoundEventString(cs.get(), notes(5).c_str(), 0);
+        ASSERT_EQ(0, csoundStart(cs.get()));
+        for (int i = 0; i < 5; ++i) csoundPerformKsmps(cs.get());
+        csoundReset(cs.get());
+        csoundSetOption(cs.get(), "-n");
+        csoundSetOption(cs.get(), "--native-udo");
+    }
+}
+
+class NativeVoicesRandom : public testing::TestWithParam<int> {};
+TEST_P(NativeVoicesRandom, SameSamples) {
+    int runs = 0;
+    for (int i = 0; i < 50; ++i) {
+        const unsigned seed = 5000 + GetParam() * 1000 + i;
+        std::mt19937 random(seed);
+        auto pick = [&](int n) { return static_cast<int>(random() % n); };
+        const int sizes[] = {2, 7, 10, 64, 128, 33};
+        Program program{randomUdo(seed, false),
+                        "a1 oscili 0.7, 400 + p4\nk1 line -1, 0.05, p5\n"
+                        "a1, k2 Test a1, k1\nk1 = k1 * 0.5 + k2\na2 = a1 * p5\n"
+                        "a2, k3 Test a2, k1\nouts a1 + a2, a(k2 - k3)"};
+        program.channels = 2;
+        program.ksmps = sizes[pick(6)];
+        program.blocks = 900 / program.ksmps + 1;
+        program.score = notes(2 + pick(14), pick(2) * 0.0004, 0.003 + pick(20) * 0.001);
+        if (pick(3) == 0) program.options = "--sample-accurate";
+        SCOPED_TRACE("seed " + std::to_string(seed) + " ksmps " +
+                     std::to_string(program.ksmps) + "\n" + program.udo + program.score);
+        const auto expected = render(program, NATIVE_UDO_OFF);
+        const auto actual = render(program, NATIVE_UDO_ON,
+                                   [](CSOUND *cs) { countVoices(cs, "Test"); });
+        if (testing::Test::HasFatalFailure()) return;
+        runs += runsTogether() > 0;
+        expectSame(expected, actual);
+        if (testing::Test::HasFailure()) return;
+    }
+    EXPECT_GE(runs, 48);
+}
+INSTANTIATE_TEST_SUITE_P(Seeds, NativeVoicesRandom, testing::Range(1, 9));
 
 } // namespace

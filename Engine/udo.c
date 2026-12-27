@@ -2908,6 +2908,87 @@ static int32_t run_native_cycle(CSOUND *csound, UOPCODE *p, OPDS **next)
 }
 #endif
 
+/* After the last local block: zero the samples of the outputs that are not
+   active, and hand over the outputs that are not audio. */
+static int32_t udo_finish_local_ksmps(CSOUND *csound, UOPCODE *p,
+                                      int32_t offset, int32_t early,
+                                      int32_t g_ksmps)
+{
+  OPCODINFO   *inm = p->buf->opcode_info;
+  CS_VARIABLE* current;
+  cs_float** internal_ptrs = p->buf->iobufp_ptrs;
+  cs_float** external_ptrs = p->ar;
+  int32_t i;
+
+  /* copy outputs */
+  current = inm->out_arg_pool->head;
+  for (i = 0; i < inm->outchns; i++) {
+    // this hardcoded type check for non-perf time vars needs to change
+    // to use generic code...
+    if (current->varType != &CS_VAR_TYPE_I &&
+        current->varType != &CS_VAR_TYPE_b &&
+        current->subType != &CS_VAR_TYPE_I) {
+      void* in = (void*)internal_ptrs[i];
+      void* out = (void*)external_ptrs[i];
+
+      if (current->varType == &CS_VAR_TYPE_A) {
+        /* clear the beginning portion of outputs for sample accurate end */
+        if (offset) {
+          memset(out, '\0', sizeof(cs_float) * offset);
+        }
+
+        /* clear the end portion of outputs for sample accurate end */
+        if (early) {
+          memset((cs_float*)out + g_ksmps, '\0', sizeof(cs_float) * early);
+        }
+      } else if (current->varType == &CS_VAR_TYPE_ARRAY &&
+                 current->subType == &CS_VAR_TYPE_A) {
+        if (offset || early) {
+          ARRAYDAT* outDat = (ARRAYDAT*)out;
+          size_t count;
+          size_t strideSamples;
+          if (UNLIKELY(udo_audio_array_layout(
+                         csound, outDat, &count, &strideSamples) != OK ||
+                       g_ksmps < 0 || early < 0 || offset < 0 ||
+                       !udo_audio_array_range_valid(
+                         strideSamples, 0, (size_t)g_ksmps +
+                                           (size_t)early))) {
+            return csound->PerfError(
+              csound, &p->h, "%s\n",
+              Str("UDO audio-array output layout changed during performance"));
+          }
+
+          if (offset) {
+            for (size_t j = 0; j < count; j++) {
+              size_t memberOffset = j * strideSamples;
+              cs_float* outMem = outDat->data + memberOffset;
+              memset(outMem, '\0', sizeof(cs_float) * offset);
+            }
+          }
+
+          if (early) {
+            for (size_t j = 0; j < count; j++) {
+              size_t memberOffset = j * strideSamples;
+              cs_float* outMem = outDat->data + memberOffset;
+              memset(outMem + g_ksmps, '\0', sizeof(cs_float) * early);
+            }
+          }
+        }
+      } else {
+        if (UNLIKELY(UDO_COPY_PERF_VALUE(csound, current, out, in,
+                                         p->h.insdshead) != OK)) {
+          return csound->PerfError(
+            csound, &p->h,
+            Str("UDO output changed capacity during performance\n"));
+        }
+      }
+    }
+    current = current->next;
+  }
+  udo_refresh_init_rate_outputs(p, 1);
+  return OK;
+}
+
 // local ksmps and global sr, pass-by-copy
 int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
 {
@@ -3111,72 +3192,9 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
   }
 
 
-  /* copy outputs */
-  current = inm->out_arg_pool->head;
-  for (i = 0; i < inm->outchns; i++) {
-    // this hardcoded type check for non-perf time vars needs to change
-    // to use generic code...
-    if (current->varType != &CS_VAR_TYPE_I &&
-        current->varType != &CS_VAR_TYPE_b &&
-        current->subType != &CS_VAR_TYPE_I) {
-      void* in = (void*)internal_ptrs[i];
-      void* out = (void*)external_ptrs[i];
-
-      if (current->varType == &CS_VAR_TYPE_A) {
-        /* clear the beginning portion of outputs for sample accurate end */
-        if (offset) {
-          memset(out, '\0', sizeof(cs_float) * offset);
-        }
-
-        /* clear the end portion of outputs for sample accurate end */
-        if (early) {
-          memset((cs_float*)out + g_ksmps, '\0', sizeof(cs_float) * early);
-        }
-      } else if (current->varType == &CS_VAR_TYPE_ARRAY &&
-                 current->subType == &CS_VAR_TYPE_A) {
-        if (offset || early) {
-          ARRAYDAT* outDat = (ARRAYDAT*)out;
-          size_t count;
-          size_t strideSamples;
-          if (UNLIKELY(udo_audio_array_layout(
-                         csound, outDat, &count, &strideSamples) != OK ||
-                       g_ksmps < 0 || early < 0 || offset < 0 ||
-                       !udo_audio_array_range_valid(
-                         strideSamples, 0, (size_t)g_ksmps +
-                                           (size_t)early))) {
-            return csound->PerfError(
-              csound, &p->h, "%s\n",
-              Str("UDO audio-array output layout changed during performance"));
-          }
-
-          if (offset) {
-            for (size_t j = 0; j < count; j++) {
-              size_t memberOffset = j * strideSamples;
-              cs_float* outMem = outDat->data + memberOffset;
-              memset(outMem, '\0', sizeof(cs_float) * offset);
-            }
-          }
-
-          if (early) {
-            for (size_t j = 0; j < count; j++) {
-              size_t memberOffset = j * strideSamples;
-              cs_float* outMem = outDat->data + memberOffset;
-              memset(outMem + g_ksmps, '\0', sizeof(cs_float) * early);
-            }
-          }
-        }
-      } else {
-        if (UNLIKELY(UDO_COPY_PERF_VALUE(csound, current, out, in,
-                                         p->h.insdshead) != OK)) {
-          return csound->PerfError(
-            csound, &p->h,
-            Str("UDO output changed capacity during performance\n"));
-        }
-      }
-    }
-    current = current->next;
-  }
-  udo_refresh_init_rate_outputs(p, 1);
+  int32_t error = udo_finish_local_ksmps(csound, p, offset, early, g_ksmps);
+  if (UNLIKELY(error != OK))
+    return error;
  endop:
   /* check if instrument was deactivated (e.g. by perferror) */
   if (!p->ip)                                         /* loop to last opds */
@@ -3184,6 +3202,71 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
 
   return OK;
 }
+
+#ifdef USE_NATIVE_UDO
+/* The code this call can run with others that have it too, or NULL. */
+static const NATIVE_CODE *find_native_voices(CSOUND *csound, const UOPCODE *p)
+{
+  const INSDS *caller = p->h.insdshead;
+  if (p->h.perf != (SUBR)useropcd_local_ksmps || p->ip == NULL ||
+      caller->ksmps_offset != 0 || caller->ksmps_no_end != 0 ||
+      !ATOMIC_GET(p->ip->init_done))
+    return NULL;
+  const NATIVE_CODE *native = find_native_udo(csound, p, 1);
+  return native != NULL && native->voices[0] != NULL ? native : NULL;
+}
+
+void useropcd_run_voices(CSOUND *csound, UOPCODE **calls, int32_t count,
+                         int32_t *errors, OPCODE_EXECUTION *execution)
+{
+  NATIVE_UDO_FRAME frames[NATIVE_MOST_LANES];
+  const NATIVE_CODE *native = NULL;
+  int32_t joined[NATIVE_MAX_VOICES], left = 0;
+  for (int32_t i = 0; i < count; i++) {
+    const NATIVE_CODE *found = find_native_voices(csound, calls[i]);
+    if (native == NULL)
+      native = found;
+    if (found != NULL && found == native)
+      joined[left++] = i;
+  }
+  /* The ones that are left without company run as usual. */
+  int32_t groups = left & ~1, next = 0;
+  for (int32_t i = 0; i < count; i++) {
+    if (next < groups && joined[next] == i) {
+      next++;
+      continue;
+    }
+    execution->instrument = calls[i]->h.insdshead;
+    errors[i] = calls[i]->h.perf(csound, calls[i]);
+  }
+  for (int32_t from = 0, size; from < groups; from += size) {
+    int32_t which = NATIVE_VOICE_SIZES - 1;
+    while (2 << which > groups - from || native->voices[which] == NULL)
+      which--;
+    size = 2 << which;
+    for (int32_t i = 0; i < size; i++) {
+      UOPCODE *p = calls[joined[from + i]];
+      INSDS *ip = p->ip;
+      ip->relesing = p->parent_ip->relesing;
+      ip->spin = p->parent_ip->spin;
+      ip->spout = p->parent_ip->spout;
+      ip->ksmps_offset = 0;
+      ip->ksmps_no_end = 0;
+      ip->kcounter += CS_KSMPS;
+      frames[i] = (NATIVE_UDO_FRAME){
+        .csound = csound, .udo = p, .ip = ip, .lclbas = ip->lclbas,
+        .ar = p->ar, .end = CS_KSMPS};
+    }
+    native->voices[which](frames);
+    for (int32_t i = 0; i < size; i++) {
+      UOPCODE *p = calls[joined[from + i]];
+      execution->instrument = p->h.insdshead;
+      errors[joined[from + i]] =
+        udo_finish_local_ksmps(csound, p, 0, 0, (int32_t)CS_KSMPS);
+    }
+  }
+}
+#endif
 
 // Pass-by-copy, with sample rate conversion when the local sr differs.
 int32_t useropcd_pass_by_copy(CSOUND *csound, UOPCODE *p)

@@ -280,12 +280,9 @@ unsigned long kperf_thread(void *cs) {
 /**
    Run one active instrument instance for a single control cycle.
 */
-static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
-                                      cs_double time_end,
-                                      OPCODE_EXECUTION *execution) {
-  int32_t done = ATOMIC_GET(ip->init_done);
-  if (done == 1) { /* if init-pass has been done */
-    execution->instrument = ip;
+/* Ready an instance for this control period. */
+static inline void kperf_begin_instance(CSOUND *csound, INSDS *ip,
+                                        cs_double time_end) {
     if (UNLIKELY(csound->oparms->sampleAccurate && ip->offtim > 0 &&
                  time_end > ip->offtim)) {
       /* this is the last cycle of performance */
@@ -295,11 +292,20 @@ static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
                         ip->offtim, ip->no_end);
       ip->ksmps_no_end = ip->no_end;
     }
-    int32_t error = 0;
-    OPDS *opstart = (OPDS *)ip;
     ip->spin = csound->spin;
     ip->spout = csound->spout_tmp;
     ip->kcounter = csound->kcounter;
+}
+
+static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
+                                      cs_double time_end,
+                                      OPCODE_EXECUTION *execution) {
+  int32_t done = ATOMIC_GET(ip->init_done);
+  if (done == 1) { /* if init-pass has been done */
+    execution->instrument = ip;
+    kperf_begin_instance(csound, ip, time_end);
+    int32_t error = 0;
+    OPDS *opstart = (OPDS *)ip;
     if (ip->ksmps == csound->ksmps) {
 #ifdef USE_NATIVE_UDO
       native_instr_run(csound, ip, 1, &opstart, &error);
@@ -358,6 +364,29 @@ static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
     ip->ksmps_no_end = 0; /* reset end of loop samples */
   }
 }
+
+#ifdef USE_NATIVE_UDO
+/* Run the notes from ip on that can run together. Returns the last of them,
+   or NULL if ip has to run by itself. *next is the instance after them, from
+   before they ran. */
+static INSDS *kperf_run_voices(CSOUND *csound, INSDS *ip, INSDS **next,
+                               cs_double time_end,
+                               OPCODE_EXECUTION *execution) {
+  INSDS *voices[NATIVE_MAX_VOICES];
+  int32_t count = native_voices_find(csound, ip, voices);
+  if (count < 2)
+    return NULL;
+  *next = voices[count - 1]->nxtact;
+  for (int32_t i = 0; i < count; i++)
+    kperf_begin_instance(csound, voices[i], time_end);
+  native_voices_run(csound, voices, count, execution);
+  for (int32_t i = 0; i < count; i++) {
+    voices[i]->ksmps_offset = 0;
+    voices[i]->ksmps_no_end = 0;
+  }
+  return voices[count - 1];
+}
+#endif
 
 /**
    Perform one k-cycle
@@ -473,6 +502,12 @@ int32_t kperf(CSOUND *csound) {
 
     while (ip != NULL) { /* for each instr active:  */
       INSDS *nxt = ip->nxtact;
+#ifdef USE_NATIVE_UDO
+      INSDS *last = kperf_run_voices(csound, ip, &nxt, time_end, &execution);
+      if (last != NULL)
+        ip = last;
+      else
+#endif
       kperf_run_instance(csound, ip, time_end, &execution);
       if (nxt == NULL) {
         ip = ip->nxtact;

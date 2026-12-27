@@ -48,6 +48,27 @@ enum { A64_EQ = 0, A64_NE = 1, A64_HS = 2, A64_LO = 3, A64_MI = 4, A64_VC = 7,
 #define A64_FSUB_2D(d, n, m) A64_3(0x4EE0D400u, m, n, d)
 #define A64_FMUL_2D(d, n, m) A64_3(0x6E60DC00u, m, n, d)
 #define A64_DUP_2D(d, n) A64_3(0x4E080400u, 0, n, d)
+#define A64_FDIV_2D(d, n, m) A64_3(0x6E60FC00u, m, n, d)
+#define A64_FCMGT_2D(d, n, m) A64_3(0x6EE0E400u, m, n, d)
+#define A64_FCMGE_2D(d, n, m) A64_3(0x6E60E400u, m, n, d)
+#define A64_FCMEQ_2D(d, n, m) A64_3(0x4E60E400u, m, n, d)
+#define A64_AND_V(d, n, m) A64_3(0x4E201C00u, m, n, d)
+#define A64_BIC_V(d, n, m) A64_3(0x4E601C00u, m, n, d)
+#define A64_ORR_V(d, n, m) A64_3(0x4EA01C00u, m, n, d)
+#define A64_NOT_V(d, n) A64_3(0x6E205800u, 0, n, d)
+#define A64_BSL_V(d, n, m) A64_3(0x6E601C00u, m, n, d) /* d = d ? n : m */
+#define A64_BIT_V(d, n, m) A64_3(0x6EA01C00u, m, n, d) /* d = m ? n : d */
+#define A64_ADDP_D(d, n) A64_3(0x5EF1B800u, 0, n, d)
+/* LANE is 0 or 1. */
+#define A64_INS_D1(d, n) A64_3(0x6E180400u, 0, n, d) /* high d = low n */
+#define A64_DUP_D1(d, n) A64_3(0x5E180400u, 0, n, d) /* d = high n */
+#define A64_INS_D_X(d, lane, n) \
+  A64_3(0x4E081C00u | (uint32_t)(lane) << 20, 0, n, d)
+#define A64_UMOV_X_D(d, n, lane) \
+  A64_3(0x4E083C00u | (uint32_t)(lane) << 20, 0, n, d)
+#define A64_LDR_Q(t, n, off) A64_MEM(0x3DC00000u, t, n, (off) / 16)
+#define A64_STR_Q(t, n, off) A64_MEM(0x3D800000u, t, n, (off) / 16)
+#define A64_LDR_Q_LITERAL(t, off) (0x9C000000u | A64_IMM19(off) | (uint32_t)(t))
 #define A64_LDR_Q_X(t, n, m) A64_3(0x3CE06800u, m, n, t)
 #define A64_STR_Q_X(t, n, m) A64_3(0x3CA06800u, m, n, t)
 
@@ -97,6 +118,11 @@ enum { A64_EQ = 0, A64_NE = 1, A64_HS = 2, A64_LO = 3, A64_MI = 4, A64_VC = 7,
   (A64_3(0x7A400800u, 0, n, nzcv) | (uint32_t)(cond) << 12)
 #define A64_CSET_W(d, cond) \
   (0x1A9F07E0u | (uint32_t)((cond) ^ 1) << 12 | (uint32_t)(d))
+
+#define A64_CSETM_X(d, cond) \
+  (0xDA9F03E0u | (uint32_t)((cond) ^ 1) << 12 | (uint32_t)(d))
+#define A64_AND_W1(d, n) A64_3(0x12000000u, 0, n, d)
+#define A64_FMOV_X_D(d, n) A64_3(0x9E660000u, 0, n, d)
 
 /* Branches. OFF is in instructions from the branch. */
 #define A64_B(off) (0x14000000u | ((uint32_t)(off) & 0x3FFFFFFu))

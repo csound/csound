@@ -1585,10 +1585,12 @@ if(USE_NATIVE_UDO)
     endif()
     set(native_udo_SRCS
         Engine/native/native_arm64.c
+        Engine/native/native_arm64_voices.c
         Engine/native/native_c.c
         Engine/native/native_ir.c
         Engine/native/native_mem.c
-        Engine/native/native_udo.c)
+        Engine/native/native_udo.c
+        Engine/native/native_voices.c)
     list(APPEND libcsound_SRCS ${native_udo_SRCS})
     list(APPEND libcsound_static_SRCS ${native_udo_SRCS})
     list(APPEND libcsound_CFLAGS -DUSE_NATIVE_UDO)

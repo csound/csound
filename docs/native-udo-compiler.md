@@ -1,7 +1,7 @@
 # Native UDO compiler
 
-Status: steps 1 to 4 below are implemented, experimental and off by default. The
-later steps are plans. Written 26 December 2026 against `b1896aea6`.
+Status: steps 1 to 5 below are implemented, experimental and off by default.
+Written 26 December 2026 against `b1896aea6`.
 
 Csound turns UDOs and instruments into machine code itself, without LLVM, clang or
 any other compiler at run time. It covers any block size, on arm64
@@ -11,7 +11,8 @@ Step 1, the spike, asked whether a small in-tree code generator can get most of
 the speed of compiled C while matching the interpreter exactly. It can. Step 2
 lets a compiled UDO use any opcode, by calling the ones that have no native
 version. Step 3 drops the `setksmps 1` requirement, and accepts any argument types.
-Step 4 compiles whole instruments the same way.
+Step 4 compiles whole instruments the same way. Step 5 runs a UDO for up to eight
+notes at a time.
 
 ## Results
 
@@ -105,13 +106,33 @@ Every instrument with performance code in the command-line test files compiles:
 3,151 of them. An instrument of 2,000 repeated pairs of lines adds 15 milliseconds
 to the start.
 
+### Several notes together
+
+One instrument with an `oscili`, the UDO and `out`, at `ksmps` 64. The figures are ns
+per voice-sample for the UDO call alone: the fastest of five runs, less the fastest
+without the call. Native medians were up to 23% higher.
+
+| Notes | Filter, interpreter | Filter, native | Ladder, interpreter | Ladder, native |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 36.6 | 5.2 | 80.4 | 15.3 |
+| 2 | 37.1 | 3.4 | 80.9 | 8.5 |
+| 4 | 36.3 | 2.1 | 83.5 | 4.8 |
+| 8 | 36.3 | 1.4 | 82.4 | 2.8 |
+| 16 | 36.3 | 1.4 | 80.3 | 3.1 |
+
+The ladder is four one-pole filters with feedback and a clipped, shaped input. With
+eight notes the filter is 26 times faster than the interpreter, and the ladder 30
+times. Only the UDO gains: the opcodes around it cost what they did before.
+
 ### Same output
 
 Output is bit-identical to the interpreter in every test, including 2,000 random
-UDOs and 800 random instruments. Rendering the command-line test files with the
-option off and on also gives the same samples: 1,325 files with audio, and none
-that differ. 13 more could not be compared, because the interpreter's own output
-varies from run to run, and 4 don't end by themselves.
+UDOs, 800 random instruments and 400 random UDOs played by 2 to 15 notes.
+Rendering the command-line test files with the option off and on also gives the
+same samples: 1,322 files with audio, and none that differ. 15 more could not be
+compared, because the interpreter's own output varies from run to run, and 5 ran
+past the time limit. None of these files has an instrument whose notes can run
+together, so step 5 rests on its own tests.
 
 ## Where this is going
 
@@ -123,6 +144,8 @@ small. They are not requirements of the design.
 | --- | --- |
 | In a UDO with `setksmps 1`, the fast loop needs scalar arguments and one `xout` | Any arguments |
 | `a(k)` and most audio divisions are opcode calls above a block size of 1 | Compiled |
+| Notes only share calls to UDOs with `setksmps 1` that call no opcodes | Larger blocks and more opcodes |
+| Notes run one by one with `-j` | Groups for each thread |
 | arm64 macOS | Other platforms through new backends |
 
 The planned order is:
@@ -134,8 +157,8 @@ The planned order is:
    that start or end inside a block, use SIMD for a-rate loops, and cover the
    by-copy and by-reference call paths.
 4. **Whole instruments (done):** hook into the performance loops.
-5. **Several voices together with SIMD.** This is the largest possible gain and
-   the main reason to own the code generator.
+5. **Several voices together with SIMD (done):** the largest gain, and the main
+   reason to own the code generator.
 
 Per-sample versions of more opcodes, such as variable division,
 `tanh`, tables and oscillators, are speed improvements that can come in any
@@ -283,6 +306,54 @@ Differences from a UDO:
   does nothing while a debugger is attached.
 - **Size.** Instruments can be long, so looking up a variable takes the same time
   however many there are. Past 16,384 values, the instrument is interpreted.
+
+## Several notes together
+
+A recursive filter can't use SIMD on its own, because each sample waits for the last
+one. Different notes don't wait for each other. So one vector register holds the
+same variable of two notes, and four such pairs run side by side, which also fills
+the time the processor would spend waiting.
+
+There is code for 2, 4 and 8 notes. A group of 15 runs as 8, 4, 2 and 1. This covers
+UDOs with a sample loop that calls no opcodes, uses no globals or p-fields and has
+no loops of its own.
+
+**Branches become masks.** Two notes in one register can't take different branches.
+`native_ir_mask` turns a branch into a mask of the notes that take it, runs both
+sides, and lets each write change only the notes it applies to. If a branch passes
+over more than eight operations, the code tests whether any note of the pair needs
+them. Running both sides is safe because no compiled operation can fail.
+
+**Notes run in steps.** The UDO call is in the middle of the instrument, so
+`native_voices.c` cuts the instrument at each such call:
+
+```text
+before     note 1, note 2, note 3 ...     one after another
+the call   all notes at once
+after      note 1, note 2, note 3 ...     one after another
+```
+
+This changes the order in which opcodes run, so the result must not depend on it:
+
+- Up to the last shared call, opcodes may only touch their own note. They can read
+  tables, and globals that the instrument doesn't write.
+- After it, each note runs to its end in turn. There, opcodes can also add to the
+  output or write globals, such as a reverb send. The output is therefore added up
+  in the usual order, and has the same bits.
+- A call inside a branch isn't shared, but the instrument can still have others that
+  are.
+
+If any opcode could do more, such as write a table, use a channel or a shared random
+sequence, or stop a note, the notes run one by one as before. The opcodes known to
+be safe are a list of names in `native_voices.c`, checked against the dependency
+flags in `interlocks.h`. It holds about 130 common ones. Adding to it is easy, but an
+opcode with hidden shared state would change the output without any error.
+
+**Which notes.** `kperf` takes notes of the same instrument that follow each other in
+the active list, up to 64 at once. They need the global `ksmps`, above 1. A note that
+starts or ends inside the block runs its own UDO call, and so does one that is left
+over. If an opcode fails, its note leaves the group. Each note's UDOs are checked
+again for every block, since a UDO can be redefined.
 
 ## Hooking into the engine
 
@@ -446,7 +517,10 @@ tests therefore compare against the same build on the same machine.
 | --- | --- |
 | `native_udo.c` | Entry point and ownership |
 | `native_ir.c` | Eligibility, opcode list to IR, what stays in memory, text dump |
+| `native_voices.c` | Which notes can run together, and running them |
 | `native_arm64.c` | IR to arm64 instructions, register choice |
+| `native_arm64_voices.c` | The same for several notes |
+| `native_arm64_code.h` | Code buffer and labels, shared by those two |
 | `native_arm64_encode.h` | Instruction encodings |
 | `native_c.c` | IR to C source, for tests only |
 | `native_mem.c` | Executable memory |
@@ -455,8 +529,9 @@ tests therefore compare against the same build on the same machine.
 `add`, `sub`, `mul`, `div`, `finite_or`, comparisons, logic, `call`, `label`,
 `may_jump`, `jump`, `jump_if` and `jump_if_not`. Audio loops add `loop_begin`,
 `loop_end`, `load_audio`, `store_audio`, `splat`, `clear_edges` and
-`first_sample`. `may_jump` makes no code. It
-records where the call before it can jump, for the analysis. Values are `cs_float`, boolean or audio. There is no SSA form.
+`first_sample`. `may_jump` makes no code. It records where the call before it can
+jump, for the analysis. Code for several notes adds `select`, `and_not` and
+`jump_if_none`. Values are `cs_float`, boolean or audio. There is no SSA form.
 
 Each operation is marked as per-block or per-sample, taken from the rate of the
 opcode it came from. With a block of 1 both run once per sample.
@@ -514,7 +589,8 @@ builds, so leave the entitlement decision until after it.
   double precision.
 - `--native-udo`, a command-line option, off by default.
 - `--verbose=0x200` also prints, for each shape of a UDO, whether it was compiled
-  or the first reason it was not, plus its IR.
+  or the first reason it was not, plus its IR. It also says whether an instrument's
+  notes can run together, or which opcode prevents it.
 
 ## Tests
 
@@ -530,13 +606,16 @@ builds, so leave the entitlement decision until after it.
    UDOs, input and output channels, and more values than registers.
 5. **Fallback:** the main rejection reasons, the debugger, and executable
    memory forced to fail.
-6. **Random UDOs and instruments:** generate bodies with a fixed seed for each shape, with and
-   without calls, old and new style, and compare bits.
+6. **Random UDOs and instruments:** generate bodies with a fixed seed for each
+   shape, with and without calls, old and new style, and compare bits.
 7. **Aliasing:** the same variable passed twice, outputs into inputs, and a global
    passed as an argument.
 8. **Instruments:** every loop that performs them, tied and reused notes,
    redefinition while a note plays, `-j`, and the debugger.
-9. **Existing suites:** run them with the option on and off, and compare the
+9. **Several notes:** 1 to 131 notes, notes that take different branches or start,
+   end and fail at different times, globals and tables that rule grouping out, and
+   random UDOs.
+10. **Existing suites:** run them with the option on and off, and compare the
    samples that every test file renders.
 
 ## Continue or stop

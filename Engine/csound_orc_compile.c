@@ -2204,6 +2204,9 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
     native_udo_compile(csound, current);
 #endif
   }
+#ifdef USE_NATIVE_UDO
+  native_udo_plan(csound, engineState->instxtanchor.nxtinstxt);
+#endif
   /* now we need to patch up instr order */
   end = current_state->maxinsno;
   end = end < current_state->maxopcno ? current_state->maxopcno : end;
@@ -2996,6 +2999,9 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       native_udo_compile(csound, ip);
 #endif
     }
+#ifdef USE_NATIVE_UDO
+    native_udo_plan(csound, engineState->instxtanchor.nxtinstxt);
+#endif
 
     finish_instr_references(csound, engineState, 1);
     named_instr_publish_numbers(csound);

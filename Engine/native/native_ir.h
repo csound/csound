@@ -29,6 +29,10 @@ typedef enum {
   NIR_FINITE_OR,                       /* dst = isfinite(a) ? a : b */
   NIR_GT, NIR_GE, NIR_LT, NIR_LE, NIR_EQ, NIR_NE,
   NIR_AND, NIR_OR, NIR_NOT,
+  /* Only in code for several voices, which has no other branches than
+     NIR_JUMP_IF_NONE and has a bool for each voice */
+  NIR_AND_NOT,                         /* dst = a and not b */
+  NIR_SELECT,                          /* dst = a where b holds */
   NIR_LOAD_INPUT,                      /* dst = sample of argument */
   NIR_STORE_OUTPUT,                    /* sample of argument = a */
   NIR_CALL,                            /* run the opcode at offset arg */
@@ -42,7 +46,8 @@ typedef enum {
   NIR_FIRST_SAMPLE,                    /* dst = first active one of arg, or 0 */
   NIR_LABEL,
   NIR_MAY_JUMP,                        /* the call before can jump to arg */
-  NIR_JUMP, NIR_JUMP_IF, NIR_JUMP_IF_NOT
+  NIR_JUMP, NIR_JUMP_IF, NIR_JUMP_IF_NOT,
+  NIR_JUMP_IF_NONE                     /* if a holds for no voice */
 } NIR_OP;
 
 typedef enum { NIR_BLOCK, NIR_SAMPLE } NIR_RATE;
@@ -97,6 +102,7 @@ typedef struct {
   int32_t value;       /* or -1 */
   int32_t count;       /* how often it is named */
   int32_t io;          /* xin or xout names it */
+  int32_t outside;     /* so does an opcode that this code leaves out */
 } NIR_NAME;
 
 typedef struct {
@@ -123,6 +129,13 @@ typedef struct {
 /* Returns 1 on success, or 0 with ir->reason set. Free either way. */
 int32_t native_ir_build(CSOUND *csound, NIR *ir, INSTRTXT *instr,
                         int32_t shape);
+/* The same for the opcodes numbered from up to but not including to, where no
+   branch leads in or out. The rest run separately, before or after. */
+int32_t native_ir_build_part(CSOUND *csound, NIR *ir, INSTRTXT *instr,
+                             int32_t shape, int32_t from, int32_t to);
+/* Turn a sample loop without calls into one that several voices can run in
+   step, by writing under masks in place of branches. Like native_ir_build. */
+int32_t native_ir_mask(CSOUND *csound, NIR *ir);
 /* Whether every call has one-sample blocks, from a constant setksmps 1. */
 int32_t native_ir_sets_one_sample(const INSTRTXT *instr);
 void native_ir_free(CSOUND *csound, NIR *ir);
@@ -137,6 +150,13 @@ char *native_c_emit(CSOUND *csound, const NIR *ir);
 
 /* Returns instructions to be freed by the caller, or NULL with a reason. */
 uint32_t *native_arm64_emit(CSOUND *csound, NIR *ir, size_t *count);
+/* The same for masked IR and this many voices, as a NATIVE_VOICES_FN. */
+uint32_t *native_arm64_emit_voices(CSOUND *csound, NIR *ir, int32_t voices,
+                                   size_t *count);
+
+/* Steps for running voices of this instrument together, in native->steps, or
+   for a UDO whether they could run it in any order, in native->local. */
+void native_voices_plan(CSOUND *csound, NATIVE_UDO *native);
 
 void *native_code_alloc(const uint32_t *code, size_t length, size_t *mapped);
 void native_code_free(void *code, size_t mapped);

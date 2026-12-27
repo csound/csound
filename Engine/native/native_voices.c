@@ -1,0 +1,426 @@
+/*
+  native_voices.c: run the notes of one instrument together.
+
+  This file is part of Csound.
+
+  The Csound Library is free software; you can redistribute it
+  and/or modify it under the terms of the GNU Lesser General Public
+  License as published by the Free Software Foundation; either
+  version 2.1 of the License, or (at your option) any later version.
+
+  Csound is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU Lesser General Public License for more details.
+
+  You should have received a copy of the GNU Lesser General Public
+  License along with Csound; if not, write to the Free Software
+  Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
+*/
+
+#include "native_ir.h"
+#include "entry.h"
+#include "interlocks.h"
+
+/* Notes of one instrument that follow each other in the active list can run
+   their calls of one UDO together. For that, what each note does before the
+   call must not be noticed by the notes ahead of it, which are not finished
+   yet. The opcodes before the last such call must be local: they read and
+   write only the note's own memory, or read tables and globals that nothing in
+   the instrument writes. After it each note runs to its end in turn, so there
+   opcodes can also add to the output and write globals. */
+
+/* Opcodes that are local. The names are without the part after a period. */
+static const char *const local_opcodes[] = {
+    "##add", "##addin", "##div", "##divin", "##mod", "##mul", "##muladd",
+    "##mulin", "##sub", "##subin", "##b2k", "##k2B", "&&", "||", "!", "!=",
+    "<", "<=", "==", ">", ">=", "=", "K35_hpf", "K35_lpf", "a", "abs", "adsr",
+    "ampdb", "ampdbfs", "areson", "atone", "atonek", "balance", "balance2",
+    "biquad", "bqrez", "butbp", "butbr", "buthp", "butlp", "butterbp",
+    "butterbr", "butterhp", "butterlp", "cent", "cos", "cpsmidinn", "cpsoct",
+    "cpspch", "dbamp", "dcblock", "dcblock2", "delay", "delay1",
+    "diode_ladder", "diodeladder", "divz", "downsamp", "exp", "expon",
+    "expseg", "expsegb", "expsegr", "foscil", "foscili", "frac", "gain", "i", "int",
+    "interp", "k", "k35hpf", "k35lpf", "lfo", "limit", "line", "linen", "linenr",
+    "linseg", "linsegb", "linsegr", "log", "lowpass2", "lpf18", "madsr", "max",
+    "metro", "min", "mirror", "moogladder", "moogladder2", "moogvcf",
+    "moogvcf2", "mxadsr", "ntrpol", "octave", "octcps", "oscil", "oscil3",
+    "oscili", "pan2", "phasor", "port", "portk", "poscil", "poscil3", "pow",
+    "release", "reson", "resonk", "resonr", "resonz", "rezzy", "rms",
+    "samphold", "semitone", "sin", "sqrt", "statevar", "table", "table3",
+    "tablei", "tanh", "timeinstk", "timeinsts", "tone", "tonek", "upsamp",
+    "vco2", "vdelay", "vdelay3", "wrap", "xadsr", "zdf_2pole", "zdf_ladder",
+    "zdfladder"};
+/* Opcodes that are local but for adding to the output. */
+static const char *const output_opcodes[] = {
+    "out", "outall", "outc", "outch", "outh", "outo", "outq", "outs", "outs1",
+    "outs2", "outx"};
+
+/* What an opcode is to the notes around its own. */
+typedef enum {
+  NOTHING,  /* it has no perf function */
+  LOCAL,
+  LOCAL_UDO, /* if the UDO it is bound to is local */
+  OUTPUT,
+  OTHER
+} REACH;
+
+static int32_t is_named(const char *name, const char *const *names,
+                        size_t count) {
+  size_t length = strcspn(name, ".");
+  for (size_t i = 0; i < count; i++)
+    if (!strncmp(names[i], name, length) && names[i][length] == '\0')
+      return 1;
+  return 0;
+}
+
+static const OPCODINFO *udo_of(const TEXT *op) {
+  return op->oentry->useropinfo;
+}
+
+static REACH reach_of(const TEXT *op) {
+  const OENTRY *entry = op->oentry;
+  /* Csound's own list of what is shared, but for tables that are read. */
+  const int32_t shared = ZR | ZW | TW | _CR | _CW | SK | WR | WI | UNDEFINED;
+  if (udo_of(op) != NULL)
+    return LOCAL_UDO;
+  if (entry->perf == NULL)
+    return NOTHING;
+  if (entry->perf == (SUBR)kgoto || entry->perf == (SUBR)kcgoto ||
+      entry->perf == (SUBR)kngoto)
+    return LOCAL;
+  if ((entry->flags & shared) == 0 &&
+      is_named(entry->opname, local_opcodes,
+               sizeof(local_opcodes) / sizeof(local_opcodes[0])))
+    return LOCAL;
+  return is_named(entry->opname, output_opcodes,
+                  sizeof(output_opcodes) / sizeof(output_opcodes[0]))
+             ? OUTPUT : OTHER;
+}
+
+static int32_t names_global(const ARG *arg) {
+  for (; arg != NULL; arg = arg->next)
+    if (arg->type == ARG_GLOBAL)
+      return 1;
+  return 0;
+}
+
+static int32_t writes_global(const TEXT *op) {
+  const OPCODINFO *udo = udo_of(op);
+  return names_global(op->outArgs) || /* or can, by reference */
+         (udo != NULL && udo->newStyle && names_global(op->inArgs));
+}
+
+static int32_t names_variable(const ARG *arg, const void *variable) {
+  for (; arg != NULL; arg = arg->next)
+    if (arg->type == ARG_GLOBAL && arg->argPtr == variable)
+      return 1;
+  return 0;
+}
+
+static int32_t is_end(const TEXT *op) {
+  return !strcmp(op->oentry->opname, "endin") ||
+         !strcmp(op->oentry->opname, "endop");
+}
+
+static int32_t is_label(const TEXT *op) {
+  return !strcmp(op->oentry->opname, "$label");
+}
+
+/* An opcode in a body. */
+typedef struct {
+  const TEXT *op;
+  int32_t offset;  /* from lclbas, in bytes */
+  int32_t spanned; /* how many branches lead across it */
+  REACH reach;
+} PLACED_OP;
+
+/* The body as an array that the caller frees, or NULL. */
+static PLACED_OP *place_ops(CSOUND *csound, const INSTRTXT *instr,
+                            int32_t *count) {
+  const CS_VAR_POOL *pool = instr->varPool;
+  int32_t offset = pool->poolSize +
+      pool->varCount * CS_FLOAT_ALIGN(CS_VAR_TYPE_OFFSET);
+  int32_t n = 0;
+  for (const OPTXT *op = instr->nxtop; op != NULL; op = op->nxtop, n++)
+    if (op->t.oentry == NULL || op->t.oentry->opname == NULL)
+      return NULL;
+  PLACED_OP *ops = csound->Calloc(csound, ((size_t)n + 1) * sizeof(PLACED_OP));
+  n = 0;
+  for (const OPTXT *op = instr->nxtop; op != NULL && !is_end(&op->t);
+       op = op->nxtop) {
+    ops[n].op = &op->t;
+    ops[n].offset = offset;
+    ops[n++].reach = is_label(&op->t) ? NOTHING : reach_of(&op->t);
+    offset += (int32_t)op->t.oentry->dsblksiz;
+  }
+  *count = n;
+  return ops;
+}
+
+static void mark_branches(PLACED_OP *ops, int32_t count) {
+  for (int32_t i = 0; i < count; i++) {
+    for (const ARG *arg = ops[i].op->inArgs; arg != NULL; arg = arg->next) {
+      int32_t to = 0;
+      if (arg->type != ARG_LABEL)
+        continue;
+      while (to < count && !(is_label(ops[to].op) &&
+                             !strcmp(ops[to].op->opcod, arg->argPtr)))
+        to++;
+      for (int32_t j = to < i ? to : i; j < (to < i ? i : to); j++)
+        ops[j].spanned++;
+    }
+  }
+}
+
+/* Whether the call can be bound to code for several voices. */
+static int32_t can_join(const PLACED_OP *op) {
+  if (op->reach != LOCAL_UDO || op->spanned > 0)
+    return 0;
+  const INSTRTXT *body = udo_of(op->op)->ip;
+  return body != NULL && body->native != NULL &&
+         body->native->shapes[NATIVE_SAMPLE_LOOP].voices[0] != NULL;
+}
+
+/* The number of opcodes up to and with the last call that notes can run
+   together, or 0. */
+static int32_t shared_part(const PLACED_OP *ops, int32_t count) {
+  int32_t last = 0;
+  for (int32_t i = 0; i < count; i++) {
+    if (ops[i].reach == OUTPUT ||
+        (ops[i].reach != NOTHING && writes_global(ops[i].op)))
+      break;
+    if (can_join(&ops[i]))
+      last = i + 1;
+  }
+  /* What one note writes in the rest, the next has already read. */
+  for (int32_t i = last; i < count && last > 0; i++) {
+    const ARG *lists[2] = {ops[i].op->outArgs, ops[i].op->inArgs};
+    if (ops[i].reach == NOTHING || !writes_global(ops[i].op))
+      continue;
+    for (int32_t j = 0; j < 2; j++)
+      for (const ARG *arg = lists[j]; arg != NULL; arg = arg->next)
+        for (int32_t k = 0; arg->type == ARG_GLOBAL && k < last; k++)
+          if (ops[k].reach != NOTHING &&
+              names_variable(ops[k].op->inArgs, arg->argPtr))
+            return 0;
+  }
+  return last;
+}
+
+/* Compile the opcodes from up to but not including to. Returns 0 if they need
+   the interpreter, and leaves the code empty if they do nothing. */
+static int32_t compile_part(CSOUND *csound, NATIVE_UDO *native,
+                            const PLACED_OP *ops, int32_t from, int32_t to,
+                            NATIVE_CODE *result, uint32_t **all, size_t *total) {
+  int32_t runs = 0;
+  size_t count = 0;
+  NIR ir;
+  for (int32_t i = from; i < to; i++)
+    runs |= ops[i].reach != NOTHING;
+  if (!runs)
+    return 1;
+  uint32_t *code = NULL;
+  if (native_ir_build_part(csound, &ir, native->instr, NATIVE_ANY_BLOCK, from,
+                           to))
+    code = native_arm64_emit(csound, &ir, &count);
+  if (code != NULL) {
+    *all = csound->ReAlloc(csound, *all, (*total + count) * sizeof(uint32_t));
+    memcpy(*all + *total, code, count * sizeof(uint32_t));
+    /* the place, counted from 1, until it is mapped */
+    result->fn = (NATIVE_UDO_FN)(uintptr_t)(*total + 1);
+    result->calls = ir.calls;
+    result->bindings = ir.bindings;
+    result->bindingCount = ir.bindingCount;
+    ir.bindings = NULL;
+    *total += count;
+  }
+  csound->Free(csound, code);
+  native_ir_free(csound, &ir);
+  return code != NULL;
+}
+
+void native_voices_plan(CSOUND *csound, NATIVE_UDO *native) {
+  int32_t count = 0, local = 1, last, from = 0, step = 0, joins = 0;
+  int32_t known = native->shapes[NATIVE_ANY_BLOCK].fn != NULL;
+  uint32_t *all = NULL;
+  size_t total = 0;
+  PLACED_OP *ops = place_ops(csound, native->instr, &count);
+  if (ops == NULL)
+    return;
+  native->localCallCount = 0;
+  for (int32_t i = 0; i < count; i++) {
+    if (ops[i].reach == OTHER) {
+      if (known && (csoundGetDebug(csound) & DEBUG_OPTIMIZER))
+        csound->Message(csound, "NATIVE-UDO notes cannot run together: "
+                        "%s can reach outside its note\n",
+                        ops[i].op->oentry->opname);
+      known = 0;
+    }
+    if (ops[i].reach != NOTHING &&
+        (ops[i].reach != LOCAL || names_global(ops[i].op->inArgs) ||
+         names_global(ops[i].op->outArgs)))
+      local = 0; /* a UDO in another is not looked into */
+  }
+  if (native->instr->opcode_info != NULL) {
+    /* what has code for several voices is local whatever its opcodes */
+    native->local =
+        local || native->shapes[NATIVE_SAMPLE_LOOP].voices[0] != NULL;
+    csound->Free(csound, ops);
+    return;
+  }
+  mark_branches(ops, count);
+  last = known ? shared_part(ops, count) : 0;
+  for (int32_t i = 0; i < count; i++) {
+    joins += i < last && can_join(&ops[i]);
+    native->localCallCount += ops[i].reach == LOCAL_UDO;
+  }
+  if (last > 0) {
+    native->steps =
+        csound->Calloc(csound, ((size_t)joins + 1) * sizeof(NATIVE_STEP));
+    native->localCalls = csound->Calloc(
+        csound, (size_t)native->localCallCount * sizeof(int32_t));
+    native->localCallCount = 0;
+    for (int32_t i = 0; i < count; i++)
+      if (ops[i].reach == LOCAL_UDO)
+        native->localCalls[native->localCallCount++] = ops[i].offset;
+    int32_t done = 1;
+    for (int32_t i = 0; done && i < last; i++) {
+      if (!can_join(&ops[i]))
+        continue;
+      done = compile_part(csound, native, ops, from, i,
+                          &native->steps[step].code, &all, &total);
+      native->steps[step++].call = ops[i].offset;
+      from = i + 1;
+    }
+    done = done && compile_part(csound, native, ops, from, count,
+                                &native->steps[step].code, &all, &total);
+    native->steps[step++].call = -1;
+    native->stepCount = step;
+    if (done && total > 0)
+      native->stepMemory = native_code_alloc(all, total * sizeof(uint32_t),
+                                             &native->stepMemorySize);
+    for (int32_t i = 0; i < step; i++)
+      if (native->steps[i].code.fn != NULL)
+        native->steps[i].code.fn = (NATIVE_UDO_FN)(
+            (uint32_t *)native->stepMemory +
+            ((uintptr_t)native->steps[i].code.fn - 1));
+    if (!done || (total > 0 && native->stepMemory == NULL))
+      native_voices_free(csound, native);
+    else if (csoundGetDebug(csound) & DEBUG_OPTIMIZER)
+      csound->Message(csound, "NATIVE-UDO notes run %d of %d opcodes, "
+                      "with %d calls, together\n", (int)last, (int)count,
+                      (int)joins);
+  }
+  csound->Free(csound, all);
+  csound->Free(csound, ops);
+}
+
+void native_voices_free(CSOUND *csound, NATIVE_UDO *native) {
+  for (int32_t i = 0; i < native->stepCount; i++)
+    csound->Free(csound, native->steps[i].code.bindings);
+  if (native->stepMemory != NULL)
+    native_code_free(native->stepMemory, native->stepMemorySize);
+  csound->Free(csound, native->steps);
+  csound->Free(csound, native->localCalls);
+  native->steps = NULL;
+  native->localCalls = NULL;
+  native->stepMemory = NULL;
+  native->stepCount = native->localCallCount = 0;
+}
+
+static UOPCODE *call_at(const INSDS *ip, int32_t offset) {
+  return (UOPCODE *)((char *)ip->lclbas + offset);
+}
+
+/* Whether this note can run in steps now. */
+static int32_t runs_in_steps(CSOUND *csound, const INSDS *ip) {
+  const NATIVE_UDO *native = ip->instr->native;
+  if (native == NULL || native->stepCount == 0 ||
+      ATOMIC_GET(ip->init_done) != 1 || !ATOMIC_GET8(ip->actflg) ||
+      ip->nxtp == NULL || ip->ksmps != csound->ksmps || ip->ksmps == 1 ||
+      native->poolSize != ip->instr->varPool->poolSize)
+    return 0;
+  /* The UDOs may have been defined anew since the steps were made. */
+  for (int32_t i = 0; i < native->localCallCount; i++) {
+    const UOPCODE *call = call_at(ip, native->localCalls[i]);
+    if (call->ip == NULL || call->ip->instr->native == NULL ||
+        !call->ip->instr->native->local)
+      return 0;
+  }
+  return 1;
+}
+
+int32_t native_voices_find(CSOUND *csound, INSDS *ip, INSDS **voices) {
+  int32_t count = 0;
+  const INSTRTXT *instr = ip->instr;
+  if (instr->native == NULL || instr->native->stepCount == 0 ||
+      csound->csdebug_data != NULL)
+    return 0;
+  for (; count < NATIVE_MAX_VOICES && ip != NULL && ip->instr == instr &&
+         runs_in_steps(csound, ip); ip = ip->nxtact)
+    voices[count++] = ip;
+  return count;
+}
+
+void native_voices_run(CSOUND *csound, INSDS **voices, int32_t count,
+                       OPCODE_EXECUTION *execution) {
+  const NATIVE_UDO *native = voices[0]->instr->native;
+  INSDS *running[NATIVE_MAX_VOICES]; /* the notes still in step */
+  OPDS *next[NATIVE_MAX_VOICES] = {NULL}; /* where the interpreter goes on */
+  int32_t errors[NATIVE_MAX_VOICES];
+  UOPCODE *calls[NATIVE_MAX_VOICES];
+  int32_t at[NATIVE_MAX_VOICES], left = count, step;
+  for (int32_t i = 0; i < count; i++) {
+    running[i] = voices[i];
+    at[i] = i;
+  }
+  for (step = 0; native->steps[step].call >= 0; step++) {
+    const NATIVE_STEP *now = &native->steps[step];
+    int32_t kept = 0;
+    for (int32_t i = 0; i < left; i++) {
+      INSDS *ip = running[i];
+      int32_t error = OK, v = at[i];
+      execution->instrument = ip;
+      if (now->code.fn != NULL)
+        error = native_udo_run(csound, &now->code, NULL, ip, &next[v]);
+      if (error != OK || next[v] != NULL || !ATOMIC_GET8(ip->actflg))
+        continue;
+      calls[kept] = call_at(ip, now->call);
+      ip->pds = &calls[kept]->h;
+      at[kept] = v;
+      running[kept++] = ip;
+    }
+    left = kept;
+    useropcd_run_voices(csound, calls, left, errors, execution);
+    kept = 0;
+    for (int32_t i = 0; i < left; i++) {
+      INSDS *ip = running[i];
+      if (errors[i] != OK || !ATOMIC_GET8(ip->actflg))
+        continue;
+      if (ip->pds != &calls[i]->h) {
+        next[at[i]] = ip->pds != NULL ? ip->pds->nxtp : NULL;
+        continue;
+      }
+      at[kept] = at[i];
+      running[kept++] = ip;
+    }
+    left = kept;
+  }
+  for (int32_t v = 0, i = 0; v < count; v++) {
+    INSDS *ip = voices[v];
+    int32_t error = OK;
+    execution->instrument = ip;
+    if (i < left && at[i] == v) {
+      i++;
+      if (native->steps[step].code.fn != NULL && ATOMIC_GET8(ip->actflg))
+        error = native_udo_run(csound, &native->steps[step].code, NULL, ip,
+                               &next[v]);
+    }
+    while (error == OK && next[v] != NULL && ATOMIC_GET8(ip->actflg)) {
+      ip->pds = next[v];
+      error = (*next[v]->perf)(csound, next[v]);
+      next[v] = ip->pds != NULL ? ip->pds->nxtp : NULL;
+    }
+  }
+}

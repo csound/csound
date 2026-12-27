@@ -18,8 +18,7 @@
   Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
 */
 
-#include "native_ir.h"
-#include "native_arm64_encode.h"
+#include "native_arm64_code.h"
 #include <stddef.h>
 
 /* The frame is in x0 on entry. x16, x17 and d29 to d31 are scratch, and x18
@@ -43,53 +42,11 @@ static const uint8_t fp_order[FP_REGS] = {
 static const uint8_t general_order[GENERAL_REGS] = {5, 6,  7,  8,  9,
                                                     10, 11, 12, 13, 14};
 
-typedef struct {
-  size_t at;
-  int32_t label;
-} FIXUP;
-
-typedef struct {
-  CSOUND *csound;
-  NIR *ir;
-  uint32_t *code;
-  size_t count, space;
-  int32_t shift; /* what to subtract from FRAME to SPIN_STEP */
-  size_t *labels;
-  FIXUP *fixups;
-  size_t fixupCount, fixupSpace;
-} CODE;
-
 /* Labels after the IR's own: two exits, then one constant per value. */
 static int32_t error_exit(const CODE *out) { return out->ir->labelCount; }
 static int32_t resume_exit(const CODE *out) { return out->ir->labelCount + 1; }
 static int32_t constant_label(const CODE *out, int32_t value) {
   return out->ir->labelCount + 2 + value;
-}
-
-static void put(CODE *out, uint32_t instruction) {
-  if (out->count == out->space) {
-    out->space = out->space ? out->space * 2 : 256;
-    out->code = out->csound->ReAlloc(out->csound, out->code,
-                                     out->space * sizeof(uint32_t));
-  }
-  out->code[out->count++] = instruction;
-}
-
-/* An instruction whose distance is filled in once the label is known. */
-static void put_to(CODE *out, uint32_t instruction, int32_t label) {
-  if (out->fixupCount == out->fixupSpace) {
-    out->fixupSpace = out->fixupSpace ? out->fixupSpace * 2 : 64;
-    out->fixups = out->csound->ReAlloc(out->csound, out->fixups,
-                                       out->fixupSpace * sizeof(FIXUP));
-  }
-  out->fixups[out->fixupCount++] = (FIXUP){out->count, label};
-  put(out, instruction);
-}
-
-static void put_number(CODE *out, int32_t reg, uint32_t number) {
-  put(out, A64_MOVZ(reg, number & 0xFFFF, 0));
-  if (number >> 16)
-    put(out, A64_MOVK(reg, number >> 16, 16));
 }
 
 /* Load the pointer that is offset bytes from lclbas. */
@@ -672,23 +629,6 @@ uint32_t *native_arm64_emit(CSOUND *csound, NIR *ir, size_t *count) {
       csound, (size_t)(ir->labelCount + 2 + ir->valueCount) * sizeof(size_t));
   if (allocate(ir, pointers))
     put_code(&out, pointers);
-  for (size_t i = 0; i < out.fixupCount; i++) {
-    uint32_t *branch = &out.code[out.fixups[i].at];
-    int64_t distance = (int64_t)out.labels[out.fixups[i].label] -
-                       (int64_t)out.fixups[i].at;
-    if (distance >= 1 << 18 || distance < -(1 << 18)) { /* the shortest range */
-      native_ir_reject(ir, "the code is too long");
-      break;
-    }
-    *branch |= *branch == A64_B(0) ? A64_B(distance) : A64_IMM19(distance);
-  }
   csound->Free(csound, pointers);
-  csound->Free(csound, out.labels);
-  csound->Free(csound, out.fixups);
-  if (ir->reason[0] != '\0') {
-    csound->Free(csound, out.code);
-    return NULL;
-  }
-  *count = out.count;
-  return out.code;
+  return finish_code(&out, count);
 }

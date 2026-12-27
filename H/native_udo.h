@@ -60,6 +60,12 @@ enum {
   NATIVE_UDO_ERROR = 2 /* an opcode failed, which ends this cycle's chain */
 };
 typedef int32_t (*NATIVE_UDO_FN)(NATIVE_UDO_FRAME *frame);
+/* The same samples of several calls, each with a frame. */
+typedef void (*NATIVE_VOICES_FN)(NATIVE_UDO_FRAME *frames);
+/* There is code for 2, 4 and 8 voices. */
+enum { NATIVE_VOICE_SIZES = 3, NATIVE_MOST_LANES = 8 };
+/* How many notes one group can have. */
+enum { NATIVE_MAX_VOICES = 64 };
 
 /* What a piece of code runs. */
 enum {
@@ -87,7 +93,16 @@ typedef struct {
   int32_t calls;     /* it calls opcodes */
   int32_t bindingCount;
   NATIVE_BINDING *bindings;
+  /* For a loop, unless its body needs one voice at a time */
+  NATIVE_VOICES_FN voices[NATIVE_VOICE_SIZES];
 } NATIVE_CODE;
+
+/* A part of an instrument that notes run one after another, and then a UDO
+   call that they run together. */
+typedef struct {
+  NATIVE_CODE code; /* its fn is NULL if there is nothing to do */
+  int32_t call;     /* offset of the opcode from lclbas in bytes, or -1 */
+} NATIVE_STEP;
 
 /* Code for the template of one UDO or instrument, at instr->native. */
 typedef struct native_udo {
@@ -97,6 +112,15 @@ typedef struct native_udo {
   NATIVE_CODE shapes[NATIVE_SHAPES];
   void *code;
   size_t codeSize;   /* bytes mapped */
+  /* For a UDO: it touches nothing outside its instance. */
+  int32_t local;
+  /* For an instrument whose notes can run together, see native_voices.c */
+  int32_t stepCount;
+  NATIVE_STEP *steps;
+  int32_t localCallCount;
+  int32_t *localCalls; /* offsets of the UDO calls, which must be local */
+  void *stepMemory;
+  size_t stepMemorySize;
 } NATIVE_UDO;
 
 /* The "__native_udo" engine variable. */
@@ -127,9 +151,21 @@ int32_t native_udo_run(CSOUND *csound, const NATIVE_CODE *code, UOPCODE *udo,
 int32_t native_instr_run(CSOUND *csound, INSDS *ip, int32_t cycles,
                          OPDS **last, int32_t *error);
 
+/* The notes from ip on that can run together for this control period, at most
+   NATIVE_MAX_VOICES. Returns how many, which can be 0 or 1. */
+int32_t native_voices_find(CSOUND *csound, INSDS *ip, INSDS **voices);
+
+/* Run the opcode chains of these notes once. The result is that of running
+   them one after another. execution is the current one. */
+void native_voices_run(CSOUND *csound, INSDS **voices, int32_t count,
+                       OPCODE_EXECUTION *execution);
+void native_voices_free(CSOUND *csound, NATIVE_UDO *native);
+
 /* Call once the template's variable offsets are final. Does nothing unless
    the option is on, and leaves what it cannot compile to the interpreter. */
 void native_udo_compile(CSOUND *csound, INSTRTXT *instr);
+/* Call after that with the list of these templates, when all are compiled. */
+void native_udo_plan(CSOUND *csound, INSTRTXT *instr);
 void native_udo_free_template(CSOUND *csound, const INSTRTXT *instr);
 void native_udo_free_all(CSOUND *csound);
 
