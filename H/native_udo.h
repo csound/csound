@@ -1,6 +1,6 @@
 /*
   native_udo.h: experimental native code for UDOs and instruments
-  (USE_NATIVE_UDO).
+  (USE_JIT).
   Design: docs/native-udo-compiler.md
 
   This file is part of Csound.

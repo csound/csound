@@ -22,7 +22,7 @@
 #include "csoundCore.h" /*                      ARGDECODE.C     */
 #include "soundio.h"
 #include "csound_orc_optimize.h"
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
 #include "native_udo.h"
 #endif
 #include "new_opts.h"
@@ -306,8 +306,8 @@ static const char *longUsageList[] = {
     Str_noop("                          enable copy removal"),
     Str_noop("--optimize-common-subexpression-elimination"),
     Str_noop("                          enable scalar common-subexpression elimination"),
-#ifdef USE_NATIVE_UDO
-    Str_noop("--native-udo             compile UDOs and instruments to machine code"),
+#ifdef USE_JIT
+    Str_noop("--enable-jit             compile UDOs and instruments to machine code"),
     Str_noop("                          (experimental)"),
 #endif
     Str_noop("--optimize-audio-mul-add"),
@@ -1099,8 +1099,8 @@ static int32_t decode_long(CSOUND *csound, char *s, int32_t argc, char **argv) {
     *selection = passes;
     return 1;
   }
-#ifdef USE_NATIVE_UDO
-  else if (!strcmp(s, "native-udo")) {
+#ifdef USE_JIT
+  else if (!strcmp(s, "enable-jit")) {
     NATIVE_STATE *state = csoundQueryGlobalVariable(csound, "__native_udo");
     if (UNLIKELY(state == NULL))
       dieu(csound, Str("native UDO settings are unavailable\n"));

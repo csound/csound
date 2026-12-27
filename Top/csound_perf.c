@@ -24,7 +24,7 @@
 #include "engine_clock.h"
 #include "cs_par_base.h"
 #include "opcode.h"
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
 #include "native_udo.h"
 #endif
 
@@ -64,7 +64,7 @@ static inline int32_t node_perf_instance(CSOUND *csound, INSDS *insds,
   insds->spout = csound->spout_tmp + index * csound->nspout;
   if (insds->ksmps == csound->ksmps) {
     insds->kcounter = csound->kcounter;
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
     native_instr_run(csound, insds, 1, &opstart, &error);
 #endif
     /* The chain belongs to insds; callbacks may redirect its pds. */
@@ -101,7 +101,7 @@ static inline int32_t node_perf_instance(CSOUND *csound, INSDS *insds,
          i += incr, insds->spin += insmps, insds->spout += lksmps) {
       insds->ksmps_no_end = i + incr >= n ? early % lksmps : 0;
       opstart = (OPDS *)insds;
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
       if (error == 0)
         i += incr * native_instr_run(csound, insds, (n - i) / incr, &opstart,
                                      &error);
@@ -307,7 +307,7 @@ static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
     int32_t error = 0;
     OPDS *opstart = (OPDS *)ip;
     if (ip->ksmps == csound->ksmps) {
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
       native_instr_run(csound, ip, 1, &opstart, &error);
 #endif
       /* Keep the owner, but reread pds after callbacks for jumps. */
@@ -345,7 +345,7 @@ static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
         ip->ksmps_no_end = i + incr >= n ? early % lksmps : 0;
         ip->kcounter++;
         local_opstart = (OPDS *)ip;
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
         if (inner_error == 0)
           i += incr * native_instr_run(csound, ip, (n - i) / incr,
                                        &local_opstart, &inner_error);
@@ -365,7 +365,7 @@ static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
   }
 }
 
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
 /* Run the notes from ip on that can run together. Returns the last of them,
    or NULL if ip has to run by itself. *next is the instance after them, from
    before they ran. */
@@ -502,7 +502,7 @@ int32_t kperf(CSOUND *csound) {
 
     while (ip != NULL) { /* for each instr active:  */
       INSDS *nxt = ip->nxtact;
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
       INSDS *last = kperf_run_voices(csound, ip, &nxt, time_end, &execution);
       if (last != NULL)
         ip = last;

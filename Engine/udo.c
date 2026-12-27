@@ -22,7 +22,7 @@
 */
 
 #include "udo.h"
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
 #include "native_udo.h"
 #endif
 #include "opcode.h"
@@ -2160,7 +2160,7 @@ int32_t user_opcode_rebind_args(CSOUND *csound, UOPCODE *p) {
                     plan->perf_entries, plan->perf_count);
   XOUT *xout = udo_find_xout(p->ip);
   if (xout != NULL) udo_bind_output_sources(p, xout, 1);
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
   p->native = native_udo_bind(p->ip, 0);
 #endif
 
@@ -2690,7 +2690,7 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
   }
   publish_note_timing(csound, parent_ip, lcurip, &inherited, release,
                       keep_longer);
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
   p->native = native_udo_bind(lcurip, p->h.perf == (SUBR)useropcd_local_ksmps);
 #endif
   // debug msg
@@ -2855,7 +2855,7 @@ static void udo_skip_calls(CSOUND *csound, const INSDS *ip, int32_t cycles,
 static void udo_pass_cycles(CSOUND *csound, INSDS *ip, int32_t cycles,
                             const UDO_WALK *up);
 
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
 /* Compiled code of this call that can run now, or NULL. */
 static const NATIVE_CODE *find_native_udo(CSOUND *csound, const UOPCODE *p,
                                           int32_t loop)
@@ -3030,11 +3030,11 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
     this_instr->ksmps_offset = (lksmps == 1) ? 0 : (ofs - start);
     this_instr->ksmps_no_end = 0;
     ofs = start;
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
     const NATIVE_CODE *native = find_native_udo(csound, p, 1);
 #endif
     do {
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
       if (native != NULL) {
         int32_t error;
         int32_t status = run_native_loop(csound, p, native, &ofs, g_ksmps,
@@ -3117,14 +3117,14 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
 
       /* run each opcode */
       opstart = this_instr->nxtp;
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
     run_chain:
 #endif
       if (opstart != NULL) {
         OPCODE_EXECUTION execution;
         int32_t error = OK;
         opcode_execution_enter(csound, &execution, OPCODE_PERF, this_instr, NULL);
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
         error = run_native_cycle(csound, p, &opstart);
         if (opstart != NULL)
 #endif
@@ -3203,7 +3203,7 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
   return OK;
 }
 
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
 /* The code this call can run with others that have it too, or NULL. */
 static const NATIVE_CODE *find_native_voices(CSOUND *csound, const UOPCODE *p)
 {
@@ -3371,7 +3371,7 @@ int32_t useropcd_pass_by_copy(CSOUND *csound, UOPCODE *p)
       else {
         OPCODE_EXECUTION execution;
         opcode_execution_enter(csound, &execution, OPCODE_PERF, this_instr, NULL);
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
         error = run_native_cycle(csound, p, &opstart);
         if (opstart != NULL)
 #endif
@@ -3507,7 +3507,7 @@ int32_t useropcd_pass_by_ref(CSOUND *csound, UOPCODE *p)
   OPCODE_EXECUTION execution;
   opcode_execution_enter(csound, &execution, OPCODE_PERF, p->ip, NULL);
   caller_ip->pds->insdshead->pds = NULL;
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
   OPDS *next = caller_ip->pds;
   INSDS *body = p->ip;
   error = run_native_cycle(csound, p, &next);
@@ -3957,7 +3957,7 @@ int32_t subinstrset(CSOUND *csound, SUBINST *p){
   return subinstrset_(csound,p,instno,init_op);
 }
 
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
 /* native_instr_run for a subinstrument. While its opcodes run, the caller's
    pds stays at the subinstr call. Leaves it at the opcode that the
    interpreter goes on from, or NULL. */
@@ -4009,7 +4009,7 @@ int32_t subinstr(CSOUND *csound, SUBINST *p)
   if (nsmps == ip->ksmps) {
     ip->kcounter++;
     CS_PDS = (OPDS *) (ip->nxtp);
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
     run_native_subinstr(csound, p, saved_pds, 1, &error);
 #endif
     if (CS_PDS != NULL) {
@@ -4052,7 +4052,7 @@ int32_t subinstr(CSOUND *csound, SUBINST *p)
       ip->ksmps_no_end = i + incr >= n ? early % lksmps : 0;
       ip->kcounter++;
       CS_PDS = (OPDS *) (ip->nxtp);
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
       i += incr * run_native_subinstr(csound, p, saved_pds, (n - i) / incr,
                                       &error);
 #endif

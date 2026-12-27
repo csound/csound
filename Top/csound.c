@@ -71,7 +71,7 @@
 #include "csound_standard_types.h"
 
 #include "csdebug.h"
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
 #include "native_udo.h"
 #endif
 #include <time.h>
@@ -2127,7 +2127,7 @@ static void reset(CSOUND *csound) {
   /* IV - Feb 01 2005: clean up configuration variables and */
   /* named dynamic "global" variables of Csound instance */
   csoundDeleteAllConfigurationVariables(csound);
-#ifdef USE_NATIVE_UDO
+#ifdef USE_JIT
   native_udo_free_all(csound);
 #endif
   csoundDeleteAllGlobalVariables(csound);
@@ -2370,8 +2370,8 @@ static void reset(CSOUND *csound) {
     int32_t *passes = csoundQueryGlobalVariable(csound, "__orc_optimizer");
     *passes = CSOUND_OPT_DEFAULT;
   }
-#ifdef USE_NATIVE_UDO
-  /* Private state for --native-udo: zero, so NATIVE_UDO_OFF. */
+#ifdef USE_JIT
+  /* Private state for --enable-jit: zero, so NATIVE_UDO_OFF. */
   csoundCreateGlobalVariable(csound, "__native_udo", sizeof(NATIVE_STATE));
 #endif
   max_len = 256; /* should be the same as in csoundCore.h */

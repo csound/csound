@@ -30,7 +30,7 @@ Engine engine(int mode, const std::string &options = "") {
     csoundCreateMessageBuffer(cs.get(), 0);
     EXPECT_EQ(0, csoundSetOption(cs.get(), ("-n -d -m0 " + options).c_str()));
     if (mode != NATIVE_UDO_OFF) {
-        EXPECT_EQ(0, csoundSetOption(cs.get(), "--native-udo"));
+        EXPECT_EQ(0, csoundSetOption(cs.get(), "--enable-jit"));
         *static_cast<int32_t *>(
             csoundQueryGlobalVariable(cs.get(), "__native_udo")) = mode;
     }
@@ -1239,7 +1239,7 @@ TEST(NativeInstr, ResetFreesTheCode) {
         ASSERT_EQ(0, csoundStart(cs.get()));
         csoundPerformKsmps(cs.get());
         csoundReset(cs.get());
-        csoundSetOption(cs.get(), "-n -d -m0 --native-udo");
+        csoundSetOption(cs.get(), "-n -d -m0 --enable-jit");
     }
 }
 
@@ -1585,7 +1585,7 @@ TEST(NativeVoices, ThreadsAndResets) {
         for (int i = 0; i < 5; ++i) csoundPerformKsmps(cs.get());
         csoundReset(cs.get());
         csoundSetOption(cs.get(), "-n");
-        csoundSetOption(cs.get(), "--native-udo");
+        csoundSetOption(cs.get(), "--enable-jit");
     }
 }
 

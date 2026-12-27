@@ -585,9 +585,9 @@ builds, so leave the entitlement decision until after it.
 
 ## Turning it on
 
-- `USE_NATIVE_UDO`, a CMake option, off by default. It needs arm64 macOS and
+- `USE_JIT`, a CMake option, off by default. It needs arm64 macOS and
   double precision.
-- `--native-udo`, a command-line option, off by default.
+- `--enable-jit`, a command-line option, off by default.
 - `--verbose=0x200` also prints, for each shape of a UDO, whether it was compiled
   or the first reason it was not, plus its IR. It also says whether an instrument's
   notes can run together, or which opcode prevents it.
@@ -633,7 +633,6 @@ if the speed target is missed after checking the generated loop against clang's.
 
 ## Open questions
 
-- `--native-udo` now compiles instruments too. Should it be called `--native`?
 - `-ffast-math` lets the interpreter's rounding vary between builds. Do we want
   exact matching as a lasting promise, or only as a test for now?
 - Should released macOS builds carry the `allow-jit` entitlement?

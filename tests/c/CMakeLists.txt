@@ -173,7 +173,7 @@ if(BUILD_TESTS)
         endif()
     endif()
 
-    if(USE_NATIVE_UDO)
+    if(USE_JIT)
         target_sources(unittests PRIVATE native_udo_test.cpp)
     endif()
 
