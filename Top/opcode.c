@@ -1681,10 +1681,14 @@ static int32_t check_and_set_arg(CSOUND *csound, OPCODE_SNAPSHOT *snap,
   return NOTOK;
 }
 
+static void opcode_dataspace_clear_bound(OPDS *dataspace);
+
 /**
- * connect caller locn to opcode TXT
+ * connect caller locn to opcode TXT; a run() that skips its checks because
+ * it was the last caller relies on the locn being its own
  */
 static void set_line_num_and_loc(OPDS *dataspace, OPRUN *p) {
+  opcode_dataspace_clear_bound(dataspace);
   dataspace->optext->t.linenum = p->h.optext->t.linenum;
   dataspace->optext->t.locn = p->h.optext->t.locn;
 }
@@ -1781,6 +1785,12 @@ struct opcode_dataspace_header {
   uint64_t binding_instance_id;
   uint64_t binding_init_pass;
   int32_t binding_valid;
+  /* The run() of an Opcode[] that these bindings were last checked for: its
+     argument serial, and which element of the array this object was. */
+  const OPRUN *bound_run;
+  const OENTRY *bound_entry;
+  uint32_t bound_serial;
+  int32_t bound_index;
   INSDS *init_only_owner;
   uint64_t init_only_instance_id;
   uint64_t init_only_init_pass;
@@ -1988,6 +1998,12 @@ static void opcode_dataspace_set_binding(OPDS *dataspace,
 
 static void opcode_dataspace_invalidate_binding(OPDS *dataspace) {
   opcode_dataspace_header(dataspace)->binding_valid = 0;
+  opcode_dataspace_clear_bound(dataspace);
+}
+
+static void opcode_dataspace_clear_bound(OPDS *dataspace) {
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  if(!header->isUdo) header->bound_run = NULL;
 }
 
 static void opcode_dataspace_set_binding_owner(OPDS *dataspace,
@@ -2029,6 +2045,39 @@ static int32_t opcode_dataspace_binding_matches(OPDS *dataspace,
     OPCODE_ATOMIC_LOAD_PTR(header->binding_owner) == caller &&
     header->binding_instance_id == caller->instance_id &&
     header->binding_init_pass == caller->init_pass;
+}
+
+/**
+ *  record that the bindings of a native object fit element i of this run,
+ *  so that later calls need not check them again. The caller holds the
+ *  object's exclusive scope, which UDO objects do not have
+ */
+static void opcode_dataspace_set_bound(OPDS *dataspace, const OPRUN *p,
+                                       int32_t i) {
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  if(header->isUdo) return;
+  header->bound_run = p;
+  header->bound_entry = dataspace->optext->t.oentry;
+  header->bound_serial = p->serial;
+  header->bound_index = i;
+}
+
+/**
+ *  whether nothing has changed the bindings since opcode_dataspace_set_bound
+ *  recorded this element of this run. One object can be two elements of an
+ *  array, each with its own arguments. After setp the full check decides
+ */
+static int32_t opcode_dataspace_is_bound(OPDS *dataspace, const OPRUN *p,
+                                         int32_t i) {
+  OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
+  const INSDS *caller = p->h.insdshead;
+  return !header->isUdo && header->bound_run == p &&
+    header->bound_serial == p->serial && header->bound_index == i &&
+    !opcode_dataspace_needs_rebind(dataspace) &&
+    OPCODE_ATOMIC_LOAD_PTR(header->setp) == NULL &&
+    opcode_dataspace_binding_matches(dataspace, caller) &&
+    header->creator_esr == caller->esr &&
+    header->creator_ksmps >= caller->ksmps;
 }
 
 static void opcode_snapshot_from_dataspace(OPCODE_SNAPSHOT *snap,
@@ -4291,7 +4340,8 @@ static void oprun_alloc_slots(CSOUND *csound, OPRUN *p, cs_float **pargs,
   char *base;
   int32_t a, i;
 
-  csound->AuxAlloc(csound, sizeof(CS_VAR_MEM *) * n * argn, &p->mem);
+  /* the last row holds the arguments that oprun_note_args compares */
+  csound->AuxAlloc(csound, sizeof(CS_VAR_MEM *) * (n + 1) * argn, &p->mem);
   slot = (CS_VAR_MEM **) p->mem.auxp;
   for (a = 0; a < argn; a++)
     if (split[a])
@@ -4538,6 +4588,35 @@ array_init_done:
   return OK;
 }
 
+/* Copy one array element: most are a single number. */
+static inline void oprun_copy(void *dest, const void *src, size_t size) {
+  if(size == sizeof(cs_float)) *(cs_float *) dest = *(const cs_float *) src;
+  else memcpy(dest, src, size);
+}
+
+static inline char *oprun_element(const ARRAYDAT *array, int32_t i) {
+  return (char *) array->data + (size_t) i * array->arrayMemberSize;
+}
+
+/* Whether a split array argument still has an element i of its first type. */
+static inline int32_t oprun_has_element(const ARRAYDAT *array,
+                                        const CS_VAR_MEM *argmem, int32_t i) {
+  return array->dimensions > 0 && array->sizes != NULL &&
+    array->sizes[0] > i && array->data != NULL &&
+    array->arrayMemberSize > 0 && argmem->varType == array->arrayType;
+}
+
+/* Change the serial if the arguments are not those of the last call. The
+   caller's variables stay where they are, but a UDO that takes its inputs by
+   reference has its body pointed at others when it is given others. That
+   happens before the body runs, so never during a call. */
+static void oprun_note_args(OPRUN *p, cs_float **pargs, cs_float **last,
+                            int32_t argn) {
+  if(memcmp(last, pargs, (size_t) argn * sizeof(*last)) == 0) return;
+  memcpy(last, pargs, (size_t) argn * sizeof(*last));
+  p->serial++;
+}
+
 /** Run each array element with this caller's current arguments. */
 int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
   cs_float **pargs = oprun_args(p);
@@ -4547,12 +4626,18 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
   ARRAYDAT *objects = (ARRAYDAT *) pargs[no];
   CS_VAR_MEM **slot = (CS_VAR_MEM **) p->mem.auxp;
   int32_t n = objects->sizes[0];
-  int32_t count = (int32_t) (p->mem.size / (argn * sizeof(*slot)));
+  int32_t count = slot != NULL ?
+    (int32_t) (p->mem.size / (argn * sizeof(*slot))) - 1 : 0;
   int32_t i, j;
   /* Whether each argument is split, for objects with this signature. Reading
      it again for each one costs more than running a small opcode. */
   const char *intypes = NULL, *outypes = NULL;
   char splits[VARGMAX];
+  /* The ones to copy, for the objects of one opcode, and whether the others
+     still have all the elements they had at init. */
+  const OENTRY *partsOf = NULL;
+  uint16_t parts[VARGMAX];
+  int32_t nparts = 0, partsFit = 0;
 
   /* Init made slots for count objects. A later create can change that count. */
   if(UNLIKELY(n > count))
@@ -4560,6 +4645,9 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
       if(j != no && csoundGetTypeForArg(pargs[j]) == &CS_VAR_TYPE_ARRAY)
         return csound->PerfError(csound, &(p->h),
                                  Str("opcode object array resized since init\n"));
+
+  if(slot != NULL)
+    oprun_note_args(p, pargs, (cs_float **) (slot + count*argn), argn);
 
   for(i = 0; i < n; i++) {
     OPCODEOBJ *obj = opcode_array_obj(objects, i);
@@ -4579,6 +4667,47 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
       return opcode_dataspace_acquire_error(
         csound, &p->h, acquireStatus, 0,
         Str("opcode object not initialised\n"));
+    if(opcode_dataspace_is_bound(snap.dataspace, p, i)) {
+      const OENTRY *entry = opcode_dataspace_header(snap.dataspace)->bound_entry;
+      if(entry != partsOf) {
+        partsOf = entry;
+        nparts = 0;
+        partsFit = 1;
+        for(j = 0; j < argn; j++) {
+          const ARRAYDAT *array = (const ARRAYDAT *) pargs[j];
+          if(!oprun_splits_arg(p, pargs, snap.dataspace, j)) continue;
+          if(array->arrayType != &CS_VAR_TYPE_I)
+            parts[nparts++] = (uint16_t) j;
+          /* Nothing is copied for these after init, so look at them once */
+          else if(!oprun_has_element(array, slot[n - 1 + j*count], n - 1))
+            partsFit = 0;
+        }
+      }
+      for(j = 0; j < nparts; j++) {
+        ARRAYDAT *array = (ARRAYDAT *) pargs[parts[j]];
+        CS_VAR_MEM *argmem = slot[i + parts[j]*count];
+        if(UNLIKELY(!oprun_has_element(array, argmem, i))) break;
+        if(parts[j] > no)
+          oprun_copy(&argmem->value, oprun_element(array, i),
+                     (size_t) array->arrayMemberSize);
+      }
+      if(LIKELY(j == nparts && partsFit)) {
+        if(snap.dataspace->perf != NULL)
+          result = opcode_dataspace_invoke(csound, snap.dataspace->insdshead,
+                                           snap.dataspace,
+                                           snap.dataspace->perf, OPCODE_PERF);
+        opcode_dataspace_release_run(csound, &snap);
+        if(UNLIKELY(result != OK)) return result;
+        for(j = 0; j < nparts && parts[j] < no; j++) {
+          ARRAYDAT *array = (ARRAYDAT *) pargs[parts[j]];
+          oprun_copy(oprun_element(array, i),
+                     &slot[i + parts[j]*count]->value,
+                     (size_t) array->arrayMemberSize);
+        }
+        continue;
+      }
+      /* the full check below reports what is wrong */
+    }
     if(UNLIKELY(snap.outargp == NULL || snap.inargp == NULL ||
                 snap.dataspace->optext == NULL ||
                 snap.dataspace->optext->t.outlist == NULL)) {
@@ -4613,7 +4742,6 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
     for(j = 0; j < argn; j++) {
       CS_VAR_MEM *argmem = i < count && j != no ? slot[i + j*count] : NULL;
       ARRAYDAT *array;
-      size_t size;
 
       if(j == no) continue;
       types[j] = csoundGetTypeForArg(pargs[j]);
@@ -4627,11 +4755,7 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
         continue;
       }
       array = (ARRAYDAT *) pargs[j];
-      size = (size_t) array->arrayMemberSize;
-      if(UNLIKELY(array->dimensions <= 0 || array->sizes == NULL ||
-                  array->sizes[0] <= i || array->data == NULL ||
-                  array->arrayMemberSize <= 0 ||
-                  argmem->varType != array->arrayType)) {
+      if(UNLIKELY(!oprun_has_element(array, argmem, i))) {
         result = csound->PerfError(csound, &(p->h),
                         Str("opcode object array argument resized since init\n"));
         goto array_perf_done;
@@ -4639,7 +4763,8 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
       types[j] = array->arrayType;
       args[j] = &argmem->value;
       if(j > no && types[j] != &CS_VAR_TYPE_I)
-        memcpy(&argmem->value, (char *) array->data + i*size, size);
+        oprun_copy(&argmem->value, oprun_element(array, i),
+                   (size_t) array->arrayMemberSize);
     }
 
     if(initOnlyNoop) goto array_perf_done;
@@ -4673,6 +4798,7 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
       }
       rebound = 1;
     }
+    if(slot != NULL) opcode_dataspace_set_bound(snap.dataspace, p, i);
     result = snap.dataspace->perf != NULL
       ? opcode_dataspace_invoke(csound, snap.dataspace->insdshead,
                                 snap.dataspace, snap.dataspace->perf,
@@ -4690,14 +4816,13 @@ array_perf_done:
     for(j = 0; j < no; j++) {
       CS_VAR_MEM *argmem;
       ARRAYDAT *array;
-      size_t size;
       if(csoundGetTypeForArg(pargs[j]) != &CS_VAR_TYPE_ARRAY) continue;
       argmem = slot[i + j*count];
       if(argmem == NULL) continue;
       array = (ARRAYDAT *) pargs[j];
       if(array->arrayType == &CS_VAR_TYPE_I) continue;
-      size = (size_t) array->arrayMemberSize;
-      memcpy((char *) array->data + i*size, &argmem->value, size);
+      oprun_copy(oprun_element(array, i), &argmem->value,
+                 (size_t) array->arrayMemberSize);
     }
   }
   return OK;
