@@ -1711,16 +1711,23 @@ int32_t opcode_udo_ended(OPCODEOBJ *obj) {
 }
 
 #define OPCODE_RUN_SCOPE_MAX 64
-#define OPCODE_CALLBACK_SCOPE_MAX 256
+/* one for each callback, and one for each run() of an array */
+#define OPCODE_CALLBACK_SCOPE_MAX (256 + OPCODE_RUN_SCOPE_MAX)
 #define OPCODE_NATIVE_EXCLUSIVE_SPINS 100000u
 #define OPCODE_NATIVE_REALTIME_SPINS 256u
 #define OPCODE_ACQUIRE_BUSY (-2)
 #define OPCODE_ACQUIRE_NESTED (-3)
 #define OPCODE_ACQUIRE_RECURSIVE (-4)
 
-typedef struct {
+typedef struct opcode_callback_scope OPCODE_CALLBACK_SCOPE;
+struct opcode_callback_scope {
   CSOUND *csound;
   OPDS *dataspace;
+  /* The scope of a run() of an array spans the calls of its elements. While
+     it is open nothing is reclaimed, and it is one of the active calls of
+     nativeList, the last element's, so the elements need not do either. */
+  int32_t arrayRun;
+  OPCODE_CALLBACK_SCOPE *array;   /* an element's: the scope of its run() */
   int32_t runScope;
   int32_t readPin;
   int32_t readerGuard;
@@ -1729,12 +1736,17 @@ typedef struct {
   int32_t nativeExclusive;
   OPCODE_NATIVE_OWNER_LIST *nativeList;
   INSDS *nativeCreator;
-} OPCODE_CALLBACK_SCOPE;
+};
 
-static OPCODE_THREAD_LOCAL OPCODE_CALLBACK_SCOPE
-  opcode_callback_stack[OPCODE_CALLBACK_SCOPE_MAX];
-static OPCODE_THREAD_LOCAL int32_t opcode_callback_depth;
-static OPCODE_THREAD_LOCAL int32_t opcode_run_depth;
+/* One variable, since finding a thread's copy of each costs a call. */
+static OPCODE_THREAD_LOCAL struct {
+  int32_t depth;
+  int32_t runDepth;
+  OPCODE_CALLBACK_SCOPE stack[OPCODE_CALLBACK_SCOPE_MAX];
+} opcode_callbacks;
+#define opcode_callback_stack opcode_callbacks.stack
+#define opcode_callback_depth opcode_callbacks.depth
+#define opcode_run_depth opcode_callbacks.runDepth
 
 int32_t opcode_dataspace_callback_depth(void) {
   return opcode_callback_depth;
@@ -1853,12 +1865,41 @@ static int32_t opcode_dataspace_invoke(CSOUND *csound, INSDS *instrument,
   return result;
 }
 
+static int32_t opcode_native_list_enter(OPCODE_NATIVE_OWNER_LIST *list) {
+  uint32_t old, updated;
+  for(;;) {
+    old = (uint32_t) ATOMIC_GET(list->state);
+    if(old & OPCODE_NATIVE_ENDING ||
+       (old & OPCODE_NATIVE_ACTIVE) == OPCODE_NATIVE_ACTIVE) return NOTOK;
+    updated = old + 1;
+    if(OPCODE_ATOMIC_CAS_U32(list->state, updated, old)) return OK;
+  }
+}
+
+/* Leave the list this scope is active in, if any. The last call to leave an
+   ending creator lets it finish. */
+static void opcode_native_list_leave(CSOUND *csound,
+                                     OPCODE_CALLBACK_SCOPE *scope) {
+  OPCODE_NATIVE_OWNER_LIST *list = scope->nativeList;
+  uint32_t old, updated;
+  if(list == NULL) return;
+  do {
+    old = (uint32_t) ATOMIC_GET(list->state);
+    updated = old - 1;
+  } while(!OPCODE_ATOMIC_CAS_U32(list->state, updated, old));
+  scope->nativeList = NULL;
+  if((updated & OPCODE_NATIVE_ENDING) &&
+     (updated & OPCODE_NATIVE_ACTIVE) == 0)
+    instance_native_callbacks_finished(csound, scope->nativeCreator);
+  scope->nativeCreator = NULL;
+}
+
 static int32_t opcode_native_scope_begin(CSOUND *csound, OPDS *dataspace,
                                          OPCODE_CALLBACK_SCOPE *scope,
                                          int32_t exclusive) {
   OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
   OPCODE_NATIVE_OWNER_LIST *list;
-  uint32_t old, updated;
+  OPCODE_CALLBACK_SCOPE *active = scope->array != NULL ? scope->array : scope;
   uint32_t attempts = 0;
   int32_t holdsOtherNative = 0;
   scope->nativeList = NULL;
@@ -1875,15 +1916,13 @@ static int32_t opcode_native_scope_begin(CSOUND *csound, OPDS *dataspace,
   list = (OPCODE_NATIVE_OWNER_LIST *)
     OPCODE_ATOMIC_LOAD_PTR(header->native_owner_list);
   if(list == NULL) return NOTOK;
-  for(;;) {
-    old = (uint32_t) ATOMIC_GET(list->state);
-    if(old & OPCODE_NATIVE_ENDING ||
-       (old & OPCODE_NATIVE_ACTIVE) == OPCODE_NATIVE_ACTIVE) return NOTOK;
-    updated = old + 1;
-    if(OPCODE_ATOMIC_CAS_U32(list->state, updated, old)) break;
+  if(active->nativeList != list) {
+    opcode_native_list_leave(csound, active);
+    if(opcode_native_list_enter(list) != OK) return NOTOK;
+    active->nativeList = list;
+    active->nativeCreator = dataspace->insdshead;
   }
-  scope->nativeList = list;
-  scope->nativeCreator = dataspace->insdshead;
+  else if(ATOMIC_GET(list->state) & OPCODE_NATIVE_ENDING) return NOTOK;
   /* The dataspace pin and active native list now protect both objects.
      Drop the process-wide reader guard before waiting for this lock. */
   if(scope->readerGuard) {
@@ -1922,7 +1961,7 @@ static int32_t opcode_native_scope_begin(CSOUND *csound, OPDS *dataspace,
   }
   return !ATOMIC_GET(header->native_ended) &&
     !(ATOMIC_GET(list->state) & OPCODE_NATIVE_ENDING) &&
-    scope->nativeCreator != NULL
+    active->nativeCreator != NULL
     ? OK : NOTOK;
 }
 
@@ -1933,23 +1972,11 @@ static void opcode_native_scope_leave(CSOUND *csound, OPDS *dataspace,
     ATOMIC_SET(header->native_exclusive, 0);
     scope->nativeExclusive = 0;
   }
-  if(scope->nativeList != NULL) {
-    OPCODE_NATIVE_OWNER_LIST *list = scope->nativeList;
-    uint32_t old, updated;
-    do {
-      old = (uint32_t) ATOMIC_GET(list->state);
-      updated = old - 1;
-    } while(!OPCODE_ATOMIC_CAS_U32(list->state, updated, old));
-    scope->nativeList = NULL;
-    if((updated & OPCODE_NATIVE_ENDING) &&
-       (updated & OPCODE_NATIVE_ACTIVE) == 0)
-      instance_native_callbacks_finished(csound, scope->nativeCreator);
-    scope->nativeCreator = NULL;
-  }
+  opcode_native_list_leave(csound, scope);
   if(scope->activeCounted) {
     ATOMIC_INCR(header->callback_epoch);
     ATOMIC_DECR(header->active_callbacks);
-    ATOMIC_DECR(csound->opcode_active_callbacks);
+    if(scope->array == NULL) ATOMIC_DECR(csound->opcode_active_callbacks);
     scope->activeCounted = 0;
   }
 }
@@ -2377,6 +2404,8 @@ static int32_t opcode_dataspace_acquire_read(CSOUND *csound, OPCODEOBJ *obj,
   scope = &opcode_callback_stack[opcode_callback_depth++];
   scope->csound = csound;
   scope->dataspace = NULL;
+  scope->arrayRun = 0;
+  scope->array = NULL;
   scope->runScope = 0;
   scope->readPin = 0;
   scope->readerGuard = 1;
@@ -2426,22 +2455,38 @@ static int32_t opcode_dataspace_acquire_read(CSOUND *csound, OPCODEOBJ *obj,
   return result;
 }
 
+static void opcode_dataspace_release_snapshot(CSOUND *csound,
+                                               OPCODE_SNAPSHOT *snap);
+
 static int32_t opcode_dataspace_acquire_snapshot(CSOUND *csound,
                                                  OPCODEOBJ *obj,
                                                  OPCODE_SNAPSHOT *snap,
-                                                 int32_t runScope) {
+                                                 int32_t runScope,
+                                                 OPCODE_CALLBACK_SCOPE *array) {
   OPDS *dataspace;
   int32_t attempts = 0;
   int32_t result = NOTOK;
-  int32_t readerGuard = 1;
+  /* An open array run already keeps what an object points to from being
+     reclaimed. Only a UDO object can also be reset and used again at the
+     same address, which the guard alone prevents. */
+  int32_t readerGuard = array == NULL;
   if(obj == NULL || snap == NULL) return NOTOK;
   memset(snap, 0, sizeof(*snap));
   if(opcode_callback_depth >= OPCODE_CALLBACK_SCOPE_MAX ||
      (runScope && opcode_run_depth >= OPCODE_RUN_SCOPE_MAX)) return NOTOK;
-  opcode_acquire_readers_enter();
+  if(readerGuard) opcode_acquire_readers_enter();
   while(attempts++ < OPCODE_HOLDER_RETRIES) {
     dataspace = (OPDS *) OPCODE_ATOMIC_LOAD_PTR(obj->dataspace);
     if(dataspace == NULL) break;
+    if(array != NULL && opcode_dataspace_is_udo(dataspace)) {
+      /* Acquire it as a call of its own. It might end the last creator. */
+      opcode_native_list_leave(csound, array);
+      array = NULL;
+      opcode_acquire_readers_enter();
+      readerGuard = 1;
+      attempts = 0;
+      continue;
+    }
     if(!opcode_dataspace_try_incref(dataspace)) {
       if((OPDS *) OPCODE_ATOMIC_LOAD_PTR(obj->dataspace) == dataspace) break;
       continue;
@@ -2453,12 +2498,13 @@ static int32_t opcode_dataspace_acquire_snapshot(CSOUND *csound,
       memset(scope, 0, sizeof(*scope));
       scope->csound = csound;
       scope->dataspace = dataspace;
+      scope->array = array;
       scope->runScope = runScope;
-      scope->readerGuard = 1;
+      scope->readerGuard = readerGuard;
       if(runScope) opcode_run_depth++;
       ATOMIC_INCR(opcode_dataspace_header(dataspace)->active_callbacks);
       ATOMIC_INCR(opcode_dataspace_header(dataspace)->callback_epoch);
-      ATOMIC_INCR(csound->opcode_active_callbacks);
+      if(array == NULL) ATOMIC_INCR(csound->opcode_active_callbacks);
       scope->activeCounted = 1;
       int32_t nativeReady = opcode_native_scope_begin(csound, dataspace,
                                                       scope, 1);
@@ -2486,12 +2532,50 @@ static int32_t opcode_dataspace_acquire_snapshot(CSOUND *csound,
 
 static int32_t opcode_dataspace_acquire_run(CSOUND *csound, OPCODEOBJ *obj,
                                             OPCODE_SNAPSHOT *snap) {
-  return opcode_dataspace_acquire_snapshot(csound, obj, snap, 1);
+  return opcode_dataspace_acquire_snapshot(csound, obj, snap, 1, NULL);
 }
 
 static int32_t opcode_dataspace_acquire_init(CSOUND *csound, OPCODEOBJ *obj,
                                              OPCODE_SNAPSHOT *snap) {
-  return opcode_dataspace_acquire_snapshot(csound, obj, snap, 0);
+  return opcode_dataspace_acquire_snapshot(csound, obj, snap, 0, NULL);
+}
+
+/* Open the scope of a run() of an array. Its elements are acquired with it,
+   and opcode_array_run_end or a jump out of them closes it. */
+static OPCODE_CALLBACK_SCOPE *opcode_array_run_begin(CSOUND *csound) {
+  OPCODE_CALLBACK_SCOPE *scope;
+  if(opcode_callback_depth >= OPCODE_CALLBACK_SCOPE_MAX) return NULL;
+  scope = &opcode_callback_stack[opcode_callback_depth++];
+  memset(scope, 0, sizeof(*scope));
+  scope->csound = csound;
+  scope->arrayRun = 1;
+  ATOMIC_INCR(csound->opcode_active_callbacks);
+  return scope;
+}
+
+static void opcode_array_run_close(OPCODE_CALLBACK_SCOPE *scope) {
+  opcode_native_list_leave(scope->csound, scope);
+  ATOMIC_DECR(scope->csound->opcode_active_callbacks);
+}
+
+static void opcode_array_run_end(void) {
+  opcode_array_run_close(&opcode_callback_stack[--opcode_callback_depth]);
+}
+
+/* Release an element of an array run. */
+static void opcode_array_run_release(CSOUND *csound, OPCODE_SNAPSHOT *snap) {
+  OPCODE_CALLBACK_SCOPE *scope =
+    &opcode_callback_stack[opcode_callback_depth - 1];
+  if(scope->array == NULL) {
+    opcode_dataspace_release_snapshot(csound, snap);
+    return;
+  }
+  /* A native object, whose list and reader guard are the array's. Finish
+     with the scope before the last release, which can run other code. */
+  opcode_native_scope_leave(csound, snap->dataspace, scope);
+  opcode_callback_depth--;
+  opcode_run_depth--;
+  opcode_dataspace_release_temp(csound, NULL, snap->dataspace, 1);
 }
 
 static int32_t opcode_dataspace_acquire_error(CSOUND *csound, OPDS *call,
@@ -2538,6 +2622,10 @@ void opcode_dataspace_unwind_to(int32_t depth) {
   while(opcode_callback_depth > depth) {
     OPCODE_CALLBACK_SCOPE scope =
       opcode_callback_stack[--opcode_callback_depth];
+    if(scope.arrayRun) {
+      opcode_array_run_close(&scope);
+      continue;
+    }
     if(scope.readPin) {
       opcode_native_scope_leave(scope.csound, scope.dataspace, &scope);
       opcode_dataspace_release_temp(scope.csound, NULL, scope.dataspace,
@@ -4618,7 +4706,8 @@ static void oprun_note_args(OPRUN *p, cs_float **pargs, cs_float **last,
 }
 
 /** Run each array element with this caller's current arguments. */
-int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
+static int32_t opcode_array_run(CSOUND *csound, OPRUN *p,
+                                OPCODE_CALLBACK_SCOPE *scope) {
   cs_float **pargs = oprun_args(p);
   int32_t no = (int32_t) p->OUTOCOUNT;
   int32_t ni = (int32_t) p->INOCOUNT - 1;
@@ -4662,11 +4751,15 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
     int32_t initOnlyNoop;
     int32_t result = OK;
 
-    int32_t acquireStatus = opcode_dataspace_acquire_run(csound, obj, &snap);
-    if(acquireStatus != OK)
+    int32_t acquireStatus =
+      opcode_dataspace_acquire_snapshot(csound, obj, &snap, 1, scope);
+    if(acquireStatus != OK) {
+      /* The error can turn off a note, which must not wait for this call. */
+      opcode_native_list_leave(csound, scope);
       return opcode_dataspace_acquire_error(
         csound, &p->h, acquireStatus, 0,
         Str("opcode object not initialised\n"));
+    }
     if(opcode_dataspace_is_bound(snap.dataspace, p, i)) {
       const OENTRY *entry = opcode_dataspace_header(snap.dataspace)->bound_entry;
       if(entry != partsOf) {
@@ -4696,7 +4789,7 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
           result = opcode_dataspace_invoke(csound, snap.dataspace->insdshead,
                                            snap.dataspace,
                                            snap.dataspace->perf, OPCODE_PERF);
-        opcode_dataspace_release_run(csound, &snap);
+        opcode_array_run_release(csound, &snap);
         if(UNLIKELY(result != OK)) return result;
         for(j = 0; j < nparts && parts[j] < no; j++) {
           ARRAYDAT *array = (ARRAYDAT *) pargs[parts[j]];
@@ -4810,7 +4903,7 @@ array_perf_done:
       opcode_dataspace_finish_rebind(csound, snap.dataspace, stale,
                                      rebindEpoch, 1, rebound);
     }
-    opcode_dataspace_release_run(csound, &snap);
+    opcode_array_run_release(csound, &snap);
     if(result != OK) return result;
 
     for(j = 0; j < no; j++) {
@@ -4828,6 +4921,16 @@ array_perf_done:
   return OK;
 }
 
+int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
+  int32_t result;
+  OPCODE_CALLBACK_SCOPE *scope = opcode_array_run_begin(csound);
+  if(UNLIKELY(scope == NULL))
+    return csound->PerfError(csound, &(p->h),
+                             Str("opcode object not initialised\n"));
+  result = opcode_array_run(csound, p, scope);
+  opcode_array_run_end();
+  return result;
+}
 
 /* Element type of one run argument. Arrays are split across instances, so a
    k[] or a[] argument contributes "k" or "a" to the per-instance signature.
