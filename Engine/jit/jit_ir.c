@@ -19,7 +19,6 @@
 */
 
 #include "jit_ir.h"
-#include "aops.h"
 #include "csound_standard_types.h"
 #include "entry.h"
 #include "interlocks.h"
@@ -168,7 +167,9 @@ static void emit(CSOUND *csound, JIR *ir, JIR_OP op, JIR_RATE rate,
                  int32_t dst, int32_t a, int32_t b, int32_t arg) {
   ir->code = grow(csound, ir->code, ir->codeCount, &ir->codeSpace,
                   sizeof(JIR_INSTR));
-  ir->code[ir->codeCount++] = (JIR_INSTR){op, rate, dst, a, b, arg};
+  ir->code[ir->codeCount++] =
+      (JIR_INSTR){.op = op, .rate = rate, .dst = dst, .a = a, .b = b,
+                  .arg = arg, .c = -1};
 }
 
 static int32_t constant_value(CSOUND *csound, JIR *ir, cs_float number) {
@@ -299,6 +300,7 @@ static int32_t argument_value(CSOUND *csound, JIR *ir, const ARG *arg,
                       var != NULL ? var->varName : "(p-field)");
     ir->values[value].names = name->count;
     ir->values[value].output = name->outside;
+    ir->values[value].io = name->io;
     ir->values[value].shared = shared;
     if (!shared)
       ir->values[value].offset = var->memBlockIndex * (int32_t)sizeof(cs_float);
@@ -573,6 +575,119 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
   return 1;
 }
 
+/* An op that can fail can move ahead of pending audio ops, unless they write
+   what outlives the note. */
+static void before_failure(CSOUND *csound, JIR *ir) {
+  for (int32_t i = 0; i < ir->pendingCount; i++) {
+    const JIR_VALUE *dst = &ir->values[ir->pending[i].dst];
+    if (dst->shared || dst->io || dst->output) {
+      flush_audio(csound, ir);
+      return;
+    }
+  }
+}
+
+static int32_t is_audio(const ARG *arg) {
+  return (arg->type == ARG_LOCAL || arg->type == ARG_GLOBAL) &&
+         ((const CS_VARIABLE *)arg->argPtr)->varType == &CS_VAR_TYPE_A;
+}
+
+/* Like lower_inline, for reading and writing the elements of arrays of
+   numbers or audio with one or two dimensions, and for lenarray. */
+static int32_t lower_array(CSOUND *csound, JIR *ir, const TEXT *op,
+                           int32_t stateOffset) {
+  const SUBR perf = op->oentry->perf;
+  const int32_t get = perf == (SUBR)array_get, set = perf == (SUBR)array_set;
+  const int32_t pointer = (int32_t)sizeof(cs_float *);
+  const ARG *array = op->inArgs, *index, *value;
+  JIR_INSTR in = {.rate = JIR_BLOCK, .dst = -1, .a = -1, .b = -1, .c = -1,
+                  .arg = stateOffset, .fixed = {-1, -1}};
+  if ((!get && !set && perf != (SUBR)tablength) || array == NULL ||
+      array->structPath != NULL || array->argPtr == NULL ||
+      (array->type != ARG_LOCAL && array->type != ARG_GLOBAL))
+    return 0;
+  const CS_VARIABLE *var = array->argPtr;
+  if (var->varType != &CS_VAR_TYPE_ARRAY || op->outArgCount != (set ? 0 : 1))
+    return 0;
+  index = array->next;
+  value = op->outArgs;
+  if (set) {
+    value = index;
+    index = index != NULL ? index->next : NULL;
+  }
+  if (value == NULL || index == NULL)
+    return 0;
+
+  if (!get && !set) {
+    if (index->type != ARG_CONSTANT || index->next != NULL)
+      return 0;
+    cs_float dimension = ((const CS_VAR_MEM *)index->argPtr)->value;
+    if (!(dimension >= FL(1.0) && dimension < FL(100.0)))
+      return 0;
+    in.op = JIR_ARRAY_LENGTH;
+    in.fixed[0] = (int32_t)dimension;
+    if (is_audio(value) ||
+        (in.dst = argument_value(csound, ir, value, 0, stateOffset +
+                                 (int32_t)offsetof(TABQUERY1, ans))) < 0)
+      return 0;
+  } else {
+    int32_t slot = stateOffset + (int32_t)(get ? offsetof(ARRAY_GET, indexes)
+                                               : offsetof(ARRAY_SET, indexes));
+    int32_t audio = var->subType == &CS_VAR_TYPE_A;
+    in.op = get ? JIR_ARRAY_GET : JIR_ARRAY_SET;
+    in.type = var->subType;
+    if ((in.type != &CS_VAR_TYPE_K && in.type != &CS_VAR_TYPE_I && !audio) ||
+        is_audio(value) != audio)
+      return 0;
+    for (; index != NULL; index = index->next, slot += pointer) {
+      if (in.dimensions == 2 || is_audio(index))
+        return 0;
+      if (index->type == ARG_CONSTANT) {
+        cs_float number = ((const CS_VAR_MEM *)index->argPtr)->value;
+        if (!(number > -FL(1.0) && number < FL(4096.0)))
+          return 0;
+        in.fixed[in.dimensions++] = (int32_t)number;
+        continue;
+      }
+      int32_t i = argument_value(csound, ir, index, 0, slot);
+      if (i < 0)
+        return 0;
+      if (in.dimensions++ == 0) in.b = i;
+      else in.c = i;
+    }
+    slot = stateOffset + (int32_t)(get ? offsetof(ARRAY_GET, out)
+                                       : offsetof(ARRAY_SET, value));
+    if (audio && ir->shape == JIT_ANY_BLOCK) {
+      in.op = get ? JIR_ARRAY_GET_BLOCK : JIR_ARRAY_SET_BLOCK;
+      in.rate = JIR_SAMPLE;
+    } else {
+      int32_t number = argument_value(csound, ir, value, 0, slot);
+      if (number < 0)
+        return 0;
+      if (get) in.dst = number;
+      else in.a = number;
+    }
+  }
+
+  /* All that this checks is that there is an array. */
+  ir->bindings = grow(csound, ir->bindings, ir->bindingCount,
+                      &ir->bindingSpace, sizeof(JIT_BINDING));
+  ir->bindings[ir->bindingCount] =
+      (JIT_BINDING){stateOffset + jit_ir_array_slot(in.op), -1,
+                    ir->bindingCount, 0};
+  ir->bindingCount++;
+  if (in.op == JIR_ARRAY_GET_BLOCK || in.op == JIR_ARRAY_SET_BLOCK)
+    flush_audio(csound, ir);
+  else
+    before_failure(csound, ir);
+  if (in.dst >= 0)
+    before_scalar(csound, ir, in.dst);
+  emit(csound, ir, in.op, in.rate, -1, -1, -1, -1);
+  ir->code[ir->codeCount - 1] = in;
+  ir->arrays++;
+  return 1;
+}
+
 /* Keep in memory what an opcode can reach through its arguments. Returns 1 if
    there is audio among them. */
 static int32_t expose(CSOUND *csound, JIR *ir, const ARG *arg) {
@@ -696,13 +811,13 @@ static void find_ranges(JIR *ir) {
   int32_t begin = 0;
   for (int32_t i = 0; i < ir->codeCount; i++) {
     const JIR_INSTR *in = &ir->code[i];
-    const int32_t used[3] = {in->a, in->b, in->dst};
-    for (int32_t j = 0; j < 3; j++) {
+    const int32_t used[4] = {in->a, in->b, in->c, in->dst};
+    for (int32_t j = 0; j < 4; j++) {
       if (used[j] < 0) continue;
       JIR_VALUE *value = &ir->values[used[j]];
       if (value->first < 0) value->first = i;
       value->last = i;
-      if (j < 2) value->uses++;
+      if (j < 3) value->uses++;
       else value->defs++;
     }
     /* What a loop reads must last until its last pass. */
@@ -733,6 +848,7 @@ static void find_stale(CSOUND *csound, const JIR *ir, uint8_t *stale) {
       const JIR_INSTR *in = &ir->code[i];
       if (settled && in->a >= 0 && !state[in->a]) stale[in->a] = 1;
       if (settled && in->b >= 0 && !state[in->b]) stale[in->b] = 1;
+      if (settled && in->c >= 0 && !state[in->c]) stale[in->c] = 1;
       if (in->dst >= 0) state[in->dst] = 1;
       if (in->op < JIR_LABEL) continue; /* the rest name labels */
       uint8_t *label = labels + size * (size_t)in->arg;
@@ -874,6 +990,7 @@ int32_t jit_ir_build_part(CSOUND *csound, JIR *ir, INSTRTXT *instr,
         keep_outputs(csound, ir, node->t.inArgs);
       lower_init_only(csound, ir, &node->t);
     } else if (!outside && !lower_inline(csound, ir, &node->t, stateOffset) &&
+               !lower_array(csound, ir, &node->t, stateOffset) &&
                !lower_call(csound, ir, &node->t, stateOffset)) {
       return 0;
     }
@@ -1013,6 +1130,8 @@ static void count_uses(JIR *ir) {
 int32_t jit_ir_mask(CSOUND *csound, JIR *ir) {
   if (ir->shape != JIT_SAMPLE_LOOP || ir->calls)
     return jit_ir_reject(ir, "it calls opcodes");
+  if (ir->arrays)
+    return jit_ir_reject(ir, "it uses arrays");
   for (int32_t i = 0; i < ir->valueCount; i++)
     if (ir->values[i].kind == JIR_MEMORY &&
         (ir->values[i].shared || ir->values[i].inMemory))
@@ -1104,6 +1223,8 @@ void jit_ir_dump(CSOUND *csound, const JIR *ir) {
       "gt", "ge", "lt", "le", "eq", "ne", "and", "or", "not", "function",
       "check_divisor", "and_not",
       "select", "load_input", "store_output", "call",
+      "array_get", "array_set", "array_get_block", "array_set_block",
+      "array_length",
       "splat", "loop_begin", "loop_end", "load_audio", "store_audio",
       "clear_edges", "first_sample",
       "label", "may_jump", "jump", "jump_if", "jump_if_not",
@@ -1122,6 +1243,11 @@ void jit_ir_dump(CSOUND *csound, const JIR *ir) {
     if (in->dst >= 0 && in->a >= 0) csound->Message(csound, " <-");
     dump_value(csound, ir, in->a);
     dump_value(csound, ir, in->b);
+    dump_value(csound, ir, in->c);
+    for (int32_t j = 0; in->op >= JIR_ARRAY_GET &&
+                        in->op <= JIR_ARRAY_LENGTH && j < 2; j++)
+      if (in->fixed[j] >= 0)
+        csound->Message(csound, " [%d]", (int)in->fixed[j]);
     csound->Message(csound, "\n");
   }
 }

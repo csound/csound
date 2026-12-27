@@ -88,17 +88,95 @@ static void put_call(TEXT_BUFFER *out, const JIR *ir, int32_t offset) {
       INSTANCE_FIELD(pds), INSTANCE_FIELD(actflg));
 }
 
+#define ARRAY_FIELD(field) ((int)offsetof(ARRAYDAT, field))
+
+/* The address of an element for the inline code, or NULL to call the opcode. */
+static void put_element_function(TEXT_BUFFER *out) {
+  put(out, "static char *element(char *array, char *type, int64_t size,\n"
+           "                     int32_t write, int32_t count, int32_t i,\n"
+           "                     int32_t j) {\n");
+  put(out, "  int32_t *sizes = (int32_t *)PTR(array, %d);\n",
+      ARRAY_FIELD(sizes));
+  put(out, "  if (INT(array, %d) != count || PTR(array, %d) != type ||\n"
+           "      INT(array, %d) != size || (write && PTR(array, %d)))\n"
+           "    return 0;\n", ARRAY_FIELD(dimensions), ARRAY_FIELD(arrayType),
+      ARRAY_FIELD(arrayMemberSize), ARRAY_FIELD(storage));
+  put(out, "  if (i < 0 || i >= sizes[0]) return 0;\n"
+           "  if (count == 2 && (j < 0 || j >= sizes[1])) return 0;\n"
+           "  int64_t at = count == 2 ? (int64_t)i * sizes[1] + j : i;\n");
+  put(out, "  if ((at + 1) * size > *(int64_t *)(array + %d) || !PTR(array, %d))"
+           "\n    return 0;\n  return PTR(array, %d) + at * size;\n}\n",
+      ARRAY_FIELD(allocated), ARRAY_FIELD(data), ARRAY_FIELD(data));
+}
+
+static OPERAND element_index(const JIR *ir, int32_t value, int32_t fixed) {
+  OPERAND result;
+  if (value >= 0)
+    snprintf(result.text, sizeof(result.text), "(int32_t)%s",
+             operand(ir, value).text);
+  else
+    snprintf(result.text, sizeof(result.text), "%d", (int)fixed);
+  return result;
+}
+
+static void put_array(TEXT_BUFFER *out, const JIR *ir, const JIR_INSTR *in) {
+  const int32_t blocks =
+      in->op == JIR_ARRAY_GET_BLOCK || in->op == JIR_ARRAY_SET_BLOCK;
+  const int32_t operands[3] = {in->a, in->b, in->c};
+  put(out, "    { char *op = l + %d, *array = PTR(op, %d);\n", (int)in->arg,
+      (int)jit_ir_array_slot(in->op));
+  if (in->op == JIR_ARRAY_LENGTH) {
+    put(out, "      if (INT(array, %d) >= %d) %s = INT(PTR(array, %d), %d);\n",
+        ARRAY_FIELD(dimensions), (int)in->fixed[0], operand(ir, in->dst).text,
+        ARRAY_FIELD(sizes), 4 * (int)(in->fixed[0] - 1));
+  } else {
+    put(out, "      char *at = element(array, (char *)%lluu, %s, %d, %d,\n",
+        (unsigned long long)(uintptr_t)in->type, blocks ? "size" : "sizeof(real)",
+        !jit_ir_array_reads(in->op), (int)in->dimensions);
+    put(out, "                         %s, %s);\n",
+        element_index(ir, in->b, in->fixed[0]).text,
+        element_index(ir, in->c, in->fixed[1]).text);
+    if (in->op == JIR_ARRAY_GET)
+      put(out, "      if (at) %s = REAL(at, 0);\n", operand(ir, in->dst).text);
+    else if (in->op == JIR_ARRAY_SET)
+      put(out, "      if (at) REAL(at, 0) = %s;\n", operand(ir, in->a).text);
+    else if (in->op == JIR_ARRAY_GET_BLOCK)
+      put(out, "      if (at) memcpy(PTR(op, %d), at, size);\n",
+          (int)offsetof(ARRAY_GET, out));
+    else
+      put(out, "      if (at) memcpy(at, PTR(op, %d), size);\n",
+          (int)offsetof(ARRAY_SET, value));
+  }
+  put(out, "      else {\n");
+  for (int32_t j = 0; j < 3; j++) {
+    const JIR_VALUE *value = operands[j] < 0 ? NULL : &ir->values[operands[j]];
+    if (value != NULL && value->kind != JIR_CONSTANT && !value->inMemory &&
+        value->defs > 0)
+      put(out, "        %s = v%d;\n", place(ir, operands[j]).text,
+          (int)operands[j]);
+  }
+  put(out, "        PTR(ip, %d) = op;\n", INSTANCE_FIELD(pds));
+  put(out, "        if ((error = ((CALL)PTR(op, %d))(csound, op))) goto failed;"
+           "\n", (int)offsetof(OPDS, perf));
+  if (in->dst >= 0 && !ir->values[in->dst].inMemory)
+    put(out, "        v%d = %s;\n", (int)in->dst, place(ir, in->dst).text);
+  put(out, "      } }\n");
+}
+
 char *jit_c_emit(CSOUND *csound, const JIR *ir) {
   static const char *operators[] = {"", "+", "-", "*", "/", "", "", "", ">",
                                     ">=", "<", "<=", "==", "!=", "&&", "||"};
   TEXT_BUFFER out = {csound, NULL, 0, 0};
-  put(&out, "#include <math.h>\n#include <stdint.h>\ntypedef %s real;\n",
+  put(&out, "#include <math.h>\n#include <stdint.h>\n#include <string.h>\n"
+            "typedef %s real;\n",
       sizeof(cs_float) == sizeof(double) ? "double" : "float");
   put(&out, "typedef int32_t (*CALL)(char *, char *);\n"
             "#define REAL(p, o) (*(real *)((p) + (o)))\n"
             "#define INT(p, o) (*(int32_t *)((p) + (o)))\n"
             "#define COUNT(p, o) (*(uint64_t *)((p) + (o)))\n"
             "#define PTR(p, o) (*(char **)((p) + (o)))\n");
+  if (ir->arrays)
+    put_element_function(&out);
   put(&out, "int32_t jit_code(char *f) {\n"
             "  int32_t status = 0, error = 0;\n"
             "  char *l = PTR(f, %d), *csound = PTR(f, %d);\n",
@@ -174,6 +252,13 @@ char *jit_c_emit(CSOUND *csound, const JIR *ir) {
       break;
     case JIR_CALL:
       put_call(&out, ir, in->arg);
+      break;
+    case JIR_ARRAY_GET:
+    case JIR_ARRAY_SET:
+    case JIR_ARRAY_GET_BLOCK:
+    case JIR_ARRAY_SET_BLOCK:
+    case JIR_ARRAY_LENGTH:
+      put_array(&out, ir, in);
       break;
     case JIR_SPLAT:
       put(&out, "    %s = %s;\n", dst.text, a.text);

@@ -26,7 +26,7 @@
 /* Condition codes as the hardware numbers them. Flipping the low bit gives
    the opposite, including for unordered comparisons. */
 enum { A64_EQ = 0, A64_NE = 1, A64_HS = 2, A64_LO = 3, A64_MI = 4, A64_VC = 7,
-       A64_LS = 9, A64_GE = 10, A64_GT = 12,
+       A64_LS = 9, A64_GE = 10, A64_LT = 11, A64_GT = 12,
        A64_LE = 13 };
 
 #define A64_3(base, m, n, d) \
@@ -119,6 +119,13 @@ enum { A64_EQ = 0, A64_NE = 1, A64_HS = 2, A64_LO = 3, A64_MI = 4, A64_VC = 7,
 #define A64_MOV_X(d, m) A64_3(0xAA0003E0u, m, 0, d)
 #define A64_NEG_X(d, m) A64_3(0xCB0003E0u, m, 0, d)
 #define A64_CMP_X(n, m) A64_3(0xEB00001Fu, m, n, 0)
+#define A64_CMP_X_LSR(n, m, shift) \
+  (A64_3(0xEB40001Fu, m, n, 0) | (uint32_t)(shift) << 10)
+#define A64_CMP_W(n, m) A64_3(0x6B00001Fu, m, n, 0)
+#define A64_CMP_W_IMM(n, imm) A64_MEM(0x7100001Fu, 0, n, imm)
+#define A64_SUBS_IMM(d, n, imm) A64_MEM(0xF1000000u, d, n, imm)
+#define A64_SUB_X(d, n, m) A64_3(0xCB000000u, m, n, d)
+#define A64_MUL_X(d, n, m) A64_3(0x9B007C00u, m, n, d)
 #define A64_CMP_W0(n) A64_3(0x7100001Fu, 0, n, 0)
 /* compare Wn with 0 if cond holds, otherwise set the flags to nzcv */
 #define A64_CCMP_W0(n, nzcv, cond) \
@@ -129,6 +136,9 @@ enum { A64_EQ = 0, A64_NE = 1, A64_HS = 2, A64_LO = 3, A64_MI = 4, A64_VC = 7,
 #define A64_CSETM_X(d, cond) \
   (0xDA9F03E0u | (uint32_t)((cond) ^ 1) << 12 | (uint32_t)(d))
 #define A64_AND_W1(d, n) A64_3(0x12000000u, 0, n, d)
+/* toward zero, and to the nearest there is if it does not fit */
+#define A64_FCVTZS_W_D(d, n) A64_3(0x1E780000u, 0, n, d)
+#define A64_SCVTF_D_W(d, n) A64_3(0x1E620000u, 0, n, d)
 #define A64_FMOV_X_D(d, n) A64_3(0x9E660000u, 0, n, d)
 
 /* Branches. OFF is in instructions from the branch. */

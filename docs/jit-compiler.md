@@ -47,6 +47,12 @@ the first one.
 The last one gains because the calls skip the interpreter's own work for each
 sample, such as copying inputs and outputs.
 
+A bank of eight filters in a `while` loop, with its state in arrays, took 1.6
+billion cycles in the interpreter for ten note-seconds at 48 kHz, and 0.2 billion compiled.
+That is 8 times faster. It is measured against an interpreter with the fix
+for slow array writes, which is not on this branch. Without the fix the
+interpreter needs 16.4 billion.
+
 Compiling the filter, which has two of the shapes described below, costs about 17 microseconds.
 
 ### Other block sizes
@@ -169,6 +175,7 @@ small. They are not requirements of the design.
 | `a(k)`, most divisions of audio, and maths functions of audio such as `sin` are opcode calls above a block size of 1 | Compiled |
 | Notes only share calls to UDOs with `setksmps 1` that call no opcodes | Larger blocks and more opcodes |
 | Notes run one by one with `-j` | Groups for each thread |
+| Notes run one by one through code that uses arrays | Together, like the rest |
 | arm64 macOS | Other platforms through new backends |
 
 The planned order is:
@@ -451,12 +458,13 @@ These become inline code. Match on the `perf` function pointer, as
 | Functions | `sin`, `cos`, `tan`, `sininv`, `cosinv`, `taninv`, `sinh`, `cosh`, `tanh`, `exp`, `log`, `log2` and `log10`, for control signals or one sample at a time |
 | Assignment | `assign`, `minit`, `laassign`, `gaassign` with one value |
 | Rate conversion | `downsamp`, `upsamp`, `interp` |
+| Arrays | `array_get` and `array_set` with one or two indexes, for control, init and audio arrays, and `tablength`, which is `lenarray` |
 | Comparison | `gt`, `ge`, `lt`, `le`, `eq`, `ne` on k-rate values |
 | Logic | `and`, `or`, `b_not` |
 | Branches | `kgoto`, `kcgoto`, `kngoto`, forward and backward |
 
 Any other performance opcode is called. So is one from the table if an argument
-has no number or audio type it can reach directly, such as an array element. At
+has no number or audio type it can reach directly, such as a member of a struct. At
 block sizes above 1, so are `interp`, and division and functions of audio, as described above.
 
 Init-only opcodes still run in the interpreter at init. That covers `init`,
@@ -527,6 +535,35 @@ no opcode calls, and several notes can run it together.
 A call can overwrite registers, so the code around it saves the ones that still
 hold something that is needed.
 
+## Reading and writing arrays
+
+The array opcodes handle many cases: they grow arrays, repair missing sizes,
+write to shared slices and report bad indexes. Inline code handles only the usual
+one and leaves the rest to the opcode. It checks that
+
+- the array has the number of dimensions and the element type that the code was
+  compiled for,
+- each index is within its dimension and the element within the allocated memory,
+- for a write, no slice shares the array.
+
+If a check fails, a piece of code after the loop stores the operands where
+the opcode expects them, calls it, and loads its result. So growth, warnings and error
+messages come from the opcode itself. The checks run at every access, as
+any opcode can replace or resize an array.
+
+An index is cut off toward zero with the same instruction as in the
+interpreter, which makes one that is not a number 0.
+
+These opcodes can fail but not jump. So, unlike an opcode call, one can sit
+between uses of a temporary that is only in a register, and it doesn't force
+other variables into memory. After an error the
+code goes back to the engine, which ends the note as it does in the interpreter.
+Audio operations that were put off to share a loop run before an array access
+if they write something that outlives the note, such as a global or an output.
+
+An audio element is a whole block, copied with its inactive samples as the opcode
+does. Writing a number to an audio element is still an opcode call.
+
 ## Matching the interpreter
 
 The target is identical bits, not just close output. That is realistic because
@@ -575,7 +612,8 @@ tests therefore compare against the same build on the same machine.
 `jump`, `jump_if` and `jump_if_not`. Audio loops add `loop_begin`, `loop_end`,
 `load_audio`, `store_audio`, `splat`, `clear_edges` and `first_sample`.
 `may_jump` makes no code. It records where the call before it can jump, for
-the analysis. Code for several notes adds `select`, `and_not` and
+the analysis. Arrays use `array_get`, `array_set`, `array_get_block`,
+`array_set_block` and `array_length`. Code for several notes adds `select`, `and_not` and
 `jump_if_none`. Values are `cs_float`, boolean or audio.
 There is no SSA form.
 
@@ -661,7 +699,10 @@ builds, so leave the entitlement decision until after it.
 9. **Several notes:** 1 to 131 notes, notes that take different branches or start,
    end and fail at different times, globals and tables that rule grouping out, and
    random UDOs.
-10. **Existing suites:** run them with the option on and off, and compare the
+10. **Arrays:** each kind of element and index, arrays that grow, shrink or are shared
+    with a slice, and errors, with their messages. The tests count how often
+    the opcodes themselves run, so a check that always fails shows up.
+11. **Existing suites:** run them with the option on and off, and compare the
    samples that every test file renders.
 
 ## Continue or stop

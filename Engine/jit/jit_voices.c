@@ -231,6 +231,7 @@ static int32_t compile_part(CSOUND *csound, JIT_TEMPLATE *jit,
     /* the place, counted from 1, until it is mapped */
     result->fn = (JIT_FN)(uintptr_t)(*total + 1);
     result->calls = ir.calls;
+    result->arrays = ir.arrays;
     result->bindings = ir.bindings;
     result->bindingCount = ir.bindingCount;
     ir.bindings = NULL;

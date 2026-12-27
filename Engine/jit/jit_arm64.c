@@ -21,14 +21,14 @@
 #include "jit_arm64_code.h"
 #include <stddef.h>
 
-/* The frame is in x0 on entry. x16, x17 and d29 to d31 are scratch, and x18
+/* The frame is in x0 on entry. x15 to x17 and d29 to d31 are scratch, and x18
    belongs to the system. Code that calls opcodes keeps what it needs in
    registers that calls preserve: x19 to x28, and d8 to d15 for values. */
 enum { FRAME = 19, LOCALS, ARGS, SAMPLE, STOP, ENGINE, INSTANCE, OPCODE, UDO,
        SPIN_STEP,
        FRAME_POINTER = 29, LINK_REGISTER = 30, STACK = 31,
-       SCRATCH_X = 16, SCRATCH_Y = 17, SCRATCH_A = 29, SCRATCH_B = 30,
-       SCRATCH_D = 31 };
+       SCRATCH_X = 16, SCRATCH_Y = 17, SCRATCH_Z = 15,
+       SCRATCH_A = 29, SCRATCH_B = 30, SCRATCH_D = 31 };
 /* Code without calls uses the same names less this, so x0 to x4. */
 enum { LEAF_SHIFT = 19 };
 /* In audio loops x17 is the sample's offset and x15 the end, both in bytes. */
@@ -42,14 +42,17 @@ static const uint8_t fp_order[FP_REGS] = {
 static const uint8_t general_order[GENERAL_REGS] = {5, 6,  7,  8,  9,
                                                     10, 11, 12, 13, 14};
 
-/* Labels after the IR's own: two exits, then one constant per value. */
+/* Labels after the IR's own: three exits, then one constant per value. */
 static int32_t error_exit(const CODE *out) { return out->ir->labelCount; }
 static int32_t resume_exit(const CODE *out) { return out->ir->labelCount + 1; }
+/* The same as error_exit, once the error is in the frame. */
+static int32_t failed_exit(const CODE *out) { return out->ir->labelCount + 2; }
 static int32_t constant_label(const CODE *out, int32_t value) {
-  return out->ir->labelCount + 2 + value;
+  return out->ir->labelCount + 3 + value;
 }
-/* Where op i goes to warn about its divisor. The next label is the way back. */
-static int32_t warning_label(const CODE *out, int32_t i) {
+/* Where op i goes in its rare case: to warn about its divisor, or to call the
+   array opcode it stands for. The next label is the way back. */
+static int32_t rare_label(const CODE *out, int32_t i) {
   return constant_label(out, out->ir->valueCount) + 2 * i;
 }
 
@@ -223,10 +226,10 @@ static int32_t *try_allocate(JIR *ir, int32_t *pointers, int32_t *fpLimit,
       }
       continue;
     }
-    const int32_t operands[3] = {in->a, in->b, in->dst};
+    const int32_t operands[4] = {in->a, in->b, in->c, in->dst};
     /* Inputs are read before the result is written, so a result can take the
        register of an input that ends here. */
-    for (int32_t j = 0; j < 3; j++) {
+    for (int32_t j = 0; j < 4; j++) {
       const JIR_VALUE *value = operands[j] < 0 ? NULL : &ir->values[operands[j]];
       if (value != NULL && value->kind == JIR_TEMPORARY && value->last == at &&
           value->first != at)
@@ -471,16 +474,185 @@ static void put_maths(CODE *out, int32_t number, int32_t d, int32_t a,
   put(out, A64_FMOV(d, SCRATCH_D));
 }
 
-/* The rare case, out of the way after the rest of the code. */
-static void put_warnings(CODE *out, const int32_t *pointers) {
+static int32_t is_array_op(const JIR_INSTR *in) {
+  return in->op >= JIR_ARRAY_GET && in->op <= JIR_ARRAY_LENGTH;
+}
+
+/* Leave for the opcode if the last comparison came out like this. */
+static void put_unusual(CODE *out, int32_t cond, int32_t i) {
+  put_to(out, A64_B_COND(cond, 0), rare_label(out, i));
+}
+
+/* Compare an index with the size in SCRATCH_X, and leave it in reg. The value
+   is in register fp, unless the index is a constant. */
+static void put_index(CODE *out, int32_t i, int32_t reg, int32_t fixed,
+                      int32_t fp) {
+  if (fixed >= 0) {
+    put(out, A64_MOVZ(reg, fixed, 0));
+    put(out, A64_CMP_W(reg, SCRATCH_X));
+    put_unusual(out, A64_GE, i);
+  } else {
+    put(out, A64_FCVTZS_W_D(reg, fp));
+    put(out, A64_CMP_W(reg, SCRATCH_X));
+    put(out, A64_CCMP_W0(reg, 8, A64_LT)); /* 8 is what less than sets */
+    put_unusual(out, A64_LT, i);
+  }
+}
+
+/* Copy as many bytes as SCRATCH_Y says, a multiple of 8. */
+static void put_copy(CODE *out, int32_t to, int32_t from) {
+  size_t loop = out->count;
+  put(out, A64_SUBS_IMM(SCRATCH_Y, SCRATCH_Y, 16));
+  size_t end = put_skip(out, A64_B_COND(A64_LT, 0));
+  put(out, A64_LDR_Q_X(SCRATCH_A, from, SCRATCH_Y));
+  put(out, A64_STR_Q_X(SCRATCH_A, to, SCRATCH_Y));
+  put(out, A64_B((int64_t)loop - (int64_t)out->count));
+  end_skip(out, end);
+  put(out, A64_ADD_IMM(SCRATCH_Y, SCRATCH_Y, 8));
+  size_t even = put_skip(out, A64_CBNZ_X(SCRATCH_Y, 0));
+  put(out, A64_LDR_D(SCRATCH_A, from, 0));
+  put(out, A64_STR_D(SCRATCH_A, to, 0));
+  end_skip(out, even);
+}
+
+/* An array op. Whatever could make the opcode do more than copy one element of
+   an array that has it, and that nothing shares, is left to the opcode. */
+static void put_array(CODE *out, int32_t i) {
+  const JIR_INSTR *in = &out->ir->code[i];
+  const JIR_VALUE *result = in->dst >= 0 ? &out->ir->values[in->dst] : NULL;
+  const int32_t array = SCRATCH_Z, slot = in->arg + jit_ir_array_slot(in->op);
+  const int32_t blocks =
+      in->op == JIR_ARRAY_GET_BLOCK || in->op == JIR_ARRAY_SET_BLOCK;
+  int32_t a = operand(out, in->a, SCRATCH_A, SCRATCH_X);
+  int32_t b = operand(out, in->b, SCRATCH_B, SCRATCH_X);
+  int32_t c = operand(out, in->c, SCRATCH_D, SCRATCH_X);
+  int32_t d = result != NULL && result->reg >= 0 ? result->reg : SCRATCH_A;
+  put_slot(out, array, slot);
+  put(out, A64_LDR_W(SCRATCH_X, array, offsetof(ARRAYDAT, dimensions)));
+  if (in->op == JIR_ARRAY_LENGTH) {
+    put(out, A64_CMP_W_IMM(SCRATCH_X, in->fixed[0]));
+    put_unusual(out, A64_LT, i);
+    put(out, A64_LDR_X(SCRATCH_X, array, offsetof(ARRAYDAT, sizes)));
+    put(out, A64_LDR_W(SCRATCH_X, SCRATCH_X, 4 * (in->fixed[0] - 1)));
+    put(out, A64_SCVTF_D_W(d, SCRATCH_X));
+  } else {
+    put(out, A64_CMP_W_IMM(SCRATCH_X, in->dimensions));
+    put_unusual(out, A64_NE, i);
+    put(out, A64_LDR_X(SCRATCH_X, array, offsetof(ARRAYDAT, arrayType)));
+    put_pointer(out, SCRATCH_Y, (uintptr_t)in->type);
+    put(out, A64_CMP_X(SCRATCH_X, SCRATCH_Y));
+    put_unusual(out, A64_NE, i);
+    put(out, A64_LDR_W(SCRATCH_X, array, offsetof(ARRAYDAT, arrayMemberSize)));
+    if (blocks) {
+      put(out, A64_LDR_X(SCRATCH_Y, FRAME - out->shift,
+                         offsetof(JIT_FRAME, blockBytes)));
+      put(out, A64_CMP_X(SCRATCH_X, SCRATCH_Y));
+    } else {
+      put(out, A64_CMP_W_IMM(SCRATCH_X, sizeof(cs_float)));
+    }
+    put_unusual(out, A64_NE, i);
+    if (!jit_ir_array_reads(in->op)) {
+      put(out, A64_LDR_X(SCRATCH_X, array, offsetof(ARRAYDAT, storage)));
+      put_to(out, A64_CBNZ_X(SCRATCH_X, 0), rare_label(out, i));
+    }
+    put(out, A64_LDR_X(SCRATCH_X, array, offsetof(ARRAYDAT, sizes)));
+    put(out, A64_LDR_W(SCRATCH_X, SCRATCH_X, 0));
+    put_index(out, i, SCRATCH_Y, in->fixed[0], b);
+    if (in->dimensions == 2) {
+      put(out, A64_LDR_X(SCRATCH_X, array, offsetof(ARRAYDAT, sizes)));
+      put(out, A64_LDR_W(SCRATCH_X, SCRATCH_X, 4));
+      put(out, A64_MUL_X(SCRATCH_Y, SCRATCH_Y, SCRATCH_X));
+      put_index(out, i, array, in->fixed[1], c);
+      put(out, A64_ADD_X(SCRATCH_Y, SCRATCH_Y, array));
+      put_slot(out, array, slot);
+    }
+    put(out, A64_LDR_X(SCRATCH_X, array, offsetof(ARRAYDAT, allocated)));
+    if (blocks) { /* its end, in bytes, must be within that */
+      const int32_t frame = FRAME - out->shift;
+      put(out, A64_ADD_IMM(SCRATCH_Y, SCRATCH_Y, 1));
+      put(out, A64_LDR_X(array, frame, offsetof(JIT_FRAME, blockBytes)));
+      put(out, A64_MUL_X(SCRATCH_Y, SCRATCH_Y, array));
+      put(out, A64_CMP_X(SCRATCH_X, SCRATCH_Y));
+      put_unusual(out, A64_LO, i);
+      put_slot(out, array, slot);
+      put(out, A64_LDR_X(SCRATCH_X, array, offsetof(ARRAYDAT, data)));
+      put_to(out, A64_CBZ_X(SCRATCH_X, 0), rare_label(out, i));
+      put(out, A64_ADD_X(SCRATCH_X, SCRATCH_X, SCRATCH_Y));
+      put(out, A64_LDR_X(SCRATCH_Y, frame, offsetof(JIT_FRAME, blockBytes)));
+      put(out, A64_SUB_X(SCRATCH_X, SCRATCH_X, SCRATCH_Y));
+      if (in->op == JIR_ARRAY_GET_BLOCK) {
+        put_slot(out, array, in->arg + (int32_t)offsetof(ARRAY_GET, out));
+        put_copy(out, array, SCRATCH_X);
+      } else {
+        put_slot(out, array, in->arg + (int32_t)offsetof(ARRAY_SET, value));
+        put_copy(out, SCRATCH_X, array);
+      }
+    } else {
+      put(out, A64_CMP_X_LSR(SCRATCH_Y, SCRATCH_X, 3));
+      put_unusual(out, A64_HS, i);
+      put(out, A64_LDR_X(SCRATCH_X, array, offsetof(ARRAYDAT, data)));
+      put_to(out, A64_CBZ_X(SCRATCH_X, 0), rare_label(out, i));
+      put(out, in->op == JIR_ARRAY_GET
+                   ? A64_LDR_D_LSL3(d, SCRATCH_X, SCRATCH_Y)
+                   : A64_STR_D_LSL3(a, SCRATCH_X, SCRATCH_Y));
+    }
+  }
+  if (result != NULL && result->reg < 0)
+    put_local(out, result, d, 1);
+  out->labels[rare_label(out, i) + 1] = out->count;
+}
+
+/* Call the opcode of array op i, which finds its operands in memory and
+   leaves its result there. */
+static void put_array_opcode(CODE *out, int32_t i, REGISTERS live) {
+  const JIR_INSTR *in = &out->ir->code[i];
+  const int32_t operands[3] = {in->a, in->b, in->c};
+  const int32_t frame = FRAME - out->shift, size = registers_size(live, 0);
+  for (int32_t j = 0; j < 3; j++) {
+    const JIR_VALUE *value =
+        operands[j] < 0 ? NULL : &out->ir->values[operands[j]];
+    if (value != NULL && value->kind != JIR_CONSTANT && value->reg >= 0 &&
+        value->defs > 0)
+      put_local(out, value, value->reg, 1);
+  }
+  put_registers(out, live, 0, 0, 0);
+  if (in->arg < 4096) {
+    put(out, A64_ADD_IMM(SCRATCH_Y, LOCALS - out->shift, in->arg));
+  } else {
+    put_number(out, SCRATCH_Y, (uint32_t)in->arg);
+    put(out, A64_ADD_X(SCRATCH_Y, LOCALS - out->shift, SCRATCH_Y));
+  }
+  put(out, A64_LDR_X(SCRATCH_X, frame, offsetof(JIT_FRAME, ip)));
+  put(out, A64_STR_X(SCRATCH_Y, SCRATCH_X, offsetof(INSDS, pds)));
+  put(out, A64_LDR_X(0, frame, offsetof(JIT_FRAME, csound)));
+  put(out, A64_MOV_X(1, SCRATCH_Y));
+  put(out, A64_LDR_X(SCRATCH_X, SCRATCH_Y, offsetof(OPDS, perf)));
+  put(out, A64_BLR(SCRATCH_X));
+  put(out, A64_MOV_X(SCRATCH_X, 0));
+  put_registers(out, live, 0, 0, 1);
+  if (size > 0)
+    put(out, A64_ADD_IMM(STACK, STACK, size));
+  put(out, A64_STR_W(SCRATCH_X, frame, offsetof(JIT_FRAME, error)));
+  put_to(out, A64_CBNZ_W(SCRATCH_X, 0), failed_exit(out));
+  if (in->dst >= 0 && out->ir->values[in->dst].reg >= 0)
+    put_load(out, in->dst, out->ir->values[in->dst].reg);
+}
+
+/* The rare cases, out of the way after the rest of the code. */
+static void put_rare_cases(CODE *out, const int32_t *pointers) {
   for (int32_t i = 0; i < out->ir->codeCount; i++) {
-    if (out->ir->code[i].op != JIR_CHECK_DIVISOR)
+    const JIR_INSTR *in = &out->ir->code[i];
+    if (in->op != JIR_CHECK_DIVISOR && !is_array_op(in))
       continue;
     REGISTERS live = live_registers(out, i, pointers);
-    out->labels[warning_label(out, i)] = out->count;
-    put(out, A64_MOVZ(SCRATCH_X, 1, 0));
-    put_warning(out, live, 0, FRAME - out->shift);
-    put_to(out, A64_B(0), warning_label(out, i) + 1);
+    out->labels[rare_label(out, i)] = out->count;
+    if (is_array_op(in)) {
+      put_array_opcode(out, i, live);
+    } else {
+      put(out, A64_MOVZ(SCRATCH_X, 1, 0));
+      put_warning(out, live, 0, FRAME - out->shift);
+    }
+    put_to(out, A64_B(0), rare_label(out, i) + 1);
   }
 }
 
@@ -525,8 +697,8 @@ static void put_operation(CODE *out, int32_t i, const int32_t *pointers) {
     break;
   case JIR_CHECK_DIVISOR:
     put(out, A64_FCMP_ZERO(a));
-    put_to(out, A64_B_COND(A64_EQ, 0), warning_label(out, i));
-    out->labels[warning_label(out, i) + 1] = out->count;
+    put_to(out, A64_B_COND(A64_EQ, 0), rare_label(out, i));
+    out->labels[rare_label(out, i) + 1] = out->count;
     break;
   case JIR_LOAD_INPUT: {
     int32_t from = audio(out, pointers[i], in->arg);
@@ -586,6 +758,7 @@ static void put_code(CODE *out, const int32_t *pointers) {
   const JIR *ir = out->ir;
   int32_t sample = SAMPLE - out->shift, fp = 0;
   int32_t repeats = ir->shape == JIT_SAMPLE_LOOP;
+  int32_t exits = ir->calls || ir->arrays;
   for (int32_t i = 0; i < ir->valueCount; i++)
     if (!ir->values[i].isBool && ir->values[i].reg >= 8 &&
         ir->values[i].reg <= 15)
@@ -627,10 +800,13 @@ static void put_code(CODE *out, const int32_t *pointers) {
     if (ir->code[i].op == JIR_LOOP_BEGIN) {
       put_audio_loop(out, i, pointers);
       while (ir->code[i].op != JIR_LOOP_END) i++;
-    } else if (put_compare_and_branch(out, i))
+    } else if (is_array_op(&ir->code[i])) {
+      put_array(out, i);
+    } else if (put_compare_and_branch(out, i)) {
       i++;
-    else
+    } else {
       put_operation(out, i, pointers);
+    }
   }
   if (repeats && ir->calls) {
     put(out, A64_LDR_X(SCRATCH_X, INSTANCE, offsetof(INSDS, spout)));
@@ -646,26 +822,28 @@ static void put_code(CODE *out, const int32_t *pointers) {
     put(out, A64_B_COND(A64_LO, (int64_t)loop - (int64_t)out->count));
   }
 
-  if (ir->calls) { /* the exits meet with the status in OPCODE */
-    put(out, A64_MOVZ(OPCODE, JIT_DONE, 0));
+  if (exits) { /* they meet with the status in SCRATCH_Z */
+    int32_t frame = FRAME - out->shift;
+    put(out, A64_MOVZ(SCRATCH_Z, JIT_DONE, 0));
     put(out, A64_B(5));
     out->labels[error_exit(out)] = out->count;
-    put(out, A64_STR_W(0, FRAME, offsetof(JIT_FRAME, error)));
-    put(out, A64_MOVZ(OPCODE, JIT_ERROR, 0));
+    put(out, A64_STR_W(0, frame, offsetof(JIT_FRAME, error)));
+    out->labels[failed_exit(out)] = out->count;
+    put(out, A64_MOVZ(SCRATCH_Z, JIT_ERROR, 0));
     put(out, A64_B(2));
     out->labels[resume_exit(out)] = out->count;
-    put(out, A64_MOVZ(OPCODE, JIT_RESUME, 0));
-    put(out, A64_STR_X(SAMPLE, FRAME, offsetof(JIT_FRAME, sample)));
+    put(out, A64_MOVZ(SCRATCH_Z, JIT_RESUME, 0));
+    put(out, A64_STR_X(sample, frame, offsetof(JIT_FRAME, sample)));
   }
   for (int32_t i = 0; i < ir->valueCount; i++) {
     const JIR_VALUE *value = &ir->values[i];
     if (value->kind == JIR_MEMORY && value->defs > 0 && value->reg >= 0)
       put_local(out, value, value->reg, 1);
   }
-  put(out, ir->calls ? A64_MOV_X(0, OPCODE) : A64_MOVZ(0, JIT_DONE, 0));
+  put(out, exits ? A64_MOV_X(0, SCRATCH_Z) : A64_MOVZ(0, JIT_DONE, 0));
   put_saves(out, fp, 1);
   put(out, A64_RET);
-  put_warnings(out, pointers);
+  put_rare_cases(out, pointers);
 
   if (out->count & 1)
     put(out, 0);
@@ -689,7 +867,7 @@ uint32_t *jit_arm64_emit(CSOUND *csound, JIR *ir, size_t *count) {
   int32_t *pointers =
       csound->Calloc(csound, ((size_t)ir->codeCount + 1) * sizeof(int32_t));
   out.labels = csound->Calloc(
-      csound, (size_t)warning_label(&out, ir->codeCount) * sizeof(size_t));
+      csound, (size_t)rare_label(&out, ir->codeCount) * sizeof(size_t));
   if (allocate(ir, pointers))
     put_code(&out, pointers);
   csound->Free(csound, pointers);

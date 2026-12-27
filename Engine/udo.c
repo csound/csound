@@ -2886,15 +2886,17 @@ static int32_t run_jit_loop(CSOUND *csound, UOPCODE *p,
     .sample = (uint64_t)*sample, .end = (uint64_t)end,
     .spinStep = (uint64_t)csound->inchnls * sizeof(cs_float)};
   int32_t status;
-  if (jit->calls) {
+  if (jit->calls || jit->arrays) {
     OPCODE_EXECUTION execution;
     opcode_execution_enter(csound, &execution, OPCODE_PERF, ip, NULL);
     status = jit->fn(&frame);
     opcode_execution_leave(&execution);
   } else {
     status = jit->fn(&frame);
-    ip->kcounter += (uint64_t)(end - *sample);
   }
+  if (!jit->calls) /* otherwise it counts them itself */
+    ip->kcounter += (status == JIT_DONE ? frame.end : frame.sample + 1) -
+                    (uint64_t)*sample;
   *sample = (int32_t)frame.sample;
   *error = frame.error;
   return status;

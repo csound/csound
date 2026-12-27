@@ -320,7 +320,7 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
     };
     auto call = [&](int i) {
         const std::string to = k[pick(4)], from = k[pick(6)], id = std::to_string(i);
-        switch (pick(12)) {
+        switch (pick(15)) {
         case 0: udo << " " << to << " tonek " << from << ", 900\n"; break;
         case 1: udo << " " << to << " = " << from << " / (abs(" << k[pick(6)] << ") + 1)\n"; break;
         case 2: udo << " " << to << " portk " << from << ", 0.001\n"; break;
@@ -344,6 +344,22 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
         case 10:
             udo << " kArr" << id << "[] init 3\n kArr" << id << "[1] = " << from
                 << "\n " << to << " = kArr" << id << "[1] * 0.9 + " << expression(1) << "\n";
+            break;
+        case 11:
+            udo << " kGrid" << id << "[][] init 2, 3\n kGrid" << id << "[abs(" << from
+                << ") > 0.3 ? 1 : 0][" << pick(3) << "] = " << expression(1) << "\n " << to
+                << " = kGrid" << id << "[1][" << pick(3) << "] + kGrid" << id << "[0][abs("
+                << to << ") < 0.5 ? 2 : 0]\n";
+            break;
+        case 12: // sometimes grows
+            udo << " kGrow" << id << "[] init 2\n kGrow" << id << "[abs(" << from
+                << ") < 0.6 ? 0 : 5] = " << expression(1) << "\n " << to << " = kGrow" << id
+                << "[1] + lenarray(kGrow" << id << ") * 0.1 + kGrow" << id << "[0]\n";
+            break;
+        case 13:
+            udo << " aBank" << id << "[] init 2\n aBank" << id << "[" << from
+                << " > 0 ? 1 : 0] = ain * " << k[pick(6)] << "\n a2 = aBank" << id
+                << "[0] + a2 * 0.5\n a3 = aBank" << id << "[" << to << " > 0 ? 1 : 0]\n";
             break;
         default:
             udo << " timout 0.0005, 0.003, skip" << id << "\n " << to << " = "
@@ -479,6 +495,16 @@ TEST(Jit, InstructionsMatchTheSystemAssembler) {
         {"str q17, [sp, #16]", A64_STR_Q(17, 31, 16)},
         {"ldr q17, .+16", A64_LDR_Q_LITERAL(17, 4)},
         {"csetm x16, ne", A64_CSETM_X(16, A64_NE)},
+        {"cmp x17, x16, lsr #3", A64_CMP_X_LSR(17, 16, 3)},
+        {"cmp w17, w16", A64_CMP_W(17, 16)},
+        {"cmp w16, #99", A64_CMP_W_IMM(16, 99)},
+        {"ccmp w15, #0, #8, lt", A64_CCMP_W0(15, 8, A64_LT)},
+        {"b.lt .+16", A64_B_COND(A64_LT, 4)},
+        {"subs x17, x17, #16", A64_SUBS_IMM(17, 17, 16)},
+        {"sub x16, x5, x17", A64_SUB_X(16, 5, 17)},
+        {"mul x17, x15, x16", A64_MUL_X(17, 15, 16)},
+        {"fcvtzs w17, d30", A64_FCVTZS_W_D(17, 30)},
+        {"scvtf d29, w16", A64_SCVTF_D_W(29, 16)},
         {"and w16, w17, #1", A64_AND_W1(16, 17)},
         {"fmov x16, d31", A64_FMOV_X_D(16, 31)},
         {"dup v17.2d, v6.d[0]", A64_DUP_2D(17, 6)},
@@ -852,6 +878,291 @@ TEST(Jit, CallsOpcodesWithStateGlobalsAndPfields) {
                          "kv[] fillarray 0.1, 0.2, 0.3\nkv[1] = ky\n"
                          "aout = af*gkGlobal + ain*p1 + kv[1] + tanh(kx)*kl\nxout aout"),
                callBody});
+}
+
+// ---- arrays
+
+// How often array opcodes ran themselves, and not as inline code.
+std::atomic<int> arrayOpcodes{0};
+SUBR arrayGet, arraySet, arrayLength;
+template <SUBR *real> int32_t countedOpcode(CSOUND *cs, void *p) {
+    ++arrayOpcodes;
+    return (*real)(cs, p);
+}
+void countArrayOpcodes(CSOUND *cs, const char *name) {
+    arrayOpcodes = 0;
+    for (OPTXT *op = findTemplate(cs, name)->nxtop; op; op = op->nxtop) {
+        const std::string opcode = op->t.oentry->opname;
+        const auto swap = [&](SUBR &real, SUBR counting) {
+            if (op->t.oentry->perf == nullptr || op->t.oentry->perf == counting) return;
+            real = op->t.oentry->perf;
+            op->t.oentry->perf = counting;
+        };
+        if (opcode.rfind("##array_get.", 0) == 0) swap(arrayGet, countedOpcode<&arrayGet>);
+        if (opcode.rfind("##array_set.", 0) == 0) swap(arraySet, countedOpcode<&arraySet>);
+        if (opcode.rfind("lenarray", 0) == 0) swap(arrayLength, countedOpcode<&arrayLength>);
+    }
+}
+
+// Against the interpreter and C, with every array op inline unless some
+// opcodes are to run themselves, but not more than most.
+constexpr int ANY = 1 << 30;
+void checkArrays(const Program &program, int most = 0, const char *name = "Test",
+                 bool alsoC = true) {
+    const auto expected = render(program, JIT_OFF);
+    EXPECT_TRUE(notSilent(expected)) << "the test proves nothing";
+    for (bool viaC : {false, true}) {
+        if (viaC && (!alsoC || !haveSystemCompiler())) return;
+        SCOPED_TRACE(viaC ? "generated C" : "machine code");
+        expectSame(expected, render(program, JIT_ON, [&](CSOUND *cs) {
+            if (viaC) useGeneratedC(cs, name);
+            countBlocks(jitCode(cs, name));
+            countArrayOpcodes(cs, name);
+        }));
+        EXPECT_GT(jitBlocks, 0);
+        EXPECT_LE(arrayOpcodes, most);
+        if (most > 0 && most != ANY) EXPECT_GT(arrayOpcodes, 0);
+        if (testing::Test::HasFailure()) return;
+    }
+}
+
+// The body as a UDO and as an instrument, with blocks of several sizes.
+void checkArraysEverywhere(const std::string &body, const std::string &globals = "",
+                           int most = 0) {
+    for (int ksmps : {1, 7, 64})
+        for (int local : {0, 1})
+            for (bool instrument : {false, true}) {
+                Program program;
+                const std::string rate = local ? "setksmps 1\n" : "";
+                if (instrument) {
+                    program.udo = globals + "\ninstr 1\n" + rate +
+                                  "ain oscili 0.5, 330\nkx line 0.1, 0.1, 0.9\n" + body +
+                                  "\nout aout\nendin\n";
+                    program.bare = true;
+                } else {
+                    program.udo = globals + "\nopcode Test,a,ak\n" + rate + "ain,kx xin\n" +
+                                  body + "\nxout aout\nendop\n";
+                    program.body = "a1 oscili 0.5, 330\nk1 line 0.1, 0.1, 0.9\n"
+                                   "a1 Test a1, k1\nout a1";
+                }
+                program.ksmps = ksmps;
+                program.blocks = 1500 / ksmps;
+                program.options = "--sample-accurate";
+                program.score = "i1 0.0003 0.013\ni1 0.0071 0.00733\n";
+                SCOPED_TRACE(program.udo + "\nksmps " + std::to_string(ksmps));
+                checkArrays(program, most, instrument ? "1" : "Test", ksmps == 64);
+                if (testing::Test::HasFailure()) return;
+            }
+}
+
+TEST(JitArrays, ElementsOfNumbers) {
+    checkArraysEverywhere("kv[] fillarray 0.1, 0.2, 0.3, 0.4\nkn init 0\n"
+                          "kn = (kn >= 3 ? 0 : kn + 1)\nkv[kn] = kx + kv[0]*0.1\n"
+                          "kv[2] = kv[3] * 0.5\nkv[kn] = kv[kn] - kv[1]\n"
+                          "aout = ain * kv[2] + a(kv[kn])");
+}
+
+TEST(JitArrays, TwoDimensions) {
+    checkArraysEverywhere("kv[][] init 3, 4\nkn init 0\nkm init 0\n"
+                          "kn = (kn >= 2 ? 0 : kn + 1)\nkm = (km >= 3 ? 0 : km + 1)\n"
+                          "kv[kn][km] = kx\nkv[1][km] = kv[kn][2] + 0.1\n"
+                          "kv[kn][3] = kv[2][1] * 0.5\n"
+                          "aout = ain * kv[kn][km] + a(kv[2][3])");
+}
+
+TEST(JitArrays, InitArraysAndLengths) {
+    checkArraysEverywhere("iv[] fillarray 0.1, 0.2, 0.3\nkv[][] init 5, 2\nks = 0\nki = 0\n"
+                          "kl lenarray iv\nkm lenarray kv, 2\nkn lenarray kv\n"
+                          "while ki < kl do\n ks += iv[ki] * kx\n ki += 1\nod\n"
+                          "aout = ain * ks + a(km * 0.1 + kn * 0.01)");
+}
+
+TEST(JitArrays, AudioElements) {
+    // the opcodes that spread a number over the block stay as they are
+    checkArraysEverywhere("av[] init 3\nkn init 0\nkn = (kn >= 2 ? 0 : kn + 1)\n"
+                          "av[kn] = ain * kx\na2 = av[1] + av[kn]\nav[0] = a2\n"
+                          "aout = av[0] * 0.5 + av[2]");
+}
+
+TEST(JitArrays, AudioInTwoDimensionsAndNumbersForAudio) {
+    checkArraysEverywhere("av[][] init 2, 2\nkn init 0\nkn = 1 - kn\n"
+                          "av[kn][1] = ain * kx\nav[1][kn] = av[kn][1] + ain\n"
+                          "aout = av[0][0] * 0.5 + av[1][1]");
+    checkArraysEverywhere("av[] init 2\nav[1] = kx\nav[0] = ain\naout = av[0] * 0.5 + av[1]",
+                          "", ANY);
+}
+
+TEST(JitArrays, GlobalArrays) {
+    checkArraysEverywhere("gkv[1] = gkv[0] * 0.5 + kx\ngkv[0] = gkv[1] - 0.05\n"
+                          "aout = ain * gkv[0]", "gkv[] init 2");
+    for (int ksmps : {1, 7, 64}) { // audio ones need the global block size
+        Program program{"gav[] init 2\nopcode Test,a,ak\nain,kx xin\ngav[1] = ain * kx\n"
+                        "aout = gav[1] + gav[0]\ngav[0] = aout * 0.5\nxout aout\nendop\n",
+                        "a1 oscili 0.5, 330\nk1 line 0.1, 0.1, 0.9\na1 Test a1, k1\nout a1"};
+        program.ksmps = ksmps;
+        checkArrays(program);
+    }
+}
+
+TEST(JitArrays, SharedByReference) {
+    for (const char *rate : {"", "setksmps 1\n"}) {
+        Program program;
+        program.udo = std::string("opcode Test(kv:k[], ain:a, kx:k):(a)\n") + rate +
+                      "kv[1] = kv[0] * 0.5 + kx\nkv[0] = kv[1] - 0.05\n"
+                      "aout = ain * kv[0]\nxout aout\nendop\n";
+        program.body = "kw[] fillarray 0.3, 0.4\na1 oscili 0.5, 330\nk1 line 0.1, 0.1, 0.9\n"
+                       "a1 Test kw, a1, k1\na2 Test kw, a1, kw[1]\nout a1 + a2 * kw[1]";
+        if (*rate) { // arrays are copied there, which only the interpreter does
+            expectSame(render(program, JIT_OFF), render(program, JIT_ON));
+        } else {
+            checkArrays(program);
+            checkArrays(program, 0, "1");
+        }
+    }
+}
+
+// The opcode takes over for one write, or for each if it always has to.
+TEST(JitArrays, GrowingOnes) {
+    checkArraysEverywhere("kv[] init 2\nkn init 0\nks init 0\nkn = (kn > 40 ? 40 : kn + 1)\nks = ks * 0.5 + kx\n"
+                          "kv[kn] = ks\nks += kv[kn * 0.5]\nkl lenarray kv\n"
+                          "aout = ain * kv[kn * 0.5] + a(kl * 0.01 + ks * 0.1)", "", 200);
+}
+
+TEST(JitArrays, OddIndexes) {
+    // towards zero, so -0.9 is 0, as is what is not a number
+    checkArraysEverywhere("kv[] fillarray 0.1, 0.2, 0.3\nkn = -0.9 + kx\nkz = 0\n"
+                          "ko = log(kz - 1)\nkv[kn + 1.4] = kx\n"
+                          "aout = ain * kv[kn] + a(kv[ko]) + a(kv[2.99]) + a(kv[-0.5])");
+}
+
+TEST(JitArrays, SlicesAndTrimmedOnes) {
+    checkArraysEverywhere("kv[] fillarray 0.1, 0.2, 0.3, 0.4, 0.5\nkz[] init 4\n"
+                          "kw[] slicearray kz, 1, 3\nkz[2] = kx * 0.3\n"
+                          "ktimes init 0\nktimes += 1\nkv[ktimes % 3] = kx\n"
+                          "if ktimes == 5 then\n trim kv, 3\nendif\n"
+                          "kw[1] = kv[2] + kw[2]\naout = ain * kv[1] + a(kw[1] * 0.1 + kz[2]) + "
+                          "a(lenarray(kv) * 0.01)", "", ANY);
+}
+
+TEST(JitArrays, BetweenAudioOperations) {
+    // which share a loop, so these come out of order
+    checkArraysEverywhere("kv[] fillarray 0.1, 0.2\nks init 0.4\na2 = ain * ks\nks = kv[1]\n"
+                          "a3 = a2 + ain * ks\nkv[1] = ks * 0.9 + 0.01\nks = kv[0]\n"
+                          "aout = a3 * ks + a2");
+}
+
+TEST(JitArrays, Views) {
+    // the opcode reads and writes a view, and what it shares
+    checkArraysEverywhere("kv[] fillarray 0.1, 0.2, 0.3, 0.4\nkw[] sliceview kv, 1, 2\n"
+                          "ks init 0\nkn init 0\nkn = 1 - kn\nks = ks * 0.5 + kx\n"
+                          "kw[kn] = ks * 0.3\nkt = kw[1 - kn] + kv[2]\nkv[1] = kt * 0.4\n"
+                          "ks = ks * 0.5 + kw[0]\naout = ain * kt + a(ks)", "", ANY);
+}
+
+TEST(JitArrays, ReplacedAndResizedByOpcodes) {
+    checkArraysEverywhere("kv[] init 3\nkw[] init 3\nktimes init 0\nktimes += 1\n"
+                          "kv[ktimes % 3] = kx\nkw = kv * 2\nkw[0] = kw[1] + 0.1\nkv = kw\n"
+                          "ks sumarray kv\naout = ain * kv[0] + a(ks * 0.01)", "", 0);
+}
+
+TEST(JitArrays, MoreValuesThanThereAreRegisters) {
+    std::string start = "kv[] init 2\nkn init 0\nkn = (kn > 30 ? 30 : kn + 1)\n", end = "ks = 0\n";
+    for (int i = 0; i < 40; ++i) {
+        const std::string n = std::to_string(i), v = "ka" + n;
+        start += v + " init 0." + n + "\n" + v + " = " + v + " * 0.9 + kx * 0." + n + "\n";
+        end += "ks += " + v + " * kv[kn]\n";
+    }
+    checkArraysEverywhere(start + "kv[kn] = ka3 - ka30 * kv[1]\n" + end +
+                          "aout = ain * ks", "", 200);
+}
+
+TEST(JitArrays, NextToCallsAndJumps) {
+    checkArraysEverywhere("kv[] init 2\nkn init 0\nkn = (kn > 9 ? 0 : kn + 1)\n"
+                          "ky portk kx, 0.01\nkv[kn] = ky\n timout 0.001, 0.002, skip\n"
+                          "kv[0] = kv[kn] * 0.5 + ky\nskip:\nkz tonek kv[0], 900\n"
+                          "a2 tone ain * kv[0], 900\naout = a2 + a(kz)", "", ANY);
+}
+
+// What the opcode reports, what sounded before, and that the note ends.
+void checkArrayError(const std::string &statement, const std::string &message,
+                     bool always = false,
+                     const std::string &init = "kv[] init 3\nkw[][] init 2, 2\n") {
+    for (const char *options : {"", "-j3"})
+        for (int local : {0, 1, 8})
+            for (bool instrument : {false, true}) {
+                Program program;
+                const std::string rate =
+                    local ? "setksmps " + std::to_string(local) + "\n" : "";
+                const std::string body = init + // no opcode calls, so that code without them is tested too
+                    "kt init 0\nkt += ksmps / 240\nav[] init 2\n" +
+                    // the first cannot be used with a local block size
+                    (local ? "gk1 = kx * 0.5\ngk1 = gk1 + 0.1\na2 = ain * gk1\n"
+                           : "ga1 = ain * 0.5\nga1 = ga1 + 0.1\na2 = ga1\n") +
+                    (always ? statement : "if kt > 2.3 then\n" + statement + "\nendif") +
+                    "\naout = ain * kx + a2\n";
+                program.udo = "ga1 init 0\ngk1 init 0\n";
+                if (instrument)
+                    program.udo += "instr 1\n" + rate + "ain oscili 0.5, 330\n"
+                                   "kx line 0.1, 0.1, 0.9\n" + body + "out aout\nendin\n";
+                else
+                    program.udo += "opcode Test,a,ak\n" + rate + "ain,kx xin\n" + body +
+                                   "xout aout\nendop\ninstr 1\na1 oscili 0.5, 330\n"
+                                   "k1 line 0.1, 0.1, 0.9\nga2 Test a1, k1\nout ga2\nendin\n";
+                program.udo += "instr 2\nout ga1 * 0.3 + a(gk1)\nendin\n";
+                program.score = "i2 0 0.1\ni1 0 0.1\ni1 0.0201 0.03\n";
+                program.options = options;
+                program.bare = true;
+                SCOPED_TRACE(program.udo + options);
+                std::string logs[2];
+                std::vector<uint64_t> output[2];
+                for (int mode : {JIT_OFF, JIT_ON}) {
+                    Engine cs = engine(mode, "-m4 " + program.options);
+                    ASSERT_EQ(0, csoundCompileOrc(cs.get(),
+                        ("sr=48000\nksmps=64\nnchnls=1\n0dbfs=1\n" + program.udo).c_str(), 0));
+                    messages(cs.get());
+                    if (mode) countBlocks(jitCode(cs.get(), instrument ? "1" : "Test"));
+                    csoundEventString(cs.get(), program.score.c_str(), 0);
+                    ASSERT_EQ(0, csoundStart(cs.get()));
+                    for (int block = 0; block < 60 && !csoundPerformKsmps(cs.get()); ++block)
+                        for (int i = 0; i < 64; ++i)
+                            output[mode].push_back(bits(csoundGetSpout(cs.get())[i]));
+                    logs[mode] = messages(cs.get());
+                    for (size_t at; (at = logs[mode].find("error in thread")) != std::string::npos;)
+                        logs[mode].erase(at, logs[mode].find('\n', at) - at);
+                }
+                output[0].push_back(0);
+                output[1].push_back(0);
+                expectSame(output[0], output[1]);
+                EXPECT_EQ(logs[0], logs[1]);
+                EXPECT_NE(std::string::npos, logs[0].find(message)) << logs[0];
+                EXPECT_GT(jitBlocks, 0);
+                EXPECT_EQ(2, failed);
+                if (testing::Test::HasFailure()) return;
+            }
+}
+
+TEST(JitArrays, ErrorsAreThoseOfTheOpcode) {
+    checkArrayError("k1 = kv[kt + 1]", "Array index 3 out of range (0,2) for dimension 1");
+    // no branch before it, so audio operations are still to come when it fails
+    checkArrayError("k1 = kv[kt]", "Array index 3 out of range (0,2) for dimension 1", true);
+    checkArrayError("k1 = kv[-kt]", "Array index -2 out of range (0,2) for dimension 1");
+    checkArrayError("kw[1][5] = kx", "Array index 5 out of range (0,1) for dimension 2");
+    checkArrayError("kv[-kt] = kx", "Array index -2 out of range (negative)");
+    checkArrayError("kw[1][kt] = kx", "Array index 2 out of range (0,1) for dimension 2");
+    // within the array, but not within the row
+    checkArrayError("kw[0][3] = kx", "Array index 3 out of range (0,1) for dimension 2");
+    checkArrayError("kw[0][kt] = kx", "Array index 2 out of range (0,1) for dimension 2");
+    checkArrayError("k1 = kw[0][kt]", "Array index 2 out of range (0,1) for dimension 2");
+    checkArrayError("k1 = kw[kt][0]", "Array index 2 out of range (0,1) for dimension 1");
+    checkArrayError("a3 = av[kt]", "Array index 2 out of range (0,1) for dimension 1");
+    checkArrayError("kv[1][0] = kx", "Array dimension 2 does not match for dimensions 1");
+    checkArrayError("k1 = kv[1e30 * kx]", "out of range (0,2) for dimension 1");
+}
+
+TEST(JitArrays, OthersCallTheirOpcode) {
+    checkArraysEverywhere("kv[][][] init 2, 2, 2\nSv[] init 2\nkv[1][0][1] = kx\n"
+                          "Sv[1] = \"abc\"\nkl strlenk Sv[1]\naout = ain * kv[1][0][1] + a(kl)",
+                          "", ANY);
 }
 
 TEST(Jit, KeepsMoreValuesThanThereAreRegisters) {
@@ -1673,7 +1984,8 @@ TEST(JitVoices, UdosThatNeedOneVoiceAtATime) {
                               " ks = ks * 0.5 + k(ain) * kf\n";
     const std::string end = " xout a(ks)\nendop\n";
     for (std::string body : {" kn = 0\n while kn < 3 do\n ks = ks * 0.9\n kn += 1\n od\n",
-                             " ks tonek ks, 900\n", " gkOut = ks\n", " ks = ks * gkOut\n"}) {
+                             " ks tonek ks, 900\n", " gkOut = ks\n", " ks = ks * gkOut\n",
+                             " kv[] init 2\n kv[1] = ks\n ks = kv[0] + kv[1] * 0.5\n"}) {
         SCOPED_TRACE(body);
         checkVoices({"gkOut init 0.7\n" + start + body + end, voiceBody, notes(5)}, false);
     }

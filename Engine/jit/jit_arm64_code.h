@@ -115,13 +115,17 @@ static inline void put_registers(CODE *out, REGISTERS set, int32_t wide,
     }
 }
 
+static inline void put_pointer(CODE *out, int32_t reg, uintptr_t pointer) {
+  put(out, A64_MOVZ(reg, pointer & 0xFFFF, 0));
+  for (int32_t shift = 16; shift < 64; shift += 16)
+    if (pointer >> shift & 0xFFFF)
+      put(out, A64_MOVK(reg, pointer >> shift & 0xFFFF, shift));
+}
+
 /* Call a C function. */
 static inline void put_function(CODE *out, uintptr_t function) {
   enum { TARGET = 16 };
-  put(out, A64_MOVZ(TARGET, function & 0xFFFF, 0));
-  for (int32_t shift = 16; shift < 64; shift += 16)
-    if (function >> shift & 0xFFFF)
-      put(out, A64_MOVK(TARGET, function >> shift & 0xFFFF, shift));
+  put_pointer(out, TARGET, function);
   put(out, A64_BLR(TARGET));
 }
 

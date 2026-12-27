@@ -104,6 +104,7 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
           (JIT_FN)gather(csound, &all, code, count);
       jit->shapes[shape].loop = shape == JIT_SAMPLE_LOOP;
       jit->shapes[shape].calls = ir.calls;
+      jit->shapes[shape].arrays = ir.arrays;
       jit->shapes[shape].bindings = ir.bindings;
       jit->shapes[shape].bindingCount = ir.bindingCount;
       ir.bindings = NULL;

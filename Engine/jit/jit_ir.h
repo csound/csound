@@ -22,6 +22,9 @@
 #define JIT_IR_H
 
 #include "jit.h"
+#include "aops.h"
+#include "array_ops.h"
+#include <stddef.h>
 
 typedef enum {
   JIR_MOVE,
@@ -40,6 +43,13 @@ typedef enum {
   JIR_LOAD_INPUT,                      /* dst = sample of argument */
   JIR_STORE_OUTPUT,                    /* sample of argument = a */
   JIR_CALL,                            /* run the opcode at offset arg */
+  /* Array opcodes, at offset arg. Each has inline code for the usual case, and
+     otherwise calls the opcode, which can fail but not jump. */
+  JIR_ARRAY_GET,                       /* dst = element */
+  JIR_ARRAY_SET,                       /* element = a */
+  JIR_ARRAY_GET_BLOCK,                 /* the same for audio in blocks, by the */
+  JIR_ARRAY_SET_BLOCK,                 /* opcode's own pointers */
+  JIR_ARRAY_LENGTH,                    /* dst = size of dimension fixed[0] */
   /* Audio in blocks. Between the loop marks only audio loads and stores and
      ADD, SUB, MUL, ABS and SQRT appear, and they run for every active
      sample. */
@@ -78,6 +88,7 @@ typedef struct {
   int32_t slot;
   int32_t leader;    /* the binding for that slot */
   int32_t names;     /* how often the body names it */
+  int32_t io;        /* xin or xout names it */
   cs_float number;
   const char *name;  /* borrowed, or NULL */
   int32_t first, last; /* op range, or -1 if no op names it */
@@ -91,6 +102,11 @@ typedef struct {
   int32_t dst, a, b; /* values, or -1 */
   int32_t arg;       /* argument index, label number, function number, or
                         offset of an opcode from lclbas in bytes */
+  /* The indexes of an array op: b then c, or if fixed is not -1 a constant */
+  int32_t c;
+  int32_t dimensions;
+  int32_t fixed[2];
+  const CS_TYPE *type; /* of its elements */
 } JIR_INSTR;
 
 typedef struct {
@@ -122,6 +138,7 @@ typedef struct {
   int32_t codeCount, codeSpace;
   int32_t labelCount;
   int32_t calls;     /* number of JIR_CALL */
+  int32_t arrays;    /* number of array ops */
   int32_t reinit;    /* a call can rerun the init pass of this instance */
   int32_t sharedWrites; /* a shared variable is written */
   JIR_AUDIO_OP pending[JIR_MAX_FUSED]; /* audio ops that will share a loop */
@@ -157,6 +174,16 @@ extern const JIT_FUNCTION jit_functions[];
 /* What JIR_CHECK_DIVISOR calls: warn as division opcodes do, once for each of
    this many voices. */
 void jit_warn_zero_divisor(CSOUND *csound, int64_t voices);
+
+/* What the backends know of the opcode structs that array ops stand for. */
+static inline int32_t jit_ir_array_reads(JIR_OP op) {
+  return op == JIR_ARRAY_GET || op == JIR_ARRAY_GET_BLOCK;
+}
+static inline int32_t jit_ir_array_slot(JIR_OP op) {
+  return (int32_t)(jit_ir_array_reads(op) ? offsetof(ARRAY_GET, arrayDat)
+                   : op == JIR_ARRAY_LENGTH ? offsetof(TABQUERY1, tab)
+                                            : offsetof(ARRAY_SET, arrayDat));
+}
 
 /* An input that one load before the loop covers: no call can change the
    caller's variable, and nothing else writes the local. */
