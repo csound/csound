@@ -173,7 +173,7 @@ small. They are not requirements of the design.
 | --- | --- |
 | In a UDO with `setksmps 1`, the fast loop needs scalar arguments and one `xout` | Any arguments |
 | `a(k)`, most divisions of audio, and maths functions of audio such as `sin` are opcode calls above a block size of 1 | Compiled |
-| Notes only share calls to UDOs with `setksmps 1` that call no opcodes | Larger blocks and more opcodes |
+| Notes only share calls to UDOs with `setksmps 1` that call no opcodes | Larger blocks and more opcodes, if it pays (see "Batching at other block sizes") |
 | Notes run one by one with `-j` | Groups for each thread |
 | Notes run one by one through code that uses arrays | Together, like the rest |
 | arm64 macOS | Other platforms through new backends |
@@ -399,14 +399,72 @@ together:
   Next are calls inside branches, and other opcodes that aren't known to be local.
 - Only 27 of 3,634 files have a UDO with `setksmps 1` at all.
 
-So the next step for this feature is UDOs that use the caller's block size, not
-more opcodes for sample loops.
+More opcodes for sample loops wouldn't change this. UDOs that use the caller's
+block size would, but the next section shows that they gain little.
 
 **Which notes.** `kperf` takes notes of the same instrument that follow each other in
 the active list, up to 64 at once. They need the global `ksmps`, above 1. A note that
 starts or ends inside the block runs its own UDO call, and so does one that is left
 over. If an opcode fails, its note leaves the group. Each note's UDOs are checked
 again for every block, since a UDO can be redefined.
+
+### Batching at other block sizes
+
+This is a design, not something we have built. The measurements below argue against
+building it next.
+
+**How it would work.** The rules above stay the same: notes run in steps, and only
+opcodes known to be local may run before the last shared call. Three things change:
+
+- The UDO is cut at its opcode calls, like the instrument is now. Each stretch
+  of compiled code runs for all notes, then each note makes its own opcode call.
+- K-rate code puts one note in each lane, with masks for branches. Audio loops
+  stay as they are, because they already use SIMD across the samples of one note.
+- A UDO with `goto`, a loop of its own, or a call inside a branch runs note by note.
+  So does a note that starts or ends inside the block.
+
+**What it could gain.** We sampled 73 pieces with notes side by side, using a
+scratch build that includes the engine fixes from csound/csound#3816 and
+csound/csound#3817. 22 of them are variants of one piano model, so the table also
+gives the mean without those. The last column is the gain if that work cost nothing.
+
+| Work | Mean share of time | Median | Mean without piano | Most it could gain (mean) |
+| --- | --- | --- | --- | --- |
+| Compiled code | 13.3% | 14.9% | 10.5% | 1.15 times |
+| UDO calls and argument copying | 12.3% | 9.1% | 14.0% | 1.14 times |
+| Csound's simple recursive filters | 9.2% | 3.3% | 3.6% | 1.10 times |
+
+The real gain for compiled code would be far smaller. In 36 pieces, only about 2% of
+the samples inside it landed on arithmetic. The rest were on loads and stores
+(43%), and on calls, pointers and checks (55%). Batching adds to the copying,
+because values from separate notes have to be gathered into one register.
+
+**Filters gain more, in fewer pieces.** A test program ran the `biquad` loop for
+several notes at once, built with the opcode's compiler flags on an M3 Pro:
+
+| Notes | `ksmps = 16` | `ksmps = 64` | `ksmps = 128` |
+| --- | --- | --- | --- |
+| 2 | 0.6 times | 0.7 times | 0.8 times |
+| 4 | 1.0 times | 1.9 times | 2.2 times |
+| 8 | 2.0 times | 2.8 times | 4.1 times |
+
+At twice the speed, filters would make the average piece about 1.05 times faster,
+and the piece that uses them most about 1.2 times. That assumes every filter call
+can be shared, which today's rules don't allow.
+
+The output also differs in the last bits, because `-ffast-math` lets clang order the
+sums differently in each version. With `-ffp-contract=off` and no `-ffast-math`, the
+two match exactly. So the opcode itself would have to be built that way, which would
+change the interpreter's last bits too. See the first open question.
+
+**Better order.**
+
+1. Bring the engine fixes into this branch. On a 40-second piano piece they take
+   the compiled version from 44.4 to 20.6 billion cycles, with the same samples.
+2. Reduce the cost of a UDO call. Some of it is work repeated in every block that
+   could be decided once at init, such as which inputs need a copy.
+3. Batch filters, if exact matching can be settled.
+4. Batch other block sizes only if a real piece shows the need.
 
 ## Hooking into the engine
 
