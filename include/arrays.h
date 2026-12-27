@@ -61,7 +61,8 @@ static inline int32_t csound_array_try_prepare_write(CSOUND *csound,
     return csound->ArrayPrepareWrite(csound, array, ctx, 0);
 }
 
-/* Opcode writers use the engine's phase and error policy. */
+/* Opcode writers use the engine's phase and error policy. errorMessage is
+   translated only if it is shown, so mark it with Str_noop(), not Str(). */
 static inline int32_t csound_array_prepare_opcode_write(
     CSOUND *csound, ARRAYDAT *array, OPDS *opds, int32_t initializing,
     const char *errorMessage)

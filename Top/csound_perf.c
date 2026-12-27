@@ -177,7 +177,7 @@ static CS_NOINLINE int32_t parcs_run_dag(CSOUND *csound, int32_t index,
                                         int32_t numThreads, API_CALL *call)
 {
   int32_t jump;
-  if ((jump = setjmp(call->target)) == 0) {
+  if ((jump = API_CALL_SETJMP(call->target)) == 0) {
     OPCODE_EXECUTION execution;
     opcode_execution_enter(csound, &execution, OPCODE_PERF, NULL, NULL);
     int32_t errors = node_perf(csound, index, numThreads, &execution);
@@ -599,7 +599,7 @@ static int32_t performance_jumped(CSOUND *csound, int32_t returnValue,
     return CSOUND_ERROR;
   /* Each performance call owns its landing for the life of its frame. */
   api_call_catch(csound, &call);
-  if (UNLIKELY((returnValue = setjmp(call.target)))) {
+  if (UNLIKELY((returnValue = API_CALL_SETJMP(call.target)))) {
     api_call_end(&call);
     return performance_jumped(csound, returnValue, callbackDepth);
   }
@@ -653,7 +653,7 @@ int32_t perform_buffer(CSOUND *csound) {
   if (UNLIKELY(csound->engineStatus & CS_STATE_START_FAILED))
     return CSOUND_ERROR;
   api_call_catch(csound, &call);
-  if (UNLIKELY((returnValue = setjmp(call.target)))) {
+  if (UNLIKELY((returnValue = API_CALL_SETJMP(call.target)))) {
     api_call_end(&call);
     returnValue = performance_jumped(csound, returnValue, callbackDepth);
 #ifndef MACOSX

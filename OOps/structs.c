@@ -250,7 +250,7 @@ static int32_t struct_array_write_element(CSOUND *csound, ARRAY_SET *p,
   }
   if (UNLIKELY(csound_array_prepare_opcode_write(
                  csound, dat, &p->h, initializing,
-                 Str("array_set_struct: could not prepare array for writing"))
+                 Str_noop("array_set_struct: could not prepare array for writing"))
                != OK)) {
     return NOTOK;
   }
@@ -443,7 +443,7 @@ int32_t array_set_struct_init(CSOUND *csound, ARRAY_SET *p)
      the assignment actually executes. */
   if (UNLIKELY(csound_array_prepare_opcode_write(
                  csound, dat, &p->h, 1,
-                 Str("array_set_struct: could not prepare array for writing"))
+                 Str_noop("array_set_struct: could not prepare array for writing"))
                != OK)) {
     return NOTOK;
   }

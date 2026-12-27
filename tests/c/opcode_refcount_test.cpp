@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -457,6 +458,18 @@ int32_t native_nested_probe_perf(CSOUND *csound, NativeExclusiveProbe *p) {
   *p->value = result == OK ? 1 : 0;
   return result;
 }
+
+/* An element of an Opcode[] run copies its input, after the test's hook. */
+struct ArrayRunProbe { OPDS h; cs_float *value, *input; };
+std::function<int32_t(CSOUND *, ArrayRunProbe *)> arrayRunHook;
+int32_t array_run_probe_perf(CSOUND *csound, ArrayRunProbe *p) {
+  const int32_t result = arrayRunHook ? arrayRunHook(csound, p) : OK;
+  *p->value = *p->input;
+  return result;
+}
+struct ArrayRunHookGuard {
+  ~ArrayRunHookGuard() { arrayRunHook = nullptr; }
+};
 
 int setpDeinitCalls = 0;
 cs_float setpDeinitValue = 0;
@@ -2963,3 +2976,204 @@ TEST_F(OpcodeRefcountTests, CopyAcquireHookJumpReleasesReader) {
 
 }
 
+/* One run() of an array counts as one active call, in the list of the note
+   that created the element it is at, and of no note while a UDO runs. */
+TEST_F(OpcodeRefcountTests, ArrayRunIsActiveInOneCreatorAtATime) {
+  ArrayRunHookGuard guard;
+  ASSERT_EQ(csoundAppendOpcode(csound, "array_run_probe",
+                               sizeof(ArrayRunProbe), 0, "k", "k", nullptr,
+                               (SUBR) array_run_probe_perf, nullptr), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, nullptr, nullptr), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_second_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureSecondOpcode, nullptr, nullptr), OK);
+  const std::string orchestra = std::string(header) +
+    "opcode InUdo(value:k):k\n"
+    "  result:k array_run_probe value\n"
+    "  xout result\n"
+    "endop\n"
+    "shared@global:Opcode = create(opcoderef(\"array_run_probe\"))\n"
+    "instr 1\n"
+    "  own:Opcode = create(opcoderef(\"array_run_probe\"))\n"
+    "  objects:Opcode[] = [shared, shared, own, create(opcoderef(\"InUdo\")), own]\n"
+    "  capture_opcode_object shared\n"
+    "  capture_second_opcode_object own\n"
+    "  values:k[] fillarray 1, 2, 3, 4, 5\n"
+    "  results:k[] init 5\n"
+    "  results run objects, values\n"
+    "  printks \"results %g %g %g %g %g\\n\", 1, results[0], results[1], "
+    "results[2], results[3], results[4]\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.1\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+
+  std::string seen;
+  INSDS *shared = nullptr, *own = nullptr;
+  arrayRunHook = [&](CSOUND *cs, ArrayRunProbe *p) -> int32_t {
+    shared = capturedObject->dataspace->insdshead;
+    own = capturedSecondObject->dataspace->insdshead;
+    EXPECT_NE(shared, own);
+    seen += std::to_string((int) *p->input) + ":" +
+      std::to_string(opcode_native_creator_active(cs, shared)) +
+      std::to_string(opcode_native_creator_active(cs, own)) + " ";
+    EXPECT_GT(ATOMIC_GET(cs->opcode_active_callbacks), 0);
+    return OK;
+  };
+  for(int block = 0; block < 3; ++block) {
+    seen.clear();
+    ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+    EXPECT_EQ(seen, "1:10 2:10 3:01 4:00 5:01 ") << "block " << block;
+    EXPECT_EQ(ATOMIC_GET(csound->opcode_active_callbacks), 0);
+    EXPECT_EQ(opcode_native_creator_active(csound, shared), 0);
+    EXPECT_EQ(opcode_native_creator_active(csound, own), 0);
+    EXPECT_EQ(opcode_dataspace_callback_depth(), 0);
+  }
+  EXPECT_NE(messages().find("results 1 2 3 4 5"), std::string::npos);
+}
+
+/* A jump out of an element closes the element and the array run. */
+TEST_F(OpcodeRefcountTests, ArrayRunJumpReleasesArrayAndElement) {
+  ArrayRunHookGuard guard;
+  ASSERT_EQ(csoundAppendOpcode(csound, "array_run_probe",
+                               sizeof(ArrayRunProbe), 0, "k", "k", nullptr,
+                               (SUBR) array_run_probe_perf, nullptr), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, nullptr, nullptr), OK);
+  const std::string orchestra = std::string(header) +
+    "objects@global:Opcode[] = create(opcoderef(\"array_run_probe\"), 3)\n"
+    "instr 1\n"
+    "  capture_opcode_object objects[1]\n"
+    "  values:k[] fillarray 1, 2, 3\n"
+    "  results:k[] init 3\n"
+    "  results run objects, values\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.1\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  for(int block = 0; block < 2; ++block)
+    ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  const int refcount = opcode_dataspace_refcount(capturedObject->dataspace);
+  INSDS *creator = capturedObject->dataspace->insdshead;
+  int jumps = 0;
+  arrayRunHook = [&](CSOUND *cs, ArrayRunProbe *p) -> int32_t {
+    if(*p->input != 2) return OK;
+    ++jumps;
+    EXPECT_EQ(opcode_native_creator_active(cs, creator), 1);
+    cs->LongJmp(cs, 1);
+    return NOTOK;
+  };
+  EXPECT_NE(csoundPerformKsmps(csound), 0);
+  EXPECT_EQ(jumps, 1);
+  EXPECT_EQ(opcode_dataspace_callback_depth(), 0);
+  EXPECT_EQ(ATOMIC_GET(csound->opcode_active_callbacks), 0);
+  EXPECT_EQ(opcode_native_creator_active(csound, creator), 0);
+  EXPECT_EQ(opcode_dataspace_refcount(capturedObject->dataspace), refcount);
+}
+
+/* When the creator of the objects ends during an element, the elements after
+   it do not run, and the array run lets go of the creator. */
+TEST_F(OpcodeRefcountTests, ArrayRunStopsWhenTheCreatorEnds) {
+  ArrayRunHookGuard guard;
+  ASSERT_EQ(csoundAppendOpcode(csound, "array_run_probe",
+                               sizeof(ArrayRunProbe), 0, "k", "k", nullptr,
+                               (SUBR) array_run_probe_perf, nullptr), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, nullptr, nullptr), OK);
+  const std::string orchestra = std::string(header) +
+    "objects@global:Opcode[] = create(opcoderef(\"array_run_probe\"), 3)\n"
+    "instr 1\n"
+    "  capture_opcode_object objects[0]\n"
+    "  values:k[] fillarray 1, 2, 3\n"
+    "  results:k[] init 3\n"
+    "  results run objects, values\n"
+    "endin\n";
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, "i 1 0 0.1\ne\n", 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  for(int block = 0; block < 2; ++block)
+    ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  messages();
+  INSDS *creator = capturedObject->dataspace->insdshead;
+  std::string seen;
+  arrayRunHook = [&](CSOUND *cs, ArrayRunProbe *p) -> int32_t {
+    seen += std::to_string((int) *p->input);
+    if(*p->input == 1) {
+      EXPECT_EQ(opcode_native_creator_begin_turnoff(cs, creator), 1);
+    }
+    return OK;
+  };
+  csoundPerformKsmps(csound);
+  EXPECT_EQ(seen, "1");
+  EXPECT_NE(messages().find("opcode object not initialised"),
+            std::string::npos);
+  EXPECT_EQ(opcode_native_creator_active(csound, creator), 0);
+  EXPECT_EQ(ATOMIC_GET(csound->opcode_active_callbacks), 0);
+  EXPECT_EQ(opcode_dataspace_callback_depth(), 0);
+}
+
+/* Calls on several threads run the same objects, each with its own inputs. */
+TEST_F(OpcodeRefcountTests, ArrayRunsOnSeveralThreadsKeepTheirArguments) {
+  constexpr int threadCount = 4, blocks = 2000;
+  ASSERT_EQ(csoundAppendOpcode(csound, "array_run_probe",
+                               sizeof(ArrayRunProbe), 0, "k", "k", nullptr,
+                               (SUBR) array_run_probe_perf, nullptr), OK);
+  ASSERT_EQ(csoundAppendOpcode(csound, "capture_opcode_object",
+                               sizeof(CaptureOpcode), 0, "", ":Opcode;",
+                               (SUBR) captureOpcode, nullptr, nullptr), OK);
+  std::string orchestra = std::string(header) +
+    "objects@global:Opcode[] = create(opcoderef(\"array_run_probe\"), 3)\n";
+  std::string score;
+  for(int i = 1; i <= threadCount; ++i) {
+    const std::string n = std::to_string(i);
+    orchestra += "instr " + n + "\n"
+      "  capture_opcode_object objects[0]\n"
+      "  own:Opcode[] = [objects[0], create(opcoderef(\"array_run_probe\")), "
+      "objects[1], objects[2]]\n"
+      "  values:k[] fillarray " + n + "1, " + n + "2, " + n + "3, " + n + "4\n"
+      "  results:k[] init 4\n"
+      "  results run own, values\n"
+      "endin\n";
+    score += "i " + n + " 0 1\n";
+  }
+  ASSERT_EQ(csoundCompileOrc(csound, orchestra.c_str(), 0), 0) << messages();
+  csoundEventString(csound, score.c_str(), 0);
+  ASSERT_EQ(csoundStart(csound), 0) << messages();
+  std::vector<OPRUN *> runs;
+  for(int block = 0; block < 2; ++block)
+    ASSERT_EQ(csoundPerformKsmps(csound), 0) << messages();
+  for(INSDS *note = csound->actanchor.nxtact; note != nullptr;
+      note = note->nxtact)
+    for(OPDS *op = note->nxtp; op != nullptr; op = op->nxtp)
+      if(op->perf == (SUBR) opcode_array_perf) runs.push_back((OPRUN *) op);
+  ASSERT_EQ(runs.size(), (size_t) threadCount);
+  const int refcount = opcode_dataspace_refcount(capturedObject->dataspace);
+
+  std::atomic<int> wrong{0}, failed{0}, running{threadCount};
+  std::vector<std::thread> threads;
+  for(OPRUN *run : runs)
+    threads.emplace_back([&, run] {
+      const auto *results = (const ARRAYDAT *) run->args[0];
+      const auto *values = (const ARRAYDAT *) run->args[2];
+      for(int block = 0; block < blocks; ++block) {
+        for(int i = 0; i < 4; ++i) values->data[i] += 100;
+        if(opcode_array_perf(csound, run) != OK) failed.fetch_add(1);
+        for(int i = 0; i < 4; ++i)
+          if(results->data[i] != values->data[i]) wrong.fetch_add(1);
+      }
+      running.fetch_sub(1);
+    });
+  while(running.load() > 0) {
+    opcode_dataspace_reclaim(csound);
+    std::this_thread::yield();
+  }
+  for(auto &thread : threads) thread.join();
+  EXPECT_EQ(failed.load(), 0) << messages();
+  EXPECT_EQ(wrong.load(), 0);
+  EXPECT_EQ(ATOMIC_GET(csound->opcode_active_callbacks), 0);
+  EXPECT_EQ(opcode_dataspace_refcount(capturedObject->dataspace), refcount);
+}
