@@ -3894,6 +3894,28 @@ TEST_F(OrcCompileTests, UnterminatedQuotedStringAtEofFailsCleanly)
     EXPECT_NE(std::string::npos, messages.find("unexpected EOF!")) << messages;
 }
 
+/* Neither returned: the comment was read on past the end of its text. */
+TEST_F(OrcCompileTests, UnclosedCommentAtEofFailsCleanly)
+{
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -d");
+    EXPECT_NE(CSOUND_SUCCESS, csoundCompileOrc(csound, "gi1 = 1 /* x"));
+    std::string messages;
+    while (csoundGetMessageCnt(csound)) {
+        messages += csoundGetFirstMessage(csound);
+        csoundPopFirstMessage(csound);
+    }
+    csoundDestroyMessageBuffer(csound);
+    EXPECT_NE(std::string::npos, messages.find("unexpected EOF!")) << messages;
+}
+
+TEST_F(OrcCompileTests, UnclosedCommentInMacroEndsWithItsText)
+{
+    csoundSetOption(csound, "-n -d");
+    EXPECT_EQ(CSOUND_SUCCESS,
+              csoundCompileOrc(csound, "#define M #/* x#\ngi1 = 1 $M\ngi2 = 2\n"));
+}
+
 TEST_F(OrcCompileTests, UnterminatedMultiLineStringAtEofFailsCleanly)
 {
     csoundCreateMessageBuffer(csound, 0);

@@ -301,6 +301,7 @@ static int32_t udo_prepare_output_buffers(CSOUND *csound, UOPCODE *p)
 static void udo_bind_output_sources(UOPCODE *p, XOUT *xout, int32_t passByRef)
 {
   OPCODINFO *info = p->buf->opcode_info;
+  p->copies = UDO_COPIES_UNKNOWN;
   for (UDO_OUTPUT_SNAPSHOT *snapshot = p->output_snapshots;
        snapshot != NULL; snapshot = snapshot->next) {
     int32_t i = snapshot->output_index;
@@ -1811,6 +1812,7 @@ static inline void rewire_argpp(CSOUND *csound, OPDS *chain, int32_t index,
     }
 
     uop->ar[index] = target_ptr;
+    uop->copies = UDO_COPIES_UNKNOWN;
   }
 }
 
@@ -2131,6 +2133,7 @@ int32_t user_opcode_rebind_args(CSOUND *csound, UOPCODE *p) {
     return OK;
   }
 
+  p->copies = UDO_COPIES_UNKNOWN;
   udoinfo = p->buf->opcode_info;
   if (!udo_call_is_pass_by_ref(p, udoinfo)) {
     XOUT *xout = udo_find_xout(p->ip);
@@ -2647,6 +2650,9 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
   if (initResult == INSTANCE_INIT_COMPLETE && csound->oparms->numThreads > 1) {
     PERF_ATOMIC_ADD(csound->dag_changed, 1);
   }
+  /* Under --realtime this is not the audio thread, which may use the answer
+     as soon as init_done is set. */
+  p->copies = UDO_COPIES_UNKNOWN;
   ATOMIC_SET(p->ip->init_done,
              initResult == INSTANCE_INIT_COMPLETE);
 
@@ -3479,14 +3485,43 @@ int32_t useropcd_pass_by_copy(CSOUND *csound, UOPCODE *p)
   return error > 0 ? error : OK;
 }
 
+/* Work out what this call copies in each block. An answer that says there is
+   nothing to do must match the tests that pbr_snapshot_colliding_inputs() and
+   pbr_sync_pass_through_outputs() make during performance. */
+static void pbr_find_copies(UOPCODE *p)
+{
+  const OPCODINFO *info = p->buf->opcode_info;
+  const PBR_REWIRE_PLAN *plan = info->pbr_plan;
+  int32_t copies = UDO_COPIES_KNOWN;
+
+  for (int32_t i = 0; i < info->inchns; i++) {
+    if (pbr_input_uses_xin_copy(p, i, p->ar[info->outchns + i])) {
+      copies |= UDO_COPIES_INPUTS;
+      break;
+    }
+  }
+  if (plan != NULL && plan->seed_entries != NULL)
+    copies |= UDO_COPIES_OUTPUTS;
+  for (int32_t i = 0; i < info->outchns; i++) {
+    if (p->buf->iobufp_ptrs[i] != NULL && p->buf->iobufp_ptrs[i] != p->ar[i])
+      copies |= UDO_COPIES_OUTPUTS;
+  }
+  for (const UDO_OUTPUT_SNAPSHOT *snapshot = p->output_snapshots;
+       snapshot != NULL; snapshot = snapshot->next) {
+    if (snapshot->active)
+      copies |= UDO_COPIES_OUTPUTS;
+  }
+  p->copies = copies;
+}
+
 /** Runs perf-time chain*/
 int32_t useropcd_pass_by_ref(CSOUND *csound, UOPCODE *p)
 {
   /* This caller slot holds the current opcode, including across nested calls. */
   INSDS *caller_ip = p->h.insdshead;
   OPDS    *saved_pds = caller_ip->pds;
-  int32_t copyResult;
-  int32_t seedResult;
+  int32_t copyResult = OK;
+  int32_t seedResult = OK;
   int32_t done;
   int32_t error = OK;
   done = ATOMIC_GET(p->ip->init_done);
@@ -3497,8 +3532,12 @@ int32_t useropcd_pass_by_ref(CSOUND *csound, UOPCODE *p)
   /* The body runs on the caller's block: take its sample-accurate bounds. */
   p->ip->ksmps_offset = caller_ip->ksmps_offset;
   p->ip->ksmps_no_end = caller_ip->ksmps_no_end;
-  pbr_snapshot_colliding_inputs(csound, p, p->ip, 0, 1, &copyResult);
-  seedResult = pbr_seed_pass_through_outputs(csound, p, p->ip, 0);
+  if (UNLIKELY(p->copies == UDO_COPIES_UNKNOWN))
+    pbr_find_copies(p);
+  if (p->copies & UDO_COPIES_INPUTS)
+    pbr_snapshot_colliding_inputs(csound, p, p->ip, 0, 1, &copyResult);
+  if (p->copies & UDO_COPIES_OUTPUTS)
+    seedResult = pbr_seed_pass_through_outputs(csound, p, p->ip, 0);
   if (UNLIKELY(copyResult != OK || seedResult != OK)) {
     return csound->PerfError(
       csound, &p->h,
@@ -3550,7 +3589,11 @@ int32_t useropcd_pass_by_ref(CSOUND *csound, UOPCODE *p)
  writeback:
   if (UNLIKELY(p->ip == NULL || !ATOMIC_GET8(p->ip->actflg)))
     goto endop;
-  if (UNLIKELY(pbr_sync_pass_through_outputs(
+  /* asked again: a body that runs an init pass of itself binds again */
+  if (UNLIKELY(p->copies == UDO_COPIES_UNKNOWN))
+    pbr_find_copies(p);
+  if ((p->copies & UDO_COPIES_OUTPUTS) &&
+      UNLIKELY(pbr_sync_pass_through_outputs(
                  csound, p, p->ip, 0) != OK ||
                pbr_writeback_pass_through_inputs(
                  csound, p, p->ip, 0) != OK)) {

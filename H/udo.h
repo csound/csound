@@ -27,10 +27,22 @@ typedef struct {                /* IV - Sep 8 2002: new structure: UOPCODE */
     int32_t isolate_outputs;
     /* compiled code for the body, or NULL: see jit.h */
     const void *jit;
+    /* What a by-reference call copies in each block, a set of UDO_COPIES_*.
+       It depends only on which storage the arguments and xout's sources are
+       bound to, so whatever binds one sets this to UDO_COPIES_UNKNOWN, and
+       the next block works it out. */
+    int32_t copies;
     /* special case: the argument list is stored at the end of the */
     /* opcode data structure */
     cs_float         *ar[1];
 } UOPCODE;
+
+enum {
+    UDO_COPIES_UNKNOWN = 0,
+    UDO_COPIES_KNOWN = 1,
+    UDO_COPIES_INPUTS = 2,      /* pbr_snapshot_colliding_inputs() has work */
+    UDO_COPIES_OUTPUTS = 4      /* pbr_sync_pass_through_outputs() has work */
+};
 
 /* the number of optional outputs defined in entry.c */
 #define SUBINSTNUMOUTS  8
