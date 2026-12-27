@@ -816,8 +816,10 @@ static int32_t setup_args_plan(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float
   int32_t  len, i = 0;
   cs_float **outargs;
   cs_float **inargs;
-  cs_float *outTmp[VARGMAX] = {0};
-  cs_float *inTmp[VARGMAX] = {0};
+  /* Not cleared, which would cost more than the rest of a rebind: every slot
+     up to the final counts is set below, and only those are read. */
+  cs_float *outTmp[VARGMAX];
+  cs_float *inTmp[VARGMAX];
   uint32_t inSlots;
   (void) obj;
   (void) h;
