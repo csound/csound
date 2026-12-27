@@ -115,6 +115,7 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
         jit_ir_dump(csound, &ir);
       }
       if (shape == JIT_SAMPLE_LOOP && instr->opcode_info != NULL) {
+        int32_t most = 0; /* long code can be left out for the most voices */
         if (jit_ir_mask(csound, &ir))
           for (int32_t i = 0; i < JIT_VOICE_SIZES; i++) {
             code = jit_arm64_emit_voices(csound, &ir, 2 << i, &count);
@@ -122,9 +123,11 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
               break;
             jit->shapes[shape].voices[i] =
                 (JIT_VOICES_FN)gather(csound, &all, code, count);
+            most = 2 << i;
           }
-        if (dump && ir.reason[0] == '\0') {
-          csound->Message(csound, "JIT %s for several voices:\n", name);
+        if (dump && most > 0) {
+          csound->Message(csound, "JIT %s for up to %d voices:\n", name,
+                          (int)most);
           jit_ir_dump(csound, &ir);
         } else if (dump) {
           csound->Message(csound, "JIT %s runs one voice at a time: "

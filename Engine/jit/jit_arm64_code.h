@@ -50,6 +50,22 @@ static inline void put(CODE *out, uint32_t instruction) {
   out->code[out->count++] = instruction;
 }
 
+/* Whether a conditional branch can span this many instructions. That is the
+   shortest range of all that the backends use. */
+static inline int32_t in_reach(CODE *out, int64_t distance) {
+  if (distance < 1 << 18 && distance >= -(1 << 18))
+    return 1;
+  jit_ir_reject(out->ir, "the code is too long");
+  return 0;
+}
+
+/* A conditional branch back to a place that is already known. */
+static inline void put_back(CODE *out, int32_t cond, size_t to) {
+  int64_t distance = (int64_t)to - (int64_t)out->count;
+  if (in_reach(out, distance))
+    put(out, A64_B_COND(cond, distance));
+}
+
 /* An instruction whose distance is filled in once the label is known. */
 static inline void put_to(CODE *out, uint32_t instruction, int32_t label) {
   if (out->fixupCount == out->fixupSpace) {
@@ -73,7 +89,8 @@ static inline size_t put_skip(CODE *out, uint32_t branch) {
   return out->count - 1;
 }
 static inline void end_skip(CODE *out, size_t from) {
-  out->code[from] |= A64_IMM19(out->count - from);
+  if (in_reach(out, (int64_t)(out->count - from)))
+    out->code[from] |= A64_IMM19(out->count - from);
 }
 
 /* Registers by number, one bit each. */
@@ -153,10 +170,8 @@ static inline uint32_t *finish_code(CODE *out, size_t *count) {
     uint32_t *branch = &out->code[out->fixups[i].at];
     int64_t distance = (int64_t)out->labels[out->fixups[i].label] -
                        (int64_t)out->fixups[i].at;
-    if (distance >= 1 << 18 || distance < -(1 << 18)) { /* the shortest range */
-      jit_ir_reject(out->ir, "the code is too long");
+    if (!in_reach(out, distance))
       break;
-    }
     *branch |= *branch == A64_B(0) ? A64_B(distance) : A64_IMM19(distance);
   }
   csound->Free(csound, out->labels);

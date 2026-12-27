@@ -391,7 +391,7 @@ static void put_audio_loop(CODE *out, int32_t begin, const int32_t *pointers) {
   put_loop_body(out, begin, pointers, 1);
   put(out, A64_ADD_IMM(INDEX, INDEX, 16));
   put(out, A64_CMP_X(INDEX, LOOP_END));
-  put(out, A64_B_COND(A64_LE, (int64_t)loop - (int64_t)out->count));
+  put_back(out, A64_LE, loop);
   end_skip(out, none);
   /* at most one more */
   put(out, A64_ADD_IMM(LOOP_END, LOOP_END, 16));
@@ -819,7 +819,7 @@ static void put_code(CODE *out, const int32_t *pointers) {
   if (repeats) {
     put(out, A64_ADD_IMM(sample, sample, 1));
     put(out, A64_CMP_X(sample, STOP - out->shift));
-    put(out, A64_B_COND(A64_LO, (int64_t)loop - (int64_t)out->count));
+    put_back(out, A64_LO, loop);
   }
 
   if (exits) { /* they meet with the status in SCRATCH_Z */

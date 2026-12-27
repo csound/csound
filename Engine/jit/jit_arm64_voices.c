@@ -491,7 +491,7 @@ static void put_code(VOICES *v) {
         put_operation(v, i, p);
   put(out, A64_ADD_IMM(SAMPLE, SAMPLE, 1));
   put(out, A64_CMP_X(SAMPLE, STOP));
-  put(out, A64_B_COND(A64_LO, (int64_t)loop - (int64_t)out->count));
+  put_back(out, A64_LO, loop);
 
   for (int32_t voice = 0; voice < 2 * v->pairs; voice++)
     put_scatter(v, voice);

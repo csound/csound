@@ -538,6 +538,65 @@ TEST(Jit, InstructionsMatchTheSystemAssembler) {
         EXPECT_EQ(words[i], cases[i].second) << cases[i].first;
 }
 
+// A UDO with this many instructions' worth of calls to sin in its loop.
+std::string longUdo(int count) {
+    std::string udo = "opcode Test,a,a\n setksmps 1\n ax xin\n kx = k(ax)\n";
+    for (int i = 0; i < count; ++i) udo += " kx = sin(kx)\n";
+    return udo + " xout a(kx)\nendop\n";
+}
+
+// The loop has the only B.LO, which must lead back into the same function.
+// Read the code without running it, since a wrong branch can lead anywhere.
+void checkLoopBranch(const JIT_TEMPLATE *jit, const void *function) {
+    const auto *begin = static_cast<const uint32_t *>(function);
+    const auto *end = static_cast<const uint32_t *>(jit->code) + jit->codeSize / 4;
+    int found = 0;
+    for (const auto *at = begin; at < end && *at != A64_RET; ++at) {
+        if ((*at & ~A64_IMM19(-1)) != A64_B_COND(A64_LO, 0)) continue;
+        const int32_t field = *at >> 5 & 0x7ffff;
+        const int32_t distance = field - (field & 0x40000 ? 0x80000 : 0);
+        ++found;
+        ASSERT_LT(distance, 0) << "at " << at - begin;
+        ASSERT_GE(at - begin + distance, 0) << "at " << at - begin;
+    }
+    ASSERT_EQ(1, found);
+}
+
+TEST(Jit, CodeTooLongForItsBranches) {
+    struct { int count; bool loop; int sizes; } cases[] = {
+        {50, true, 3}, {900, true, 2}, {8200, false, 0}};
+    for (const auto &c : cases) {
+        SCOPED_TRACE(c.count);
+        Program program{longUdo(c.count), "a1 oscili 0.5, 330 + p4\nout Test(a1)",
+                        "i1 0 0.1 0\ni1 0 0.1 10\ni1 0 0.1 20\ni1 0 0.1 30\ni1 0 0.1 40\n"
+                        "i1 0 0.1 50\ni1 0 0.1 60\ni1 0 0.1 70\ni1 0 0.1 80\n"};
+        program.blocks = 2;
+        const auto expected = render(program, JIT_OFF);
+        EXPECT_TRUE(notSilent(expected));
+        const auto actual = render(program, JIT_ON, [&](CSOUND *cs) {
+            const JIT_TEMPLATE *jit = jitCode(cs, "Test");
+            ASSERT_NE(nullptr, jit);
+            const JIT_CODE &loop = jit->shapes[JIT_SAMPLE_LOOP];
+            EXPECT_EQ(c.loop, loop.fn != nullptr);
+            if (loop.fn) checkLoopBranch(jit, reinterpret_cast<const void *>(loop.fn));
+            for (int i = 0; i < JIT_VOICE_SIZES; ++i) {
+                EXPECT_EQ(i < c.sizes, loop.voices[i] != nullptr) << i;
+                if (loop.voices[i])
+                    checkLoopBranch(jit, reinterpret_cast<const void *>(loop.voices[i]));
+            }
+            if (testing::Test::HasFailure()) // do not run it
+                const_cast<JIT_TEMPLATE *>(jit)->shapes[JIT_SAMPLE_LOOP] = JIT_CODE{};
+        });
+        expectSame(expected, actual);
+    }
+    EXPECT_EQ("the code is too long", reason(longUdo(8200), "sample loop"));
+    Engine cs = engine(JIT_ON, "--verbose=0x200");
+    ASSERT_EQ(0, csoundCompileOrc(cs.get(), longUdo(900).c_str(), 0));
+    const std::string log = messages(cs.get());
+    EXPECT_NE(std::string::npos, log.find("JIT Test for up to 4 voices")) << log.substr(0, 500);
+    EXPECT_EQ(std::string::npos, log.find("JIT Test runs one voice at a time"));
+}
+
 TEST(Jit, IsOffUnlessAskedFor) {
     Engine cs = engine(JIT_OFF);
     ASSERT_EQ(0, csoundCompileOrc(cs.get(), svf, 0));

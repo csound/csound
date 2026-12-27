@@ -346,7 +346,8 @@ one. Different notes don't wait for each other. So one vector register holds the
 same variable of two notes, and four such pairs run side by side, which also fills
 the time the processor would spend waiting.
 
-There is code for 2, 4 and 8 notes. A group of 15 runs as 8, 4, 2 and 1. This covers
+There is code for 2, 4 and 8 notes. A group of 15 runs as 8, 4, 2 and 1. Very long
+UDOs may lack the larger sizes, because of the limit on branches described under "The compiler". This covers
 UDOs with a sample loop that calls no opcodes, uses no globals or p-fields and has
 no loops of its own.
 
@@ -627,6 +628,10 @@ read from a table after the code. There are 29 registers to give out, and three
 more are scratch. In code with calls, only `d8` to `d15` can hold values for the
 whole loop, because a call can overwrite the others.
 
+**Long code.** A conditional branch reaches 1 MB. If any branch would have to go
+further, that piece of code is dropped, and the rest are kept. About 800 calls to
+`sin` in one UDO are enough to lose the code for 8 notes.
+
 **The loop for the filter.** This leaves out the `interp` checks for the first
 call and for non-finite values:
 
@@ -688,8 +693,8 @@ builds, so leave the entitlement decision until after it.
 4. **Calls:** opcodes with state, globals and p-fields, jumps and loops, errors,
    an opcode that stops its own note, `reinit` in the body, nested and recursive
    UDOs, input and output channels, and more values than registers.
-5. **Fallback:** the main rejection reasons, the debugger, and executable
-   memory forced to fail.
+5. **Fallback:** the main rejection reasons, code too long for its branches, the
+   debugger, and executable memory forced to fail.
 6. **Random UDOs and instruments:** generate bodies with a fixed seed for each
    shape, with and without calls, old and new style, and compare bits.
 7. **Aliasing:** the same variable passed twice, outputs into inputs, and a global
