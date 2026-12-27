@@ -31,7 +31,10 @@ typedef enum {
   NIR_AND, NIR_OR, NIR_NOT,
   NIR_LOAD_INPUT,                      /* dst = sample of argument */
   NIR_STORE_OUTPUT,                    /* sample of argument = a */
-  NIR_LABEL, NIR_JUMP, NIR_JUMP_IF, NIR_JUMP_IF_NOT
+  NIR_CALL,                            /* run the opcode at offset arg */
+  NIR_LABEL,
+  NIR_MAY_JUMP,                        /* the call before can jump to arg */
+  NIR_JUMP, NIR_JUMP_IF, NIR_JUMP_IF_NOT
 } NIR_OP;
 
 typedef enum { NIR_BLOCK, NIR_SAMPLE } NIR_RATE;
@@ -39,20 +42,20 @@ typedef enum { NIR_BLOCK, NIR_SAMPLE } NIR_RATE;
 typedef enum {
   NIR_CONSTANT,   /* number */
   NIR_MEMORY,     /* offset from lclbas: a local, or opcode state */
-  NIR_ARGUMENT,   /* k-rate value the caller passes, never written here */
   NIR_TEMPORARY   /* lives within one sample, never stored */
 } NIR_KIND;
 
 typedef struct {
   NIR_KIND kind;
   int32_t isBool;
-  int32_t written;
-  int32_t loadArg;   /* memory value starts from this argument, or -1 */
+  int32_t exposed;   /* a called opcode can read or write it */
+  int32_t output;    /* the caller reads it from memory */
+  int32_t inMemory;  /* load for every use and store every result */
   int32_t offset;    /* bytes from lclbas */
   cs_float number;
   const char *name;  /* borrowed, or NULL */
-  int32_t first, last; /* op range, for temporaries */
-  int32_t uses;
+  int32_t first, last; /* op range, or -1 if no op names it */
+  int32_t uses, defs;
   int32_t reg;
 } NIR_VALUE;
 
@@ -60,7 +63,8 @@ typedef struct {
   NIR_OP op;
   NIR_RATE rate;
   int32_t dst, a, b; /* values, or -1 */
-  int32_t arg;       /* argument index, or label number */
+  int32_t arg;       /* argument index, label number, or offset of an
+                        opcode from lclbas in bytes */
 } NIR_INSTR;
 
 typedef struct {
@@ -68,9 +72,9 @@ typedef struct {
   int32_t valueCount, valueSpace;
   NIR_INSTR *code;
   int32_t codeCount, codeSpace;
-  int32_t *guards;   /* offsets of int32 fields that must be 0 to run */
-  int32_t guardCount, guardSpace;
   int32_t labelCount;
+  int32_t calls;     /* number of NIR_CALL */
+  int32_t reinit;    /* a call can rerun the init pass of this instance */
   char reason[160];  /* why the UDO was rejected */
 } NIR;
 
@@ -79,6 +83,10 @@ int32_t native_ir_build(CSOUND *csound, NIR *ir, INSTRTXT *instr);
 void native_ir_free(CSOUND *csound, NIR *ir);
 void native_ir_dump(CSOUND *csound, const NIR *ir);
 int32_t native_ir_reject(NIR *ir, const char *format, ...);
+
+/* An input that one load before the loop covers: no call can change the
+   caller's variable, and nothing else writes the local. */
+int32_t native_ir_hoisted(const NIR *ir, const NIR_INSTR *in);
 
 char *native_c_emit(CSOUND *csound, const NIR *ir);
 

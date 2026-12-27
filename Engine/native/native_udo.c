@@ -49,6 +49,7 @@ void native_udo_compile(CSOUND *csound, INSTRTXT *instr) {
     native->next = info->native;
     native->instr = instr;
     native->poolSize = instr->varPool->poolSize;
+    native->calls = ir.calls;
     native->code = memory;
     native->codeSize = mapped;
     native->codeLength = count * sizeof(uint32_t);
@@ -57,8 +58,9 @@ void native_udo_compile(CSOUND *csound, INSTRTXT *instr) {
   }
   if (dump) {
     if (memory != NULL) {
-      csound->Message(csound, "NATIVE-UDO %s compiled: %d instructions\n",
-                      info->name, (int)count);
+      csound->Message(csound, "NATIVE-UDO %s compiled: %d instructions, "
+                      "%d opcode calls\n",
+                      info->name, (int)count, (int)ir.calls);
       native_ir_dump(csound, &ir);
     } else {
       csound->Message(csound, "NATIVE-UDO %s interpreted: %s\n", info->name,

@@ -2852,31 +2852,51 @@ static void udo_pass_cycles(CSOUND *csound, INSDS *ip, int32_t cycles,
                             const UDO_WALK *up);
 
 #ifdef USE_NATIVE_UDO
-/* Run samples start to end - 1 of a one-sample local block with compiled code.
-   Returns 0, having changed nothing, if the interpreter must run them. */
-static int32_t run_native_udo(CSOUND *csound, UOPCODE *p, int32_t start,
-                              int32_t end)
+/* Compiled code that can run this call's one-sample local blocks, or NULL. */
+static const NATIVE_UDO *find_native_udo(CSOUND *csound, const UOPCODE *p)
 {
-  INSDS *ip = p->ip;
+  const INSDS *ip = p->ip;
   const NATIVE_UDO *native = p->buf->opcode_info->native;
   if (native == NULL || ip->ksmps != 1 || csound->csdebug_data != NULL ||
       ip->nxtp == NULL || !ATOMIC_GET8(ip->actflg))
-    return 0;
+    return NULL;
   /* A note keeps its own template after the UDO is redefined. */
   while (native != NULL && native->instr != ip->instr)
     native = native->next;
   if (native == NULL || native->poolSize != ip->instr->varPool->poolSize)
-    return 0;
+    return NULL;
   for (const UDO_OUTPUT_SNAPSHOT *snapshot = p->output_snapshots;
        snapshot != NULL; snapshot = snapshot->next)
     if (snapshot->active)
-      return 0;
-  if (end <= start)
-    end = start + 1; /* the interpreter always runs one local block */
-  if (native->fn(ip->lclbas, p->ar, (uint64_t)start, (uint64_t)end) != 0)
-    return 0;
-  ip->kcounter += (uint64_t)(end - start);
-  return 1;
+      return NULL;
+  return native;
+}
+
+/* Run samples from *sample to end - 1. If the status is not NATIVE_UDO_DONE,
+   *sample is the one that is still unfinished. */
+static int32_t run_native_udo(CSOUND *csound, UOPCODE *p,
+                              const NATIVE_UDO *native, int32_t *sample,
+                              int32_t end, int32_t *error)
+{
+  INSDS *ip = p->ip;
+  if (end <= *sample)
+    end = *sample + 1; /* the interpreter always runs one local block */
+  NATIVE_UDO_FRAME frame = {
+    csound, p, ip, ip->lclbas, p->ar, (uint64_t)*sample, (uint64_t)end,
+    (uint64_t)csound->inchnls * sizeof(cs_float), OK};
+  int32_t status;
+  if (native->calls) {
+    OPCODE_EXECUTION execution;
+    opcode_execution_enter(csound, &execution, OPCODE_PERF, ip, NULL);
+    status = native->fn(&frame);
+    opcode_execution_leave(&execution);
+  } else {
+    status = native->fn(&frame);
+    ip->kcounter += (uint64_t)(end - *sample);
+  }
+  *sample = (int32_t)frame.sample;
+  *error = frame.error;
+  return status;
 }
 #endif
 
@@ -2922,9 +2942,26 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
     this_instr->ksmps_no_end = 0;
     ofs = start;
 #ifdef USE_NATIVE_UDO
-    if (!run_native_udo(csound, p, start, g_ksmps))
+    const NATIVE_UDO *native = find_native_udo(csound, p);
 #endif
     do {
+#ifdef USE_NATIVE_UDO
+      if (native != NULL) {
+        int32_t error;
+        int32_t status = run_native_udo(csound, p, native, &ofs, g_ksmps,
+                                        &error);
+        if (status == NATIVE_UDO_DONE)
+          break;
+        if (error > 0 && p->ip != NULL)
+          return error;
+        /* The interpreter finishes the sample, and the block with it: an
+           opcode that jumped is likely to jump at the next sample too. */
+        native = NULL;
+        opstart = status == NATIVE_UDO_RESUME && p->ip != NULL ?
+          this_instr->pds->nxtp : NULL;
+        goto run_chain;
+      }
+#endif
       this_instr->kcounter++; /* kcounter needs to be incremented BEFORE perf */
       /* copy inputs */
       current = inm->in_arg_pool->head;
@@ -2990,7 +3027,11 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
       }
 
       /* run each opcode */
-      if ((opstart = this_instr->nxtp) != NULL) {
+      opstart = this_instr->nxtp;
+#ifdef USE_NATIVE_UDO
+    run_chain:
+#endif
+      if (opstart != NULL) {
         OPCODE_EXECUTION execution;
         int32_t error = OK;
         opcode_execution_enter(csound, &execution, OPCODE_PERF, this_instr, NULL);

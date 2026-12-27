@@ -32,16 +32,35 @@ enum {
   NATIVE_UDO_NO_MEMORY = 2 /* tests: executable memory cannot be had */
 };
 
-/* Runs samples start to end - 1 (at least one). Returns 0 when it ran, or 1,
-   having changed nothing, when the interpreter must run this block. */
-typedef int32_t (*NATIVE_UDO_FN)(cs_float *lclbas, cs_float **ar,
-                                 uint64_t start, uint64_t end);
+/* What compiled code needs from one call. Its layout is known to that code. */
+typedef struct {
+  CSOUND *csound;
+  UOPCODE *udo;
+  INSDS *ip;
+  cs_float *lclbas;
+  cs_float **ar;     /* the caller's arguments */
+  uint64_t sample;   /* in: the first to run. out: the last one started */
+  uint64_t end;      /* must be above sample */
+  uint64_t spinStep; /* bytes of spin in one sample */
+  int32_t error;     /* what the failing opcode returned */
+} NATIVE_UDO_FRAME;
+
+enum {
+  NATIVE_UDO_DONE = 0,
+  /* An opcode moved ip->pds or stopped the instance. The interpreter must
+     finish this sample, from ip->pds->nxtp on. */
+  NATIVE_UDO_RESUME = 1,
+  NATIVE_UDO_ERROR = 2 /* an opcode failed, which ends this sample's chain */
+};
+typedef int32_t (*NATIVE_UDO_FN)(NATIVE_UDO_FRAME *frame);
 
 /* Code for one UDO template. Offsets in it hold for that template only. */
 typedef struct native_udo {
   struct native_udo *next;
   const INSTRTXT *instr;
   int32_t poolSize;
+  int32_t calls;     /* it calls opcodes, and keeps kcounter, spin and spout
+                        up to date for them */
   NATIVE_UDO_FN fn;
   void *code;
   size_t codeSize;   /* bytes mapped */

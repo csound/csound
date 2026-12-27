@@ -22,12 +22,13 @@
 #include "aops.h"
 #include "csound_standard_types.h"
 #include "entry.h"
+#include "interlocks.h"
 #include "ugens6.h"
 #include <math.h>
 #include <stdarg.h>
 #include <stddef.h>
 
-#define MAX_VALUES 512
+#define MAX_VALUES 2048
 
 enum { KERNEL_BINARY, KERNEL_COMPARE, KERNEL_LOGIC, KERNEL_NOT, KERNEL_MOVE,
        KERNEL_DOWNSAMP, KERNEL_INTERP, KERNEL_BRANCH };
@@ -103,7 +104,6 @@ static int32_t add_value(CSOUND *csound, NIR *ir, NIR_KIND kind,
   memset(value, 0, sizeof(*value));
   value->kind = kind;
   value->isBool = isBool;
-  value->loadArg = -1;
   value->name = name;
   value->first = value->last = value->reg = -1;
   return ir->valueCount++;
@@ -136,51 +136,36 @@ static int32_t memory_value(CSOUND *csound, NIR *ir, int32_t offset,
   return value;
 }
 
-/* The value an argument names, or -1 with a reason. */
-static int32_t argument_value(CSOUND *csound, NIR *ir, const TEXT *op,
-                              const ARG *arg, int32_t isBool) {
-  const char *name = op->oentry->opname;
+/* The value an argument names, or -1 if it is not a scalar local or a finite
+   constant. */
+static int32_t argument_value(CSOUND *csound, NIR *ir, const ARG *arg,
+                              int32_t isBool) {
   if (arg == NULL || arg->argPtr == NULL || arg->structPath != NULL)
-    goto unsupported;
+    return -1;
   if (arg->type == ARG_CONSTANT) {
     const CS_VAR_MEM *constant = arg->argPtr;
-    if (isBool || !isfinite(constant->value))
-      goto unsupported;
-    return constant_value(csound, ir, constant->value);
+    return isBool || !isfinite(constant->value)
+               ? -1 : constant_value(csound, ir, constant->value);
   }
-  if (arg->type == ARG_LOCAL) {
-    const CS_VARIABLE *var = arg->argPtr;
-    const CS_TYPE *type = var->varType;
-    int32_t matches =
-        isBool ? type == &CS_VAR_TYPE_B || type == &CS_VAR_TYPE_b
-               : type == &CS_VAR_TYPE_A || type == &CS_VAR_TYPE_K ||
-                 type == &CS_VAR_TYPE_I || type == &CS_VAR_TYPE_R;
-    if (!matches) {
-      native_ir_reject(ir, "%s uses %s, which is not a scalar number", name,
-                       var->varName);
-      return -1;
-    }
-    return memory_value(csound, ir,
-                        var->memBlockIndex * (int32_t)sizeof(cs_float),
-                        isBool, var->varName);
-  }
-unsupported:
-  native_ir_reject(ir, "%s has an argument that is not a local or constant",
-                   name);
-  return -1;
+  if (arg->type != ARG_LOCAL)
+    return -1;
+  const CS_VARIABLE *var = arg->argPtr;
+  const CS_TYPE *type = var->varType;
+  if (isBool ? type != &CS_VAR_TYPE_B && type != &CS_VAR_TYPE_b
+             : type != &CS_VAR_TYPE_A && type != &CS_VAR_TYPE_K &&
+               type != &CS_VAR_TYPE_I && type != &CS_VAR_TYPE_R)
+    return -1;
+  return memory_value(csound, ir,
+                      var->memBlockIndex * (int32_t)sizeof(cs_float), isBool,
+                      var->varName);
 }
 
-static int32_t written_value(CSOUND *csound, NIR *ir, const TEXT *op,
-                             int32_t isBool) {
-  if (op->outArgCount != 1) {
-    native_ir_reject(ir, "%s has %d results", op->oentry->opname,
-                     (int)op->outArgCount);
-    return -1;
-  }
-  int32_t value = argument_value(csound, ir, op, op->outArgs, isBool);
-  if (value >= 0)
-    ir->values[value].written = 1;
-  return value;
+static int32_t reject_argument(NIR *ir, const char *op, const ARG *arg) {
+  const char *name = "an argument";
+  if (arg->argPtr != NULL && (arg->type == ARG_LOCAL || arg->type == ARG_GLOBAL))
+    name = ((const CS_VARIABLE *)arg->argPtr)->varName;
+  return native_ir_reject(ir, "%s uses %s, which is not a local scalar number",
+                          op, name);
 }
 
 static int32_t is_label(const TEXT *op) {
@@ -192,113 +177,147 @@ static int32_t is_end(const TEXT *op) {
          !strcmp(op->oentry->opname, "endop");
 }
 
-/* Number of the label with this name after from, or -1. A repeated name binds
-   to its first definition, as find_label_mem_offset does. */
-static int32_t forward_label(const INSTRTXT *instr, const OPTXT *from,
-                             const char *name) {
-  int32_t number = 0, passed = 0;
+/* Number of the label with this name, or -1. A repeated name binds to its
+   first definition, as find_label_mem_offset does. */
+static int32_t find_label(const INSTRTXT *instr, const char *name) {
+  int32_t number = 0;
   for (const OPTXT *op = instr->nxtop; op != NULL; op = op->nxtop) {
-    if (op == from)
-      passed = 1;
     if (op->t.oentry == NULL || !is_label(&op->t))
       continue;
     if (!strcmp(op->t.opcod, name))
-      return passed ? number : -1;
+      return number;
     number++;
   }
   return -1;
 }
 
-static int32_t lower(CSOUND *csound, NIR *ir, const INSTRTXT *instr,
-                     const OPTXT *node, int32_t stateOffset) {
-  const TEXT *op = &node->t;
+/* One step of interp, in its order. */
+static void lower_interp(CSOUND *csound, NIR *ir, int32_t dst, int32_t x,
+                         int32_t stateOffset) {
+  int32_t prev = memory_value(
+      csound, ir, stateOffset + (int32_t)offsetof(INTERP, prev), 0,
+      "(interp prev)");
+  int32_t init = memory_value(
+      csound, ir, stateOffset + (int32_t)offsetof(INTERP, init_k), 1,
+      "(interp init_k)");
+  int32_t from = add_value(csound, ir, NIR_TEMPORARY, 0, NULL);
+  int32_t step = add_value(csound, ir, NIR_TEMPORARY, 0, NULL);
+  int32_t started = ir->labelCount++;
+  emit(csound, ir, NIR_JUMP_IF_NOT, NIR_BLOCK, -1, init, -1, started);
+  emit(csound, ir, NIR_NOT, NIR_BLOCK, init, init, -1, -1); /* it was set */
+  emit(csound, ir, NIR_MOVE, NIR_BLOCK, prev, x, -1, -1);
+  emit(csound, ir, NIR_LABEL, NIR_BLOCK, -1, -1, -1, started);
+  emit(csound, ir, NIR_FINITE_OR, NIR_SAMPLE, from, prev, x, -1);
+  emit(csound, ir, NIR_SUB, NIR_SAMPLE, step, x, from, -1);
+  emit(csound, ir, NIR_ADD, NIR_SAMPLE, dst, from, step, -1);
+  emit(csound, ir, NIR_MOVE, NIR_BLOCK, prev, x, -1, -1);
+}
+
+/* Returns 0, having emitted nothing, if there is no native version of this
+   opcode or not for these arguments. */
+static int32_t lower_native(CSOUND *csound, NIR *ir, const INSTRTXT *instr,
+                            const TEXT *op, int32_t stateOffset) {
   const ARG *a = op->inArgs, *b = a != NULL ? a->next : NULL;
   size_t i;
   for (i = 0; i < sizeof(kernels) / sizeof(kernels[0]); i++)
     if (kernels[i].perf == op->oentry->perf)
       break;
   if (i == sizeof(kernels) / sizeof(kernels[0]))
-    return native_ir_reject(ir, "%s is not supported", op->oentry->opname);
+    return 0;
 
+  int32_t kernel = kernels[i].kernel, dst = -1, x = -1, y = -1;
   NIR_OP code = kernels[i].op;
-  NIR_RATE rate = kernels[i].rate;
-  int32_t dst = -1, x = -1, y = -1;
-  switch (kernels[i].kernel) {
-  case KERNEL_BINARY:
-  case KERNEL_COMPARE:
-  case KERNEL_LOGIC: {
-    int32_t logic = kernels[i].kernel == KERNEL_LOGIC;
-    if (op->inArgCount != 2)
-      return native_ir_reject(ir, "%s has %d inputs", op->oentry->opname,
-                              (int)op->inArgCount);
-    if ((x = argument_value(csound, ir, op, a, logic)) < 0 ||
-        (y = argument_value(csound, ir, op, b, logic)) < 0)
-      return 0;
-    /* The interpreter warns when it divides by zero. */
-    if (code == NIR_DIV && (ir->values[y].kind != NIR_CONSTANT ||
-                            ir->values[y].number == FL(0.0)))
-      return native_ir_reject(ir, "%s does not divide by a non-zero constant",
-                              op->oentry->opname);
-    dst = written_value(csound, ir, op, kernels[i].kernel != KERNEL_BINARY);
-    if (dst < 0)
-      return 0;
-    emit(csound, ir, code, rate, dst, x, y, -1);
-    return 1;
-  }
-  case KERNEL_NOT:
-    if ((x = argument_value(csound, ir, op, a, 1)) < 0 ||
-        (dst = written_value(csound, ir, op, 1)) < 0)
-      return 0;
-    emit(csound, ir, code, rate, dst, x, -1, -1);
-    return 1;
-  case KERNEL_MOVE:
-    if (op->inArgCount != 1)
-      return native_ir_reject(ir, "%s has %d inputs", op->oentry->opname,
-                              (int)op->inArgCount);
-    /* fall through */
-  case KERNEL_DOWNSAMP: /* a block of one has only one sample to read */
-    if ((x = argument_value(csound, ir, op, a, 0)) < 0 ||
-        (dst = written_value(csound, ir, op, 0)) < 0)
-      return 0;
-    emit(csound, ir, code, rate, dst, x, -1, -1);
-    return 1;
-  case KERNEL_INTERP: {
-    if ((x = argument_value(csound, ir, op, a, 0)) < 0 ||
-        (dst = written_value(csound, ir, op, 0)) < 0)
-      return 0;
-    /* One step of interp, in its order. Until init_k has been used, the
-       interpreter runs the block. */
-    int32_t prev = memory_value(
-        csound, ir, stateOffset + (int32_t)offsetof(INTERP, prev), 0,
-        "(interp prev)");
-    ir->values[prev].written = 1;
-    ir->guards = grow(csound, ir->guards, ir->guardCount, &ir->guardSpace,
-                      sizeof(int32_t));
-    ir->guards[ir->guardCount++] =
-        stateOffset + (int32_t)offsetof(INTERP, init_k);
-    int32_t from = add_value(csound, ir, NIR_TEMPORARY, 0, NULL);
-    int32_t step = add_value(csound, ir, NIR_TEMPORARY, 0, NULL);
-    emit(csound, ir, NIR_FINITE_OR, rate, from, prev, x, -1);
-    emit(csound, ir, NIR_SUB, rate, step, x, from, -1);
-    emit(csound, ir, NIR_ADD, rate, dst, from, step, -1);
-    emit(csound, ir, NIR_MOVE, rate, prev, x, -1, -1);
-    return 1;
-  }
-  default: { /* KERNEL_BRANCH */
+  if (kernel == KERNEL_BRANCH) {
     if (code != NIR_JUMP) {
-      if ((x = argument_value(csound, ir, op, a, 1)) < 0)
+      if ((x = argument_value(csound, ir, a, 1)) < 0)
         return 0;
       a = b;
     }
-    if (a == NULL || a->type != ARG_LABEL)
-      return native_ir_reject(ir, "%s has no label", op->oentry->opname);
-    int32_t label = forward_label(instr, node, a->argPtr);
+    int32_t label =
+        a != NULL && a->type == ARG_LABEL ? find_label(instr, a->argPtr) : -1;
     if (label < 0)
-      return native_ir_reject(ir, "%s jumps backwards", op->oentry->opname);
-    emit(csound, ir, code, rate, -1, x, -1, label);
+      return 0;
+    emit(csound, ir, code, NIR_BLOCK, -1, x, -1, label);
     return 1;
   }
+
+  int32_t two = kernel == KERNEL_BINARY || kernel == KERNEL_COMPARE ||
+                kernel == KERNEL_LOGIC;
+  int32_t boolIn = kernel == KERNEL_LOGIC || kernel == KERNEL_NOT;
+  int32_t boolOut = boolIn || kernel == KERNEL_COMPARE;
+  if (op->outArgCount != 1 ||
+      /* downsamp takes an option that a block of one makes no use of */
+      (op->inArgCount != (two ? 2 : 1) && kernel != KERNEL_DOWNSAMP &&
+       kernel != KERNEL_INTERP))
+    return 0;
+  if ((x = argument_value(csound, ir, a, boolIn)) < 0 ||
+      (two && (y = argument_value(csound, ir, b, boolIn)) < 0))
+    return 0;
+  /* The interpreter warns when it divides by zero. */
+  if (code == NIR_DIV && (ir->values[y].kind != NIR_CONSTANT ||
+                          ir->values[y].number == FL(0.0)))
+    return 0;
+  if ((dst = argument_value(csound, ir, op->outArgs, boolOut)) < 0)
+    return 0;
+  if (kernel == KERNEL_INTERP)
+    lower_interp(csound, ir, dst, x, stateOffset);
+  else
+    emit(csound, ir, code, kernels[i].rate, dst, x, y, -1);
+  return 1;
+}
+
+/* Keep in memory what an opcode can reach through its arguments. Returns 1 if
+   there is audio among them. */
+static int32_t expose(CSOUND *csound, NIR *ir, const ARG *arg) {
+  int32_t audio = 0;
+  for (; arg != NULL; arg = arg->next) {
+    int32_t value = argument_value(csound, ir, arg, 0);
+    if (value < 0)
+      value = argument_value(csound, ir, arg, 1);
+    if (value < 0)
+      continue;
+    ir->values[value].exposed = 1;
+    if (arg->type == ARG_LOCAL &&
+        ((const CS_VARIABLE *)arg->argPtr)->varType == &CS_VAR_TYPE_A)
+      audio = 1;
   }
+  return audio;
+}
+
+/* Any other opcode runs as it does in the interpreter. */
+static int32_t lower_call(CSOUND *csound, NIR *ir, const INSTRTXT *instr,
+                          const TEXT *op, int32_t stateOffset) {
+  /* the size of its block is not known until it is defined */
+  if (op->oentry->flags & UNDEFINED)
+    return native_ir_reject(ir, "%s is not defined yet", op->oentry->opname);
+  int32_t audio = expose(csound, ir, op->inArgs);
+  audio |= expose(csound, ir, op->outArgs);
+  emit(csound, ir, NIR_CALL, audio ? NIR_SAMPLE : NIR_BLOCK, -1, -1, -1,
+       stateOffset);
+  ir->calls++;
+  if (op->oentry->perf == (SUBR)reinit)
+    ir->reinit = 1;
+  for (const ARG *arg = op->inArgs; arg != NULL; arg = arg->next) {
+    if (arg->type != ARG_LABEL)
+      continue;
+    int32_t label = find_label(instr, arg->argPtr);
+    if (label < 0)
+      return native_ir_reject(ir, "%s has no label", op->oentry->opname);
+    emit(csound, ir, NIR_MAY_JUMP, NIR_BLOCK, -1, -1, -1, label);
+  }
+  return 1;
+}
+
+/* An opcode that only runs at init can still keep a pointer to a variable, for
+   another opcode or a host to use later. */
+static void lower_init_only(CSOUND *csound, NIR *ir, const TEXT *op) {
+  const char *name = op->oentry->opname;
+  if (!strcmp(name, "xin") || !strcmp(name, "xout") ||
+      !strcmp(name, "setksmps") || !strcmp(name, "init") ||
+      !strncmp(name, "init.", 5))
+    return;
+  expose(csound, ir, op->inArgs);
+  expose(csound, ir, op->outArgs);
 }
 
 /* Bind xin's locals to the caller's inputs. They are read before the body. */
@@ -310,21 +329,18 @@ static int32_t lower_inputs(CSOUND *csound, NIR *ir, const OPCODINFO *info,
     if (type == NULL || arg == NULL)
       return native_ir_reject(ir, "xin does not match the inputs");
     int32_t before = ir->valueCount;
-    int32_t local = argument_value(csound, ir, xin, arg, 0);
+    int32_t local = argument_value(csound, ir, arg, 0);
     if (local < 0)
-      return 0;
+      return reject_argument(ir, "xin", arg);
     if (ir->valueCount == before || ir->values[local].kind != NIR_MEMORY)
       return native_ir_reject(ir, "xin repeats a variable");
-    int32_t slot = info->outchns + i;
-    if (type->varType == &CS_VAR_TYPE_A) {
-      ir->values[local].written = 1;
-      emit(csound, ir, NIR_LOAD_INPUT, NIR_SAMPLE, local, -1, -1, slot);
-    } else if (type->varType == &CS_VAR_TYPE_K) {
-      ir->values[local].loadArg = slot;
-    } else if (type->varType != &CS_VAR_TYPE_I) {
+    if (type->varType == &CS_VAR_TYPE_A || type->varType == &CS_VAR_TYPE_K)
+      emit(csound, ir, NIR_LOAD_INPUT,
+           type->varType == &CS_VAR_TYPE_A ? NIR_SAMPLE : NIR_BLOCK, local, -1,
+           -1, info->outchns + i);
+    else if (type->varType != &CS_VAR_TYPE_I) /* copied to its local at init */
       return native_ir_reject(ir, "input %d is not a scalar number",
                               (int)i + 1);
-    } /* an i-rate input was copied to its local at init */
     type = type->next;
     arg = arg->next;
   }
@@ -343,69 +359,18 @@ static int32_t lower_outputs(CSOUND *csound, NIR *ir, const OPCODINFO *info,
         type->varType != &CS_VAR_TYPE_I)
       return native_ir_reject(ir, "output %d is not a scalar number",
                               (int)i + 1);
-    /* The caller's tail copies k-rate and i-rate outputs from memory. */
+    int32_t value = argument_value(csound, ir, arg, 0);
     if (type->varType == &CS_VAR_TYPE_A) {
-      int32_t value = argument_value(csound, ir, xout, arg, 0);
       if (value < 0)
-        return 0;
+        return reject_argument(ir, "xout", arg);
       emit(csound, ir, NIR_STORE_OUTPUT, NIR_SAMPLE, -1, value, -1, i);
+    } else if (value >= 0) { /* the caller's tail copies it from memory */
+      ir->values[value].output = 1;
     }
     type = type->next;
     arg = arg->next;
   }
   return 1;
-}
-
-/* A k-rate input is copied from the caller for every sample. If the body
-   writes it, keep the caller's value apart and copy it at the top. */
-static void restore_written_inputs(CSOUND *csound, NIR *ir) {
-  int32_t count = ir->valueCount, moves = 0;
-  for (int32_t i = 0; i < count; i++) {
-    if (ir->values[i].loadArg < 0 || !ir->values[i].written)
-      continue;
-    int32_t argument =
-        add_value(csound, ir, NIR_ARGUMENT, 0, ir->values[i].name);
-    ir->values[argument].loadArg = ir->values[i].loadArg;
-    emit(csound, ir, NIR_MOVE, NIR_BLOCK, i, argument, -1, -1);
-    NIR_INSTR move = ir->code[ir->codeCount - 1];
-    memmove(&ir->code[moves + 1], &ir->code[moves],
-            (size_t)(ir->codeCount - 1 - moves) * sizeof(NIR_INSTR));
-    ir->code[moves++] = move;
-  }
-}
-
-/* Compiler temporaries (#names) need no memory if every path that reads one
-   has written it in the same sample. Jumps only go forward, so one pass
-   finds the ones that qualify. */
-static void find_temporaries(CSOUND *csound, NIR *ir) {
-  size_t size = (size_t)ir->valueCount;
-  uint8_t *state = csound->Calloc(csound, size * (size_t)(ir->labelCount + 1));
-  uint8_t *stale = csound->Calloc(csound, size);
-  uint8_t *labels = state + size;
-  memset(labels, 1, size * (size_t)ir->labelCount);
-  for (int32_t i = 0; i < ir->codeCount; i++) {
-    const NIR_INSTR *in = &ir->code[i];
-    if (in->a >= 0 && !state[in->a]) stale[in->a] = 1;
-    if (in->b >= 0 && !state[in->b]) stale[in->b] = 1;
-    if (in->dst >= 0) state[in->dst] = 1;
-    if (in->op < NIR_LABEL) continue;
-    uint8_t *label = labels + size * (size_t)in->arg;
-    for (size_t v = 0; v < size; v++) {
-      if (in->op == NIR_LABEL) state[v] &= label[v];
-      else label[v] &= state[v];
-    }
-    if (in->op == NIR_JUMP) /* nothing falls through to restrict what follows */
-      memset(state, 1, size);
-  }
-  for (int32_t i = 0; i < ir->valueCount; i++) {
-    NIR_VALUE *value = &ir->values[i];
-    if (value->kind == NIR_MEMORY && value->name != NULL &&
-        value->name[0] == '#' && value->written && value->loadArg < 0 &&
-        !stale[i])
-      value->kind = NIR_TEMPORARY;
-  }
-  csound->Free(csound, stale);
-  csound->Free(csound, state);
 }
 
 static void find_ranges(NIR *ir) {
@@ -418,8 +383,83 @@ static void find_ranges(NIR *ir) {
       if (value->first < 0) value->first = i;
       value->last = i;
       if (j < 2) value->uses++;
+      else value->defs++;
     }
   }
+}
+
+/* Mark the values that some path reads before writing them in the same
+   sample. Loops need repeated passes until the labels settle. */
+static void find_stale(CSOUND *csound, const NIR *ir, uint8_t *stale) {
+  size_t size = (size_t)ir->valueCount;
+  uint8_t *state = csound->Calloc(csound, size * (size_t)(ir->labelCount + 1));
+  uint8_t *labels = state + size;
+  memset(labels, 1, size * (size_t)ir->labelCount);
+  int32_t settled, changed = 1;
+  do {
+    settled = !changed;
+    changed = 0;
+    memset(state, 0, size);
+    for (int32_t i = 0; i < ir->codeCount; i++) {
+      const NIR_INSTR *in = &ir->code[i];
+      if (settled && in->a >= 0 && !state[in->a]) stale[in->a] = 1;
+      if (settled && in->b >= 0 && !state[in->b]) stale[in->b] = 1;
+      if (in->dst >= 0) state[in->dst] = 1;
+      if (in->op < NIR_LABEL) continue;
+      uint8_t *label = labels + size * (size_t)in->arg;
+      for (size_t v = 0; v < size; v++) {
+        if (in->op == NIR_LABEL) {
+          state[v] &= label[v];
+        } else if (label[v] && !state[v]) {
+          label[v] = 0;
+          changed = 1;
+        }
+      }
+      if (in->op == NIR_JUMP) /* nothing falls through to what follows */
+        memset(state, 1, size);
+    }
+  } while (!settled);
+  csound->Free(csound, state);
+}
+
+/* Decide where each value lives. Compiler temporaries (#names) need no memory
+   if they are written before they are read, and if no call or loop comes
+   between: the interpreter can take over after a call. */
+static void place_values(CSOUND *csound, NIR *ir) {
+  enum { PASSED = 1, LOOPED = 2 };
+  uint8_t *labels = csound->Calloc(csound, (size_t)ir->labelCount + 1);
+  uint8_t *stale = csound->Calloc(csound, (size_t)ir->valueCount + 1);
+  find_stale(csound, ir, stale);
+  for (int32_t i = 0; i < ir->codeCount; i++) {
+    const NIR_INSTR *in = &ir->code[i];
+    if (in->op == NIR_LABEL)
+      labels[in->arg] = PASSED;
+    else if (in->op > NIR_LABEL && labels[in->arg])
+      labels[in->arg] = LOOPED; /* a jump back to it */
+  }
+  for (int32_t v = 0; v < ir->valueCount; v++) {
+    NIR_VALUE *value = &ir->values[v];
+    if (value->kind != NIR_MEMORY)
+      continue;
+    int32_t temporary = value->name != NULL && value->name[0] == '#' &&
+                        value->defs > 0 && !stale[v] && !value->exposed &&
+                        !value->output;
+    for (int32_t i = value->first + 1; temporary && i < value->last; i++)
+      if (ir->code[i].op == NIR_CALL ||
+          (ir->code[i].op == NIR_LABEL && labels[ir->code[i].arg] == LOOPED))
+        temporary = 0;
+    if (temporary)
+      value->kind = NIR_TEMPORARY;
+    else
+      value->inMemory = value->exposed || ir->reinit;
+  }
+  csound->Free(csound, stale);
+  csound->Free(csound, labels);
+}
+
+int32_t native_ir_hoisted(const NIR *ir, const NIR_INSTR *in) {
+  return in->op == NIR_LOAD_INPUT && in->rate == NIR_BLOCK && !ir->calls &&
+         ir->values[in->dst].defs == 1;
 }
 
 int32_t native_ir_build(CSOUND *csound, NIR *ir, INSTRTXT *instr) {
@@ -461,28 +501,25 @@ int32_t native_ir_build(CSOUND *csound, NIR *ir, INSTRTXT *instr) {
        node = node->nxtop) {
     if (is_label(&node->t))
       emit(csound, ir, NIR_LABEL, NIR_BLOCK, -1, -1, -1, label++);
-    else if (node->t.oentry->perf != NULL &&
-             !lower(csound, ir, instr, node, stateOffset))
+    else if (node->t.oentry->perf == NULL)
+      lower_init_only(csound, ir, &node->t);
+    else if (!lower_native(csound, ir, instr, &node->t, stateOffset) &&
+             !lower_call(csound, ir, instr, &node->t, stateOffset))
       return 0;
     stateOffset += (int32_t)node->t.oentry->dsblksiz;
   }
-  if (!lower_outputs(csound, ir, info, xout))
+  if (!lower_outputs(csound, ir, info, xout) || ir->reason[0] != '\0')
     return 0;
-  restore_written_inputs(csound, ir);
-  if (ir->reason[0] != '\0')
-    return 0;
-  find_temporaries(csound, ir);
   find_ranges(ir);
+  place_values(csound, ir);
   return 1;
 }
 
 void native_ir_free(CSOUND *csound, NIR *ir) {
   csound->Free(csound, ir->values);
   csound->Free(csound, ir->code);
-  csound->Free(csound, ir->guards);
   ir->values = NULL;
   ir->code = NULL;
-  ir->guards = NULL;
 }
 
 static void dump_value(CSOUND *csound, const NIR *ir, int32_t index) {
@@ -493,14 +530,14 @@ static void dump_value(CSOUND *csound, const NIR *ir, int32_t index) {
   else
     csound->Message(csound, " v%d%s%s%s", (int)index,
                     value->name ? ":" : "", value->name ? value->name : "",
-                    value->kind == NIR_ARGUMENT ? "(caller)" : "");
+                    value->inMemory ? "[memory]" : "");
 }
 
 void native_ir_dump(CSOUND *csound, const NIR *ir) {
   static const char *names[] = {
       "move", "add", "sub", "mul", "div", "finite_or", "gt", "ge", "lt", "le",
-      "eq", "ne", "and", "or", "not", "load_input", "store_output", "label",
-      "jump", "jump_if", "jump_if_not"};
+      "eq", "ne", "and", "or", "not", "load_input", "store_output", "call",
+      "label", "may_jump", "jump", "jump_if", "jump_if_not"};
   for (int32_t i = 0; i < ir->codeCount; i++) {
     const NIR_INSTR *in = &ir->code[i];
     csound->Message(csound, "  %-6s %s",

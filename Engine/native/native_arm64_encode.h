@@ -37,7 +37,6 @@ enum { A64_EQ = 0, A64_NE = 1, A64_LO = 3, A64_MI = 4, A64_VC = 7,
 #define A64_FMUL(d, n, m) A64_3(0x1E600800u, m, n, d)
 #define A64_FDIV(d, n, m) A64_3(0x1E601800u, m, n, d)
 #define A64_FMOV(d, n) A64_3(0x1E604000u, 0, n, d)
-#define A64_FMOV_X(d, xn) A64_3(0x9E670000u, 0, xn, d)
 #define A64_FCMP(n, m) A64_3(0x1E602000u, m, n, 0)
 #define A64_FCSEL(d, n, m, cond) \
   (A64_3(0x1E600C00u, m, n, d) | (uint32_t)(cond) << 12)
@@ -51,6 +50,10 @@ enum { A64_EQ = 0, A64_NE = 1, A64_LO = 3, A64_MI = 4, A64_VC = 7,
 #define A64_LDR_W(t, n, off) A64_MEM(0xB9400000u, t, n, (off) / 4)
 #define A64_STR_W(t, n, off) A64_MEM(0xB9000000u, t, n, (off) / 4)
 #define A64_LDR_X(t, n, off) A64_MEM(0xF9400000u, t, n, (off) / 8)
+#define A64_STR_X(t, n, off) A64_MEM(0xF9000000u, t, n, (off) / 8)
+#define A64_LDRB_W(t, n, off) A64_MEM(0x39400000u, t, n, off)
+/* OFF is in instructions from the load. */
+#define A64_LDR_D_LITERAL(t, off) (0x5C000000u | A64_IMM19(off) | (uint32_t)(t))
 #define A64_LDR_D_X(t, n, m) A64_3(0xFC606800u, m, n, t)
 #define A64_STR_D_X(t, n, m) A64_3(0xFC206800u, m, n, t)
 #define A64_LDR_W_X(t, n, m) A64_3(0xB8606800u, m, n, t)
@@ -58,12 +61,12 @@ enum { A64_EQ = 0, A64_NE = 1, A64_LO = 3, A64_MI = 4, A64_VC = 7,
 #define A64_LDR_X_X(t, n, m) A64_3(0xF8606800u, m, n, t)
 #define A64_LDR_D_LSL3(t, n, m) A64_3(0xFC607800u, m, n, t)
 #define A64_STR_D_LSL3(t, n, m) A64_3(0xFC207800u, m, n, t)
-#define A64_STP_D(t, t2, n, off) \
-  (A64_3(0x6D000000u, 0, n, t) | (uint32_t)(t2) << 10 | \
-   (uint32_t)((off) / 8) << 15)
-#define A64_LDP_D(t, t2, n, off) \
-  (A64_3(0x6D400000u, 0, n, t) | (uint32_t)(t2) << 10 | \
-   (uint32_t)((off) / 8) << 15)
+#define A64_PAIR(base, t, t2, n, off) \
+  (A64_3(base, 0, n, t) | (uint32_t)(t2) << 10 | (uint32_t)((off) / 8) << 15)
+#define A64_STP_D(t, t2, n, off) A64_PAIR(0x6D000000u, t, t2, n, off)
+#define A64_LDP_D(t, t2, n, off) A64_PAIR(0x6D400000u, t, t2, n, off)
+#define A64_STP_X(t, t2, n, off) A64_PAIR(0xA9000000u, t, t2, n, off)
+#define A64_LDP_X(t, t2, n, off) A64_PAIR(0xA9400000u, t, t2, n, off)
 
 /* General registers */
 #define A64_MOVZ(d, imm, shift) \
@@ -74,6 +77,8 @@ enum { A64_EQ = 0, A64_NE = 1, A64_LO = 3, A64_MI = 4, A64_VC = 7,
    (uint32_t)(d))
 #define A64_ADD_IMM(d, n, imm) A64_MEM(0x91000000u, d, n, imm)
 #define A64_SUB_IMM(d, n, imm) A64_MEM(0xD1000000u, d, n, imm)
+#define A64_ADD_X(d, n, m) A64_3(0x8B000000u, m, n, d)
+#define A64_MOV_X(d, m) A64_3(0xAA0003E0u, m, 0, d)
 #define A64_CMP_X(n, m) A64_3(0xEB00001Fu, m, n, 0)
 #define A64_CMP_W0(n) A64_3(0x7100001Fu, 0, n, 0)
 /* compare Wn with 0 if cond holds, otherwise set the flags to nzcv */
@@ -88,6 +93,8 @@ enum { A64_EQ = 0, A64_NE = 1, A64_LO = 3, A64_MI = 4, A64_VC = 7,
 #define A64_B_COND(cond, off) (0x54000000u | A64_IMM19(off) | (uint32_t)(cond))
 #define A64_CBZ_W(t, off) (0x34000000u | A64_IMM19(off) | (uint32_t)(t))
 #define A64_CBNZ_W(t, off) (0x35000000u | A64_IMM19(off) | (uint32_t)(t))
+#define A64_CBZ_X(t, off) (0xB4000000u | A64_IMM19(off) | (uint32_t)(t))
+#define A64_BLR(n) (0xD63F0000u | (uint32_t)(n) << 5)
 #define A64_RET 0xD65F03C0u
 
 #endif

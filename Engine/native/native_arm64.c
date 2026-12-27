@@ -20,26 +20,49 @@
 
 #include "native_ir.h"
 #include "native_arm64_encode.h"
+#include <stddef.h>
 
-/* Registers on entry: x0 lclbas, x1 argument pointers, x2 sample, x3 end.
-   d31 and x16 are scratch. The code makes no calls. */
-enum { LOCALS = 0, ARGS = 1, SAMPLE = 2, STOP = 3, STACK = 31,
-       SCRATCH_X = 16, SCRATCH_D = 31, FP_REGS = 31 };
+/* The frame is in x0 on entry. x16, x17 and d29 to d31 are scratch, and x18
+   belongs to the system. Code that calls opcodes keeps what it needs in
+   registers that calls preserve: x19 to x28, and d8 to d15 for values. */
+enum { FRAME = 19, LOCALS, ARGS, SAMPLE, STOP, ENGINE, INSTANCE, OPCODE, UDO,
+       SPIN_STEP,
+       FRAME_POINTER = 29, LINK_REGISTER = 30, STACK = 31,
+       SCRATCH_X = 16, SCRATCH_Y = 17, SCRATCH_A = 29, SCRATCH_B = 30,
+       SCRATCH_D = 31 };
+/* Code without calls uses the same names less this, so x0 to x4. */
+enum { LEAF_SHIFT = 19 };
+
+/* Registers in the order they are handed out. */
+enum { FP_REGS = 29, SAVED_FP_REGS = 8, GENERAL_REGS = 10 };
 static const uint8_t fp_order[FP_REGS] = {
-    0,  1,  2,  3,  4,  5,  6,  7,  16, 17, 18, 19, 20, 21, 22, 23,
-    24, 25, 26, 27, 28, 29, 30, 8,  9,  10, 11, 12, 13, 14, 15};
-static const uint8_t general_order[] = {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
-
-typedef struct {
-  CSOUND *csound;
-  uint32_t *code;
-  size_t count, space;
-} CODE;
+    0,  1,  2,  3,  4,  5,  6,  7,  16, 17, 18, 19, 20, 21, 22,
+    23, 24, 25, 26, 27, 28, 8,  9,  10, 11, 12, 13, 14, 15};
+static const uint8_t general_order[GENERAL_REGS] = {5, 6,  7,  8,  9,
+                                                    10, 11, 12, 13, 14};
 
 typedef struct {
   size_t at;
   int32_t label;
 } FIXUP;
+
+typedef struct {
+  CSOUND *csound;
+  NIR *ir;
+  uint32_t *code;
+  size_t count, space;
+  int32_t shift; /* what to subtract from FRAME to SPIN_STEP */
+  size_t *labels;
+  FIXUP *fixups;
+  size_t fixupCount, fixupSpace;
+} CODE;
+
+/* Labels after the IR's own: two exits, then one constant per value. */
+static int32_t error_exit(const CODE *out) { return out->ir->labelCount; }
+static int32_t resume_exit(const CODE *out) { return out->ir->labelCount + 1; }
+static int32_t constant_label(const CODE *out, int32_t value) {
+  return out->ir->labelCount + 2 + value;
+}
 
 static void put(CODE *out, uint32_t instruction) {
   if (out->count == out->space) {
@@ -50,83 +73,167 @@ static void put(CODE *out, uint32_t instruction) {
   out->code[out->count++] = instruction;
 }
 
-static void put_number(CODE *out, int32_t reg, uint64_t bits) {
-  put(out, A64_MOVZ(reg, bits & 0xFFFF, 0));
-  for (int32_t shift = 16; shift < 64; shift += 16)
-    if ((bits >> shift) & 0xFFFF)
-      put(out, A64_MOVK(reg, (bits >> shift) & 0xFFFF, shift));
+/* An instruction whose distance is filled in once the label is known. */
+static void put_to(CODE *out, uint32_t instruction, int32_t label) {
+  if (out->fixupCount == out->fixupSpace) {
+    out->fixupSpace = out->fixupSpace ? out->fixupSpace * 2 : 64;
+    out->fixups = out->csound->ReAlloc(out->csound, out->fixups,
+                                       out->fixupSpace * sizeof(FIXUP));
+  }
+  out->fixups[out->fixupCount++] = (FIXUP){out->count, label};
+  put(out, instruction);
 }
 
-static void put_local(CODE *out, const NIR_VALUE *value, int32_t store) {
-  int32_t t = value->reg, off = value->offset;
+static void put_number(CODE *out, int32_t reg, uint32_t number) {
+  put(out, A64_MOVZ(reg, number & 0xFFFF, 0));
+  if (number >> 16)
+    put(out, A64_MOVK(reg, number >> 16, 16));
+}
+
+/* Load or store a value's memory through register t. */
+static void put_local(CODE *out, const NIR_VALUE *value, int32_t t,
+                      int32_t store) {
+  int32_t off = value->offset, base = LOCALS - out->shift;
   if (off <= (value->isBool ? 4095 * 4 : 4095 * 8)) {
     if (value->isBool)
-      put(out, store ? A64_STR_W(t, LOCALS, off) : A64_LDR_W(t, LOCALS, off));
+      put(out, store ? A64_STR_W(t, base, off) : A64_LDR_W(t, base, off));
     else
-      put(out, store ? A64_STR_D(t, LOCALS, off) : A64_LDR_D(t, LOCALS, off));
+      put(out, store ? A64_STR_D(t, base, off) : A64_LDR_D(t, base, off));
     return;
   }
-  put_number(out, SCRATCH_X, (uint64_t)off);
+  int32_t index = value->isBool && t == SCRATCH_X ? SCRATCH_Y : SCRATCH_X;
+  put_number(out, index, (uint32_t)off);
   if (value->isBool)
-    put(out, store ? A64_STR_W_X(t, LOCALS, SCRATCH_X)
-                   : A64_LDR_W_X(t, LOCALS, SCRATCH_X));
+    put(out, store ? A64_STR_W_X(t, base, index) : A64_LDR_W_X(t, base, index));
   else
-    put(out, store ? A64_STR_D_X(t, LOCALS, SCRATCH_X)
-                   : A64_LDR_D_X(t, LOCALS, SCRATCH_X));
+    put(out, store ? A64_STR_D_X(t, base, index) : A64_LDR_D_X(t, base, index));
+}
+
+static void put_load(CODE *out, int32_t index, int32_t t) {
+  const NIR_VALUE *value = &out->ir->values[index];
+  if (value->kind == NIR_CONSTANT)
+    put_to(out, A64_LDR_D_LITERAL(t, 0), constant_label(out, index));
+  else
+    put_local(out, value, t, 0);
+}
+
+/* The register that holds an operand, which is the scratch one if the value
+   has none of its own. */
+static int32_t operand(CODE *out, int32_t index, int32_t fp, int32_t general) {
+  if (index < 0)
+    return 0;
+  const NIR_VALUE *value = &out->ir->values[index];
+  if (value->reg >= 0)
+    return value->reg;
+  int32_t t = value->isBool ? general : fp;
+  put_load(out, index, t);
+  return t;
 }
 
 static void put_argument(CODE *out, int32_t reg, int32_t index) {
+  int32_t base = ARGS - out->shift;
   if (index <= 4095) {
-    put(out, A64_LDR_X(reg, ARGS, index * 8));
+    put(out, A64_LDR_X(reg, base, index * 8));
   } else {
-    put_number(out, SCRATCH_X, (uint64_t)index * 8);
-    put(out, A64_LDR_X_X(reg, ARGS, SCRATCH_X));
+    put_number(out, SCRATCH_X, (uint32_t)index * 8);
+    put(out, A64_LDR_X_X(reg, base, SCRATCH_X));
   }
 }
 
-/* Values that outlive a sample keep one register for the whole loop. A
-   temporary holds one from its first op to its last. */
-static int32_t allocate(NIR *ir, int32_t *pointers) {
-  uint8_t fp[FP_REGS] = {0}, general[sizeof(general_order)] = {0};
-  const int32_t generalCount = (int32_t)sizeof(general_order);
+/* The register that holds a caller's audio pointer. */
+static int32_t audio(CODE *out, int32_t pointer, int32_t index) {
+  if (pointer >= 0)
+    return pointer;
+  put_argument(out, SCRATCH_X, index);
+  return SCRATCH_X;
+}
+
+/* How much a register saves. Going through memory costs most for a value that
+   is written, since the next sample waits for it. */
+static int32_t weight(const NIR_VALUE *value) {
+  return value->uses + 2 * value->defs;
+}
+
+static int32_t take(const uint8_t *order, int32_t count, uint8_t *used) {
+  for (int32_t r = 0; r < count; r++)
+    if (!used[order[r]]) {
+      used[order[r]] = 1;
+      return order[r];
+    }
+  return -1;
+}
+
+/* Give registers to at most fpLimit and generalLimit values and pointers that
+   outlive a sample, best ones first, and to every temporary from its first op
+   to its last. Returns NULL, or the limit to lower for want of registers. */
+static int32_t *try_allocate(NIR *ir, int32_t *pointers, int32_t *fpLimit,
+                             int32_t *generalLimit) {
+  uint8_t used[2][32] = {{0}};
+  int32_t general = 0;
   for (int32_t i = 0; i < ir->codeCount; i++) {
     const NIR_INSTR *in = &ir->code[i];
     pointers[i] = -1;
-    if (in->op != NIR_LOAD_INPUT && in->op != NIR_STORE_OUTPUT) continue;
-    int32_t r = 0;
-    while (r < generalCount && general[r]) r++;
-    if (r == generalCount)
-      return native_ir_reject(ir, "too many audio arguments for registers");
-    general[r] = 1;
-    pointers[i] = general_order[r];
-  }
-  for (int32_t at = -1; at < ir->codeCount; at++) { /* -1: whole loop */
-    for (int32_t release = 1; release >= 0; release--) {
-      for (int32_t i = 0; i < ir->valueCount; i++) {
-        NIR_VALUE *value = &ir->values[i];
-        int32_t temporary = value->kind == NIR_TEMPORARY;
-        uint8_t *used = value->isBool ? general : fp;
-        const uint8_t *order = value->isBool ? general_order : fp_order;
-        int32_t count = value->isBool ? generalCount : FP_REGS, r = 0;
-        if (release) {
-          /* Inputs are read before the result is written, so a result can
-             take the register of an input that ends here. */
-          if (!temporary || at < 0 || value->last != at || value->first == at)
-            continue;
-          while (order[r] != value->reg) r++;
-          used[r] = 0;
-          continue;
-        }
-        if (temporary ? value->first != at || at < 0 : at >= 0) continue;
-        while (r < count && used[r]) r++;
-        if (r == count)
-          return native_ir_reject(ir, "too many live values for registers");
-        value->reg = order[r];
-        /* a result nothing reads is free again after this op */
-        if (!temporary || value->last != at) used[r] = 1;
-      }
+    if ((in->op == NIR_LOAD_INPUT || in->op == NIR_STORE_OUTPUT) &&
+        in->rate == NIR_SAMPLE && general < *generalLimit) {
+      pointers[i] = take(general_order, GENERAL_REGS, used[1]);
+      general++;
     }
   }
+  for (int32_t i = 0; i < ir->valueCount; i++)
+    ir->values[i].reg = -1;
+  for (int32_t isBool = 0; isBool < 2; isBool++) {
+    int32_t left = isBool ? *generalLimit - general : *fpLimit;
+    for (; left > 0; left--) {
+      NIR_VALUE *best = NULL;
+      for (int32_t i = 0; i < ir->valueCount; i++) {
+        NIR_VALUE *value = &ir->values[i];
+        if (value->kind != NIR_TEMPORARY && value->first >= 0 &&
+            value->reg < 0 && !value->inMemory && value->isBool == isBool &&
+            (best == NULL || weight(value) > weight(best)))
+          best = value;
+      }
+      if (best == NULL)
+        break;
+      if (isBool)
+        best->reg = take(general_order, GENERAL_REGS, used[1]);
+      else if (ir->calls)
+        best->reg = take(fp_order + FP_REGS - SAVED_FP_REGS, SAVED_FP_REGS,
+                         used[0]);
+      else
+        best->reg = take(fp_order, FP_REGS, used[0]);
+    }
+  }
+  for (int32_t at = 0; at < ir->codeCount; at++) {
+    const NIR_INSTR *in = &ir->code[at];
+    const int32_t operands[3] = {in->a, in->b, in->dst};
+    /* Inputs are read before the result is written, so a result can take the
+       register of an input that ends here. */
+    for (int32_t j = 0; j < 3; j++) {
+      const NIR_VALUE *value = operands[j] < 0 ? NULL : &ir->values[operands[j]];
+      if (value != NULL && value->kind == NIR_TEMPORARY && value->last == at &&
+          value->first != at)
+        used[value->isBool][value->reg] = 0;
+    }
+    NIR_VALUE *result = in->dst < 0 ? NULL : &ir->values[in->dst];
+    if (result == NULL || result->kind != NIR_TEMPORARY || result->first != at)
+      continue;
+    result->reg = result->isBool ? take(general_order, GENERAL_REGS, used[1])
+                                 : take(fp_order, FP_REGS, used[0]);
+    if (result->reg < 0)
+      return result->isBool ? generalLimit : fpLimit;
+    if (result->last == at) /* nothing reads it */
+      used[result->isBool][result->reg] = 0;
+  }
+  return NULL;
+}
+
+static int32_t allocate(NIR *ir, int32_t *pointers) {
+  int32_t fpLimit = ir->calls ? SAVED_FP_REGS : FP_REGS;
+  int32_t generalLimit = ir->calls ? 0 : GENERAL_REGS;
+  int32_t *over;
+  while ((over = try_allocate(ir, pointers, &fpLimit, &generalLimit)) != NULL)
+    if (--*over < 0)
+      return native_ir_reject(ir, "an expression needs too many registers");
   return 1;
 }
 
@@ -142,153 +249,258 @@ static int32_t condition(NIR_OP op) { /* false when either side is NaN,
   }
 }
 
-uint32_t *native_arm64_emit(CSOUND *csound, NIR *ir, size_t *count) {
-  CODE out = {csound, NULL, 0, 0};
-  size_t slots = (size_t)ir->codeCount + 1;
-  int32_t *pointers = csound->Calloc(csound, slots * sizeof(int32_t));
-  FIXUP *fixups = csound->Calloc(csound, slots * sizeof(FIXUP));
-  size_t *labels =
-      csound->Calloc(csound, ((size_t)ir->labelCount + 1) * sizeof(size_t));
-  size_t fixupCount = 0;
-  int32_t saved = 0;
+/* Fields reached with one load must fit its scaled 12-bit offset. */
+_Static_assert(offsetof(INSDS, pds) < 32768 && offsetof(INSDS, spin) < 32768 &&
+               offsetof(INSDS, spout) < 32768 &&
+               offsetof(INSDS, kcounter) < 32768 &&
+               offsetof(INSDS, actflg) < 4096 && offsetof(UOPCODE, ip) < 32768,
+               "instance fields are out of reach");
 
-  if (sizeof(cs_float) != 8) {
-    native_ir_reject(ir, "this build uses single precision");
-    goto done;
-  }
-  if (!allocate(ir, pointers))
-    goto done;
+enum { SAVED_X = 19, SAVED_X_COUNT = 10,
+       STACK_CALLS = 16 + SAVED_X_COUNT * 8, STACK_FP = SAVED_FP_REGS * 8 };
 
-  /* Leave before changing anything when a guard is set. */
-  for (int32_t i = 0; i < ir->guardCount; i++) {
-    NIR_VALUE guard = {.isBool = 1, .offset = ir->guards[i], .reg = SCRATCH_X};
-    put_local(&out, &guard, 0);
-    put(&out, A64_CBZ_W(SCRATCH_X, 3));
-    put(&out, A64_MOVZ(0, 1, 0));
-    put(&out, A64_RET);
+static void put_saves(CODE *out, int32_t fp, int32_t restore) {
+  int32_t base = out->ir->calls ? STACK_CALLS : 0;
+  int32_t size = base + (fp ? STACK_FP : 0);
+  if (size == 0)
+    return;
+  if (!restore)
+    put(out, A64_SUB_IMM(STACK, STACK, size));
+  if (out->ir->calls) {
+    put(out, restore ? A64_LDP_X(FRAME_POINTER, LINK_REGISTER, STACK, 0)
+                     : A64_STP_X(FRAME_POINTER, LINK_REGISTER, STACK, 0));
+    if (!restore)
+      put(out, A64_ADD_IMM(FRAME_POINTER, STACK, 0));
+    for (int32_t r = 0; r < SAVED_X_COUNT; r += 2) {
+      int32_t x = SAVED_X + r, off = 16 + r * 8;
+      put(out, restore ? A64_LDP_X(x, x + 1, STACK, off)
+                       : A64_STP_X(x, x + 1, STACK, off));
+    }
   }
+  for (int32_t r = 0; fp && r < SAVED_FP_REGS; r += 2)
+    put(out, restore ? A64_LDP_D(8 + r, 9 + r, STACK, base + r * 8)
+                     : A64_STP_D(8 + r, 9 + r, STACK, base + r * 8));
+  if (restore)
+    put(out, A64_ADD_IMM(STACK, STACK, size));
+}
+
+/* What the interpreter does around each opcode. */
+static void put_call(CODE *out, int32_t offset) {
+  if (offset < 4096) {
+    put(out, A64_ADD_IMM(OPCODE, LOCALS, offset));
+  } else {
+    put_number(out, SCRATCH_X, (uint32_t)offset);
+    put(out, A64_ADD_X(OPCODE, LOCALS, SCRATCH_X));
+  }
+  put(out, A64_STR_X(OPCODE, INSTANCE, offsetof(INSDS, pds)));
+  put(out, A64_LDR_X(SCRATCH_X, OPCODE, offsetof(OPDS, perf)));
+  put(out, A64_MOV_X(0, ENGINE));
+  put(out, A64_MOV_X(1, OPCODE));
+  put(out, A64_BLR(SCRATCH_X));
+  put_to(out, A64_CBNZ_W(0, 0), error_exit(out));
+  put(out, A64_LDR_X(SCRATCH_X, UDO, offsetof(UOPCODE, ip)));
+  put_to(out, A64_CBZ_X(SCRATCH_X, 0), resume_exit(out));
+  put(out, A64_LDR_X(SCRATCH_X, INSTANCE, offsetof(INSDS, pds)));
+  put(out, A64_CMP_X(SCRATCH_X, OPCODE));
+  put_to(out, A64_B_COND(A64_NE, 0), resume_exit(out));
+  put(out, A64_LDRB_W(SCRATCH_X, INSTANCE, offsetof(INSDS, actflg)));
+  put_to(out, A64_CBZ_W(SCRATCH_X, 0), resume_exit(out));
+}
+
+static void put_operation(CODE *out, int32_t i, const int32_t *pointers) {
+  const NIR *ir = out->ir;
+  const NIR_INSTR *in = &ir->code[i];
+  const NIR_VALUE *result = in->dst >= 0 ? &ir->values[in->dst] : NULL;
+  /* b first: loading it can need x16 */
+  int32_t b = operand(out, in->b, SCRATCH_B, SCRATCH_Y);
+  int32_t a = operand(out, in->a, SCRATCH_A, SCRATCH_X);
+  int32_t d = result == NULL ? 0 : result->reg >= 0 ? result->reg
+              : result->isBool ? SCRATCH_X : SCRATCH_A;
+  switch (in->op) {
+  case NIR_MOVE:
+    if (result->reg < 0) d = a; /* store the source itself */
+    else if (d != a) put(out, A64_FMOV(d, a));
+    break;
+  case NIR_ADD: put(out, A64_FADD(d, a, b)); break;
+  case NIR_SUB: put(out, A64_FSUB(d, a, b)); break;
+  case NIR_MUL: put(out, A64_FMUL(d, a, b)); break;
+  case NIR_DIV: put(out, A64_FDIV(d, a, b)); break;
+  case NIR_FINITE_OR: /* a - a is NaN unless a is finite */
+    put(out, A64_FSUB(SCRATCH_D, a, a));
+    put(out, A64_FCMP(SCRATCH_D, SCRATCH_D));
+    put(out, A64_FCSEL(d, a, b, A64_VC));
+    break;
+  case NIR_AND:
+  case NIR_OR:
+    put(out, A64_CMP_W0(a));
+    put(out, in->op == NIR_AND ? A64_CCMP_W0(b, 4, A64_NE)
+                               : A64_CCMP_W0(b, 0, A64_EQ));
+    put(out, A64_CSET_W(d, A64_NE));
+    break;
+  case NIR_NOT:
+    put(out, A64_CMP_W0(a));
+    put(out, A64_CSET_W(d, A64_EQ));
+    break;
+  case NIR_LOAD_INPUT: {
+    int32_t from = audio(out, pointers[i], in->arg);
+    put(out, in->rate == NIR_BLOCK
+                 ? A64_LDR_D(d, from, 0)
+                 : A64_LDR_D_LSL3(d, from, SAMPLE - out->shift));
+    break;
+  }
+  case NIR_STORE_OUTPUT:
+    put(out, A64_STR_D_LSL3(a, audio(out, pointers[i], in->arg),
+                            SAMPLE - out->shift));
+    break;
+  case NIR_CALL: put_call(out, in->arg); break;
+  case NIR_MAY_JUMP: break;
+  case NIR_LABEL: out->labels[in->arg] = out->count; break;
+  case NIR_JUMP: put_to(out, A64_B(0), in->arg); break;
+  case NIR_JUMP_IF: put_to(out, A64_CBNZ_W(a, 0), in->arg); break;
+  case NIR_JUMP_IF_NOT: put_to(out, A64_CBZ_W(a, 0), in->arg); break;
+  default: /* comparison */
+    put(out, A64_FCMP(a, b));
+    put(out, A64_CSET_W(d, condition(in->op)));
+  }
+  if (result != NULL && result->reg < 0)
+    put_local(out, result, d, 1);
+}
+
+/* Compare and branch on the flags, when only the branch reads the result. */
+static int32_t put_compare_and_branch(CODE *out, int32_t i) {
+  const NIR *ir = out->ir;
+  const NIR_INSTR *in = &ir->code[i], *next = in + 1;
+  if (in->op < NIR_GT || in->op > NIR_NE || i + 1 == ir->codeCount ||
+      ir->values[in->dst].kind != NIR_TEMPORARY ||
+      ir->values[in->dst].uses != 1 || next->a != in->dst ||
+      (next->op != NIR_JUMP_IF && next->op != NIR_JUMP_IF_NOT))
+    return 0;
+  int32_t b = operand(out, in->b, SCRATCH_B, SCRATCH_Y);
+  int32_t a = operand(out, in->a, SCRATCH_A, SCRATCH_X);
+  int32_t cond = condition(in->op);
+  put(out, A64_FCMP(a, b));
+  put_to(out, A64_B_COND(next->op == NIR_JUMP_IF ? cond : cond ^ 1, 0),
+         next->arg);
+  return 1;
+}
+
+static void put_frame_load(CODE *out, int32_t reg, size_t offset) {
+  put(out, A64_LDR_X(reg - out->shift, FRAME - out->shift, offset));
+}
+
+static void put_code(CODE *out, const int32_t *pointers) {
+  const NIR *ir = out->ir;
+  int32_t sample = SAMPLE - out->shift, fp = 0;
   for (int32_t i = 0; i < ir->valueCount; i++)
     if (!ir->values[i].isBool && ir->values[i].reg >= 8 &&
         ir->values[i].reg <= 15)
-      saved = 1;
-  if (saved) {
-    put(&out, A64_SUB_IMM(STACK, STACK, 64));
-    for (int32_t r = 0; r < 8; r += 2)
-      put(&out, A64_STP_D(8 + r, 9 + r, STACK, r * 8));
+      fp = 1;
+  put_saves(out, fp, 0);
+  if (ir->calls) {
+    put(out, A64_MOV_X(FRAME, 0));
+    put_frame_load(out, ENGINE, offsetof(NATIVE_UDO_FRAME, csound));
+    put_frame_load(out, INSTANCE, offsetof(NATIVE_UDO_FRAME, ip));
+    put_frame_load(out, UDO, offsetof(NATIVE_UDO_FRAME, udo));
+    put_frame_load(out, SPIN_STEP, offsetof(NATIVE_UDO_FRAME, spinStep));
   }
-  for (int32_t i = 0; i < ir->valueCount; i++) {
-    const NIR_VALUE *value = &ir->values[i];
-    if (value->kind == NIR_TEMPORARY)
-      continue;
-    if (value->kind == NIR_CONSTANT) {
-      uint64_t bits = 0;
-      memcpy(&bits, &value->number, sizeof(value->number));
-      put_number(&out, SCRATCH_X, bits);
-      put(&out, A64_FMOV_X(value->reg, SCRATCH_X));
-    } else if (value->loadArg >= 0) {
-      put_argument(&out, SCRATCH_X, value->loadArg);
-      put(&out, A64_LDR_D(value->reg, SCRATCH_X, 0));
-    } else {
-      put_local(&out, value, 0);
-    }
-  }
-  for (int32_t i = 0; i < ir->codeCount; i++)
-    if (pointers[i] >= 0)
-      put_argument(&out, pointers[i], ir->code[i].arg);
-
-  size_t loop = out.count;
+  put_frame_load(out, LOCALS, offsetof(NATIVE_UDO_FRAME, lclbas));
+  put_frame_load(out, ARGS, offsetof(NATIVE_UDO_FRAME, ar));
+  put_frame_load(out, SAMPLE, offsetof(NATIVE_UDO_FRAME, sample));
+  put_frame_load(out, STOP, offsetof(NATIVE_UDO_FRAME, end));
+  for (int32_t i = 0; i < ir->valueCount; i++)
+    if (ir->values[i].kind != NIR_TEMPORARY && ir->values[i].reg >= 0)
+      put_load(out, i, ir->values[i].reg);
   for (int32_t i = 0; i < ir->codeCount; i++) {
-    const NIR_INSTR *in = &ir->code[i];
-    int32_t d = in->dst >= 0 ? ir->values[in->dst].reg : 0;
-    int32_t a = in->a >= 0 ? ir->values[in->a].reg : 0;
-    int32_t b = in->b >= 0 ? ir->values[in->b].reg : 0;
-    switch (in->op) {
-    case NIR_MOVE: if (d != a) put(&out, A64_FMOV(d, a)); break;
-    case NIR_ADD: put(&out, A64_FADD(d, a, b)); break;
-    case NIR_SUB: put(&out, A64_FSUB(d, a, b)); break;
-    case NIR_MUL: put(&out, A64_FMUL(d, a, b)); break;
-    case NIR_DIV: put(&out, A64_FDIV(d, a, b)); break;
-    case NIR_FINITE_OR: /* a - a is NaN unless a is finite */
-      put(&out, A64_FSUB(SCRATCH_D, a, a));
-      put(&out, A64_FCMP(SCRATCH_D, SCRATCH_D));
-      put(&out, A64_FCSEL(d, a, b, A64_VC));
-      break;
-    case NIR_AND:
-    case NIR_OR:
-      put(&out, A64_CMP_W0(a));
-      put(&out, in->op == NIR_AND ? A64_CCMP_W0(b, 4, A64_NE)
-                                  : A64_CCMP_W0(b, 0, A64_EQ));
-      put(&out, A64_CSET_W(d, A64_NE));
-      break;
-    case NIR_NOT:
-      put(&out, A64_CMP_W0(a));
-      put(&out, A64_CSET_W(d, A64_EQ));
-      break;
-    case NIR_LOAD_INPUT:
-      put(&out, A64_LDR_D_LSL3(d, pointers[i], SAMPLE));
-      break;
-    case NIR_STORE_OUTPUT:
-      put(&out, A64_STR_D_LSL3(a, pointers[i], SAMPLE));
-      break;
-    case NIR_LABEL:
-      labels[in->arg] = out.count;
-      break;
-    case NIR_JUMP:
-      fixups[fixupCount++] = (FIXUP){out.count, in->arg};
-      put(&out, A64_B(0));
-      break;
-    case NIR_JUMP_IF:
-    case NIR_JUMP_IF_NOT:
-      fixups[fixupCount++] = (FIXUP){out.count, in->arg};
-      put(&out, in->op == NIR_JUMP_IF ? A64_CBNZ_W(a, 0) : A64_CBZ_W(a, 0));
-      break;
-    default: { /* comparison */
-      const NIR_VALUE *result = &ir->values[in->dst];
-      const NIR_INSTR *next = in + 1;
-      int32_t cond = condition(in->op);
-      put(&out, A64_FCMP(a, b));
-      /* branch on the flags when only the next op reads the result */
-      if (i + 1 < ir->codeCount && result->kind == NIR_TEMPORARY &&
-          result->uses == 1 && next->a == in->dst &&
-          (next->op == NIR_JUMP_IF || next->op == NIR_JUMP_IF_NOT)) {
-        fixups[fixupCount++] = (FIXUP){out.count, next->arg};
-        put(&out, A64_B_COND(next->op == NIR_JUMP_IF ? cond : cond ^ 1, 0));
-        i++;
-      } else {
-        put(&out, A64_CSET_W(d, cond));
-      }
-    }
-    }
+    if (pointers[i] >= 0)
+      put_argument(out, pointers[i], ir->code[i].arg);
+    if (native_ir_hoisted(ir, &ir->code[i]))
+      put_operation(out, i, pointers);
   }
-  put(&out, A64_ADD_IMM(SAMPLE, SAMPLE, 1));
-  put(&out, A64_CMP_X(SAMPLE, STOP));
-  put(&out, A64_B_COND(A64_LO, (int64_t)loop - (int64_t)out.count));
-  for (size_t i = 0; i < fixupCount; i++) {
-    uint32_t *branch = &out.code[fixups[i].at];
-    int64_t distance = (int64_t)(labels[fixups[i].label] - fixups[i].at);
-    if (distance >= 1 << 18) { /* the shortest branch range */
-      native_ir_reject(ir, "the code is too long");
-      goto done;
-    }
-    *branch |= *branch == A64_B(0) ? (uint32_t)distance : A64_IMM19(distance);
+
+  size_t loop = out->count;
+  if (ir->calls) {
+    put(out, A64_LDR_X(SCRATCH_X, INSTANCE, offsetof(INSDS, kcounter)));
+    put(out, A64_ADD_IMM(SCRATCH_X, SCRATCH_X, 1));
+    put(out, A64_STR_X(SCRATCH_X, INSTANCE, offsetof(INSDS, kcounter)));
+  }
+  for (int32_t i = 0; i < ir->codeCount; i++) {
+    if (native_ir_hoisted(ir, &ir->code[i]))
+      continue;
+    if (put_compare_and_branch(out, i))
+      i++;
+    else
+      put_operation(out, i, pointers);
+  }
+  if (ir->calls) {
+    put(out, A64_LDR_X(SCRATCH_X, INSTANCE, offsetof(INSDS, spout)));
+    put(out, A64_ADD_IMM(SCRATCH_X, SCRATCH_X, sizeof(cs_float)));
+    put(out, A64_STR_X(SCRATCH_X, INSTANCE, offsetof(INSDS, spout)));
+    put(out, A64_LDR_X(SCRATCH_X, INSTANCE, offsetof(INSDS, spin)));
+    put(out, A64_ADD_X(SCRATCH_X, SCRATCH_X, SPIN_STEP));
+    put(out, A64_STR_X(SCRATCH_X, INSTANCE, offsetof(INSDS, spin)));
+  }
+  put(out, A64_ADD_IMM(sample, sample, 1));
+  put(out, A64_CMP_X(sample, STOP - out->shift));
+  put(out, A64_B_COND(A64_LO, (int64_t)loop - (int64_t)out->count));
+
+  if (ir->calls) { /* the exits meet with the status in OPCODE */
+    put(out, A64_MOVZ(OPCODE, NATIVE_UDO_DONE, 0));
+    put(out, A64_B(5));
+    out->labels[error_exit(out)] = out->count;
+    put(out, A64_STR_W(0, FRAME, offsetof(NATIVE_UDO_FRAME, error)));
+    put(out, A64_MOVZ(OPCODE, NATIVE_UDO_ERROR, 0));
+    put(out, A64_B(2));
+    out->labels[resume_exit(out)] = out->count;
+    put(out, A64_MOVZ(OPCODE, NATIVE_UDO_RESUME, 0));
+    put(out, A64_STR_X(SAMPLE, FRAME, offsetof(NATIVE_UDO_FRAME, sample)));
   }
   for (int32_t i = 0; i < ir->valueCount; i++) {
     const NIR_VALUE *value = &ir->values[i];
-    if (value->kind == NIR_MEMORY && (value->written || value->loadArg >= 0))
-      put_local(&out, value, 1);
+    if (value->kind == NIR_MEMORY && value->defs > 0 && value->reg >= 0)
+      put_local(out, value, value->reg, 1);
   }
-  if (saved) {
-    for (int32_t r = 0; r < 8; r += 2)
-      put(&out, A64_LDP_D(8 + r, 9 + r, STACK, r * 8));
-    put(&out, A64_ADD_IMM(STACK, STACK, 64));
-  }
-  put(&out, A64_MOVZ(0, 0, 0));
-  put(&out, A64_RET);
+  put(out, ir->calls ? A64_MOV_X(0, OPCODE) : A64_MOVZ(0, NATIVE_UDO_DONE, 0));
+  put_saves(out, fp, 1);
+  put(out, A64_RET);
 
-done:
+  if (out->count & 1)
+    put(out, 0);
+  for (int32_t i = 0; i < ir->valueCount; i++) {
+    if (ir->values[i].kind != NIR_CONSTANT || ir->values[i].first < 0)
+      continue;
+    uint32_t words[2];
+    memcpy(words, &ir->values[i].number, sizeof(words));
+    out->labels[constant_label(out, i)] = out->count;
+    put(out, words[0]);
+    put(out, words[1]);
+  }
+}
+
+uint32_t *native_arm64_emit(CSOUND *csound, NIR *ir, size_t *count) {
+  if (sizeof(cs_float) != 8) {
+    native_ir_reject(ir, "this build uses single precision");
+    return NULL;
+  }
+  CODE out = {.csound = csound, .ir = ir, .shift = ir->calls ? 0 : LEAF_SHIFT};
+  int32_t *pointers =
+      csound->Calloc(csound, ((size_t)ir->codeCount + 1) * sizeof(int32_t));
+  out.labels = csound->Calloc(
+      csound, (size_t)(ir->labelCount + 2 + ir->valueCount) * sizeof(size_t));
+  if (allocate(ir, pointers))
+    put_code(&out, pointers);
+  for (size_t i = 0; i < out.fixupCount; i++) {
+    uint32_t *branch = &out.code[out.fixups[i].at];
+    int64_t distance = (int64_t)out.labels[out.fixups[i].label] -
+                       (int64_t)out.fixups[i].at;
+    if (distance >= 1 << 18 || distance < -(1 << 18)) { /* the shortest range */
+      native_ir_reject(ir, "the code is too long");
+      break;
+    }
+    *branch |= *branch == A64_B(0) ? A64_B(distance) : A64_IMM19(distance);
+  }
   csound->Free(csound, pointers);
-  csound->Free(csound, fixups);
-  csound->Free(csound, labels);
+  csound->Free(csound, out.labels);
+  csound->Free(csound, out.fixups);
   if (ir->reason[0] != '\0') {
     csound->Free(csound, out.code);
     return NULL;
