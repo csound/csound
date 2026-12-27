@@ -173,6 +173,10 @@ if(BUILD_TESTS)
         endif()
     endif()
 
+    if(USE_NATIVE_UDO)
+        target_sources(unittests PRIVATE native_udo_test.cpp)
+    endif()
+
     if(REQUIRE_PTHREADS)
         target_compile_definitions(unittests PRIVATE CSOUND_TEST_PTHREADS)
     endif()

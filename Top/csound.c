@@ -2364,6 +2364,10 @@ static void reset(CSOUND *csound) {
     int32_t *passes = csoundQueryGlobalVariable(csound, "__orc_optimizer");
     *passes = CSOUND_OPT_DEFAULT;
   }
+#ifdef USE_NATIVE_UDO
+  /* Private state for --native-udo: zero, or NATIVE_UDO_OFF. */
+  csoundCreateGlobalVariable(csound, "__native_udo", sizeof(int32_t));
+#endif
   max_len = 256; /* should be the same as in csoundCore.h */
   csoundCreateConfigurationVariable(
       csound, "mute_tracks", &(csound->midiGlobals->muteTrackList[0]),

@@ -22,6 +22,9 @@
 */
 
 #include "udo.h"
+#ifdef USE_NATIVE_UDO
+#include "native_udo.h"
+#endif
 #include "opcode.h"
 #include "Opcodes/biquad.h"
 #include "csound_data_structures.h"
@@ -1763,6 +1766,9 @@ void free_opcode_info_chain(CSOUND *csound) {
     OPCODINFO *next = current->prv;
 
     pbr_free_plan(csound, current->pbr_plan);
+#ifdef USE_NATIVE_UDO
+    native_udo_free_all(csound, current);
+#endif
     pbr_free_var_pool(csound, current->in_arg_pool);
     pbr_free_var_pool(csound, current->out_arg_pool);
     csound->Free(csound, current->name);
@@ -2845,6 +2851,35 @@ static void udo_skip_calls(CSOUND *csound, const INSDS *ip, int32_t cycles,
 static void udo_pass_cycles(CSOUND *csound, INSDS *ip, int32_t cycles,
                             const UDO_WALK *up);
 
+#ifdef USE_NATIVE_UDO
+/* Run samples start to end - 1 of a one-sample local block with compiled code.
+   Returns 0, having changed nothing, if the interpreter must run them. */
+static int32_t run_native_udo(CSOUND *csound, UOPCODE *p, int32_t start,
+                              int32_t end)
+{
+  INSDS *ip = p->ip;
+  const NATIVE_UDO *native = p->buf->opcode_info->native;
+  if (native == NULL || ip->ksmps != 1 || csound->csdebug_data != NULL ||
+      ip->nxtp == NULL || !ATOMIC_GET8(ip->actflg))
+    return 0;
+  /* A note keeps its own template after the UDO is redefined. */
+  while (native != NULL && native->instr != ip->instr)
+    native = native->next;
+  if (native == NULL || native->poolSize != ip->instr->varPool->poolSize)
+    return 0;
+  for (const UDO_OUTPUT_SNAPSHOT *snapshot = p->output_snapshots;
+       snapshot != NULL; snapshot = snapshot->next)
+    if (snapshot->active)
+      return 0;
+  if (end <= start)
+    end = start + 1; /* the interpreter always runs one local block */
+  if (native->fn(ip->lclbas, p->ar, (uint64_t)start, (uint64_t)end) != 0)
+    return 0;
+  ip->kcounter += (uint64_t)(end - start);
+  return 1;
+}
+#endif
+
 // local ksmps and global sr, pass-by-copy
 int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
 {
@@ -2886,6 +2921,9 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
     this_instr->ksmps_offset = (lksmps == 1) ? 0 : (ofs - start);
     this_instr->ksmps_no_end = 0;
     ofs = start;
+#ifdef USE_NATIVE_UDO
+    if (!run_native_udo(csound, p, start, g_ksmps))
+#endif
     do {
       this_instr->kcounter++; /* kcounter needs to be incremented BEFORE perf */
       /* copy inputs */

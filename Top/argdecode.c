@@ -22,6 +22,9 @@
 #include "csoundCore.h" /*                      ARGDECODE.C     */
 #include "soundio.h"
 #include "csound_orc_optimize.h"
+#ifdef USE_NATIVE_UDO
+#include "native_udo.h"
+#endif
 #include "new_opts.h"
 #include "csmodule.h"
 #include "corfile.h"
@@ -303,6 +306,10 @@ static const char *longUsageList[] = {
     Str_noop("                          enable copy removal"),
     Str_noop("--optimize-common-subexpression-elimination"),
     Str_noop("                          enable scalar common-subexpression elimination"),
+#ifdef USE_NATIVE_UDO
+    Str_noop("--native-udo             compile simple UDOs that use setksmps 1 to"),
+    Str_noop("                          machine code (experimental)"),
+#endif
     Str_noop("--optimize-audio-mul-add"),
     Str_noop("                          fuse adjacent audio multiply-then-add operations"),
     Str_noop("--optimize-unused-temporary-removal"),
@@ -1092,6 +1099,15 @@ static int32_t decode_long(CSOUND *csound, char *s, int32_t argc, char **argv) {
     *selection = passes;
     return 1;
   }
+#ifdef USE_NATIVE_UDO
+  else if (!strcmp(s, "native-udo")) {
+    int32_t *mode = csoundQueryGlobalVariable(csound, "__native_udo");
+    if (UNLIKELY(mode == NULL))
+      dieu(csound, Str("native UDO settings are unavailable\n"));
+    *mode = NATIVE_UDO_ON;
+    return 1;
+  }
+#endif
   /* -x fnam extract from score.srt using extract file 'fnam' */
   else if (!(strncmp(s, "extract-score=", 14))) {
     s += 14;

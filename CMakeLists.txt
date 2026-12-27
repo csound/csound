@@ -228,6 +228,7 @@ endif()
 
 ### COMPILER OPTIMIZATION FLAGS
 option(USE_COMPILER_OPTIMIZATIONS "Use the default Csound compiler optimization flags" ON)
+option(USE_NATIVE_UDO "Compile simple UDOs to machine code with --native-udo (experimental, arm64 macOS)" OFF)
 option(USE_AVX2 "Require AVX2 instructions on x86-64 (no runtime CPU dispatch)" OFF)
 option(USE_APPLE_M1_BASELINE "On macOS arm64, tune for Apple M1 as the baseline CPU (-mcpu=apple-m1)" ON)
 ## USER OPTIONS ##
@@ -1574,6 +1575,24 @@ list(APPEND libcsound_static_SRCS
     Engine/new_orc_parser.c
     Engine/symbtab.c)
 
+
+if(USE_NATIVE_UDO)
+    if(NOT APPLE OR IOS OR NOT USE_DOUBLE OR
+       NOT "${CMAKE_OSX_ARCHITECTURES}" MATCHES "^(arm64)?$" OR
+       NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
+        message(FATAL_ERROR
+            "USE_NATIVE_UDO needs arm64 macOS and double precision")
+    endif()
+    set(native_udo_SRCS
+        Engine/native/native_arm64.c
+        Engine/native/native_c.c
+        Engine/native/native_ir.c
+        Engine/native/native_mem.c
+        Engine/native/native_udo.c)
+    list(APPEND libcsound_SRCS ${native_udo_SRCS})
+    list(APPEND libcsound_static_SRCS ${native_udo_SRCS})
+    list(APPEND libcsound_CFLAGS -DUSE_NATIVE_UDO)
+endif()
 
 # The private audio multiply/add kernel must round twice, never contract to FMA.
 # Scope these flags to the kernel, leaving the other arithmetic opcodes alone.

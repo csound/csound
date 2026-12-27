@@ -1,0 +1,93 @@
+/*
+  native_arm64_encode.h: the arm64 instructions the native UDO backend uses.
+
+  This file is part of Csound.
+
+  The Csound Library is free software; you can redistribute it
+  and/or modify it under the terms of the GNU Lesser General Public
+  License as published by the Free Software Foundation; either
+  version 2.1 of the License, or (at your option) any later version.
+
+  Csound is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU Lesser General Public License for more details.
+
+  You should have received a copy of the GNU Lesser General Public
+  License along with Csound; if not, write to the Free Software
+  Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
+*/
+
+#ifndef NATIVE_ARM64_ENCODE_H
+#define NATIVE_ARM64_ENCODE_H
+
+#include <stdint.h>
+
+/* Condition codes as the hardware numbers them. Flipping the low bit gives
+   the opposite, including for unordered comparisons. */
+enum { A64_EQ = 0, A64_NE = 1, A64_LO = 3, A64_MI = 4, A64_VC = 7,
+       A64_LS = 9, A64_GE = 10, A64_GT = 12 };
+
+#define A64_3(base, m, n, d) \
+  ((uint32_t)(base) | (uint32_t)(m) << 16 | (uint32_t)(n) << 5 | (uint32_t)(d))
+
+/* Double-precision registers */
+#define A64_FADD(d, n, m) A64_3(0x1E602800u, m, n, d)
+#define A64_FSUB(d, n, m) A64_3(0x1E603800u, m, n, d)
+#define A64_FMUL(d, n, m) A64_3(0x1E600800u, m, n, d)
+#define A64_FDIV(d, n, m) A64_3(0x1E601800u, m, n, d)
+#define A64_FMOV(d, n) A64_3(0x1E604000u, 0, n, d)
+#define A64_FMOV_X(d, xn) A64_3(0x9E670000u, 0, xn, d)
+#define A64_FCMP(n, m) A64_3(0x1E602000u, m, n, 0)
+#define A64_FCSEL(d, n, m, cond) \
+  (A64_3(0x1E600C00u, m, n, d) | (uint32_t)(cond) << 12)
+
+/* Loads and stores. OFF is in bytes and must fit the scaled 12-bit field. */
+#define A64_MEM(base, t, n, scaled) \
+  ((uint32_t)(base) | (uint32_t)(scaled) << 10 | (uint32_t)(n) << 5 | \
+   (uint32_t)(t))
+#define A64_LDR_D(t, n, off) A64_MEM(0xFD400000u, t, n, (off) / 8)
+#define A64_STR_D(t, n, off) A64_MEM(0xFD000000u, t, n, (off) / 8)
+#define A64_LDR_W(t, n, off) A64_MEM(0xB9400000u, t, n, (off) / 4)
+#define A64_STR_W(t, n, off) A64_MEM(0xB9000000u, t, n, (off) / 4)
+#define A64_LDR_X(t, n, off) A64_MEM(0xF9400000u, t, n, (off) / 8)
+#define A64_LDR_D_X(t, n, m) A64_3(0xFC606800u, m, n, t)
+#define A64_STR_D_X(t, n, m) A64_3(0xFC206800u, m, n, t)
+#define A64_LDR_W_X(t, n, m) A64_3(0xB8606800u, m, n, t)
+#define A64_STR_W_X(t, n, m) A64_3(0xB8206800u, m, n, t)
+#define A64_LDR_X_X(t, n, m) A64_3(0xF8606800u, m, n, t)
+#define A64_LDR_D_LSL3(t, n, m) A64_3(0xFC607800u, m, n, t)
+#define A64_STR_D_LSL3(t, n, m) A64_3(0xFC207800u, m, n, t)
+#define A64_STP_D(t, t2, n, off) \
+  (A64_3(0x6D000000u, 0, n, t) | (uint32_t)(t2) << 10 | \
+   (uint32_t)((off) / 8) << 15)
+#define A64_LDP_D(t, t2, n, off) \
+  (A64_3(0x6D400000u, 0, n, t) | (uint32_t)(t2) << 10 | \
+   (uint32_t)((off) / 8) << 15)
+
+/* General registers */
+#define A64_MOVZ(d, imm, shift) \
+  (0xD2800000u | (uint32_t)((shift) / 16) << 21 | (uint32_t)(imm) << 5 | \
+   (uint32_t)(d))
+#define A64_MOVK(d, imm, shift) \
+  (0xF2800000u | (uint32_t)((shift) / 16) << 21 | (uint32_t)(imm) << 5 | \
+   (uint32_t)(d))
+#define A64_ADD_IMM(d, n, imm) A64_MEM(0x91000000u, d, n, imm)
+#define A64_SUB_IMM(d, n, imm) A64_MEM(0xD1000000u, d, n, imm)
+#define A64_CMP_X(n, m) A64_3(0xEB00001Fu, m, n, 0)
+#define A64_CMP_W0(n) A64_3(0x7100001Fu, 0, n, 0)
+/* compare Wn with 0 if cond holds, otherwise set the flags to nzcv */
+#define A64_CCMP_W0(n, nzcv, cond) \
+  (A64_3(0x7A400800u, 0, n, nzcv) | (uint32_t)(cond) << 12)
+#define A64_CSET_W(d, cond) \
+  (0x1A9F07E0u | (uint32_t)((cond) ^ 1) << 12 | (uint32_t)(d))
+
+/* Branches. OFF is in instructions from the branch. */
+#define A64_B(off) (0x14000000u | ((uint32_t)(off) & 0x3FFFFFFu))
+#define A64_IMM19(off) (((uint32_t)(off) & 0x7FFFFu) << 5)
+#define A64_B_COND(cond, off) (0x54000000u | A64_IMM19(off) | (uint32_t)(cond))
+#define A64_CBZ_W(t, off) (0x34000000u | A64_IMM19(off) | (uint32_t)(t))
+#define A64_CBNZ_W(t, off) (0x35000000u | A64_IMM19(off) | (uint32_t)(t))
+#define A64_RET 0xD65F03C0u
+
+#endif

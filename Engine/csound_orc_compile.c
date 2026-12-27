@@ -39,6 +39,9 @@
 #include "csound_orc_compile.h"
 #include "namedins.h"
 #include "udo.h"
+#ifdef USE_NATIVE_UDO
+#include "native_udo.h"
+#endif
 #include "aops.h"
 #include "entry.h"
 #include "interlocks.h"
@@ -1465,6 +1468,9 @@ static void free_arg_list(CSOUND *csound, ARG *current) {
 void free_instrtxt(CSOUND *csound, INSTRTXT *instrtxt) {
   INSTRTXT *ip = instrtxt;
   INSDS *active = ip->instance;
+#ifdef USE_NATIVE_UDO
+  native_udo_free_template(csound, instrtxt);
+#endif
   while (active != NULL) { /* remove instance memory */
     INSDS *nxt = active->nxtinstance;
     if (active->fdchp != NULL)
@@ -2194,6 +2200,9 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
     /* run instr_prep() to connect ARGS */
     instr_prep(csound, current, current_state);
     csoundRecalculateVarPoolMemory(csound, current->varPool);
+#ifdef USE_NATIVE_UDO
+    native_udo_compile(csound, current);
+#endif
   }
   /* now we need to patch up instr order */
   end = current_state->maxinsno;
@@ -2983,6 +2992,9 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       if(csoundGetDebug(csound) & DEBUG_INSTR)
         print_instr(csound, ip, engineState);
       csoundRecalculateVarPoolMemory(csound, ip->varPool);
+#ifdef USE_NATIVE_UDO
+      native_udo_compile(csound, ip);
+#endif
     }
 
     finish_instr_references(csound, engineState, 1);
