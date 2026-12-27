@@ -228,7 +228,7 @@ endif()
 
 ### COMPILER OPTIMIZATION FLAGS
 option(USE_COMPILER_OPTIMIZATIONS "Use the default Csound compiler optimization flags" ON)
-option(USE_NATIVE_UDO "Compile simple UDOs to machine code with --native-udo (experimental, arm64 macOS)" OFF)
+option(USE_NATIVE_UDO "Compile UDOs and instruments to machine code with --native-udo (experimental, arm64 macOS)" OFF)
 option(USE_AVX2 "Require AVX2 instructions on x86-64 (no runtime CPU dispatch)" OFF)
 option(USE_APPLE_M1_BASELINE "On macOS arm64, tune for Apple M1 as the baseline CPU (-mcpu=apple-m1)" ON)
 ## USER OPTIONS ##

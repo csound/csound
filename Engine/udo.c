@@ -1766,9 +1766,6 @@ void free_opcode_info_chain(CSOUND *csound) {
     OPCODINFO *next = current->prv;
 
     pbr_free_plan(csound, current->pbr_plan);
-#ifdef USE_NATIVE_UDO
-    native_udo_free_all(csound, current);
-#endif
     pbr_free_var_pool(csound, current->in_arg_pool);
     pbr_free_var_pool(csound, current->out_arg_pool);
     csound->Free(csound, current->name);
@@ -2164,7 +2161,7 @@ int32_t user_opcode_rebind_args(CSOUND *csound, UOPCODE *p) {
   XOUT *xout = udo_find_xout(p->ip);
   if (xout != NULL) udo_bind_output_sources(p, xout, 1);
 #ifdef USE_NATIVE_UDO
-  p->native = native_udo_bind(udoinfo, p->ip, 0);
+  p->native = native_udo_bind(p->ip, 0);
 #endif
 
   /* Nested pass-by-ref UDOs wired their own bodies to these locations
@@ -2694,8 +2691,7 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
   publish_note_timing(csound, parent_ip, lcurip, &inherited, release,
                       keep_longer);
 #ifdef USE_NATIVE_UDO
-  p->native = native_udo_bind(inm, lcurip,
-                              p->h.perf == (SUBR)useropcd_local_ksmps);
+  p->native = native_udo_bind(lcurip, p->h.perf == (SUBR)useropcd_local_ksmps);
 #endif
   // debug msg
    if (UNLIKELY(csound->oparms->odebug))
@@ -2904,27 +2900,11 @@ static int32_t run_native_loop(CSOUND *csound, UOPCODE *p,
   return status;
 }
 
-/* Run the opcode chain once with compiled code, if there is any. Returns the
-   error of the opcode that failed. *next is the opcode for the interpreter to
-   go on from, or NULL if the chain is over. */
+/* native_udo_run for this call, if it has code. */
 static int32_t run_native_cycle(CSOUND *csound, UOPCODE *p, OPDS **next)
 {
   const NATIVE_CODE *native = find_native_udo(csound, p, 0);
-  INSDS *ip = p->ip;
-  if (native == NULL)
-    return OK;
-  uint64_t size = ip->ksmps, first = 0, end = size;
-  if (size != 1) { /* opcodes ignore the bounds of a block of one */
-    first = ip->ksmps_offset;
-    end -= ip->ksmps_no_end;
-  }
-  NATIVE_UDO_FRAME frame = {
-    .csound = csound, .udo = p, .ip = ip, .lclbas = ip->lclbas,
-    .firstByte = first * sizeof(cs_float), .endByte = end * sizeof(cs_float),
-    .blockBytes = size * sizeof(cs_float), .edges = first | (size - end)};
-  int32_t status = native->fn(&frame);
-  *next = status == NATIVE_UDO_RESUME && p->ip != NULL ? ip->pds->nxtp : NULL;
-  return frame.error;
+  return native != NULL ? native_udo_run(csound, native, p, p->ip, next) : OK;
 }
 #endif
 
@@ -3894,6 +3874,26 @@ int32_t subinstrset(CSOUND *csound, SUBINST *p){
   return subinstrset_(csound,p,instno,init_op);
 }
 
+#ifdef USE_NATIVE_UDO
+/* native_instr_run for a subinstrument. While its opcodes run, the caller's
+   pds stays at the subinstr call. Leaves it at the opcode that the
+   interpreter goes on from, or NULL. */
+static int32_t run_native_subinstr(CSOUND *csound, SUBINST *p, OPDS *call,
+                                   int32_t cycles, int32_t *error)
+{
+  INSDS *ip = p->ip;
+  if (ip == NULL)
+    return 0;
+  OPDS *first = CS_PDS, *last = (OPDS *) ip;
+  CS_PDS = call;
+  int32_t more = native_instr_run(csound, ip, cycles, &last, error);
+  CS_PDS = last == (OPDS *) ip ? first : last != NULL ? last->nxtp : NULL;
+  if (last != (OPDS *) ip)
+    ip->pds = NULL;
+  return more;
+}
+#endif
+
 int32_t subinstr(CSOUND *csound, SUBINST *p)
 {
   OPDS    *saved_pds = CS_PDS;
@@ -3925,7 +3925,11 @@ int32_t subinstr(CSOUND *csound, SUBINST *p)
   /* Run one parent block, splitting it only for a smaller child block. */
   if (nsmps == ip->ksmps) {
     ip->kcounter++;
-    if ((CS_PDS = (OPDS *) (ip->nxtp)) != NULL) {
+    CS_PDS = (OPDS *) (ip->nxtp);
+#ifdef USE_NATIVE_UDO
+    run_native_subinstr(csound, p, saved_pds, 1, &error);
+#endif
+    if (CS_PDS != NULL) {
       CS_PDS->insdshead->pds = NULL;
       do {
         if (UNLIKELY(p->ip == NULL || !ATOMIC_GET8(ip->actflg)))
@@ -3964,7 +3968,12 @@ int32_t subinstr(CSOUND *csound, SUBINST *p)
     for (i=start; i < n; i+=incr, ip->spin+=insmps, ip->spout+=lksmps) {
       ip->ksmps_no_end = i + incr >= n ? early % lksmps : 0;
       ip->kcounter++;
-      if ((CS_PDS = (OPDS *) (ip->nxtp)) != NULL) {
+      CS_PDS = (OPDS *) (ip->nxtp);
+#ifdef USE_NATIVE_UDO
+      i += incr * run_native_subinstr(csound, p, saved_pds, (n - i) / incr,
+                                      &error);
+#endif
+      if (CS_PDS != NULL) {
         CS_PDS->insdshead->pds = NULL;
         do {
           if (UNLIKELY(p->ip == NULL || !ATOMIC_GET8(ip->actflg)))

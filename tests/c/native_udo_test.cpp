@@ -46,16 +46,25 @@ std::string messages(CSOUND *cs) {
     return text;
 }
 
-NATIVE_UDO *nativeCode(CSOUND *cs, const char *name) {
+// The template of a UDO, or of an instrument by its number or name.
+INSTRTXT *findTemplate(CSOUND *cs, const std::string &name) {
+    if (isdigit(name[0])) {
+        const int number = std::stoi(name);
+        return number <= cs->engineState.maxinsno ? cs->engineState.instrtxtp[number]
+                                                  : nullptr;
+    }
     for (OPCODINFO *info = cs->opcodeInfo; info; info = info->prv)
-        if (!strcmp(info->name, name) && info->native) return info->native;
+        if (name == info->name) return info->ip;
+    for (int i = 0; cs->engineState.instrtxtp && i <= cs->engineState.maxinsno; ++i) {
+        INSTRTXT *instr = cs->engineState.instrtxtp[i];
+        if (instr && instr->insname && name == instr->insname) return instr;
+    }
     return nullptr;
 }
 
-INSTRTXT *udoTemplate(CSOUND *cs, const char *name) {
-    for (OPCODINFO *info = cs->opcodeInfo; info; info = info->prv)
-        if (!strcmp(info->name, name)) return info->ip;
-    return nullptr;
+NATIVE_UDO *nativeCode(CSOUND *cs, const std::string &name) {
+    const INSTRTXT *instr = findTemplate(cs, name);
+    return instr ? instr->native : nullptr;
 }
 
 // Counts what compiled code did: runs that finished, and ones handed over.
@@ -94,6 +103,7 @@ struct Program {
     std::string udo, body, score = "i1 0 0.1\n", options;
     int ksmps = 64, blocks = 40, channels = 1;
     Step step = nullptr;
+    bool bare = false; // udo is the whole orchestra after the header
 };
 
 std::vector<uint64_t> render(const Program &program, int mode,
@@ -102,7 +112,8 @@ std::vector<uint64_t> render(const Program &program, int mode,
     std::ostringstream orc;
     orc << "sr = 48000\nksmps = " << program.ksmps << "\nnchnls = "
         << program.channels << "\n0dbfs = 1\n"
-        << program.udo << "\ninstr 1\n" << program.body << "\nendin\n";
+        << program.udo << "\n";
+    if (!program.bare) orc << "instr 1\n" << program.body << "\nendin\n";
     EXPECT_EQ(0, csoundCompileOrc(cs.get(), orc.str().c_str(), 0))
         << orc.str() << messages(cs.get());
     if (setup) setup(cs.get());
@@ -178,7 +189,7 @@ void useGeneratedC(CSOUND *cs, const char *name) {
     ASSERT_NE(nullptr, native);
     for (int shape = 0; shape < NATIVE_SHAPES; ++shape) {
         if (!native->shapes[shape].fn) continue;
-        char *source = native_udo_c_source(cs, udoTemplate(cs, name), shape);
+        char *source = native_udo_c_source(cs, findTemplate(cs, name), shape);
         ASSERT_NE(nullptr, source);
         native->shapes[shape].fn = reinterpret_cast<NATIVE_UDO_FN>(
             systemCompile(source, "c", "native_udo"));
@@ -249,7 +260,7 @@ const char *svfBody = "a1 oscili 0.5, 330 + p4\nk1 line 0.1, 0.1, 0.4\n"
 
 // A random UDO made only of operations that have native code, or with calls to
 // other opcodes, loops, globals and p-fields among them.
-enum Style { CLASSIC, NEW_STYLE };
+enum Style { CLASSIC, NEW_STYLE, INSTRUMENT };
 std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
                       int setksmps = 1) {
     std::mt19937 random(seed);
@@ -283,7 +294,9 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
     udo << "gkShared init 0.2\ngiSine ftgen 0, 0, 64, 10, 1\n";
     const std::string rate =
         setksmps ? " setksmps " + std::to_string(setksmps) + "\n" : "";
-    if (style == CLASSIC)
+    if (style == INSTRUMENT)
+        udo << "instr 1\n" << rate << " ain oscili 0.7, 523\n kp line -1, 0.1, 1\n";
+    else if (style == CLASSIC)
         udo << "opcode Test,ak,ak\n" << rate << " ain,kp xin\n";
     else
         udo << "opcode Test(ain:a, kp:k):(a,k)\n" << rate;
@@ -363,6 +376,12 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
     if (calls || setksmps != 1)
         udo << " a2 limit a2, -1, 1\n a3 limit a3, -1, 1\n";
     udo << " aout = a(k1 + k2*0.5) + a2 + k3 + a3\n xout aout, k4\nendop\n";
+    if (style == INSTRUMENT) {
+        std::string text = udo.str();
+        text.replace(text.rfind(" xout aout, k4\nendop\n"), std::string::npos,
+                     " outs aout, a(k4)\nendin\n");
+        return text;
+    }
     return udo.str();
 }
 const char *randomBody = "a1 oscili 0.7, 523\nk1 line -1, 0.1, 1\n"
@@ -1010,5 +1029,234 @@ TEST(NativeUdo, BlocksThroughOpcodeObjects) {
                  "obj:Opcode create Test\nkc init 0\nkc += 1\nif kc % 2 == 0 then\n"
                  " a3 run obj, a1, k1\nelse\n a3 run obj, a2, k1\nendif\nout a3"});
 }
+
+// ---- whole instruments
+
+struct Orchestra {
+    std::string text; // instruments and what comes before them
+    std::string score = "i1 0.0003 0.02\ni1 0.0071 0.00733\n", options;
+    int ksmps = 64, channels = 2, samples = 1500;
+};
+std::vector<uint64_t> play(const Orchestra &o, int mode, const Setup &setup = nullptr) {
+    Program program{o.text, "", o.score, o.options};
+    program.ksmps = o.ksmps;
+    program.channels = o.channels;
+    program.blocks = o.samples / o.ksmps + 1;
+    program.bare = true;
+    return render(program, mode, setup);
+}
+
+// name is the instrument whose code must run, in the given shape.
+void checkOrchestra(const Orchestra &o, const char *name, int shape, bool viaC = false) {
+    const auto expected = play(o, NATIVE_UDO_OFF);
+    EXPECT_TRUE(notSilent(expected)) << "the test proves nothing";
+    expectSame(expected, play(o, NATIVE_UDO_ON, [&](CSOUND *cs) {
+        countBlocks(nativeCode(cs, name));
+    }));
+    EXPECT_GT(shapeRuns[shape], 0);
+    if (!viaC || testing::Test::HasFailure() || !haveSystemCompiler()) return;
+    SCOPED_TRACE("generated C");
+    const int runs = shapeRuns[shape];
+    expectSame(expected, play(o, NATIVE_UDO_ON, [&](CSOUND *cs) {
+        useGeneratedC(cs, name);
+        countBlocks(nativeCode(cs, name));
+    }));
+    EXPECT_EQ(runs, shapeRuns[shape]);
+}
+
+// The same body as an instrument with global and local block sizes, whole and
+// split blocks, one thread and several.
+void checkInstrument(const std::string &body, const std::string &globals = "") {
+    struct Size { int ksmps, local, shape; };
+    for (const Size &size : {Size{64, 0, NATIVE_ANY_BLOCK}, Size{7, 0, NATIVE_ANY_BLOCK},
+                             Size{1, 0, NATIVE_ONE_SAMPLE}, Size{64, 1, NATIVE_SAMPLE_LOOP},
+                             Size{64, 8, NATIVE_ANY_BLOCK}})
+        for (const char *options : {"--sample-accurate", "--sample-accurate -j2"}) {
+            Orchestra o;
+            o.text = globals + "\ninstr 1\n" +
+                     (size.local ? "setksmps " + std::to_string(size.local) + "\n" : "") +
+                     "ain oscili 0.5, 330\nkx line 0.1, 0.1, 0.9\n" + body + "\nendin\n";
+            o.ksmps = size.ksmps;
+            o.options = options;
+            SCOPED_TRACE(o.text + "ksmps " + std::to_string(size.ksmps) + " " + options);
+            checkOrchestra(o, "1", size.shape, size.ksmps == 64 && strlen(options) < 20);
+            if (testing::Test::HasFailure()) return;
+        }
+}
+
+TEST(NativeInstr, AudioAndControlCode) {
+    checkInstrument("a2 = ain*kx + ain*ain - 0.25\nks init 0\nks = ks*0.9 + kx*0.1\n"
+                    "if ks > 0.2 then\n a2 = a2*ks\nendif\nouts a2, a(ks)");
+}
+
+TEST(NativeInstr, OpcodesPfieldsAndState) {
+    checkInstrument("af tone ain*kx, 500\na2 = af*0.5 + ain*p1\nkc init 0\nkc += p3\n"
+                    "outs a2, a(kc*timeinstk()*0.001)");
+}
+
+TEST(NativeInstr, JumpsErrorsAndStops) {
+    for (const char *what : {"timout 0.003, 0.004, over\na2 = a2*0.5\nover:",
+                             "if kc == 9 then\n turnoff\nendif",
+                             "if kc == 9 then\n turnoff2 1, 0, 0\nendif",
+                             "kv[] fillarray 1, 2\nkz = kv[kc == 9 ? 5 : 1]",
+                             "if kc == 9 then\n reinit again\nendif\nagain:\n"
+                             "ke linseg 0, 0.002, 1\nrireturn\na2 = a2*ke"})
+        checkInstrument("kc init 0\nkc += 1\na2 = ain*kx + 0.1\n" + std::string(what) +
+                        "\na3 = a2*0.5 + kx\nouts a3, a2");
+}
+
+// Without opcode calls the engine keeps the time of a sample loop itself.
+TEST(NativeInstr, NoOpcodeCalls) {
+    for (int ksmps : {1, 64}) for (const char *local : {"", "setksmps 1\n", "setksmps 4\n"}) {
+        if (ksmps == 1 && local[0]) continue;
+        SCOPED_TRACE(std::string(local) + std::to_string(ksmps));
+        Orchestra o{std::string("gkSum init 0\ninstr 1\n") + local +
+                    "kc init 0\nkc = kc + 0.01\ngkSum = gkSum*0.5 + kc*p4\nendin\n"
+                    "instr 2\nouts a(gkSum), a(gkSum*0.5)\nendin\n",
+                    "i1 0.0003 0.02 0.5\ni1 0.0071 0.00733 0.3\ni2 0 0.03\n", "--sample-accurate"};
+        o.ksmps = ksmps;
+        checkOrchestra(o, "1", ksmps == 1 ? NATIVE_ONE_SAMPLE : !strcmp(local, "setksmps 1\n")
+                                  ? NATIVE_SAMPLE_LOOP : NATIVE_ANY_BLOCK, true);
+    }
+}
+
+TEST(NativeInstr, TimeAndChannelsInLocalBlocks) {
+    for (const char *local : {"setksmps 1", "setksmps 8"}) {
+        Orchestra o{std::string("instr 1\n") + local +
+                    "\nkt timeinstk\na1, a2 ins\nkk timek\n"
+                    "outs a(kt*0.001) + a1, a(kk*0.0001) + a2\noutch 2, a(kt*0.01)\nendin\n",
+                    "i1 0.0003 0.02\n", "--sample-accurate"};
+        checkOrchestra(o, "1", !strcmp(local, "setksmps 1") ? NATIVE_SAMPLE_LOOP
+                                                            : NATIVE_ANY_BLOCK, true);
+    }
+}
+
+TEST(NativeInstr, ReusedTiedAndHeldNotes) {
+    Orchestra o{"instr 1\nks init 0\nks = ks + p4*0.001\na1 oscili ks, p5, -1, -1\n"
+                "a2 = a1*0.5 + ks\nouts a1, a2\nendin\n",
+                "i1 0 0.01 1 440\ni1 0.012 0.01 2 330\ni1 0.024 -0.01 1 220\n"
+                "i1 0.03 0.01 3 550\ni1 0.042 0.005 1 220\n"};
+    o.samples = 2600;
+    for (const char *options : {"", "--sample-accurate", "-j3"}) {
+        o.options = options;
+        checkOrchestra(o, "1", NATIVE_ANY_BLOCK);
+    }
+}
+
+TEST(NativeInstr, Subinstruments) {
+    for (const char *local : {"", "setksmps 1\n", "setksmps 8\n"})
+        // not turnoff, which crashes the interpreter in a subinstrument
+        for (const char *extra : {"", "kv[] fillarray 1, 2\nkz = kv[kc == 200 ? 5 : 1]\n",
+                                  "timout 0.003, 0.004, over\na1 = a1*0.5\nover:\n"}) {
+            SCOPED_TRACE(std::string(local) + extra);
+            Orchestra o{std::string("instr 2\n") + local +
+                        "kc init 0\nkc += 200/" + (local[0] && local[9] == '1' ? "200" : local[0] ? "25" : "40") + "\na1 oscili p4, 330\n" + extra +
+                        "a2 = a1*kc*0.01 + 0.1\nouts a1, a2\nendin\n"
+                        "instr 1\na1, a2 subinstr 2, 0.5\na3 = a1*0.5 + a2\nouts a3, a2\nendin\n",
+                        "i1 0.0003 0.02\ni1 0.0071 0.00733\n", "--sample-accurate"};
+            checkOrchestra(o, "2", local[0] && local[9] == '1' ? NATIVE_SAMPLE_LOOP : NATIVE_ANY_BLOCK);
+            if (testing::Test::HasFailure()) return;
+        }
+}
+
+TEST(NativeInstr, InstancesRunByOpcodes) {
+    for (const char *local : {"", "setksmps 1\n", "setksmps 8\n"}) {
+        SCOPED_TRACE(local);
+        Orchestra o{std::string("gkSeen init 0\ninstr Body\n") + local +
+                    "kc init 0\nkc += 1\na1 oscili 0.5, 330\na2 = a1*kc*0.01 + 0.1\n"
+                    "gkSeen = kc*p4\nout a2\nendin\n"
+                    "instr 1\nob:Instr = create(Body)\nierr:i = init(ob, 0.5)\n"
+                    "kerr:k = perf(ob, 0.7)\nouts a(gkSeen)*0.01, a(kerr + 0.1)\n"
+                    "delete(ob)\nendin\n",
+                    "i1 0 0.02\n"};
+        checkOrchestra(o, "Body", local[0] && local[9] == '1' ? NATIVE_SAMPLE_LOOP
+                                                           : NATIVE_ANY_BLOCK);
+    }
+}
+
+TEST(NativeInstr, WithCompiledUdosInside) {
+    checkInstrument("a2 = Pole(ain, kx)\na3 = Gain(a2, kx)\nouts a2 - a3, a3",
+                    "opcode Pole(ain:a,kc:k):(a)\nsetksmps 1\nky init 0\n"
+                    "ky = ky*kc + k(ain)*(1-kc)\nxout a(ky)\nendop\n"
+                    "opcode Gain(ain:a,kg:k):(a)\nxout ain*kg\nendop\n");
+}
+
+TEST(NativeInstr, RedefinitionLeavesPlayingNotesAlone) {
+    auto run = [&](int mode) {
+        Engine cs = engine(mode);
+        EXPECT_EQ(0, csoundCompileOrc(cs.get(),
+            "sr=48000\nksmps=32\nnchnls=1\n0dbfs=1\ninstr 1\nks init 0\nks = ks + 0.01\n"
+            "a1 oscili 0.5, 330\nout a1*ks\nendin\nschedule 1, 0, 0.05\n", 0));
+        EXPECT_EQ(0, csoundStart(cs.get()));
+        std::vector<uint64_t> out;
+        for (int block = 0; block < 200; ++block) {
+            if (block == 20 || block == 90)
+                EXPECT_EQ(0, csoundCompileOrc(cs.get(),
+                    block == 20 ? "instr 1\nkx init 0\nky init 1\nky = ky - 0.001\n"
+                                  "a1 oscili 0.3, 440\nout a1*ky + kx\nendin\nschedule 1, 0, 0.03\n"
+                                : "instr 1\na1 oscili 0.1, 220\nout a1*a1\nendin\nschedule 1, 0, 0.03\n", 0));
+            csoundPerformKsmps(cs.get());
+            for (int i = 0; i < 32; ++i) out.push_back(bits(csoundGetSpout(cs.get())[i]));
+        }
+        if (mode == NATIVE_UDO_ON) EXPECT_NE(nullptr, nativeCode(cs.get(), "1"));
+        return out;
+    };
+    const auto expected = run(NATIVE_UDO_OFF);
+    EXPECT_TRUE(notSilent(expected));
+    expectSame(expected, run(NATIVE_UDO_ON));
+}
+
+TEST(NativeInstr, ResetFreesTheCode) {
+    Engine cs = engine(NATIVE_UDO_ON);
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_EQ(0, csoundCompileOrc(cs.get(),
+            "sr=48000\nksmps=32\nnchnls=1\n0dbfs=1\ninstr 1\nk1 init 1\nk1 = k1*0.5\nout a(k1)\n"
+            "endin\nschedule 1, 0, 1\n", 0));
+        ASSERT_NE(nullptr, nativeCode(cs.get(), "1"));
+        ASSERT_EQ(0, csoundStart(cs.get()));
+        csoundPerformKsmps(cs.get());
+        csoundReset(cs.get());
+        csoundSetOption(cs.get(), "-n -d -m0 --native-udo");
+    }
+}
+
+TEST(NativeInstr, InterpretsUnderTheDebugger) {
+    Engine cs = engine(NATIVE_UDO_ON);
+    ASSERT_EQ(0, csoundCompileOrc(cs.get(),
+        "sr=48000\nksmps=32\nnchnls=1\n0dbfs=1\ninstr 1\nk1 init 1\nk1 = k1*0.5\nout a(k1)\n"
+        "endin\nschedule 1, 0, 1\n", 0));
+    countBlocks(nativeCode(cs.get(), "1"));
+    csoundDebuggerInit(cs.get());
+    ASSERT_EQ(0, csoundStart(cs.get()));
+    for (int i = 0; i < 5; ++i) csoundPerformKsmps(cs.get());
+    EXPECT_EQ(0, nativeBlocks);
+    csoundDebuggerClean(cs.get());
+}
+
+class NativeInstrRandom : public testing::TestWithParam<int> {};
+TEST_P(NativeInstrRandom, SameSamples) {
+    int runs[NATIVE_SHAPES] = {0};
+    for (int i = 0; i < 100; ++i) {
+        const unsigned seed = 50000 + GetParam() * 1000 + i;
+        const int local[] = {0, 1, 0, 8}, sizes[] = {2, 10, 64, 33, 1};
+        Orchestra o{randomUdo(seed, i % 2 || local[i % 4] == 1, INSTRUMENT, local[i % 4]),
+                    "i1 0.00031 0.005\ni1 0.0021 0.0073\ni1 0.0105 0.00004\ni1 0.004 0.02\n"};
+        o.ksmps = local[i % 4] ? 64 : sizes[i % 5];
+        o.samples = 900;
+        o.options = i % 3 ? "--sample-accurate" : i % 2 ? "-j2" : "";
+        if (o.options == "-j2") // the order in which threads mix three notes varies
+            o.score = "i1 0.00031 0.01\ni1 0.0021 0.0073\n";
+        SCOPED_TRACE("seed " + std::to_string(seed) + " ksmps " + std::to_string(o.ksmps) +
+                     " " + o.options + "\n" + o.text);
+        const auto expected = play(o, NATIVE_UDO_OFF);
+        expectSame(expected, play(o, NATIVE_UDO_ON, [](CSOUND *cs) {
+            countBlocks(nativeCode(cs, "1"));
+        }));
+        if (testing::Test::HasFailure()) return;
+        for (int j = 0; j < NATIVE_SHAPES; ++j) runs[j] += shapeRuns[j];
+    }
+    for (int count : runs) EXPECT_GT(count, 100);
+}
+INSTANTIATE_TEST_SUITE_P(Seeds, NativeInstrRandom, testing::Range(1, 9));
 
 } // namespace

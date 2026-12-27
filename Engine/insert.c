@@ -38,6 +38,9 @@
 #include "csound_orc_semantics.h"
 #include "csound_orc_compile.h"
 #include "opcode.h"
+#ifdef USE_NATIVE_UDO
+#include "native_udo.h"
+#endif
 #include <inttypes.h>
 
 static void show_allocs(CSOUND *);
@@ -4062,6 +4065,9 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
 
   if (UNLIKELY(nxtopds > opdslim))
     csoundDie(csound, Str("inconsistent opds total\n"));
+#ifdef USE_NATIVE_UDO
+  native_instr_check(ip);
+#endif
 
   if (link) {
     /* Publish only after the instance and its opcode graph are complete. */

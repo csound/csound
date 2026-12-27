@@ -1,16 +1,17 @@
 # Native UDO compiler
 
-Status: steps 1 to 3 below are implemented, experimental and off by default. The
+Status: steps 1 to 4 below are implemented, experimental and off by default. The
 later steps are plans. Written 26 December 2026 against `b1896aea6`.
 
-Csound turns some UDOs into machine code itself, without LLVM, clang or
-any other compiler at run time. It covers UDOs at any block size, on arm64
+Csound turns UDOs and instruments into machine code itself, without LLVM, clang or
+any other compiler at run time. It covers any block size, on arm64
 macOS. Everything else keeps running in the interpreter.
 
 Step 1, the spike, asked whether a small in-tree code generator can get most of
 the speed of compiled C while matching the interpreter exactly. It can. Step 2
 lets a compiled UDO use any opcode, by calling the ones that have no native
 version. Step 3 drops the `setksmps 1` requirement, and accepts any argument types.
+Step 4 compiles whole instruments the same way.
 
 ## Results
 
@@ -80,8 +81,37 @@ UDO call, which these shapes leave alone.
 Every UDO with performance code in the command-line test files now compiles: 636
 of them, in 339 files. 57 of those get the fast `setksmps 1` loop.
 
+### Whole instruments
+
+Sixteen notes of one instrument, measured the same way. Each includes its
+`oscili` and `out`, which are opcode calls.
+
+| Instrument | `ksmps` | Interpreter | Native | Faster |
+| --- | ---: | ---: | ---: | ---: |
+| The filter, with `setksmps 1` | 64 | 40.2 to 41.9 | 9.0 to 10.4 | 4.5 times |
+| 10 audio operations | 1 | 46.0 to 47.4 | 17.2 to 18.7 | 2.6 times |
+| | 10 | 6.2 to 6.9 | 3.4 to 3.7 | 1.9 times |
+| | 64 | 4.0 to 5.1 | 1.7 to 1.9 | 2.3 times |
+| k-rate code | 1 | 42.3 to 44.7 | 15.1 to 15.9 | 2.9 times |
+| | 10 | 5.4 to 6.0 | 2.7 to 3.0 | 2.1 times |
+| | 64 | 1.6 to 1.8 | 1.0 to 1.2 | 1.5 times |
+| Two `vco2`, `moogladder` and an envelope | 10 | 85.3 to 88.3 | 82.8 to 88.0 | 1.0 times |
+| | 64 | 80.6 to 86.2 | 79.6 to 85.4 | 1.0 times |
+
+The last one shows the limit. A voice built from large opcodes spends its time
+inside them, and compiling the instrument around them changes nothing.
+
+Every instrument with performance code in the command-line test files compiles:
+3,151 of them. An instrument of 2,000 repeated pairs of lines adds 15 milliseconds
+to the start.
+
+### Same output
+
 Output is bit-identical to the interpreter in every test, including 2,000 random
-UDOs.
+UDOs and 800 random instruments. Rendering the command-line test files with the
+option off and on also gives the same samples: 1,325 files with audio, and none
+that differ. 13 more could not be compared, because the interpreter's own output
+varies from run to run, and 4 don't end by themselves.
 
 ## Where this is going
 
@@ -91,8 +121,7 @@ small. They are not requirements of the design.
 
 | Limit today | Intended design |
 | --- | --- |
-| UDOs only | Whole instruments too |
-| With `setksmps 1`, the fast loop needs scalar arguments and one `xout` | Any arguments |
+| In a UDO with `setksmps 1`, the fast loop needs scalar arguments and one `xout` | Any arguments |
 | `a(k)` and most audio divisions are opcode calls above a block size of 1 | Compiled |
 | arm64 macOS | Other platforms through new backends |
 
@@ -104,7 +133,7 @@ The planned order is:
    shared loops, without changing the order that k-rate code sees. Handle notes
    that start or end inside a block, use SIMD for a-rate loops, and cover the
    by-copy and by-reference call paths.
-4. **Whole instruments:** hook into the main performance loop.
+4. **Whole instruments (done):** hook into the performance loops.
 5. **Several voices together with SIMD.** This is the largest possible gain and
    the main reason to own the code generator.
 
@@ -225,6 +254,36 @@ compiled with `-ffast-math`, which can change their arithmetic for larger blocks
 To keep the same bits, compiled code calls those opcodes. Dividing by a constant
 power of two is the exception, since multiplying by its reciprocal is exact.
 
+## Whole instruments
+
+An instrument is a UDO body without a caller, so it uses the same shapes. In the
+sample loop shape there is no input or output to handle, only the block's clock
+and channels.
+
+`native_instr_run` is the one entry point. Four loops call it just before their
+own loop over the opcodes:
+
+| Loop | Runs |
+| --- | --- |
+| `kperf_run_instance` | Notes, on one thread |
+| `node_perf_instance` | Notes, with `-j` |
+| `subinstr` | Subinstruments |
+| `perf_instance` | Instances that the `perf` opcode runs |
+
+It returns the opcode that the interpreter should go on after, or none. With
+`setksmps 1` it can run all the samples that are left in one go, and tells the
+loop how many. `perf_instance` runs them one at a time, because it moves through
+the channels in its own way.
+
+Differences from a UDO:
+
+- **Argument pointers never move.** The checks on them run when an instance is
+  allocated, not at every init. If one fails, the template's code is dropped.
+- **The debugger** has its own loop, which is not touched. `native_instr_run` also
+  does nothing while a debugger is attached.
+- **Size.** Instruments can be long, so looking up a variable takes the same time
+  however many there are. Past 16,384 values, the instrument is interpreted.
+
 ## Hooking into the engine
 
 ### The branch goes inside `useropcd_local_ksmps`
@@ -266,12 +325,13 @@ instances, and it can exist before the first note.
 
 ### Ownership
 
-`OPCODINFO` (`H/cs_internal.h`), which is private, holds a list of code entries.
-Each one belongs to a single template, because variable offsets differ between
-definitions. A call only uses code whose template matches its own, so a note that
-is still playing an old definition keeps its old code after a live recompile.
-`free_instrtxt` frees a template's code with it. `UOPCODE` holds the code
-chosen for that call. No public struct changes.
+Code belongs to one template, because variable offsets differ between
+definitions. `INSTRTXT` points to it, in a last field that only the engine uses.
+Only the engine allocates that struct, so plugins are not affected. Each instance
+points to its own template, so a note that is still playing an old definition
+keeps its old code after a live recompile. `free_instrtxt` frees a template's code
+with it, and a list of all code covers a reset. `UOPCODE` holds the code chosen
+for that call.
 
 ### Which thread compiles
 
@@ -470,11 +530,14 @@ builds, so leave the entitlement decision until after it.
    UDOs, input and output channels, and more values than registers.
 5. **Fallback:** the main rejection reasons, the debugger, and executable
    memory forced to fail.
-6. **Random UDOs:** generate bodies with a fixed seed for each shape, with and
+6. **Random UDOs and instruments:** generate bodies with a fixed seed for each shape, with and
    without calls, old and new style, and compare bits.
 7. **Aliasing:** the same variable passed twice, outputs into inputs, and a global
    passed as an argument.
-8. **Existing suites:** run them with the option on and off.
+8. **Instruments:** every loop that performs them, tied and reused notes,
+   redefinition while a note plays, `-j`, and the debugger.
+9. **Existing suites:** run them with the option on and off, and compare the
+   samples that every test file renders.
 
 ## Continue or stop
 
@@ -491,6 +554,22 @@ if the speed target is missed after checking the generated loop against clang's.
 
 ## Open questions
 
+- `--native-udo` now compiles instruments too. Should it be called `--native`?
 - `-ffast-math` lets the interpreter's rounding vary between builds. Do we want
   exact matching as a lasting promise, or only as a test for now?
 - Should released macOS builds carry the `allow-jit` entitlement?
+
+## Engine bugs found along the way
+
+Both are in the interpreter, with native code off. They are not fixed on this
+branch, and belong in changes of their own.
+
+- **`turnoff` in a subinstrument crashes.** `subinstr` in `Engine/udo.c` sets the
+  subinstrument's `pds` to NULL before each opcode, and `turnoff` follows it.
+  Reproduce with an instrument that calls `turnoff` after a few cycles, run by
+  `subinstr`. Native code sets `pds`, so it hides the crash.
+- **Instances run by `perf` with a local `setksmps` write audio to the wrong
+  place.** `perf_instance` in `OOps/inst_ops.c` moves `spout` on by
+  `nchnls * ksmps` for each local block. It should be `ksmps`, and `inchnls *
+  ksmps` for `spin`, as in `kperf_run_instance`. With `setksmps 8` and two
+  channels, half of each block is silent and left leaks into right.

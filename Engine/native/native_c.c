@@ -76,14 +76,16 @@ static OPERAND operand(const NIR *ir, int32_t index) {
 #define FRAME_FIELD(field) ((int)offsetof(NATIVE_UDO_FRAME, field))
 #define INSTANCE_FIELD(field) ((int)offsetof(INSDS, field))
 
-static void put_call(TEXT_BUFFER *out, int32_t offset) {
+static void put_call(TEXT_BUFFER *out, const NIR *ir, int32_t offset) {
   put(out, "    { char *op = l + %d;\n", (int)offset);
   put(out, "      PTR(ip, %d) = op;\n", INSTANCE_FIELD(pds));
   put(out, "      if ((error = ((CALL)PTR(op, %d))(csound, op))) goto failed;\n",
       (int)offsetof(OPDS, perf));
-  put(out, "      if (!PTR(udo, %d) || PTR(ip, %d) != op || !ip[%d])\n"
-           "        goto resume; }\n",
-      (int)offsetof(UOPCODE, ip), INSTANCE_FIELD(pds), INSTANCE_FIELD(actflg));
+  if (ir->instr->opcode_info != NULL)
+    put(out, "      if (!PTR(udo, %d)) goto resume;\n",
+        (int)offsetof(UOPCODE, ip));
+  put(out, "      if (PTR(ip, %d) != op || !ip[%d]) goto resume; }\n",
+      INSTANCE_FIELD(pds), INSTANCE_FIELD(actflg));
 }
 
 char *native_c_emit(CSOUND *csound, const NIR *ir) {
@@ -157,7 +159,7 @@ char *native_c_emit(CSOUND *csound, const NIR *ir) {
       put(&out, "    ar[%d][n] = %s;\n", (int)in->arg, a.text);
       break;
     case NIR_CALL:
-      put_call(&out, in->arg);
+      put_call(&out, ir, in->arg);
       break;
     case NIR_SPLAT:
       put(&out, "    %s = %s;\n", dst.text, a.text);

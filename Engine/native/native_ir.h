@@ -66,7 +66,8 @@ typedef struct {
      opcode argument pointer at that offset points. */
   int32_t offset;
   int32_t slot;
-  const void *key;   /* the variable, for one found through a slot */
+  int32_t leader;    /* the binding for that slot */
+  int32_t names;     /* how often the body names it */
   cs_float number;
   const char *name;  /* borrowed, or NULL */
   int32_t first, last; /* op range, or -1 if no op names it */
@@ -90,10 +91,20 @@ typedef struct {
 
 enum { NIR_MAX_FUSED = 64 };
 
+/* What the body says about one variable or p-field. */
+typedef struct {
+  const void *key;     /* the CS_VARIABLE, or a number made for the p-field */
+  int32_t value;       /* or -1 */
+  int32_t count;       /* how often it is named */
+  int32_t io;          /* xin or xout names it */
+} NIR_NAME;
+
 typedef struct {
   int32_t shape;
   const INSTRTXT *instr;
   int32_t byReference; /* xin and xout variables can be the caller's */
+  NIR_NAME *names;     /* hash table */
+  size_t nameMask;
   NIR_VALUE *values;
   int32_t valueCount, valueSpace;
   NIR_INSTR *code;
@@ -106,7 +117,7 @@ typedef struct {
   int32_t pendingCount;
   NATIVE_BINDING *bindings;
   int32_t bindingCount, bindingSpace;
-  char reason[160];  /* why the UDO was rejected */
+  char reason[160];  /* why it was rejected */
 } NIR;
 
 /* Returns 1 on success, or 0 with ir->reason set. Free either way. */

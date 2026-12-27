@@ -181,6 +181,7 @@ typedef struct instr {
   int32_t isNew;                 /* is this a new definition */
   int32_t nocheckpcnt;           /* Control checks on pcnt */
   int32_t glbvarcnt;             /* global audio var count */
+  struct native_udo *native;     /* engine only: compiled code, or NULL */
 } INSTRTXT;
 
 /**

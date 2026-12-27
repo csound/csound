@@ -1,5 +1,5 @@
 /*
-  native_ir.c: build the native UDO IR from a resolved instrument template.
+  native_ir.c: build the native IR from a resolved UDO or instrument template.
 
   This file is part of Csound.
 
@@ -28,7 +28,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 
-#define MAX_VALUES 2048
+#define MAX_VALUES 16384
 
 enum { KERNEL_BINARY, KERNEL_COMPARE, KERNEL_LOGIC, KERNEL_NOT, KERNEL_MOVE,
        KERNEL_DOWNSAMP, KERNEL_INTERP, KERNEL_BRANCH };
@@ -139,44 +139,67 @@ static int32_t memory_value(CSOUND *csound, NIR *ir, int32_t offset,
   return value;
 }
 
-static int32_t names_variable(const ARG *arg, const CS_VARIABLE *var) {
-  int32_t count = 0;
-  for (; arg != NULL; arg = arg->next)
-    count += (arg->type == ARG_LOCAL || arg->type == ARG_GLOBAL) &&
-             arg->argPtr == var;
-  return count;
-}
-
-/* How often the body names a variable, or only its xin and xout. */
-static int32_t count_names(const INSTRTXT *instr, const CS_VARIABLE *var,
-                           int32_t ioOnly) {
-  int32_t count = 0;
-  for (const OPTXT *op = instr->nxtop; op != NULL; op = op->nxtop) {
-    if (ioOnly && strcmp(op->t.oentry->opname, "xin") &&
-        strcmp(op->t.oentry->opname, "xout"))
-      continue;
-    count += names_variable(op->t.inArgs, var);
-    count += names_variable(op->t.outArgs, var);
+/* The entry for this variable or p-field in the table, which has room for
+   every argument. */
+static NIR_NAME *find_name(NIR *ir, const void *key) {
+  size_t at = (size_t)(((uint64_t)(uintptr_t)key * 0x9E3779B97F4A7C15u) >> 32);
+  while (ir->names[at &= ir->nameMask].key != key) {
+    if (ir->names[at].key == NULL) {
+      ir->names[at].key = key;
+      ir->names[at].value = -1;
+      break;
+    }
+    at++;
   }
-  return count;
+  return &ir->names[at];
 }
 
-/* Record that the pointer at slot leads to this value. */
+static void count_names(NIR *ir, const ARG *arg, int32_t io) {
+  for (; arg != NULL; arg = arg->next)
+    if ((arg->type == ARG_LOCAL || arg->type == ARG_GLOBAL) &&
+        arg->argPtr != NULL) {
+      NIR_NAME *name = find_name(ir, arg->argPtr);
+      name->count++;
+      name->io |= io;
+    }
+}
+
+/* Note how often the body names each variable, and which ones xin and xout
+   name. */
+static void collect_names(CSOUND *csound, NIR *ir) {
+  size_t arguments = 0, size = 16;
+  for (const OPTXT *op = ir->instr->nxtop; op != NULL; op = op->nxtop) {
+    for (const ARG *arg = op->t.inArgs; arg != NULL; arg = arg->next)
+      arguments++;
+    for (const ARG *arg = op->t.outArgs; arg != NULL; arg = arg->next)
+      arguments++;
+  }
+  while (size < 2 * arguments)
+    size *= 2;
+  ir->names = csound->Calloc(csound, size * sizeof(NIR_NAME));
+  ir->nameMask = size - 1;
+  for (const OPTXT *op = ir->instr->nxtop; op != NULL; op = op->nxtop) {
+    int32_t io = !strcmp(op->t.oentry->opname, "xin") ||
+                 !strcmp(op->t.oentry->opname, "xout");
+    count_names(ir, op->t.inArgs, io);
+    count_names(ir, op->t.outArgs, io);
+  }
+}
+
+/* Record that the pointer at slot leads to this value. Each slot is bound
+   once, since each argument is lowered once. */
 static void bind_value(CSOUND *csound, NIR *ir, int32_t value, int32_t slot) {
   NIR_VALUE *v = &ir->values[value];
-  int32_t leader = ir->bindingCount;
-  if (v->shared && v->slot < 0)
+  if (v->shared && v->slot < 0) {
     v->slot = slot;
-  for (int32_t i = 0; i < ir->bindingCount; i++) {
-    if (ir->bindings[i].slot == slot)
-      return;
-    if (v->shared && ir->bindings[i].slot == v->slot)
-      leader = i;
+    v->leader = ir->bindingCount;
   }
   ir->bindings = grow(csound, ir->bindings, ir->bindingCount,
                       &ir->bindingSpace, sizeof(NATIVE_BINDING));
-  ir->bindings[ir->bindingCount++] =
-      (NATIVE_BINDING){slot, v->shared ? -1 : v->offset, leader, 0};
+  ir->bindings[ir->bindingCount] = (NATIVE_BINDING){
+      slot, v->shared ? -1 : v->offset,
+      v->shared ? v->leader : ir->bindingCount, 0};
+  ir->bindingCount++;
 }
 
 /* The value an argument names, or -1 if it is not a scalar, audio or a finite
@@ -193,11 +216,12 @@ static int32_t argument_value(CSOUND *csound, NIR *ir, const ARG *arg,
   }
   const CS_VARIABLE *var = arg->argPtr;
   const void *key = var;
-  int32_t audio = 0, shared = 1, value;
+  int32_t audio = 0;
   if (arg->type == ARG_PFIELD) {
     if (isBool)
       return -1;
-    key = (const char *)ir->instr + arg->index; /* unique to the p-field */
+    /* odd, so it is no variable's address */
+    key = (const char *)ir->instr + 2 * (size_t)arg->index + 1;
     var = NULL;
   } else if ((arg->type == ARG_LOCAL || arg->type == ARG_GLOBAL) &&
              var != NULL) {
@@ -207,18 +231,16 @@ static int32_t argument_value(CSOUND *csound, NIR *ir, const ARG *arg,
                  type != &CS_VAR_TYPE_I && type != &CS_VAR_TYPE_R)
       return -1;
     audio = type == &CS_VAR_TYPE_A && ir->shape == NATIVE_ANY_BLOCK;
-    shared = arg->type == ARG_GLOBAL ||
-             (ir->byReference && count_names(ir->instr, var, 1));
   } else {
     return -1;
   }
-  for (value = 0; value < ir->valueCount; value++)
-    if (ir->values[value].key == key)
-      break;
-  if (value == ir->valueCount) {
-    value = add_value(csound, ir, audio ? NIR_AUDIO : NIR_MEMORY, isBool,
+  NIR_NAME *name = find_name(ir, key);
+  int32_t value = name->value;
+  if (value < 0) {
+    int32_t shared = arg->type != ARG_LOCAL || (ir->byReference && name->io);
+    name->value = value = add_value(csound, ir, audio ? NIR_AUDIO : NIR_MEMORY, isBool,
                       var != NULL ? var->varName : "(p-field)");
-    ir->values[value].key = key;
+    ir->values[value].names = name->count;
     ir->values[value].shared = shared;
     if (!shared)
       ir->values[value].offset = var->memBlockIndex * (int32_t)sizeof(cs_float);
@@ -325,7 +347,7 @@ static void flush_audio(CSOUND *csound, NIR *ir) {
     }
     const NIR_VALUE *dst = &ir->values[op->dst];
     if (last == i && (dst->name[0] != '#' || dst->shared || first == count ||
-                      names != count_names(ir->instr, dst->key, 0)))
+                      names != dst->names))
       emit(csound, ir, NIR_STORE_AUDIO, NIR_SAMPLE, -1, result, -1, op->dst);
   }
   emit(csound, ir, NIR_LOOP_END, NIR_SAMPLE, -1, -1, -1, -1);
@@ -624,9 +646,12 @@ static void find_ranges(NIR *ir) {
     /* What a loop reads must last until its last pass. */
     if (in->op == NIR_LOOP_BEGIN)
       begin = i;
-    for (int32_t v = 0; in->op == NIR_LOOP_END && v < ir->valueCount; v++)
-      if (ir->values[v].first < begin && ir->values[v].last > begin)
-        ir->values[v].last = i;
+    for (int32_t j = begin + 1; in->op == NIR_LOOP_END && j < i; j++) {
+      const int32_t read[2] = {ir->code[j].a, ir->code[j].b};
+      for (int32_t k = 0; k < 2; k++)
+        if (read[k] >= 0 && ir->values[read[k]].first < begin)
+          ir->values[read[k]].last = i;
+    }
   }
 }
 
@@ -698,15 +723,15 @@ static void place_values(CSOUND *csound, NIR *ir) {
       value->inMemory = value->exposed || ir->reinit ||
                         (value->shared &&
                          (ir->calls || (value->defs > 0 &&
-                                        ir->shape == NATIVE_SAMPLE_LOOP)));
+                                        ir->shape == NATIVE_SAMPLE_LOOP &&
+                                        ir->instr->opcode_info != NULL)));
     if (value->shared && value->defs > 0)
       ir->sharedWrites = 1;
   }
-  for (int32_t i = 0; i < ir->bindingCount; i++)
-    for (int32_t v = 0; v < ir->valueCount; v++)
-      if (ir->values[v].shared && ir->values[v].slot == ir->bindings[i].slot)
-        ir->bindings[i].written = ir->values[v].defs > 0 ||
-                                  ir->values[v].written;
+  for (int32_t v = 0; v < ir->valueCount; v++)
+    if (ir->values[v].shared && ir->values[v].slot >= 0)
+      ir->bindings[ir->values[v].leader].written =
+          ir->values[v].defs > 0 || ir->values[v].written;
   csound->Free(csound, stale);
   csound->Free(csound, labels);
 }
@@ -737,7 +762,7 @@ int32_t native_ir_build(CSOUND *csound, NIR *ir, INSTRTXT *instr,
   memset(ir, 0, sizeof(*ir));
   ir->shape = shape;
   ir->instr = instr;
-  ir->byReference = info->newStyle;
+  ir->byReference = info != NULL && info->newStyle;
 
   for (OPTXT *node = instr->nxtop; node != NULL; node = node->nxtop) {
     const TEXT *op = &node->t;
@@ -759,7 +784,8 @@ int32_t native_ir_build(CSOUND *csound, NIR *ir, INSTRTXT *instr,
       ir->labelCount++;
     }
   }
-  if (loop && !lower_inputs(csound, ir, info, xin))
+  collect_names(csound, ir);
+  if (loop && info != NULL && !lower_inputs(csound, ir, info, xin))
     return 0;
 
   /* The opcode memory layout that instantiate() lays out after the locals. */
@@ -779,12 +805,14 @@ int32_t native_ir_build(CSOUND *csound, NIR *ir, INSTRTXT *instr,
                !lower_call(csound, ir, &node->t, stateOffset)) {
       return 0;
     }
+    if (ir->reason[0] != '\0')
+      return 0; /* it is too large */
     stateOffset += (int32_t)node->t.oentry->dsblksiz;
   }
   flush_audio(csound, ir);
-  if (loop && !lower_outputs(csound, ir, info, xout))
+  if (loop && info != NULL && !lower_outputs(csound, ir, info, xout))
     return 0;
-  if (!loop && ir->codeCount == label)
+  if ((!loop || info == NULL) && ir->codeCount == label)
     native_ir_reject(ir, "it has no performance code");
   if (ir->reason[0] != '\0')
     return 0;
@@ -797,6 +825,8 @@ void native_ir_free(CSOUND *csound, NIR *ir) {
   csound->Free(csound, ir->values);
   csound->Free(csound, ir->code);
   csound->Free(csound, ir->bindings);
+  csound->Free(csound, ir->names);
+  ir->names = NULL;
   ir->values = NULL;
   ir->code = NULL;
   ir->bindings = NULL;

@@ -257,7 +257,6 @@ extern "C" {
     int32_t recurse_depth;
     OENTRY *oentry;
     PBR_REWIRE_PLAN *pbr_plan;
-    struct native_udo *native; /* compiled code, if USE_NATIVE_UDO */
     struct opcodinfo *prv;
     struct opcodinfo *latest;
   } OPCODINFO;

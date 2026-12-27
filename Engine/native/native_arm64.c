@@ -1,5 +1,5 @@
 /*
-  native_arm64.c: arm64 code for a native UDO's IR.
+  native_arm64.c: arm64 code for the native IR.
 
   This file is part of Csound.
 
@@ -252,11 +252,14 @@ static int32_t *try_allocate(NIR *ir, int32_t *pointers, int32_t *fpLimit,
       continue;
     }
     if (in->op == NIR_LOOP_END) {
-      for (int32_t i = begin + 1; i < at; i++)
+      for (int32_t i = begin + 1; i < at; i++) {
+        const int32_t read[2] = {ir->code[i].a, ir->code[i].b};
         if (pointers[i] >= 0) used[1][pointers[i]] = 0;
-      for (int32_t i = 0; i < ir->valueCount; i++)
-        if (ir->values[i].kind == NIR_TEMPORARY && ir->values[i].last == at)
-          used[0][ir->values[i].reg] = 0;
+        for (int32_t j = 0; j < 2; j++)
+          if (read[j] >= 0 && ir->values[read[j]].kind == NIR_TEMPORARY &&
+              ir->values[read[j]].last == at)
+            used[0][ir->values[read[j]].reg] = 0;
+      }
       continue;
     }
     const int32_t operands[3] = {in->a, in->b, in->dst};
@@ -352,8 +355,10 @@ static void put_call(CODE *out, int32_t offset) {
   put(out, A64_MOV_X(1, OPCODE));
   put(out, A64_BLR(SCRATCH_X));
   put_to(out, A64_CBNZ_W(0, 0), error_exit(out));
-  put(out, A64_LDR_X(SCRATCH_X, UDO, offsetof(UOPCODE, ip)));
-  put_to(out, A64_CBZ_X(SCRATCH_X, 0), resume_exit(out));
+  if (out->ir->instr->opcode_info != NULL) { /* a UDO's instance can go */
+    put(out, A64_LDR_X(SCRATCH_X, UDO, offsetof(UOPCODE, ip)));
+    put_to(out, A64_CBZ_X(SCRATCH_X, 0), resume_exit(out));
+  }
   put(out, A64_LDR_X(SCRATCH_X, INSTANCE, offsetof(INSDS, pds)));
   put(out, A64_CMP_X(SCRATCH_X, OPCODE));
   put_to(out, A64_B_COND(A64_NE, 0), resume_exit(out));

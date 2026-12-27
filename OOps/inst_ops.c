@@ -28,6 +28,9 @@
 #include "interlocks.h"
 #include "csound_type_system.h"
 #include "csound_standard_types.h"
+#ifdef USE_NATIVE_UDO
+#include "native_udo.h"
+#endif
 #include <inttypes.h>
 
 int32_t kill_instance(CSOUND *csound, KILLOP *p) {
@@ -319,6 +322,9 @@ static int32_t perf_instance(CSOUND *csound, INSDS *ip) {
   ip->spout = csound->spout_tmp;
   ip->kcounter =  engine_kcounter(csound);
   if (ip->ksmps == csound->ksmps) {
+#ifdef USE_NATIVE_UDO
+    native_instr_run(csound, ip, 1, &opstart, &error);
+#endif
     while (error == 0 && opstart != NULL &&
            (opstart = opstart->nxtp) != NULL && ip->actflg) {
       opstart->insdshead->pds = opstart;
@@ -333,7 +339,13 @@ static int32_t perf_instance(CSOUND *csound, INSDS *ip) {
     for (i=start; i < n; i+=incr, ip->spin+=incr, ip->spout+=incr) {
       ip->kcounter++;
       opstart = (OPDS*) ip;
-      while (error ==  0 && (opstart = opstart->nxtp) != NULL &&
+#ifdef USE_NATIVE_UDO
+      /* one at a time: this loop moves the channels in its own way */
+      if (error == 0)
+        native_instr_run(csound, ip, 1, &opstart, &error);
+#endif
+      while (error ==  0 && opstart != NULL &&
+             (opstart = opstart->nxtp) != NULL &&
              ip->actflg) {
         opstart->insdshead->pds = opstart;
         error = (*opstart->perf)(csound, opstart); /* run each opcode */

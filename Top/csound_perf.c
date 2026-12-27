@@ -24,6 +24,9 @@
 #include "engine_clock.h"
 #include "cs_par_base.h"
 #include "opcode.h"
+#ifdef USE_NATIVE_UDO
+#include "native_udo.h"
+#endif
 
 int32_t dag_get_task(CSOUND *csound, int32_t index, int32_t numThreads,
                      int32_t next_task);
@@ -61,8 +64,12 @@ static inline int32_t node_perf_instance(CSOUND *csound, INSDS *insds,
   insds->spout = csound->spout_tmp + index * csound->nspout;
   if (insds->ksmps == csound->ksmps) {
     insds->kcounter = csound->kcounter;
+#ifdef USE_NATIVE_UDO
+    native_instr_run(csound, insds, 1, &opstart, &error);
+#endif
     /* The chain belongs to insds; callbacks may redirect its pds. */
-    while (error == 0 && (opstart = opstart->nxtp) != NULL) {
+    while (error == 0 && opstart != NULL &&
+           (opstart = opstart->nxtp) != NULL) {
       /* In case of jumping need this repeat of opstart */
       insds->pds = opstart;
       error = (*opstart->perf)(csound, opstart); /* run each opcode */
@@ -94,7 +101,12 @@ static inline int32_t node_perf_instance(CSOUND *csound, INSDS *insds,
          i += incr, insds->spin += insmps, insds->spout += lksmps) {
       insds->ksmps_no_end = i + incr >= n ? early % lksmps : 0;
       opstart = (OPDS *)insds;
-      while (error == 0 &&
+#ifdef USE_NATIVE_UDO
+      if (error == 0)
+        i += incr * native_instr_run(csound, insds, (n - i) / incr, &opstart,
+                                     &error);
+#endif
+      while (error == 0 && opstart != NULL &&
              (opstart = opstart->nxtp) != NULL) {
         insds->pds = opstart;
         error = (*opstart->perf)(csound, opstart); /* run each opcode */
@@ -289,6 +301,9 @@ static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
     ip->spout = csound->spout_tmp;
     ip->kcounter = csound->kcounter;
     if (ip->ksmps == csound->ksmps) {
+#ifdef USE_NATIVE_UDO
+      native_instr_run(csound, ip, 1, &opstart, &error);
+#endif
       /* Keep the owner, but reread pds after callbacks for jumps. */
       while (error == 0 && opstart != NULL &&
              (opstart = opstart->nxtp) != NULL && ip->actflg) {
@@ -324,7 +339,13 @@ static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
         ip->ksmps_no_end = i + incr >= n ? early % lksmps : 0;
         ip->kcounter++;
         local_opstart = (OPDS *)ip;
-        while (inner_error == 0 && (local_opstart = local_opstart->nxtp) != NULL &&
+#ifdef USE_NATIVE_UDO
+        if (inner_error == 0)
+          i += incr * native_instr_run(csound, ip, (n - i) / incr,
+                                       &local_opstart, &inner_error);
+#endif
+        while (inner_error == 0 && local_opstart != NULL &&
+               (local_opstart = local_opstart->nxtp) != NULL &&
                ip->actflg) {
           ip->pds = local_opstart;
           inner_error = (*local_opstart->perf)(csound, local_opstart); /* run each opcode */

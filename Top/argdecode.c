@@ -307,8 +307,8 @@ static const char *longUsageList[] = {
     Str_noop("--optimize-common-subexpression-elimination"),
     Str_noop("                          enable scalar common-subexpression elimination"),
 #ifdef USE_NATIVE_UDO
-    Str_noop("--native-udo             compile simple UDOs that use setksmps 1 to"),
-    Str_noop("                          machine code (experimental)"),
+    Str_noop("--native-udo             compile UDOs and instruments to machine code"),
+    Str_noop("                          (experimental)"),
 #endif
     Str_noop("--optimize-audio-mul-add"),
     Str_noop("                          fuse adjacent audio multiply-then-add operations"),
@@ -1101,10 +1101,10 @@ static int32_t decode_long(CSOUND *csound, char *s, int32_t argc, char **argv) {
   }
 #ifdef USE_NATIVE_UDO
   else if (!strcmp(s, "native-udo")) {
-    int32_t *mode = csoundQueryGlobalVariable(csound, "__native_udo");
-    if (UNLIKELY(mode == NULL))
+    NATIVE_STATE *state = csoundQueryGlobalVariable(csound, "__native_udo");
+    if (UNLIKELY(state == NULL))
       dieu(csound, Str("native UDO settings are unavailable\n"));
-    *mode = NATIVE_UDO_ON;
+    state->mode = NATIVE_UDO_ON;
     return 1;
   }
 #endif
