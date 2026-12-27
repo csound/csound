@@ -1801,7 +1801,7 @@ struct opcode_dataspace_header {
      argument serial, and which element of the array this object was. */
   const OPRUN *bound_run;
   const OENTRY *bound_entry;
-  uint32_t bound_serial;
+  uint64_t bound_serial;
   int32_t bound_index;
   INSDS *init_only_owner;
   uint64_t init_only_instance_id;
@@ -4722,11 +4722,11 @@ static int32_t opcode_array_run(CSOUND *csound, OPRUN *p,
      it again for each one costs more than running a small opcode. */
   const char *intypes = NULL, *outypes = NULL;
   char splits[VARGMAX];
-  /* The ones to copy, for the objects of one opcode, and whether the others
-     still have all the elements they had at init. */
+  /* For the objects of one opcode: the split ones to copy, the i-rate ones,
+     which are copied only at init, and whether those had elements for all. */
   const OENTRY *partsOf = NULL;
-  uint16_t parts[VARGMAX];
-  int32_t nparts = 0, partsFit = 0;
+  uint16_t parts[VARGMAX], fixed[VARGMAX];
+  int32_t nparts = 0, nfixed = 0, fixedFit = 0;
 
   /* Init made slots for count objects. A later create can change that count. */
   if(UNLIKELY(n > count))
@@ -4764,17 +4764,25 @@ static int32_t opcode_array_run(CSOUND *csound, OPRUN *p,
       const OENTRY *entry = opcode_dataspace_header(snap.dataspace)->bound_entry;
       if(entry != partsOf) {
         partsOf = entry;
-        nparts = 0;
-        partsFit = 1;
+        nparts = nfixed = 0;
+        fixedFit = 1;
         for(j = 0; j < argn; j++) {
           const ARRAYDAT *array = (const ARRAYDAT *) pargs[j];
           if(!oprun_splits_arg(p, pargs, snap.dataspace, j)) continue;
           if(array->arrayType != &CS_VAR_TYPE_I)
             parts[nparts++] = (uint16_t) j;
-          /* Nothing is copied for these after init, so look at them once */
-          else if(!oprun_has_element(array, slot[n - 1 + j*count], n - 1))
-            partsFit = 0;
+          else {
+            fixed[nfixed++] = (uint16_t) j;
+            if(!oprun_has_element(array, slot[n - 1 + j*count], n - 1))
+              fixedFit = 0;
+          }
         }
+      }
+      /* The object before this one, a UDO for instance, may have shortened
+         an array since then */
+      for(j = 0; j < nfixed; j++) {
+        const int32_t *sizes = ((const ARRAYDAT *) pargs[fixed[j]])->sizes;
+        if(UNLIKELY(sizes == NULL || sizes[0] < n)) fixedFit = 0;
       }
       for(j = 0; j < nparts; j++) {
         ARRAYDAT *array = (ARRAYDAT *) pargs[parts[j]];
@@ -4784,7 +4792,7 @@ static int32_t opcode_array_run(CSOUND *csound, OPRUN *p,
           oprun_copy(&argmem->value, oprun_element(array, i),
                      (size_t) array->arrayMemberSize);
       }
-      if(LIKELY(j == nparts && partsFit)) {
+      if(LIKELY(j == nparts && fixedFit)) {
         if(snap.dataspace->perf != NULL)
           result = opcode_dataspace_invoke(csound, snap.dataspace->insdshead,
                                            snap.dataspace,
