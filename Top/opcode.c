@@ -4547,6 +4547,10 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
   int32_t n = objects->sizes[0];
   int32_t count = (int32_t) (p->mem.size / (argn * sizeof(*slot)));
   int32_t i, j;
+  /* Whether each argument is split, for objects with this signature. Reading
+     it again for each one costs more than running a small opcode. */
+  const char *intypes = NULL, *outypes = NULL;
+  char splits[VARGMAX];
 
   /* Init made slots for count objects. A later create can change that count. */
   if(UNLIKELY(n > count))
@@ -4595,23 +4599,28 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
       goto array_perf_done;
     }
 
+    const OENTRY *entry = snap.dataspace->optext->t.oentry;
+    if(i == 0 || entry->intypes != intypes || entry->outypes != outypes) {
+      intypes = entry->intypes;
+      outypes = entry->outypes;
+      for(j = 0; j < argn; j++)
+        splits[j] = (char) oprun_splits_arg(p, pargs, snap.dataspace, j);
+    }
     args[no] = pargs[no];
     types[no] = NULL;
     for(j = 0; j < argn; j++) {
       CS_VAR_MEM *argmem = i < count && j != no ? slot[i + j*count] : NULL;
       ARRAYDAT *array;
       size_t size;
-      int32_t split;
 
       if(j == no) continue;
       types[j] = csoundGetTypeForArg(pargs[j]);
-      split = oprun_splits_arg(p, pargs, snap.dataspace, j);
-      if(UNLIKELY((argmem != NULL) != split)) {
+      if(UNLIKELY((argmem != NULL) != splits[j])) {
         result = csound->PerfError(csound, &(p->h),
                      Str("opcode object array signature changed since init\n"));
         goto array_perf_done;
       }
-      if(!split) {
+      if(!splits[j]) {
         args[j] = pargs[j];
         continue;
       }
