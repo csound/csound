@@ -285,7 +285,12 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
         case 2: return "(" + left + " * " + right + ")";
         case 3: return "(" + left + " / 3.7)";
         case 4: return "(" + left + " / " + right + ")";
-        case 5: return "tan(" + left + ")";
+        case 5: {
+            static const char *functions[] = {
+                "tan", "sin", "cos", "tanh", "exp", "log", "sqrt", "abs", "sinh",
+                "cosh", "sininv", "cosinv", "taninv", "log2", "log10"};
+            return std::string(functions[pick(15)]) + "(" + left + ")";
+        }
         default: return "(" + left + " * 0.5)";
         }
     };
@@ -316,7 +321,7 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
     auto call = [&](int i) {
         const std::string to = k[pick(4)], from = k[pick(6)], id = std::to_string(i);
         switch (pick(12)) {
-        case 0: udo << " " << to << " = tanh(" << expression(1) << ")\n"; break;
+        case 0: udo << " " << to << " tonek " << from << ", 900\n"; break;
         case 1: udo << " " << to << " = " << from << " / (abs(" << k[pick(6)] << ") + 1)\n"; break;
         case 2: udo << " " << to << " portk " << from << ", 0.001\n"; break;
         case 3: udo << " a2 tone ain * " << from << ", 900\n"; break;
@@ -348,9 +353,11 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
     const std::vector<std::string> audio = {"a2", "a3", "ain"};
     auto audioStatement = [&] {
         const std::string to = audio[pick(3)], x = audio[pick(3)], y = audio[pick(3)];
-        switch (pick(9)) {
+        switch (pick(11)) {
         case 7: udo << " " << to << " = " << x << " / " << (pick(2) ? y : k[pick(6)]) << "\n"; break;
         case 8: udo << " " << to << " = " << k[pick(6)] << " / tan(" << y << ")\n"; break;
+        case 9: udo << " " << to << " = sqrt(abs(" << x << ")) - abs(" << y << ") * " << number() << "\n"; break;
+        case 10: udo << " " << to << " = tanh(" << x << ") + exp(" << y << ") * 0.1\n"; break;
         case 0: udo << " " << to << " = " << x << " * " << k[pick(6)] << " + " << y << " * 0.5\n"; break;
         case 1: udo << " " << to << " = (" << x << " - " << y << ") / 4\n"; break;
         case 2: udo << " " << to << " = " << x << " / 3 + " << k[pick(6)] << " * 0.25\n"; break;
@@ -409,6 +416,10 @@ TEST(Jit, InstructionsMatchTheSystemAssembler) {
         {"fsub d1, d18, d30", A64_FSUB(1, 18, 30)},
         {"fmul d1, d18, d30", A64_FMUL(1, 18, 30)},
         {"fdiv d1, d18, d30", A64_FDIV(1, 18, 30)},
+        {"fabs d17, d6", A64_FABS(17, 6)},
+        {"fsqrt d17, d6", A64_FSQRT(17, 6)},
+        {"fabs v17.2d, v6.2d", A64_FABS_2D(17, 6)},
+        {"fsqrt v17.2d, v6.2d", A64_FSQRT_2D(17, 6)},
         {"fmov d17, d6", A64_FMOV(17, 6)},
         {"fcmp d17, d6", A64_FCMP(17, 6)},
         {"fcmp d17, #0.0", A64_FCMP_ZERO(17)},
@@ -684,6 +695,31 @@ TEST(Jit, DivisionAndTangentsWithManyValues) {
             udo << "\n xout a(ksum * 0.1)\nendop\n";
             checkBoth({udo.str(), callBody});
         }
+}
+
+// Each function in and out of its domain, for control and audio signals.
+const std::vector<std::string> maths = {"sin", "cos", "tan", "sininv", "cosinv", "taninv",
+                                        "sinh", "cosh", "tanh", "exp", "log", "log10",
+                                        "log2", "sqrt", "abs"};
+std::string mathsBody() {
+    std::string text = " k1 = 0\n a1 = 0\n a2 = ain * 4\n kin = k(ain) * 3\n";
+    for (const std::string &f : maths)
+        text += " ky = " + f + "(kin)\n k1 = k1 * 0.7 + (ky < 20 ? ky : 0.5)\n"
+                " if kin > kx then\n  k1 = k1 + " + f + "(kx) * 0.1\n endif\n"
+                " a3 = " + f + "(a2)\n ky = k(a3)\n if ky < 20 then\n  a1 = a1 * 0.7 + a3\n endif\n";
+    return text;
+}
+std::string mathsUdo() {
+    return "opcode Test,aa,ak\n setksmps 1\n ain,kx xin\n" + mathsBody() +
+           " xout a1, a(k1)\nendop\n";
+}
+
+TEST(Jit, MathsFunctions) {
+    Program program{mathsUdo(), "a1 oscili 0.5, 330\nk1 line 0.1, 0.1, 0.9\n"
+                                "a1, a2 Test a1, k1\nouts a1, a2"};
+    program.channels = 2;
+    checkBoth(program);
+    EXPECT_EQ("(none)", reason(program.udo, "sample loop"));
 }
 
 TEST(Jit, WrittenInputsComeBackEverySample) {
@@ -1187,6 +1223,11 @@ TEST(JitInstr, DivisionAndTangents) {
     checkInstrument(std::string(divideBody) + "outs a2 + a4 + a(k4), a5 + a3 * k1");
 }
 
+TEST(JitInstr, MathsFunctions) {
+    checkInstrument(mathsBody() + "outs a1, a(k1)");
+    checkInstrument("a2 = abs(ain) * kx\na3 = sqrt(a2) - sqrt(ain + 0.6)\nouts a2, abs(a3)");
+}
+
 TEST(JitInstr, JumpsErrorsAndStops) {
     for (const char *what : {"timout 0.003, 0.004, over\na2 = a2*0.5\nover:",
                              "if kc == 9 then\n turnoff\nendif",
@@ -1483,6 +1524,13 @@ TEST(JitVoices, DivisionAndTangents) {
                       "a1 Test a1, k1 * 0.1, p5\na1 = a1 / (k1 + 1)\nout a1", notes(9)});
 }
 
+TEST(JitVoices, MathsFunctions) {
+    Program program{mathsUdo(), "a1 oscili 0.5, 330 + p4\nk1 = tanh(p5 + sininv(0.1))\n"
+                                "a1, a2 Test a1, k1\nouts a1, a2", notes(7)};
+    program.channels = 2;
+    checkVoices(program);
+}
+
 TEST(JitVoices, NotANumberInOneVoice) {
     checkVoices({svf, "kcount init 0\nkcount += 1\na1 oscili 0.5, 330 + p4\n"
                       "if kcount == 5 && p4 == 37 then\n a1 = a1 * log(-1)\n"
@@ -1625,7 +1673,7 @@ TEST(JitVoices, UdosThatNeedOneVoiceAtATime) {
                               " ks = ks * 0.5 + k(ain) * kf\n";
     const std::string end = " xout a(ks)\nendop\n";
     for (std::string body : {" kn = 0\n while kn < 3 do\n ks = ks * 0.9\n kn += 1\n od\n",
-                             " ks = tanh(ks)\n", " gkOut = ks\n", " ks = ks * gkOut\n"}) {
+                             " ks tonek ks, 900\n", " gkOut = ks\n", " ks = ks * gkOut\n"}) {
         SCOPED_TRACE(body);
         checkVoices({"gkOut init 0.7\n" + start + body + end, voiceBody, notes(5)}, false);
     }

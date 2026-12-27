@@ -37,9 +37,12 @@ same. At `ksmps` 64, two sets of five runs:
 
 | UDO body | Interpreter | Compiled | Faster |
 | --- | ---: | ---: | ---: |
-| Filter with `tanh` instead of the clamp: 1 call | 33.1 to 35.0 | 12.4 to 14.2 | 2.6 times |
-| That, plus `portk`, a division and a global: 3 calls | 50.0 to 53.5 | 15.4 to 18.1 | 3.3 times |
+| Filter with `tanh` instead of the clamp: no calls | 36.5 to 40.0 | 6.1 to 6.3 | 6.0 times |
+| That, plus `portk`, a division and a global: 1 call | 50.5 to 50.8 | 14.3 to 15.0 | 3.5 times |
 | Two `tone`, `atone`, `dcblock`: 4 calls, nothing else | 21.4 to 22.6 | 10.4 to 10.7 | 2.1 times |
+
+`tanh` itself is a call to the C library, which takes most of the time that is left in
+the first one.
 
 The last one gains because the calls skip the interpreter's own work for each
 sample, such as copying inputs and outputs.
@@ -163,7 +166,7 @@ small. They are not requirements of the design.
 | Limit today | Intended design |
 | --- | --- |
 | In a UDO with `setksmps 1`, the fast loop needs scalar arguments and one `xout` | Any arguments |
-| `a(k)`, `tan` and most divisions of audio are opcode calls above a block size of 1 | Compiled |
+| `a(k)`, most divisions of audio, and maths functions of audio such as `sin` are opcode calls above a block size of 1 | Compiled |
 | Notes only share calls to UDOs with `setksmps 1` that call no opcodes | Larger blocks and more opcodes |
 | Notes run one by one with `-j` | Groups for each thread |
 | arm64 macOS | Other platforms through new backends |
@@ -180,7 +183,7 @@ The planned order is:
 5. **Several voices together with SIMD (done):** the largest gain, and the main
    reason to own the code generator.
 
-Per-sample versions of more opcodes, such as `tanh`, tables and oscillators,
+Per-sample versions of more opcodes, such as `limit`, tables and oscillators,
 are speed improvements that can come in any
 order. So can the x86-64 and WebAssembly backends.
 
@@ -296,7 +299,8 @@ If a check fails, that instance is interpreted.
 compiled with `-ffast-math`, which can change their arithmetic for larger blocks.
 To keep the same bits, compiled code calls those opcodes. Dividing by a constant
 power of two is the exception, since multiplying by its reciprocal is exact.
-`tan` of audio is also a call there.
+Functions such as `sin` of audio are also opcode calls there, but `abs` and
+`sqrt` are single instructions, and compiled.
 
 ## Whole instruments
 
@@ -443,7 +447,8 @@ These become inline code. Match on the `perf` function pointer, as
 | --- | --- |
 | Arithmetic | `addkk`, `subkk`, `mulkk`, and the `ak`, `ka`, `aa` forms |
 | Division | `divkk`, and `divak`, `divka`, `divaa` for one sample at a time |
-| Tangent | `tan1`, and `tana` for one sample at a time |
+| `abs`, `sqrt` | `abs1`, `sqrt1`, `absa`, `sqrta` |
+| Functions | `sin`, `cos`, `tan`, `sininv`, `cosinv`, `taninv`, `sinh`, `cosh`, `tanh`, `exp`, `log`, `log2` and `log10`, for control signals or one sample at a time |
 | Assignment | `assign`, `minit`, `laassign`, `gaassign` with one value |
 | Rate conversion | `downsamp`, `upsamp`, `interp` |
 | Comparison | `gt`, `ge`, `lt`, `le`, `eq`, `ne` on k-rate values |
@@ -452,7 +457,7 @@ These become inline code. Match on the `perf` function pointer, as
 
 Any other performance opcode is called. So is one from the table if an argument
 has no number or audio type it can reach directly, such as an array element. At
-block sizes above 1, so are `interp`, `tan` and division of audio, as described above.
+block sizes above 1, so are `interp`, and division and functions of audio, as described above.
 
 Init-only opcodes still run in the interpreter at init. That covers `init`,
 `xin`, `xout`, `setksmps` and i-rate maths.
@@ -511,9 +516,9 @@ Two things in inline code call a C function, not an opcode. These calls can't
 fail or jump, and they can't reach any variable. So the code still counts as having
 no opcode calls, and several notes can run it together.
 
-- **`tan`** calls the same C library function as the opcode, since an
-  approximation would give other bits. With several notes it runs once for each,
-  and not for notes that a branch leaves out.
+- **Functions** such as `sin` and `exp` call the same C library function as the
+  opcode, since an approximation would give other bits. With several notes it
+  runs once for each, and not for notes that a branch leaves out.
 - **Division by zero** prints a warning in the interpreter, at every sample where
   it happens. Compiled code tests the divisor, and the call that warns is out of
   the way after the loop. Notes that a branch leaves out don't warn. `divka`
@@ -564,13 +569,15 @@ tests therefore compare against the same build on the same machine.
 | `jit_c.c` | IR to C source, for tests only |
 | `jit_mem.c` | Executable memory |
 
-**IR.** A flat list over numbered values: `load_input`, `store_output`, `move`,
-`add`, `sub`, `mul`, `div`, `check_divisor`, `tan`, `finite_or`, comparisons,
-logic, `call`, `label`, `may_jump`, `jump`, `jump_if` and `jump_if_not`. Audio
-loops add `loop_begin`, `loop_end`, `load_audio`, `store_audio`, `splat`,
-`clear_edges` and `first_sample`. `may_jump` makes no code. It records where the
-call before it can jump, for the analysis. Code for several notes adds `select`,
-`and_not` and `jump_if_none`. Values are `cs_float`, boolean or audio. There is no SSA form.
+**IR.** A flat list over numbered values: `load_input`, `store_output`,
+`move`, `add`, `sub`, `mul`, `div`, `abs`, `sqrt`, `check_divisor`,
+`function`, `finite_or`, comparisons, logic, `call`, `label`, `may_jump`,
+`jump`, `jump_if` and `jump_if_not`. Audio loops add `loop_begin`, `loop_end`,
+`load_audio`, `store_audio`, `splat`, `clear_edges` and `first_sample`.
+`may_jump` makes no code. It records where the call before it can jump, for
+the analysis. Code for several notes adds `select`, `and_not` and
+`jump_if_none`. Values are `cs_float`, boolean or audio.
+There is no SSA form.
 
 Each operation is marked as per-block or per-sample, taken from the rate of the
 opcode it came from. With a block of 1 both run once per sample.

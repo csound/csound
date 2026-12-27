@@ -33,6 +33,27 @@
 enum { KERNEL_BINARY, KERNEL_COMPARE, KERNEL_LOGIC, KERNEL_NOT, KERNEL_MATH,
        KERNEL_MOVE, KERNEL_DOWNSAMP, KERNEL_INTERP, KERNEL_BRANCH };
 
+/* log2 opcodes multiply a logarithm, which can differ from log2(). */
+static cs_float log_base_2(cs_float x) { return LOG2(x); }
+
+enum { FN_SIN, FN_COS, FN_TAN, FN_ASIN, FN_ACOS, FN_ATAN, FN_SINH, FN_COSH,
+       FN_TANH, FN_EXP, FN_LOG, FN_LOG10, FN_LOG2 };
+const JIT_FUNCTION jit_functions[] = {
+    [FN_SIN] = {"sin", SIN},
+    [FN_COS] = {"cos", COS},
+    [FN_TAN] = {"tan", TAN},
+    [FN_ASIN] = {"asin", ASIN},
+    [FN_ACOS] = {"acos", ACOS},
+    [FN_ATAN] = {"atan", ATAN},
+    [FN_SINH] = {"sinh", SINH},
+    [FN_COSH] = {"cosh", COSH},
+    [FN_TANH] = {"tanh", TANH},
+    [FN_EXP] = {"exp", EXP},
+    [FN_LOG] = {"log", LOG},
+    [FN_LOG10] = {"log10", LOG10},
+    [FN_LOG2] = {"log2", log_base_2},
+};
+
 /* Match resolved callbacks, not names, so an overload or a plugin opcode
    with a familiar name is never mistaken for one of these. */
 static const struct {
@@ -40,6 +61,7 @@ static const struct {
   int32_t kernel;
   JIR_OP op;
   JIR_RATE rate;
+  int32_t function;
 } kernels[] = {
     {(SUBR)addkk, KERNEL_BINARY, JIR_ADD, JIR_BLOCK},
     {(SUBR)subkk, KERNEL_BINARY, JIR_SUB, JIR_BLOCK},
@@ -57,8 +79,36 @@ static const struct {
     {(SUBR)subaa, KERNEL_BINARY, JIR_SUB, JIR_SAMPLE},
     {(SUBR)mulaa, KERNEL_BINARY, JIR_MUL, JIR_SAMPLE},
     {(SUBR)divaa, KERNEL_BINARY, JIR_DIV, JIR_SAMPLE},
-    {(SUBR)tan1, KERNEL_MATH, JIR_TAN, JIR_BLOCK},
-    {(SUBR)tana, KERNEL_MATH, JIR_TAN, JIR_SAMPLE},
+    {(SUBR)abs1, KERNEL_MATH, JIR_ABS, JIR_BLOCK},
+    {(SUBR)absa, KERNEL_MATH, JIR_ABS, JIR_SAMPLE},
+    {(SUBR)sqrt1, KERNEL_MATH, JIR_SQRT, JIR_BLOCK},
+    {(SUBR)sqrta, KERNEL_MATH, JIR_SQRT, JIR_SAMPLE},
+    {(SUBR)sin1, KERNEL_MATH, JIR_FUNCTION, JIR_BLOCK, FN_SIN},
+    {(SUBR)sina, KERNEL_MATH, JIR_FUNCTION, JIR_SAMPLE, FN_SIN},
+    {(SUBR)cos1, KERNEL_MATH, JIR_FUNCTION, JIR_BLOCK, FN_COS},
+    {(SUBR)cosa, KERNEL_MATH, JIR_FUNCTION, JIR_SAMPLE, FN_COS},
+    {(SUBR)tan1, KERNEL_MATH, JIR_FUNCTION, JIR_BLOCK, FN_TAN},
+    {(SUBR)tana, KERNEL_MATH, JIR_FUNCTION, JIR_SAMPLE, FN_TAN},
+    {(SUBR)asin1, KERNEL_MATH, JIR_FUNCTION, JIR_BLOCK, FN_ASIN},
+    {(SUBR)asina, KERNEL_MATH, JIR_FUNCTION, JIR_SAMPLE, FN_ASIN},
+    {(SUBR)acos1, KERNEL_MATH, JIR_FUNCTION, JIR_BLOCK, FN_ACOS},
+    {(SUBR)acosa, KERNEL_MATH, JIR_FUNCTION, JIR_SAMPLE, FN_ACOS},
+    {(SUBR)atan1, KERNEL_MATH, JIR_FUNCTION, JIR_BLOCK, FN_ATAN},
+    {(SUBR)atana, KERNEL_MATH, JIR_FUNCTION, JIR_SAMPLE, FN_ATAN},
+    {(SUBR)sinh1, KERNEL_MATH, JIR_FUNCTION, JIR_BLOCK, FN_SINH},
+    {(SUBR)sinha, KERNEL_MATH, JIR_FUNCTION, JIR_SAMPLE, FN_SINH},
+    {(SUBR)cosh1, KERNEL_MATH, JIR_FUNCTION, JIR_BLOCK, FN_COSH},
+    {(SUBR)cosha, KERNEL_MATH, JIR_FUNCTION, JIR_SAMPLE, FN_COSH},
+    {(SUBR)tanh1, KERNEL_MATH, JIR_FUNCTION, JIR_BLOCK, FN_TANH},
+    {(SUBR)tanha, KERNEL_MATH, JIR_FUNCTION, JIR_SAMPLE, FN_TANH},
+    {(SUBR)exp01, KERNEL_MATH, JIR_FUNCTION, JIR_BLOCK, FN_EXP},
+    {(SUBR)expa, KERNEL_MATH, JIR_FUNCTION, JIR_SAMPLE, FN_EXP},
+    {(SUBR)log01, KERNEL_MATH, JIR_FUNCTION, JIR_BLOCK, FN_LOG},
+    {(SUBR)loga, KERNEL_MATH, JIR_FUNCTION, JIR_SAMPLE, FN_LOG},
+    {(SUBR)log101, KERNEL_MATH, JIR_FUNCTION, JIR_BLOCK, FN_LOG10},
+    {(SUBR)log10a, KERNEL_MATH, JIR_FUNCTION, JIR_SAMPLE, FN_LOG10},
+    {(SUBR)log21, KERNEL_MATH, JIR_FUNCTION, JIR_BLOCK, FN_LOG2},
+    {(SUBR)log2a, KERNEL_MATH, JIR_FUNCTION, JIR_SAMPLE, FN_LOG2},
     {(SUBR)gt, KERNEL_COMPARE, JIR_GT, JIR_BLOCK},
     {(SUBR)ge, KERNEL_COMPARE, JIR_GE, JIR_BLOCK},
     {(SUBR)lt, KERNEL_COMPARE, JIR_LT, JIR_BLOCK},
@@ -480,7 +530,7 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
      other arithmetic. Only the opcode itself gives the same bits. */
   if (blocks && kernel == KERNEL_INTERP)
     return 0;
-  if (audio && kernel == KERNEL_MATH)
+  if (audio && code == JIR_FUNCTION)
     return 0;
   inSlot = outSlot +
            pointer * (kernels[i].perf == (SUBR)minit ? ASSIGNM_MAX : 1);
@@ -517,7 +567,8 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
         (ir->values[y].kind != JIR_CONSTANT ||
          ir->values[y].number == FL(0.0)))
       emit(csound, ir, JIR_CHECK_DIVISOR, kernels[i].rate, -1, y, -1, -1);
-    emit(csound, ir, code, kernels[i].rate, dst, x, y, -1);
+    emit(csound, ir, code, kernels[i].rate, dst, x, y,
+         code == JIR_FUNCTION ? kernels[i].function : -1);
   }
   return 1;
 }
@@ -989,7 +1040,7 @@ int32_t jit_ir_mask(CSOUND *csound, JIR *ir) {
   ir->codeCount = ir->codeSpace = 0;
   for (int32_t i = 0; i < m.oldCount && ir->reason[0] == '\0'; i++) {
     const JIR_INSTR *in = &m.old[i];
-    int32_t masked = in->op == JIR_TAN || in->op == JIR_CHECK_DIVISOR;
+    int32_t masked = in->op == JIR_FUNCTION || in->op == JIR_CHECK_DIVISOR;
     int32_t b = masked && m.active >= 0 ? m.active : in->b;
     if (in->op == JIR_LABEL) {
       mask_label(&m, in->arg);
@@ -1049,8 +1100,9 @@ static void dump_value(CSOUND *csound, const JIR *ir, int32_t index) {
 
 void jit_ir_dump(CSOUND *csound, const JIR *ir) {
   static const char *names[] = {
-      "move", "add", "sub", "mul", "div", "finite_or", "gt", "ge", "lt", "le",
-      "eq", "ne", "and", "or", "not", "tan", "check_divisor", "and_not",
+      "move", "add", "sub", "mul", "div", "abs", "sqrt", "finite_or",
+      "gt", "ge", "lt", "le", "eq", "ne", "and", "or", "not", "function",
+      "check_divisor", "and_not",
       "select", "load_input", "store_output", "call",
       "splat", "loop_begin", "loop_end", "load_audio", "store_audio",
       "clear_edges", "first_sample",
@@ -1063,6 +1115,8 @@ void jit_ir_dump(CSOUND *csound, const JIR *ir) {
                     names[in->op]);
     int32_t audio = in->op >= JIR_LOAD_AUDIO && in->op <= JIR_FIRST_SAMPLE;
     if (audio) dump_value(csound, ir, in->arg);
+    else if (in->op == JIR_FUNCTION)
+      csound->Message(csound, " %s", jit_functions[in->arg].name);
     else if (in->arg >= 0) csound->Message(csound, " @%d", (int)in->arg);
     dump_value(csound, ir, in->dst);
     if (in->dst >= 0 && in->a >= 0) csound->Message(csound, " <-");

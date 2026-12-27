@@ -356,6 +356,12 @@ static void put_loop_body(CODE *out, int32_t begin, const int32_t *pointers,
     case JIR_SUB:
       put(out, two ? A64_FSUB_2D(d, a, b) : A64_FSUB(d, a, b));
       break;
+    case JIR_ABS:
+      put(out, two ? A64_FABS_2D(d, a) : A64_FABS(d, a));
+      break;
+    case JIR_SQRT:
+      put(out, two ? A64_FSQRT_2D(d, a) : A64_FSQRT(d, a));
+      break;
     default:
       put(out, two ? A64_FMUL_2D(d, a, b) : A64_FMUL(d, a, b));
     }
@@ -452,11 +458,12 @@ static REGISTERS live_registers(const CODE *out, int32_t i,
   return live;
 }
 
-static void put_tan(CODE *out, int32_t d, int32_t a, REGISTERS live) {
+static void put_maths(CODE *out, int32_t number, int32_t d, int32_t a,
+                      REGISTERS live) {
   int32_t size = registers_size(live, 0);
   put_registers(out, live, 0, 0, 0);
   put(out, A64_FMOV(0, a));
-  put_function(out, (uintptr_t)(cs_float (*)(cs_float))TAN);
+  put_function(out, (uintptr_t)jit_functions[number].call);
   put(out, A64_FMOV(SCRATCH_D, 0));
   put_registers(out, live, 0, 0, 1);
   if (size > 0)
@@ -495,6 +502,8 @@ static void put_operation(CODE *out, int32_t i, const int32_t *pointers) {
   case JIR_SUB: put(out, A64_FSUB(d, a, b)); break;
   case JIR_MUL: put(out, A64_FMUL(d, a, b)); break;
   case JIR_DIV: put(out, A64_FDIV(d, a, b)); break;
+  case JIR_ABS: put(out, A64_FABS(d, a)); break;
+  case JIR_SQRT: put(out, A64_FSQRT(d, a)); break;
   case JIR_FINITE_OR: /* a - a is NaN unless a is finite */
     put(out, A64_FSUB(SCRATCH_D, a, a));
     put(out, A64_FCMP(SCRATCH_D, SCRATCH_D));
@@ -511,7 +520,9 @@ static void put_operation(CODE *out, int32_t i, const int32_t *pointers) {
     put(out, A64_CMP_W0(a));
     put(out, A64_CSET_W(d, A64_EQ));
     break;
-  case JIR_TAN: put_tan(out, d, a, live_registers(out, i, pointers)); break;
+  case JIR_FUNCTION:
+    put_maths(out, in->arg, d, a, live_registers(out, i, pointers));
+    break;
   case JIR_CHECK_DIVISOR:
     put(out, A64_FCMP_ZERO(a));
     put_to(out, A64_B_COND(A64_EQ, 0), warning_label(out, i));

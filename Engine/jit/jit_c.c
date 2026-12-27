@@ -89,8 +89,8 @@ static void put_call(TEXT_BUFFER *out, const JIR *ir, int32_t offset) {
 }
 
 char *jit_c_emit(CSOUND *csound, const JIR *ir) {
-  static const char *operators[] = {"", "+", "-", "*", "/", "", ">", ">=",
-                                    "<", "<=", "==", "!=", "&&", "||"};
+  static const char *operators[] = {"", "+", "-", "*", "/", "", "", "", ">",
+                                    ">=", "<", "<=", "==", "!=", "&&", "||"};
   TEXT_BUFFER out = {csound, NULL, 0, 0};
   put(&out, "#include <math.h>\n#include <stdint.h>\ntypedef %s real;\n",
       sizeof(cs_float) == sizeof(double) ? "double" : "float");
@@ -151,9 +151,14 @@ char *jit_c_emit(CSOUND *csound, const JIR *ir) {
     case JIR_NOT:
       put(&out, "    %s = !%s;\n", dst.text, a.text);
       break;
-    case JIR_TAN:
+    case JIR_ABS:
+    case JIR_SQRT:
+      put(&out, "    %s = %s(%s);\n", dst.text,
+          in->op == JIR_ABS ? "fabs" : "sqrt", a.text);
+      break;
+    case JIR_FUNCTION:
       put(&out, "    %s = ((real (*)(real))%lluu)(%s);\n", dst.text,
-          (unsigned long long)(uintptr_t)(cs_float (*)(cs_float))TAN, a.text);
+          (unsigned long long)(uintptr_t)jit_functions[in->arg].call, a.text);
       break;
     case JIR_CHECK_DIVISOR:
       put(&out, "    if (%s == 0)\n"

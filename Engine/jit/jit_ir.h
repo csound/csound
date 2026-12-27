@@ -26,11 +26,12 @@
 typedef enum {
   JIR_MOVE,
   JIR_ADD, JIR_SUB, JIR_MUL, JIR_DIV,
+  JIR_ABS, JIR_SQRT,
   JIR_FINITE_OR,                       /* dst = isfinite(a) ? a : b */
   JIR_GT, JIR_GE, JIR_LT, JIR_LE, JIR_EQ, JIR_NE,
   JIR_AND, JIR_OR, JIR_NOT,
   /* These two leave out the voices where b, if it is given, doesn't hold */
-  JIR_TAN,                             /* dst = tan(a) */
+  JIR_FUNCTION,                        /* dst = jit_functions[arg](a) */
   JIR_CHECK_DIVISOR,                   /* warn if a is zero */
   /* Only in code for several voices, which has no other branches than
      JIR_JUMP_IF_NONE and has a bool for each voice */
@@ -40,7 +41,8 @@ typedef enum {
   JIR_STORE_OUTPUT,                    /* sample of argument = a */
   JIR_CALL,                            /* run the opcode at offset arg */
   /* Audio in blocks. Between the loop marks only audio loads and stores and
-     ADD, SUB and MUL appear, and they run for every active sample. */
+     ADD, SUB, MUL, ABS and SQRT appear, and they run for every active
+     sample. */
   JIR_SPLAT,                           /* dst = a, for use in a loop */
   JIR_LOOP_BEGIN, JIR_LOOP_END,
   JIR_LOAD_AUDIO,                      /* dst = this sample of value arg */
@@ -87,8 +89,8 @@ typedef struct {
   JIR_OP op;
   JIR_RATE rate;
   int32_t dst, a, b; /* values, or -1 */
-  int32_t arg;       /* argument index, label number, or offset of an
-                        opcode from lclbas in bytes */
+  int32_t arg;       /* argument index, label number, function number, or
+                        offset of an opcode from lclbas in bytes */
 } JIR_INSTR;
 
 typedef struct {
@@ -144,6 +146,13 @@ int32_t jit_ir_sets_one_sample(const INSTRTXT *instr);
 void jit_ir_free(CSOUND *csound, JIR *ir);
 void jit_ir_dump(CSOUND *csound, const JIR *ir);
 int32_t jit_ir_reject(JIR *ir, const char *format, ...);
+
+/* The functions that maths opcodes call. */
+typedef struct {
+  const char *name;
+  cs_float (*call)(cs_float);
+} JIT_FUNCTION;
+extern const JIT_FUNCTION jit_functions[];
 
 /* What JIR_CHECK_DIVISOR calls: warn as division opcodes do, once for each of
    this many voices. */

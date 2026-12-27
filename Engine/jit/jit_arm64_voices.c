@@ -317,8 +317,8 @@ static void put_any(CODE *out, int32_t mask) {
 }
 
 /* For one voice after the other, of those where mask holds if it isn't -1. */
-static void put_tan(CODE *out, int32_t d, int32_t a, int32_t mask,
-                    REGISTERS live) {
+static void put_maths(CODE *out, int32_t number, int32_t d, int32_t a,
+                      int32_t mask, REGISTERS live) {
   enum { VALUES = 0, MASK = 16, ROOM = 32 };
   size_t nobody = 0;
   if (mask >= 0) {
@@ -336,7 +336,7 @@ static void put_tan(CODE *out, int32_t d, int32_t a, int32_t mask,
       not = put_skip(out, A64_CBZ_X(SCRATCH_X, 0));
     }
     put(out, A64_LDR_D(0, STACK, VALUES + half * 8));
-    put_function(out, (uintptr_t)(cs_float (*)(cs_float))TAN);
+    put_function(out, (uintptr_t)jit_functions[number].call);
     put(out, A64_STR_D(0, STACK, VALUES + half * 8));
     if (mask >= 0)
       end_skip(out, not);
@@ -387,6 +387,8 @@ static void put_operation(VOICES *v, int32_t i, int32_t p) {
   case JIR_SUB: put(out, A64_FSUB_2D(d, a, b)); break;
   case JIR_MUL: put(out, A64_FMUL_2D(d, a, b)); break;
   case JIR_DIV: put(out, A64_FDIV_2D(d, a, b)); break;
+  case JIR_ABS: put(out, A64_FABS_2D(d, a)); break;
+  case JIR_SQRT: put(out, A64_FSQRT_2D(d, a)); break;
   case JIR_FINITE_OR: /* a - a is NaN unless a is finite */
     put(out, A64_FSUB_2D(SCRATCH_D, a, a));
     put(out, A64_FCMEQ_2D(SCRATCH_D, SCRATCH_D, SCRATCH_D));
@@ -411,8 +413,8 @@ static void put_operation(VOICES *v, int32_t i, int32_t p) {
       operand(v, in->dst, p, d); /* the other voices keep this */
     put(out, A64_BIT_V(d, a, b));
     break;
-  case JIR_TAN:
-    put_tan(out, d, a, in->b < 0 ? -1 : b, live_registers(v, i));
+  case JIR_FUNCTION:
+    put_maths(out, in->arg, d, a, in->b < 0 ? -1 : b, live_registers(v, i));
     break;
   case JIR_CHECK_DIVISOR:
     put(out, A64_FCMEQ_ZERO_2D(SCRATCH_D, a));
