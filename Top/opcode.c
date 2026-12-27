@@ -816,8 +816,10 @@ static int32_t setup_args_plan(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float
   int32_t  len, i = 0;
   cs_float **outargs;
   cs_float **inargs;
-  cs_float *outTmp[VARGMAX] = {0};
-  cs_float *inTmp[VARGMAX] = {0};
+  /* Not cleared, which would cost more than the rest of a rebind: every slot
+     up to the final counts is set below, and only those are read. */
+  cs_float *outTmp[VARGMAX];
+  cs_float *inTmp[VARGMAX];
   uint32_t inSlots;
   (void) obj;
   (void) h;
@@ -4547,6 +4549,10 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
   int32_t n = objects->sizes[0];
   int32_t count = (int32_t) (p->mem.size / (argn * sizeof(*slot)));
   int32_t i, j;
+  /* Whether each argument is split, for objects with this signature. Reading
+     it again for each one costs more than running a small opcode. */
+  const char *intypes = NULL, *outypes = NULL;
+  char splits[VARGMAX];
 
   /* Init made slots for count objects. A later create can change that count. */
   if(UNLIKELY(n > count))
@@ -4559,8 +4565,10 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
     OPCODEOBJ *obj = opcode_array_obj(objects, i);
     OPCODE_SNAPSHOT snap;
     OPCODE_SETP_SLOT *stale = NULL;
-    cs_float *args[VARGMAX] = {0};
-    const CS_TYPE *types[VARGMAX] = {0};
+    /* Only the first argn are set: clearing all of them for each element
+       costs more than running a small opcode. */
+    cs_float *args[VARGMAX];
+    const CS_TYPE *types[VARGMAX];
     long rebindEpoch = 0;
     int32_t rebindStarted = 0, rebound = 0;
     int32_t initOnlyNoop;
@@ -4593,22 +4601,28 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
       goto array_perf_done;
     }
 
+    const OENTRY *entry = snap.dataspace->optext->t.oentry;
+    if(i == 0 || entry->intypes != intypes || entry->outypes != outypes) {
+      intypes = entry->intypes;
+      outypes = entry->outypes;
+      for(j = 0; j < argn; j++)
+        splits[j] = (char) oprun_splits_arg(p, pargs, snap.dataspace, j);
+    }
     args[no] = pargs[no];
+    types[no] = NULL;
     for(j = 0; j < argn; j++) {
       CS_VAR_MEM *argmem = i < count && j != no ? slot[i + j*count] : NULL;
       ARRAYDAT *array;
       size_t size;
-      int32_t split;
 
       if(j == no) continue;
       types[j] = csoundGetTypeForArg(pargs[j]);
-      split = oprun_splits_arg(p, pargs, snap.dataspace, j);
-      if(UNLIKELY((argmem != NULL) != split)) {
+      if(UNLIKELY((argmem != NULL) != splits[j])) {
         result = csound->PerfError(csound, &(p->h),
                      Str("opcode object array signature changed since init\n"));
         goto array_perf_done;
       }
-      if(!split) {
+      if(!splits[j]) {
         args[j] = pargs[j];
         continue;
       }
@@ -4632,6 +4646,9 @@ int32_t opcode_array_perf(CSOUND *csound, OPRUN *p) {
     set_line_num_and_loc(snap.dataspace, p);
     if(check_consistency(&snap, p->h.insdshead, args, no, ni) != OK) {
       OPCODE_ARGPLAN plan;
+      /* setup_args_plan can look past the last argument, and must find NULL */
+      memset(args + argn, 0, (size_t) (VARGMAX - argn) * sizeof(*args));
+      memset(types + argn, 0, (size_t) (VARGMAX - argn) * sizeof(*types));
       if(setup_args_plan(csound, obj, &p->h, args, types, no, ni, &snap, &plan) != OK) {
         result = csound->PerfError(csound, &(p->h),
                           Str("mismatching arguments for opcode obj %s\n"),

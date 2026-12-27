@@ -348,6 +348,17 @@ extern "C" {
     const CSOUND *ownerBefore;  /* api_call_nested's, when it gave exitjmp */
     jmp_buf target;             /* where a jump inside the call lands */
   } API_CALL;
+  /* Performance sets a target for every control period. On macOS setjmp()
+     also saves the signal mask, with system calls, and Csound never jumps out
+     of a signal handler. API_CALL_LONGJMP can also use a target that plain
+     setjmp() set. exitjmp is public, so it stays with setjmp and longjmp. */
+#ifdef __APPLE__
+#define API_CALL_SETJMP(target) _setjmp(target)
+#define API_CALL_LONGJMP(target, n) _longjmp(target, n)
+#else
+#define API_CALL_SETJMP(target) setjmp(target)
+#define API_CALL_LONGJMP(target, n) longjmp(target, n)
+#endif
   void api_call_begin(CSOUND *, API_CALL *);
   void api_call_end(const API_CALL *);
   void api_call_unwind(const API_CALL *);
