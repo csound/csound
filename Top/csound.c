@@ -634,7 +634,7 @@ static const CSOUND cenviron_ = {
     csoundCompileTree,
     csoundDeleteTree,
     csoundCompileOrc,
-    /* space for API expansion: 44 slots */
+    /* space for API expansion: 40 slots */
     {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
      NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
      NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
