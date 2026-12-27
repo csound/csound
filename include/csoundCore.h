@@ -813,12 +813,25 @@ typedef struct _FFT_SETUP {
 /** @name Macros to check for arg types */
 /**@{ */
 
+#ifdef CSOUND_BUILTIN_TYPE_CHECKS
+/* Only the library itself is built with this. The types below are the ones
+   that GetType() finds by these names: they are the first in every type pool,
+   and it refuses another type with the same name. */
+#include "csound_standard_types.h"
+#define IS_ASIG_ARG(x) (GetTypeForArg(x) == &CS_VAR_TYPE_A)
+#define IS_STR_ARG(x) (GetTypeForArg(x) == &CS_VAR_TYPE_S)
+#define IS_KSIG_ARG(x) (GetTypeForArg(x) == &CS_VAR_TYPE_K)
+#define IS_INIT_ARG(x) (GetTypeForArg(x) == &CS_VAR_TYPE_I)
+#define IS_FSIG_ARG(x) (GetTypeForArg(x) == &CS_VAR_TYPE_F)
+#define IS_ARRAY_ARG(x) (GetTypeForArg(x) == &CS_VAR_TYPE_ARRAY)
+#else
 #define IS_ASIG_ARG(x) (GetTypeForArg(x) == csound->GetType(csound, "a"))
 #define IS_STR_ARG(x) (GetTypeForArg(x) == csound->GetType(csound, "S"))
 #define IS_KSIG_ARG(x) (GetTypeForArg(x) == csound->GetType(csound, "k"))
 #define IS_INIT_ARG(x) (GetTypeForArg(x) == csound->GetType(csound, "i"))
 #define IS_FSIG_ARG(x) (GetTypeForArg(x) == csound->GetType(csound, "f"))
 #define IS_ARRAY_ARG(x) (GetTypeForArg(x) == csound->GetType(csound, "["))
+#endif
 
 /**@}*/
 /** @name Utility inline functions */

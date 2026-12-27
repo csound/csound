@@ -1315,6 +1315,46 @@ TEST_F (TypeSystemTests, testStructuredArrayCopyAndWriteClaimAreSerialized)
     }
 }
 
+#ifdef CSOUND_BUILTIN_TYPE_CHECKS
+/* IS_ASIG_ARG() and the others compare pointers inside the library and look
+   names up in a plugin. Both must give the same answer for every type. */
+TEST_F (TypeSystemTests, ArgumentChecksAgreeWithTheNamedTypes)
+{
+    const struct { const char *name; const CS_TYPE *type; } builtin[] = {
+        {"a", &CS_VAR_TYPE_A}, {"S", &CS_VAR_TYPE_S}, {"k", &CS_VAR_TYPE_K},
+        {"i", &CS_VAR_TYPE_I}, {"f", &CS_VAR_TYPE_F},
+        {"[", &CS_VAR_TYPE_ARRAY}};
+
+    for (int pass = 0; pass < 2; pass++) {
+        for (const auto &one : builtin) {
+            EXPECT_EQ(csound->GetType(csound, one.name), one.type);
+            /* another type cannot take the name */
+            CS_TYPE other = *one.type;
+            EXPECT_EQ(csound->AddVariableType(csound, csound->typePool, &other),
+                      0);
+            EXPECT_EQ(csound->GetType(csound, one.name), one.type);
+        }
+        int types = 0;
+        for (CS_TYPE_ITEM *item = csound->typePool->head; item != nullptr;
+             item = item->next, types++) {
+            CS_VAR_MEM slot = {};
+            slot.varType = item->cstype;
+            const cs_float *arg = &slot.value;
+            const CS_TYPE *type = item->cstype;
+            SCOPED_TRACE(type->varTypeName);
+            EXPECT_EQ(IS_ASIG_ARG(arg), type == csound->GetType(csound, "a"));
+            EXPECT_EQ(IS_STR_ARG(arg), type == csound->GetType(csound, "S"));
+            EXPECT_EQ(IS_KSIG_ARG(arg), type == csound->GetType(csound, "k"));
+            EXPECT_EQ(IS_INIT_ARG(arg), type == csound->GetType(csound, "i"));
+            EXPECT_EQ(IS_FSIG_ARG(arg), type == csound->GetType(csound, "f"));
+            EXPECT_EQ(IS_ARRAY_ARG(arg), type == csound->GetType(csound, "["));
+        }
+        EXPECT_GE(types, 18);
+        csoundReset(csound);
+    }
+}
+#endif
+
 //void test_array_name_variable_clashing(void)
 //{
 //    CSOUND* csound = csoundCreate(NULL);
