@@ -2233,6 +2233,155 @@ TEST(JitVoices, ThreadsAndResets) {
     }
 }
 
+// What --verbose=0x200 says at the end about notes that ran together.
+std::vector<std::string> countLines(const std::string &orchestra, const std::string &score,
+                                    int blocks, const std::string &options = "",
+                                    const Step &step = nullptr) {
+    Engine cs = engine(JIT_ON, "--verbose=0x200 " + options);
+    EXPECT_EQ(0, csoundCompileOrc(cs.get(), ("sr = 48000\nksmps = 64\nnchnls = 1\n0dbfs = 1\n" +
+                                             orchestra).c_str(), 0)) << messages(cs.get());
+    csoundEventString(cs.get(), score.c_str(), 0);
+    EXPECT_EQ(0, csoundStart(cs.get()));
+    for (int i = 0; i < blocks; ++i) {
+        if (step) step(cs.get(), i);
+        csoundPerformKsmps(cs.get());
+    }
+    messages(cs.get());
+    csoundReset(cs.get()); // which ends the performance
+    std::istringstream log(messages(cs.get()));
+    std::vector<std::string> lines;
+    for (std::string line; std::getline(log, line);)
+        if (line.rfind("JIT ", 0) == 0) lines.push_back(line.substr(4));
+    return lines;
+}
+using Lines = std::vector<std::string>;
+std::string instrument(const std::string &body, int number = 1) {
+    return "instr " + std::to_string(number) + "\n" + body + "\nendin\n";
+}
+const std::string countedBody = "a1 oscili 0.5, 330 + p4\na1 Test a1, 0.2, 0.4\nout a1";
+
+TEST(JitCounts, WidthsAndSingleNotes) {
+    const std::string orchestra = svf + instrument(countedBody);
+    EXPECT_EQ((Lines{"count instr 1: 150 note blocks, 150 together",
+                     "count instr 1: UDO calls run by 8: 80, by 4: 40, by 2: 20, alone: 10"}),
+              countLines(orchestra, notes(15, 0, 1), 10));
+    EXPECT_EQ((Lines{"count instr 1: 10 note blocks, 0 together",
+                     "count instr 1: 10 alone, there was no other note"}),
+              countLines(orchestra, notes(1, 0, 1), 10));
+    // 64 at a time, and one that is left over
+    EXPECT_EQ((Lines{"count instr 1: 650 note blocks, 640 together",
+                     "count instr 1: UDO calls run by 8: 640, by 4: 0, by 2: 0, alone: 0",
+                     "count instr 1: 10 alone, there was no other note",
+                     "count instr 1: 10 of those were next to another note"}),
+              countLines(orchestra, notes(65, 0, 1), 10));
+    // a note that starts inside a block runs its own call then
+    EXPECT_EQ((Lines{"count instr 1: 29 note blocks, 28 together",
+                     "count instr 1: UDO calls run by 8: 0, by 4: 0, by 2: 26, alone: 2",
+                     "count instr 1: 1 alone, there was no other note"}),
+              countLines(orchestra, "i1 0 1 0\ni1 0.0017 1 0\n", 15, "--sample-accurate"));
+}
+
+TEST(JitCounts, WhyNotesRunAlone) {
+    const std::string calls = "opcode Slow,a,a\n setksmps 1\n ain xin\n kx tonek k(ain), 900\n"
+                              " ky portk kx, 0.1\n kx tonek ky, 9\n xout a(kx + ky)\nendop\n"
+                              "opcode Block,a,a\n ain xin\n xout ain * 0.5\nendop\n";
+    auto why = [&](const std::string &body) {
+        const Lines lines = countLines("gk1 init 0\n" + calls + svf + instrument(body), notes(3, 0, 1), 4);
+        EXPECT_EQ(4u, lines.size());
+        EXPECT_EQ("count instr 1: 12 note blocks, 0 together", lines.at(0));
+        EXPECT_EQ("count instr 1: 12 alone, it cannot run with others", lines.at(1));
+        EXPECT_EQ("count instr 1: 12 of those were next to another note", lines.at(2));
+        return lines.size() > 3 ? lines[3].substr(sizeof("count instr 1:")) : "";
+    };
+    EXPECT_EQ("it calls no UDO", why("out oscili(0.1, 330)"));
+    EXPECT_EQ("Slow cannot be shared (it calls tonek, portk)",
+              why("a1 oscili 0.1, 330\nout Slow(a1)"));
+    EXPECT_EQ("Block cannot be shared (it has no setksmps 1)",
+              why("a1 oscili 0.1, 330\nout Block(a1)"));
+    EXPECT_EQ("Test is in a branch",
+              why("a1 oscili 0.1, 330\nif p4 > 5 then\n a1 Test a1, 0.2, 0.4\nendif\nout a1"));
+    EXPECT_EQ("these can reach outside the note: chnget.k, tablew.aa",
+              why("a1 oscili 0.1, 330\nk1 chnget \"x\"\nk2 chnget \"y\"\ngi1 ftgen 1, 0, 64, 10, 1\n"
+                  "tablew a1, a1, 1\na1 Test a1, 0.2, 0.4\nout a1"));
+    EXPECT_EQ("its calls come after output or a global that it writes",
+              why("a1 oscili 0.1, 330\ngk1 = 1\na1 Test a1, 0.2, 0.4\nout a1"));
+    EXPECT_EQ("it has no code for whole blocks",
+              why("setksmps 1\na1 oscili 0.1, 330\na1 Test a1, 0.2, 0.4\nout a1"));
+}
+
+TEST(JitCounts, RedefinitionsThreadsAndResets) {
+    const std::string orchestra = svf + instrument(countedBody);
+    const std::string slow = "opcode Test,a,akk\n setksmps 1\n ain,kf,kq xin\n"
+                             " kx randh kf, 100\n xout ain * a(kx)\nendop\n";
+    // new notes get the new UDO, which cannot run with others
+    const Lines lines = countLines(orchestra, "i1 0 1 0\ni1 0 1 0\n", 10, "",
+                                   [&](CSOUND *cs, int block) {
+        if (block != 5) return;
+        EXPECT_EQ(0, csoundCompileOrc(cs, slow.c_str(), 0));
+        csoundEventString(cs, "i-1 0 1\ni1 0 1 0\ni1 0 1 0\n", 0);
+    });
+    ASSERT_FALSE(lines.empty());
+    EXPECT_EQ(0u, lines[0].find("count instr 1: ")) << lines[0];
+    int redefined = 0;
+    for (const std::string &line : lines)
+        redefined += line.find("a UDO was defined again") != std::string::npos;
+    EXPECT_EQ(1, redefined) << testing::PrintToString(lines);
+    // an instrument that is defined again has a count of its own
+    const Lines both = countLines(orchestra, "f0 1\ni1 0 0.01 0\ni1 0 0.01 0\n", 40, "",
+                                  [&](CSOUND *cs, int block) {
+        if (block != 20) return;
+        EXPECT_EQ(0, csoundCompileOrc(cs, instrument("out oscili(0.1, 330)").c_str(), 0));
+        csoundEventString(cs, "i1 0 0.01\n", 0);
+    });
+    int counts = 0;
+    for (const std::string &line : both) counts += line.find("note blocks") != std::string::npos;
+    EXPECT_EQ(2, counts) << testing::PrintToString(both);
+    EXPECT_EQ((Lines{"runs notes one at a time with -j"}),
+              countLines(orchestra, notes(5, 0, 1), 10, "-j2"));
+    // nothing is kept without the option, and a reset frees the rest
+    Engine cs = engine(JIT_ON);
+    for (int round = 0; round < 4; ++round) {
+        ASSERT_EQ(0, csoundCompileOrc(cs.get(), ("ksmps = 64\n" + orchestra).c_str(), 0));
+        const auto *state = static_cast<JIT_STATE *>(csoundQueryGlobalVariable(cs.get(), "__jit"));
+        EXPECT_EQ(round > 1, state->counts != nullptr);
+        csoundEventString(cs.get(), notes(3).c_str(), 0);
+        ASSERT_EQ(0, csoundStart(cs.get()));
+        for (int i = 0; i < 5; ++i) csoundPerformKsmps(cs.get());
+        messages(cs.get());
+        csoundReset(cs.get());
+        csoundSetOption(cs.get(), "-n --enable-jit");
+        if (round > 0) csoundSetOption(cs.get(), "--verbose=0x200");
+    }
+}
+
+TEST(JitCounts, LongListsEndInDots) {
+    std::string udo = "opcode Slow,a,a\n setksmps 1\n ain xin\n k1 = k(ain)\n";
+    for (const char *name : {"tonek", "atonek", "resonk", "portk", "port", "lfo", "randh", "randi",
+                             "rand", "samphold", "mirror", "wrap", "limit", "ntrpol", "tablei",
+                             "table3", "expseg", "linseg", "line", "expon", "metro", "phasor",
+                             "poscil", "oscili", "oscil3", "jitter", "timeinstk", "madsr"}) {
+        const std::string n = name;
+        udo += n == "timeinstk" ? " k2 timeinstk\n"
+             : n == "ntrpol" ? " k2 ntrpol k1, 0.1, 0.2\n"
+             : n == "madsr" ? " k2 madsr 0.1, 0.1, 0.1, 0.1\n"
+             : n == "expseg" || n == "linseg" || n == "line" || n == "expon" ? " k2 " + n + " 1, 1, 2\n"
+             : n == "limit" || n == "mirror" || n == "wrap" ? " k2 " + n + " k1, 0, 1\n"
+             : n == "resonk" ? " k2 resonk k1, 900, 90\n"
+             : n == "jitter" ? " k2 jitter 1, 1, 2\n"
+             : n == "port" || n == "portk" ? " k2 " + n + " k1, 0.1\n"
+             : n == "rand" || n == "phasor" || n == "metro" ? " k2 " + n + " 1\n"
+             : n == "tablei" || n == "table3" ? " k2 " + n + " 1, giT\n"
+             : n == "poscil" || n == "oscili" || n == "oscil3" ? " k2 " + n + " 1, 1, giT\n"
+             : " k2 " + n + " k1, 9\n";
+    }
+    udo += " xout ain\nendop\n";
+    const Lines lines = countLines("giT ftgen 0, 0, 64, 10, 1\n" + udo +
+                                   instrument("a1 oscili 0.1, 330\nout Slow(a1)"), notes(2, 0, 1), 4);
+    ASSERT_EQ(4u, lines.size());
+    EXPECT_NE(std::string::npos, lines[3].find("(it calls tonek, atonek, resonk, portk, ")) << lines[3];
+    EXPECT_EQ(", ...)", lines[3].substr(lines[3].size() - 6)) << lines[3];
+}
+
 class JitVoicesRandom : public testing::TestWithParam<int> {};
 TEST_P(JitVoicesRandom, SameSamples) {
     int runs = 0;

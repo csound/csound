@@ -386,6 +386,54 @@ void jit_voices_plan(CSOUND *csound, JIT_TEMPLATE *jit) {
   csound->Free(csound, ops);
 }
 
+void jit_voices_explain(CSOUND *csound, const INSTRTXT *instr,
+                        JIT_COUNTS *counts) {
+  const size_t size = sizeof(counts->why);
+  const JIT_TEMPLATE *jit = instr->jit;
+  char outside[384] = "", text[512];
+  int32_t count = 0, calls = 0;
+  PLACED_OP *ops = place_ops(csound, instr, &count);
+  counts->why[0] = '\0';
+  if (ops == NULL)
+    return;
+  mark_branches(ops, count);
+  for (int32_t i = 0; i < count; i++) {
+    const char *name = ops[i].op->oentry->opname;
+    if (ops[i].reach == OTHER)
+      jit_list_add(outside, sizeof(outside), name);
+    if (ops[i].reach != LOCAL_UDO)
+      continue;
+    calls++;
+    if (ops[i].spanned > 0) {
+      snprintf(text, sizeof(text), "%s is in a branch", name);
+      jit_list_add(counts->why, size, text);
+    }
+    if (!can_join(&ops[i]) && ops[i].spanned == 0) {
+      const JIT_COUNTS *body = jit_counts_find(csound, udo_of(ops[i].op)->ip);
+      snprintf(text, sizeof(text), "%s cannot be shared (%s)", name,
+               body != NULL && body->code[0] != '\0' ? body->code
+                                                     : "no code");
+      jit_list_add(counts->why, size, text);
+    }
+  }
+  if (calls == 0) {
+    jit_list_add(counts->why, size, "it calls no UDO");
+  } else if (outside[0] != '\0') {
+    snprintf(text, sizeof(text), "these can reach outside the note: %s",
+             outside);
+    jit_list_add(counts->why, size, text);
+  }
+  if (jit == NULL || jit->shapes[JIT_ANY_BLOCK].fn == NULL) {
+    snprintf(text, sizeof(text), "it has no code for whole blocks%s%s",
+             counts->code[0] != '\0' ? ": " : "", counts->code);
+    jit_list_add(counts->why, size, text);
+  } else if (jit->stepCount == 0 && counts->why[0] == '\0') {
+    jit_list_add(counts->why, size,
+                 "its calls come after output or a global that it writes");
+  }
+  csound->Free(csound, ops);
+}
+
 void jit_voices_free(CSOUND *csound, JIT_TEMPLATE *jit) {
   for (int32_t i = 0; i < jit->stepCount; i++)
     csound->Free(csound, jit->steps[i].code.bindings);
@@ -421,6 +469,15 @@ static int32_t runs_in_steps(CSOUND *csound, const INSDS *ip) {
   return 1;
 }
 
+int32_t jit_voices_why_alone(CSOUND *csound, const INSDS *ip) {
+  const JIT_TEMPLATE *jit = ip->instr->jit;
+  if (jit == NULL || jit->stepCount == 0)
+    return JIT_ALONE_ALWAYS;
+  if (ip->ksmps != csound->ksmps || ip->ksmps == 1)
+    return JIT_ALONE_KSMPS;
+  return runs_in_steps(csound, ip) ? JIT_ALONE_SINGLE : JIT_ALONE_REDEFINED;
+}
+
 int32_t jit_voices_find(CSOUND *csound, INSDS *ip, INSDS **voices) {
   int32_t count = 0;
   const INSTRTXT *instr = ip->instr;
@@ -441,6 +498,8 @@ void jit_voices_run(CSOUND *csound, INSDS **voices, int32_t count,
   int32_t errors[JIT_MAX_VOICES];
   UOPCODE *calls[JIT_MAX_VOICES];
   int32_t at[JIT_MAX_VOICES], left = count, step;
+  if (jit->counts != NULL)
+    jit->counts->together += (uint64_t)count;
   for (int32_t i = 0; i < count; i++) {
     running[i] = voices[i];
     at[i] = i;

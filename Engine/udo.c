@@ -3233,6 +3233,10 @@ void useropcd_run_voices(CSOUND *csound, UOPCODE **calls, int32_t count,
   }
   /* The ones that are left without company run as usual. */
   int32_t groups = left & ~1, next = 0;
+  JIT_COUNTS *counts =
+    count > 0 ? calls[0]->h.insdshead->instr->jit->counts : NULL;
+  if (counts != NULL)
+    counts->calls[0] += (uint64_t)(count - groups);
   for (int32_t i = 0; i < count; i++) {
     if (next < groups && joined[next] == i) {
       next++;
@@ -3246,6 +3250,8 @@ void useropcd_run_voices(CSOUND *csound, UOPCODE **calls, int32_t count,
     while (2 << which > groups - from || jit->voices[which] == NULL)
       which--;
     size = 2 << which;
+    if (counts != NULL)
+      counts->calls[which + 1] += (uint64_t)size;
     for (int32_t i = 0; i < size; i++) {
       UOPCODE *p = calls[joined[from + i]];
       INSDS *ip = p->ip;

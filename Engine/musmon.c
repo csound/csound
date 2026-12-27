@@ -35,6 +35,9 @@
 #include "fgens.h"
 #include "csdebug.h"
 #include "opcode.h"
+#ifdef USE_JIT
+#include "jit.h"
+#endif
 
 /* The line readers' list, which a host's first line links a reader into from
    its own thread (linevent.c): taken with acquire loads */
@@ -861,6 +864,9 @@ int32_t csound_cleanup(CSOUND *csound)
 #endif
 #endif
     corfile_rm(csound, &csound->scstr);
+#ifdef USE_JIT
+    jit_counts_print(csound);
+#endif
 
     /* print stats only if musmon was actually run */
     /* NOT SURE HOW   ************************** */

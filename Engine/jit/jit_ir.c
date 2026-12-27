@@ -718,6 +718,7 @@ static int32_t lower_call(CSOUND *csound, JIR *ir, const TEXT *op,
   emit(csound, ir, JIR_CALL, audio ? JIR_SAMPLE : JIR_BLOCK, -1, -1, -1,
        stateOffset);
   ir->calls++;
+  jit_list_add(ir->called, sizeof(ir->called), op->oentry->opname);
   if (op->oentry->perf == (SUBR)reinit)
     ir->reinit = 1;
   for (const ARG *arg = op->inArgs; arg != NULL; arg = arg->next) {
@@ -1131,7 +1132,7 @@ static void count_uses(JIR *ir) {
 
 int32_t jit_ir_mask(CSOUND *csound, JIR *ir) {
   if (ir->shape != JIT_SAMPLE_LOOP || ir->calls)
-    return jit_ir_reject(ir, "it calls opcodes");
+    return jit_ir_reject(ir, "it calls %s", ir->called);
   if (ir->arrays)
     return jit_ir_reject(ir, "it uses arrays");
   for (int32_t i = 0; i < ir->valueCount; i++)

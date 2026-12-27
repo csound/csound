@@ -87,8 +87,14 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
   JIT_TEMPLATE *jit = csound->Calloc(csound, sizeof(JIT_TEMPLATE));
   GATHERED all = {NULL, 0};
   char reason[sizeof(((JIR *)NULL)->reason)] = "", name[128];
-  if (dump)
+  JIT_COUNTS *counts = NULL;
+  if (dump) {
     name_template(csound, instr, name, sizeof(name));
+    counts = jit_counts_add(csound, instr, name);
+    snprintf(counts->code, sizeof(counts->code), "%s",
+             instr->opcode_info == NULL ? "" :
+             oneSample ? "" : "it has no setksmps 1");
+  }
 
   /* The shapes share one piece of memory, which is mapped in whole pages. */
   for (int32_t shape = 0; shape < JIT_SHAPES; shape++) {
@@ -132,13 +138,17 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
         } else if (dump) {
           csound->Message(csound, "JIT %s runs one voice at a time: "
                           "%s\n", name, ir.reason);
+          snprintf(counts->code, sizeof(counts->code), "%s", ir.reason);
         }
       }
     } else {
       snprintf(reason, sizeof(reason), "%s", ir.reason);
-      if (dump)
+      if (dump) {
         csound->Message(csound, "JIT %s not compiled for %s: %s\n",
                         name, names[shape], reason);
+        if (shape != JIT_ONE_SAMPLE && counts->code[0] == '\0')
+          snprintf(counts->code, sizeof(counts->code), "%s", reason);
+      }
     }
     jit_ir_free(csound, &ir);
   }
@@ -168,6 +178,7 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
             (JIT_VOICES_FN)mapped(jit, (uintptr_t)shape->voices[j]);
   }
   jit->instr = instr;
+  jit->counts = counts;
   jit->poolSize = instr->varPool->poolSize;
   jit->next = state->all;
   state->all = jit;
@@ -175,9 +186,15 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
 }
 
 void jit_plan(CSOUND *csound, INSTRTXT *instr) {
-  for (; instr != NULL; instr = instr->nxtinstxt)
-    if (instr->jit != NULL && instr->jit->stepCount == 0)
-      jit_voices_plan(csound, instr->jit);
+  JIT_COUNTS *counts;
+  for (INSTRTXT *at = instr; at != NULL; at = at->nxtinstxt)
+    if (at->jit != NULL && at->jit->stepCount == 0)
+      jit_voices_plan(csound, at->jit);
+  if (csoundGetDebug(csound) & DEBUG_OPTIMIZER)
+    for (; instr != NULL; instr = instr->nxtinstxt)
+      if (instr->opcode_info == NULL &&
+          (counts = jit_counts_find(csound, instr)) != NULL)
+        jit_voices_explain(csound, instr, counts);
 }
 
 /* Whether the opcodes' argument pointers are what the code was made for. A
@@ -304,6 +321,9 @@ int32_t jit_instr_run(CSOUND *csound, INSDS *ip, int32_t cycles,
 
 void jit_free_template(CSOUND *csound, const INSTRTXT *instr) {
   JIT_STATE *state = jit_state(csound);
+  JIT_COUNTS *counts = jit_counts_find(csound, instr);
+  if (counts != NULL)
+    counts->instr = NULL;
   if (instr->jit == NULL || state == NULL)
     return;
   JIT_TEMPLATE **link = &state->all;
@@ -319,6 +339,11 @@ void jit_free_all(CSOUND *csound) {
     csound->Free(csound, state->builtins);
     state->builtins = NULL;
     state->builtinCount = 0;
+    while (state->counts != NULL) {
+      JIT_COUNTS *next = state->counts->next;
+      csound->Free(csound, state->counts);
+      state->counts = next;
+    }
   }
   while (state != NULL && state->all != NULL) {
     JIT_TEMPLATE *next = state->all->next;

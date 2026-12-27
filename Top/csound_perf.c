@@ -504,6 +504,8 @@ int32_t kperf(CSOUND *csound) {
       INSDS *nxt = ip->nxtact;
 #ifdef USE_JIT
       INSDS *last = kperf_run_voices(csound, ip, &nxt, time_end, &execution);
+      if (last == NULL && UNLIKELY(csoundGetDebug(csound) & DEBUG_OPTIMIZER))
+        jit_count_alone(csound, ip);
       if (last != NULL)
         ip = last;
       else

@@ -347,9 +347,9 @@ same variable of two notes, and four such pairs run side by side, which also fil
 the time the processor would spend waiting.
 
 There is code for 2, 4 and 8 notes. A group of 15 runs as 8, 4, 2 and 1. Very long
-UDOs may lack the larger sizes, because of the limit on branches described under "The compiler". This covers
-UDOs with a sample loop that calls no opcodes, uses no globals or p-fields and has
-no loops of its own.
+UDOs may lack the larger sizes, because of the limit on branches described under
+"The compiler". This covers UDOs with a sample loop that calls no opcodes, uses no
+globals or p-fields and has no loops of its own.
 
 **Branches become masks.** Two notes in one register can't take different branches.
 `jit_ir_mask` turns a branch into a mask of the notes that take it, runs both
@@ -386,6 +386,21 @@ A plugin or host can add its own version of a listed opcode, such as
 `limit.mine`, and that one can do anything. So `jit_create` records the init and
 perf functions behind the listed names once Csound has registered its own opcodes
 and before anything else can add more. Only those functions count as safe.
+
+**How often it happens.** Rarely yet. We counted 473 pieces that have a UDO or
+`ksmps = 1` and play notes on their own, for up to 1.5 seconds of CPU time each.
+They come from the manual, soak tests, Cabbage examples and several private
+projects, and some are variants of each other. None of them ran any notes
+together:
+
+- 78 pieces had notes of one instrument side by side, and in 48 of them that
+  instrument calls a UDO.
+- The most common obstacle in those instruments is a UDO without `setksmps 1`.
+  Next are calls inside branches, and other opcodes that aren't known to be local.
+- Only 27 of 3,634 files have a UDO with `setksmps 1` at all.
+
+So the next step for this feature is UDOs that use the caller's block size, not
+more opcodes for sample loops.
 
 **Which notes.** `kperf` takes notes of the same instrument that follow each other in
 the active list, up to 64 at once. They need the global `ksmps`, above 1. A note that
@@ -606,6 +621,7 @@ tests therefore compare against the same build on the same machine.
 | `jit.c` | Entry point and ownership |
 | `jit_ir.c` | Eligibility, opcode list to IR, what stays in memory, text dump |
 | `jit_voices.c` | Which notes can run together, and running them |
+| `jit_counts.c` | Counts of how notes ran, for `--verbose=0x200` |
 | `jit_arm64.c` | IR to arm64 instructions, register choice |
 | `jit_arm64_voices.c` | The same for several notes |
 | `jit_arm64_code.h` | Code buffer and labels, shared by those two |
@@ -687,6 +703,22 @@ builds, so leave the entitlement decision until after it.
   or the first reason it was not, plus its IR. It also says whether an instrument's
   notes can run together, or which opcode prevents it.
 
+With the same `--verbose=0x200`, Csound counts how notes ran and prints it at the
+end of the performance. A note counts once for each control period:
+
+```text
+JIT count instr 1: 3563 note blocks, 2813 together
+JIT count instr 1: UDO calls run by 8: 0, by 4: 1500, by 2: 750, alone: 563
+JIT count instr 1: 750 alone, there was no other note
+JIT count instr 2: 750 note blocks, 0 together
+JIT count instr 2: 750 alone, it cannot run with others
+JIT count instr 2: Clip cannot be shared (it calls limit.k, portk)
+```
+
+If notes that ran alone were next to another note of their instrument, it says how
+many. That is the most that running together could gain. Notes are not counted with
+`-j`.
+
 ## Tests
 
 1. **Encoder:** compare each instruction form with bytes from the system
@@ -710,10 +742,11 @@ builds, so leave the entitlement decision until after it.
 9. **Several notes:** 1 to 131 notes, notes that take different branches or start,
    end and fail at different times, globals and tables that rule grouping out,
    plugin opcodes with the names of built-in ones, and random UDOs.
-10. **Arrays:** each kind of element and index, arrays that grow, shrink or are shared
+10. **Counts:** every number and reason that the report can give.
+11. **Arrays:** each kind of element and index, arrays that grow, shrink or are shared
     with a slice, and errors, with their messages. The tests count how often
     the opcodes themselves run, so a check that always fails shows up.
-11. **Existing suites:** run them with the option on and off, and compare the
+12. **Existing suites:** run them with the option on and off, and compare the
    samples that every test file renders.
 
 ## Continue or stop

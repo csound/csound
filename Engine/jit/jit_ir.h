@@ -145,7 +145,8 @@ typedef struct {
   int32_t pendingCount;
   JIT_BINDING *bindings;
   int32_t bindingCount, bindingSpace;
-  char reason[160];  /* why it was rejected */
+  char called[160];  /* the opcodes that are called, as a list */
+  char reason[256];  /* why it was rejected */
 } JIR;
 
 /* Returns 1 on success, or 0 with ir->reason set. Free either way. */
@@ -206,6 +207,20 @@ uint32_t *jit_arm64_emit_voices(CSOUND *csound, JIR *ir, int32_t voices,
 /* Steps for running voices of this instrument together, in jit->steps, or
    for a UDO whether they could run it in any order, in jit->local. */
 void jit_voices_plan(CSOUND *csound, JIT_TEMPLATE *jit);
+
+/* One of the JIT_ALONE reasons, for a note that nothing ran with. */
+int32_t jit_voices_why_alone(CSOUND *csound, const INSDS *ip);
+/* Fill in why for an instrument. The rest must have been planned. */
+void jit_voices_explain(CSOUND *csound, const INSTRTXT *instr,
+                        JIT_COUNTS *counts);
+
+/* The counts of a template, or NULL. */
+JIT_COUNTS *jit_counts_find(CSOUND *csound, const INSTRTXT *instr);
+JIT_COUNTS *jit_counts_add(CSOUND *csound, const INSTRTXT *instr,
+                           const char *name);
+/* Add to a list with commas, unless it is there already. A list that is full
+   ends in dots. */
+void jit_list_add(char *list, size_t size, const char *text);
 
 /* Whether this is one of Csound's own opcodes that the compiler knows by name.
    Plugins and hosts can add overloads with the same names. */

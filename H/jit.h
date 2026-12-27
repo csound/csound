@@ -105,6 +105,31 @@ typedef struct {
   int32_t call;     /* offset of the opcode from lclbas in bytes, or -1 */
 } JIT_STEP;
 
+/* Why a note ran by itself. */
+enum {
+  JIT_ALONE_ALWAYS,  /* see JIT_COUNTS.why */
+  JIT_ALONE_SINGLE,  /* no other note could join it */
+  JIT_ALONE_KSMPS,   /* its block size is not the global one, or that is 1 */
+  JIT_ALONE_REDEFINED, /* a UDO is not the one its code was made for */
+  JIT_ALONE_REASONS
+};
+
+/* With --verbose=0x200, how the notes of one instrument ran. A note counts
+   once for each control period. The counts start again when printed. */
+typedef struct jit_counts {
+  struct jit_counts *next;
+  const INSTRTXT *instr; /* NULL once that is freed */
+  char name[128];
+  char code[256];   /* why there is no code that others could share */
+  char why[1024];   /* for an instrument: what keeps calls from being shared */
+  uint64_t together;
+  uint64_t alone[JIT_ALONE_REASONS];
+  uint64_t beside; /* alone, but next to another note of the instrument */
+  /* of the UDO calls in notes that ran together, those that ran by 1, 2, 4
+     and 8 */
+  uint64_t calls[JIT_VOICE_SIZES + 1];
+} JIT_COUNTS;
+
 /* Code for the template of one UDO or instrument, at instr->jit. */
 typedef struct jit_template {
   struct jit_template *next; /* all that the engine has */
@@ -113,6 +138,7 @@ typedef struct jit_template {
   JIT_CODE shapes[JIT_SHAPES];
   void *code;
   size_t codeSize;   /* bytes mapped */
+  JIT_COUNTS *counts; /* NULL unless notes are counted */
   /* For a UDO: it touches nothing outside its instance. */
   int32_t local;
   /* For an instrument whose notes can run together, see jit_voices.c */
@@ -135,6 +161,7 @@ typedef struct {
   JIT_TEMPLATE *all;
   JIT_BUILTIN *builtins; /* those that the compiler knows by name, sorted */
   size_t builtinCount;
+  JIT_COUNTS *counts;
 } JIT_STATE;
 
 /* Create the engine variable. Call when all of Csound's own opcodes have been
@@ -172,6 +199,12 @@ int32_t jit_voices_find(CSOUND *csound, INSDS *ip, INSDS **voices);
 void jit_voices_run(CSOUND *csound, INSDS **voices, int32_t count,
                     OPCODE_EXECUTION *execution);
 void jit_voices_free(CSOUND *csound, JIT_TEMPLATE *jit);
+
+/* Count a note that is about to run by itself where it could have run with
+   others. Call only if messages are on, with DEBUG_OPTIMIZER. */
+void jit_count_alone(CSOUND *csound, const INSDS *ip);
+/* Print the counts, if there are any. */
+void jit_counts_print(CSOUND *csound);
 
 /* Call once the template's variable offsets are final. Does nothing unless
    the option is on, and leaves what it cannot compile to the interpreter. */

@@ -1590,7 +1590,8 @@ if(USE_JIT)
         Engine/jit/jit_ir.c
         Engine/jit/jit_mem.c
         Engine/jit/jit.c
-        Engine/jit/jit_voices.c)
+        Engine/jit/jit_voices.c
+        Engine/jit/jit_counts.c)
     list(APPEND libcsound_SRCS ${jit_SRCS})
     list(APPEND libcsound_static_SRCS ${jit_SRCS})
     list(APPEND libcsound_CFLAGS -DUSE_JIT)
