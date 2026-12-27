@@ -233,6 +233,7 @@ extern "C" {
   typedef struct opcode_execution_s {
     CSOUND *csound;
     struct opcode_execution_s *outer;
+    struct opcode_execution_s **current;  /* this thread's innermost */
     OPCODE_PHASE phase;
     INSDS *instrument;
     OPDS *initOpcode;

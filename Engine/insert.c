@@ -1060,9 +1060,13 @@ static OPCODE_EXECUTION *opcode_execution_of(CSOUND *csound)
 void opcode_execution_enter(CSOUND *csound, OPCODE_EXECUTION *execution,
                             OPCODE_PHASE phase, INSDS *ip, OPDS *initOpcode)
 {
-  OPCODE_EXECUTION *outer = opcode_execution_of(csound);
+  /* Finding a thread-local variable can cost a call: do it once for enter
+     and leave, which run on the same thread. */
+  OPCODE_EXECUTION **current = &opcode_execution;
+  OPCODE_EXECUTION *outer = *current;
+  execution->current = current;
   execution->csound = csound;
-  execution->outer = opcode_execution;
+  execution->outer = outer;
   execution->phase = phase;
   execution->instrument = ip;
   execution->initOpcode = initOpcode;
@@ -1072,13 +1076,14 @@ void opcode_execution_enter(CSOUND *csound, OPCODE_EXECUTION *execution,
   execution->ownedSize = 0;
   execution->ownedAuxiliary = NULL;
   execution->ownedFiles = NULL;
-  execution->reinit = outer != NULL ? outer->reinit : NULL;
-  opcode_execution = execution;
+  execution->reinit = outer != NULL && outer->csound == csound ?
+    outer->reinit : NULL;
+  *current = execution;
 }
 
 void opcode_execution_leave(const OPCODE_EXECUTION *execution)
 {
-  opcode_execution = execution->outer;
+  *execution->current = execution->outer;
 }
 
 void opcode_execution_copy(CSOUND *csound, OPCODE_EXECUTION *execution,
@@ -3691,7 +3696,10 @@ static void setup_opcode_argpp(
     if (ep->useropinfo == NULL)
       argpp = (cs_float **) ((char *) opds + sizeof(OPDS));
     else          /* user defined opcodes are a special case */
+    {
       argpp = &(((UOPCODE *) ((char *) opds))->ar[0]);
+      ((UOPCODE *) ((char *) opds))->copies = UDO_COPIES_UNKNOWN;
+    }
 
     /* Set up output arguments */
     arg = ttp->outArgs;
