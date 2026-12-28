@@ -5928,6 +5928,58 @@ endop
     EXPECT_EQ(count + FL(4.0), channel("count"));
 }
 
+/* A UDO inherits p-fields from the caller's instance, which keeps the ones of
+   the definition it was made from. Here the call first runs in a reinit, after
+   the caller was redefined with another number of p-fields. */
+TEST_F(UdoRedefinitionTests, InheritsThePFieldsOfTheCallersInstance)
+{
+    const std::string caller = R"(
+instr 1
+  kbound init 0
+  if chnget:k("bind") == 1 && kbound == 0 then
+    kbound = 1
+    reinit bind
+  endif
+  igoto skip
+  if kbound == 0 kgoto skip
+bind:
+  ky Inherit 1
+  chnset ky, "out"
+  chnset k(1), "ran"
+  rireturn
+skip:
+endin
+)";
+    const std::string callerWithP8 =
+        std::string(caller).replace(caller.find("  kbound init 0"), 0,
+                                    "  ilast = p8\n");
+    const std::string udo = R"(
+opcode Inherit(kx:k):k
+  ky = kx * (abs(p4) + abs(p5) + abs(p6) + abs(p7) + abs(p8))
+  xout ky
+endop
+)";
+    struct { const std::string &before, &after; const char *note; cs_float sum; }
+    cases[] = {
+        {callerWithP8, caller, "i 1 0 -1 4 5 6 7 8", FL(30.0)},
+        {caller, callerWithP8, "i 1 0 -1", FL(0.0)},
+    };
+    for (const auto &c : cases) {
+        SCOPED_TRACE(c.note);
+        if (&c != cases) {
+            csoundDestroy(csound);
+            SetUp();
+        }
+        ASSERT_NO_FATAL_FAILURE(start(udo, c.before));
+        ASSERT_NO_FATAL_FAILURE(event(c.note));
+        ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, c.after.c_str()));
+        csoundSetControlChannel(csound, "bind", FL(1.0));
+        ASSERT_NO_FATAL_FAILURE(run(4));
+        EXPECT_EQ(FL(1.0), channel("ran"));
+        EXPECT_EQ(c.sum, channel("out"));
+    }
+}
+
 TEST(ParcsTests, LiveRedefinedUdoBoundTemplateOrdering)
 {
     for (int threads : {2, 4}) {

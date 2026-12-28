@@ -2448,7 +2448,8 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
     INSDS *pfield_ip = parent_ip;
     uint32 n = tp->pmax, pcnt = 0;
     while (pcnt < n) {
-      if ((i = csound->engineState.instrtxtp[pfield_ip->insno]->pmax) > pcnt) {
+      /* A held caller can be older than the latest definition of its number. */
+      if ((i = pfield_ip->instr->pmax) > pcnt) {
         if (i > n) i = n;
         /* copy next block of p-fields */
         memcpy(&(lcurip->p1) + pcnt, &(pfield_ip->p1) + pcnt,
