@@ -418,11 +418,13 @@ int32_t sndinset_S(CSOUND *csound, DISKIN2 *p){
 }
 
 int32_t soundin(CSOUND *csound, DISKIN2 *p){
-    cs_float tmp = *p->kTranspose;
+    /* This argument is the skip time, which can be a constant that other
+       threads read. So point elsewhere, and do not write to it. */
+    cs_float *skip = p->kTranspose, one = FL(1.0);
     int32_t ret;
-    *p->kTranspose = 1.;
+    p->kTranspose = &one;
     ret = diskin2_perf(csound, p);
-    *p->kTranspose = tmp;
+    p->kTranspose = skip;
     return ret;
 }
 

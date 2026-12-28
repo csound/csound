@@ -2,7 +2,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <fstream>
 #include <future>
+#include <memory>
 #include <string>
 #include <thread>
 #include "gtest/gtest.h"
@@ -996,4 +998,43 @@ TEST_F (IOTests, testSoftwareBufferUnchangedWhenKsmpsFits)
     std::string messages = ioTestDrainMessages(csound);
     EXPECT_EQ(std::string::npos, messages.find("increasing -b"))
       << "did not expect a -b clamp warning; got:\n" << messages;
+}
+
+// soundin's skip time is the constant 0 here, which every instrument shares.
+TEST(SoundinTests, SoundinOnSeveralThreadsKeepsItsArgument)
+{
+    const std::string file = "soundin_threads_test.wav";
+    // 48000 samples of 16 bits, for one channel at 48 kHz
+    const unsigned char header[] = {
+        'R', 'I', 'F', 'F', 0x24, 0x77, 1, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ',
+        16, 0, 0, 0, 1, 0, 1, 0, 0x80, 0xBB, 0, 0, 0, 0x77, 1, 0, 2, 0, 16, 0,
+        'd', 'a', 't', 'a', 0, 0x77, 1, 0};
+    std::ofstream(file, std::ios::binary)
+        << std::string(header, header + sizeof(header)) << std::string(96000, '\1');
+    // Declared before the engine, so that it runs after soundin closes the file
+    struct FileRemover {
+        const std::string &path;
+        ~FileRemover() { EXPECT_EQ(0, removeAfterDeferredClose(path)); }
+    } remover{file};
+    std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
+        csoundCreate(nullptr, nullptr), csoundDestroy);
+    CSOUND *csound = engine.get();
+    ASSERT_NE(nullptr, csound);
+    for (const char *option : {"-n", "-d", "-m0", "-j4"})
+        ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, option));
+    const std::string orchestra =
+        "sr = 48000\nksmps = 1\nnchnls = 1\n0dbfs = 1\n"
+        "instr 1\nout soundin:a(\"" + file + "\")\nendin\n"
+        "instr 2\nkzero = 0\nchnset kzero, \"zero\"\nendin\n";
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, orchestra.c_str(), 0));
+    std::string score = "i2 0 10\n";
+    for (int i = 0; i < 12; ++i)
+        score += "i1 0 10\n";
+    csoundEventString(csound, score.c_str(), 0);
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    for (int block = 0; block < 20000; ++block) {
+        ASSERT_EQ(0, csoundPerformKsmps(csound));
+        ASSERT_NE(FL(0.0), csoundGetSpout(csound)[0]) << block;
+        ASSERT_EQ(FL(0.0), csoundGetControlChannel(csound, "zero", nullptr)) << block;
+    }
 }
