@@ -1328,6 +1328,26 @@ TEST(Jit, ReachesVariablesFarFromTheStart) {
     checkBoth(program);
 }
 
+TEST(Jit, CombinesBooleansFarFromTheStart) {
+    // the opcode call keeps both booleans in memory
+    std::string far;
+    for (int i = 0; i < 20; ++i)
+        far += "as" + std::to_string(i) + " = ain*" + std::to_string(i) + "\n";
+    far += "bno:B = kx > 100\nbyes:B = kx < 100\nbnever:B = kx > 200\n"
+           "kz portk kx, 0.01\nksum = kz\n";
+    int add = 1;
+    for (const char *test : {"bno && byes", "byes && bno", "bno && bnever", "bno || byes",
+                             "byes || bno", "bno || bnever"}) {
+        far += "if (" + std::string(test) + ") then\n ksum = ksum + " +
+               std::to_string(add) + "\nendif\n";
+        add *= 2;
+    }
+    Program program{oneSample(far + "xout as19 + ksum"), callBody};
+    program.ksmps = 1024;
+    program.blocks = 4;
+    checkBoth(program);
+}
+
 TEST(Jit, Loops) {
     checkBoth({oneSample("ksum = 0\nki = 0\nwhile ki < 5 do\n ksum = ksum*0.5 + kx*ki\n"
                          " if ksum > 1 then\n  ksum = ksum - ki*0.1\n endif\n ki += 1\nod\n"

@@ -80,11 +80,14 @@ static void put_address(CODE *out, int32_t reg, const JIR_VALUE *value) {
   }
 }
 
-/* Load or store a value's memory through register t. */
+/* Load or store a value's memory through register t. Loading a boolean uses
+   no other register, as SCRATCH_X may hold the other operand. */
 static void put_local(CODE *out, const JIR_VALUE *value, int32_t t,
                       int32_t store) {
   int32_t off = value->offset, base = LOCALS - out->shift;
-  int32_t index = value->isBool && t == SCRATCH_X ? SCRATCH_Y : SCRATCH_X;
+  int32_t index = !value->isBool ? SCRATCH_X
+                  : !store ? t
+                  : t == SCRATCH_X ? SCRATCH_Y : SCRATCH_X;
   if (value->slot >= 0) {
     put_slot(out, index, value->slot);
     base = index;
