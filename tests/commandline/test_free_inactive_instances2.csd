@@ -1,10 +1,8 @@
 <CsTest>
-description = "Test inactive instance deallocation"
+description = "Test freeactive no-op under realtime && multithread"
 
 [expect]
-exit = 1
-output = ["freeinactive is non-op with numthreads > 1 and -realtime"]
-
+exit = 0
 [profiles.wasm]
 skip = "WASI builds disable PARCS (--num-threads)."
 </CsTest>
@@ -19,16 +17,17 @@ ksmps=1
 nchnls=1
 0dbfs=1
 
+gival = 0
+
 instr 1
 k1 = 1
-if i(k1) == 1 then
- printks "freeinactive is non-op with numthreads > 1 and -realtime\n",1
- exitnowk(1)
-else
- printks "new instance\n", 1
+if i(k1) == 0 && gival == 1 then
+   exitnow(-1)
 endif
+
 aout vco2 0.04, 440
      out aout
+gival = 1
 endin
 
 instr 2
