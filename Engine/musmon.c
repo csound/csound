@@ -70,24 +70,30 @@
 
 #define STA(x)   (csound->musmonStatics.x)
 
+static inline int32_t rt_event_locks(const CSOUND *csound)
+{
+  return csound->realtime_locks_initialized || csound->parcs_instance_lock;
+}
+
 void csound_rt_event_lock(CSOUND *csound)
 {
   /* Realtime init opcodes produce events while the performance thread
-     consumes them. Hold this lock only for list pointer changes, and a due
+     consumes them, and with -j the threads that perform notes all do.
+     Hold this lock only for list pointer changes, and a due
      turnoff's look at the allocation queue, whose lock takes no other. */
-  if (csound->realtime_locks_initialized)
+  if (rt_event_locks(csound))
     csoundSpinLock(&csound->rt_event_spinlock);
 }
 
 static inline int32_t rt_event_try_lock(CSOUND *csound)
 {
-  return !csound->realtime_locks_initialized ||
+  return !rt_event_locks(csound) ||
          csoundSpinTryLock(&csound->rt_event_spinlock) == CSOUND_SUCCESS;
 }
 
 void csound_rt_event_unlock(CSOUND *csound)
 {
-  if (csound->realtime_locks_initialized)
+  if (rt_event_locks(csound))
     csoundSpinUnLock(&csound->rt_event_spinlock);
 }
 
@@ -538,6 +544,13 @@ int32_t start_engine(CSOUND *csound)
                          Str("Failed to initialise parallel inactive instance lock\n"));
         return CSOUND_ERROR;
       }
+      if (UNLIKELY(realtime_spin_lock_init(&csound->rt_event_spinlock) != OK)) {
+        realtime_spin_lock_destroy(&csound->instance_spinlock);
+        realtime_spin_lock_destroy(&csound->async_ref_spinlock);
+        csound->ErrorMsg(csound, "%s",
+                         Str("Failed to initialise parallel event lock\n"));
+        return CSOUND_ERROR;
+      }
       csound->parcs_instance_lock = 1;
     }
 #endif
@@ -854,6 +867,7 @@ int32_t csound_cleanup(CSOUND *csound)
     realtime_engine_locks_destroy(csound);
 #ifdef PARCS
     if (csound->parcs_instance_lock) {
+      realtime_spin_lock_destroy(&csound->rt_event_spinlock);
       realtime_spin_lock_destroy(&csound->instance_spinlock);
       realtime_spin_lock_destroy(&csound->async_ref_spinlock);
       csound->parcs_instance_lock = 0;
@@ -2055,9 +2069,9 @@ static int32_t insert_event_node(CSOUND *csound, EVTNODE *e, int64_t time_ofs) {
     e->nxt = prv->nxt;
     prv->nxt = e;
   }
-  csound_rt_event_unlock(csound);
   /* Make sure sense_events() looks for RT events */
   csound->oparms->RTevents = 1;
+  csound_rt_event_unlock(csound);
 
   return 0;
 
