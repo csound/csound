@@ -1,5 +1,5 @@
 /*
-  jit_mem.c: executable memory for the JIT on arm64 macOS.
+  jit_mem.c: executable memory for the JIT.
 
   This file is part of Csound.
 
@@ -19,15 +19,19 @@
 */
 
 #include "jit_backend.h"
-#include <libkern/OSCacheControl.h>
-#include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#endif
 
-/* Fails under the hardened runtime without the allow-jit entitlement. */
+/* The system can refuse: macOS does under the hardened runtime without the
+   allow-jit entitlement, and so do some Linux security policies. */
 void *jit_code_alloc(const uint8_t *code, size_t length, size_t *mapped) {
   size_t page = (size_t)getpagesize();
   size_t size = (length + page - 1) / page * page;
+#if defined(__APPLE__) && defined(__aarch64__)
   void *memory = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,
                       MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
   if (memory == MAP_FAILED)
@@ -36,6 +40,19 @@ void *jit_code_alloc(const uint8_t *code, size_t length, size_t *mapped) {
   memcpy(memory, code, length);
   pthread_jit_write_protect_np(1);
   sys_icache_invalidate(memory, length);
+#else
+  /* never writable and executable at once */
+  void *memory = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (memory == MAP_FAILED)
+    return NULL;
+  memcpy(memory, code, length);
+  if (mprotect(memory, size, PROT_READ | PROT_EXEC) != 0) {
+    munmap(memory, size);
+    return NULL;
+  }
+  __builtin___clear_cache((char *)memory, (char *)memory + length);
+#endif
   *mapped = size;
   return memory;
 }
