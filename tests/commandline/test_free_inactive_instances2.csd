@@ -39,7 +39,7 @@ endin
 <CsScore>
 i1  0 0.5
 i2  1 0
-i1  1.5 0.5
+i1  10 0.5
 e
 </CsScore>
 
