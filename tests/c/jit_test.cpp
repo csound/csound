@@ -2402,6 +2402,42 @@ TEST(Jit, PowersOfTwo) {
     EXPECT_EQ(runsNotesTogether, code.voices[0] != nullptr);
 }
 
+// A biquad as a UDO, against the interpreter and the opcode in C.
+TEST(Jit, BiquadMatchesTheOpcode) {
+    const std::string udo =
+        "opcode Test,a,akkkkk\n setksmps 1\n ain,kb0,kb1,kb2,ka1,ka2 xin\n"
+        " kx1 init 0\n kx2 init 0\n ky1 init 0\n ky2 init 0\n kin downsamp ain\n"
+        " kout = kb0*kin + kb1*kx1 + kb2*kx2 - ka1*ky1 - ka2*ky2\n"
+        " kx2 = kx1\n kx1 = kin\n ky2 = ky1\n ky1 = kout\n xout a(kout)\nendop\n";
+    const std::string body = // a low-pass that sweeps
+        "ain oscili 0.5, 330 * p4\nkw line 0.05, 0.1, 1.5\nkal = sin(kw) / (2*p4)\n"
+        "ka0 = 1 + kal\nkb1 = (1 - cos(kw)) / ka0\nka1 = -2*cos(kw) / ka0\nka2 = (1 - kal) / ka0\n"
+        "a1 Test ain, kb1/2, kb1, kb1/2, ka1, ka2\n"
+        "a2 biquad ain, kb1/2, kb1, kb1/2, 1, ka1, ka2\nouts a1, a2";
+    for (int notes : {1, 2, 5, 8}) for (int ksmps : {1, 7, 64}) {
+        SCOPED_TRACE(std::to_string(notes) + ", " + std::to_string(ksmps));
+        Program program{udo, body};
+        program.score.clear();
+        for (int i = 0; i < notes; ++i)
+            program.score += "i1 0 0.1 " + std::to_string(1 + i * 0.3) + "\n";
+        program.channels = 2;
+        program.ksmps = ksmps;
+        program.blocks = 2560 / ksmps;
+        if (notes == 1) checkBoth(program);
+        else checkVoices(program, ksmps > 1);
+        const auto output = render(program, JIT_ON);
+        double worst = 0;
+        for (size_t i = 0; i + 1 < output.size(); i += 2) {
+            double a, b;
+            std::memcpy(&a, &output[i], sizeof(a));
+            std::memcpy(&b, &output[i + 1], sizeof(b));
+            worst = std::max(worst, std::abs(a - b));
+        }
+        EXPECT_LT(worst, 1e-12); // C can round a multiplication and addition once
+    }
+    EXPECT_EQ("(none)", reason(udo, "sample loop"));
+}
+
 // Reading and writing samples of its own variables doesn't keep an instrument from
 // running a UDO for several notes together, but writing those of a global does.
 TEST(JitSamples, NextToNotesThatRunTogether) {

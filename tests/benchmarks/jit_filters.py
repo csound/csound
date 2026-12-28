@@ -3,7 +3,9 @@
 
     python3 jit_filters.py CSOUND [CSOUND ...] [--notes 1 8] [--runs 5]
 
-Each UDO is a port of an opcode in C, which is timed too. Figures are ns of CPU
+Each UDO is a port of an opcode in C, which is timed too. There are two ports:
+one with setksmps 1, and one with a loop over the samples of the block, which
+keeps out of it what only changes with the block. Figures are ns of CPU
 time per voice-sample for the filter alone: the fastest run, less the fastest
 without the filter. The interpreter is the one of the first program. Before
 that, compiled and interpreted output must be equal, and the largest difference
@@ -91,11 +93,113 @@ opcode Mvclpf1, a, aak
 endop
 """
 
-# name: (UDO, UDO to compare with the opcode, the line with it, the opcode's)
+# biquad, whose coefficients come divided by a0, which the opcode does itself.
+BIQUAD = """
+opcode Biquad, a, akkkkk
+ ain, kb0, kb1, kb2, ka1, ka2 xin
+ setksmps 1
+ kx1 init 0
+ kx2 init 0
+ ky1 init 0
+ ky2 init 0
+ kin downsamp ain
+ kout = kb0*kin + kb1*kx1 + kb2*kx2 - ka1*ky1 - ka2*ky2
+ kx2 = kx1
+ kx1 = kin
+ ky2 = ky1
+ ky1 = kout
+ xout a(kout)
+endop
+"""
+
+LOOP = " kn = 0\n while kn < ksmps do\n%s  kn += 1\n od\n xout aout\nendop\n"
+
+ZDF_LOOP = """
+opcode Zdf2poleLoop, a, akk
+ ain, kcf, kq xin
+ aout init 0
+ kz1 init 0
+ kz2 init 0
+ kg = (2*sr)*tan(2*$M_PI*kcf*(0.5/sr))*(0.5/sr)
+ kR = 1/(2*kq)
+ kd = 1 + (2*kR*kg) + kg*kg
+""" + LOOP % """  khp = (ain[kn] - (2*kR + kg)*kz1 - kz2) / kd
+  kbp = kg*khp + kz1
+  klp = kg*kbp + kz2
+  kz1 = kg*khp + kbp
+  kz2 = kg*kbp + klp
+  aout[kn] = klp
+"""
+
+MVC_LOOP = """
+opcode Mvclpf1Loop, a, aak
+ ain, acf, kres xin
+ aout init 0
+ kc1 init 0
+ kc2 init 0
+ kc3 init 0
+ kc4 init 0
+ kc5 init 0
+ kc1 += 1e-6
+""" + LOOP % """  kcf = acf[kn]
+  kratio = kcf / 261.62556416
+  if kratio <= 0 then
+   kw = 0
+  elseif kcf >= sr then
+   kw = 2
+  else
+   kt = log2(kratio) + 10.82
+   kwhole = floor(kt)
+   kt = kt - kwhole
+   kw = 2^kwhole * (1 + kt*(0.6930 + kt*(0.2416 + kt*(0.0517 + kt*0.0137)))) / sr
+  endif
+  if kw < 0.8 then
+   kw = kw * (1 - 0.4*kw - 0.125*kw*kw)
+  else
+   kw = kw * 0.6
+   if kw > 0.92 then
+    kw = 0.92
+   endif
+  endif
+  kx = ain[kn] - 4.2*kres*kc5 + 1e-10
+  kc1 = kc1 + kw*(kx - kc1/(1 + abs(kc1)))
+  kx = kc1/(1 + abs(kc1))
+  kc2 = kc2 + kw*(kx - kc2)
+  kc3 = kc3 + kw*(kc2 - kc3)
+  kc4 = kc4 + kw*(kc3 - kc4)
+  aout[kn] = kc4
+  kc5 = kc5 + 0.5*(kc4 - kc5)
+"""
+
+BIQUAD_LOOP = """
+opcode BiquadLoop, a, akkkkk
+ ain, kb0, kb1, kb2, ka1, ka2 xin
+ aout init 0
+ kx1 init 0
+ kx2 init 0
+ ky1 init 0
+ ky2 init 0
+""" + LOOP % """  kin = ain[kn]
+  kout = kb0*kin + kb1*kx1 + kb2*kx2 - ka1*ky1 - ka2*ky2
+  kx2 = kx1
+  kx1 = kin
+  ky2 = ky1
+  ky1 = kout
+  aout[kn] = kout
+"""
+
+# name: (the opcode's line, that of the UDO, the UDO, the UDO to compare with the
+# opcode, that of the UDO with a loop, that UDO)
 FILTERS = {
-    "zdf2pole": (ZDF, ZDF, "a2 Zdf2pole a1, kcf, 4", "a2 zdf2pole a1, kcf, 4"),
-    "mvclpf1": (MVC % "", MVC % "kc1 = kc1 + 1e-6",
-                "a2 Mvclpf1 a1, acf, 0.5", "a2 mvclpf1 a1, acf, 0.5"),
+    "zdf2pole": ("a2 zdf2pole a1, kcf, 4",
+                 "a2 Zdf2pole a1, kcf, 4", ZDF, ZDF,
+                 "a2 Zdf2poleLoop a1, kcf, 4", ZDF_LOOP),
+    "mvclpf1": ("a2 mvclpf1 a1, acf, 0.5",
+                "a2 Mvclpf1 a1, acf, 0.5", MVC % "", MVC % "kc1 = kc1 + 1e-6",
+                "a2 Mvclpf1Loop a1, acf, 0.5", MVC_LOOP),
+    "biquad": ("a2 biquad a1, kb0, kb1, kb0, 1, ka1, ka2",
+               "a2 Biquad a1, kb0, kb1, kb0, ka1, ka2", BIQUAD, BIQUAD,
+               "a2 BiquadLoop a1, kb0, kb1, kb0, ka1, ka2", BIQUAD_LOOP),
 }
 
 
@@ -114,6 +218,12 @@ instr 1
  alfo oscili 1, 3*p4
  kcf = 1500 + 1000*klfo
  acf = 1500 + 1000*alfo
+ kw = 2*$M_PI*kcf/sr
+ kal = sin(kw)/8
+ kb1 = (1 - cos(kw))/(1 + kal)
+ kb0 = kb1/2
+ ka1 = -2*cos(kw)/(1 + kal)
+ ka2 = (1 - kal)/(1 + kal)
  a2 = a1
  {call}
  out a2
@@ -155,27 +265,32 @@ JIT = ["--enable-jit"]
 
 
 def check(programs, name):
-    udo, exact, call, opcode = FILTERS[name]
-    text = csd(udo, call, 8, 2, KSMPS)
-    interpreted = audio(programs[0], text, [])
-    for program in programs:
-        if audio(program, text, JIT) != interpreted:
-            sys.exit(f"{name}: compiled output differs with {program}")
-    # with blocks of one sample, the opcode's work for each block is the same
-    port = audio(programs[0], csd(exact, call, 1, 1, 1), JIT)
-    c = audio(programs[0], csd("", opcode, 1, 1, 1), [])
-    worst = max(abs(a - b) for a, b in zip(port, c))
-    print(f"{name}: compiled and interpreted are equal, and at most {worst:.1g} "
-          f"from the opcode, with a peak of {max(map(abs, c)):.2g}")
+    opcode, call, udo, exact, loop_call, loop = FILTERS[name]
+    # The opcode's work for each block is the same with blocks of one sample.
+    for style, line, text, port, ksmps in (
+            ("setksmps 1", call, udo, exact, 1),
+            ("a loop", loop_call, loop, loop, KSMPS)):
+        orchestra = csd(text, line, 8, 2, KSMPS)
+        interpreted = audio(programs[0], orchestra, [])
+        for program in programs:
+            if audio(program, orchestra, JIT) != interpreted:
+                sys.exit(f"{name}: compiled output differs with {program}")
+        a = audio(programs[0], csd(port, line, 1, 1, ksmps), JIT)
+        c = audio(programs[0], csd("", opcode, 1, 1, ksmps), [])
+        worst = max(abs(x - y) for x, y in zip(a, c))
+        print(f"{name} with {style}: compiled and interpreted are equal, and at "
+              f"most {worst:.1g} from the opcode, with a peak of "
+              f"{max(map(abs, c)):.2g}")
 
 
 def measure(programs, notes, seconds, runs):
     first = programs[0]
     modes = [(first, [])] + [(program, JIT) for program in programs]
     lines = {"none": ("", "")}
-    for name, (udo, _, call, opcode) in FILTERS.items():
+    for name, (opcode, call, udo, _, loop_call, loop) in FILTERS.items():
         lines[name + " in C"] = ("", opcode)
-        lines[name + " UDO"] = (udo, call)
+        lines[name + " setksmps 1"] = (udo, call)
+        lines[name + " loop"] = (loop, loop_call)
     # turns, so that a busy machine slows all of them
     best = {}
     for _ in range(runs):
@@ -189,7 +304,7 @@ def measure(programs, notes, seconds, runs):
     for line in list(lines)[1:]:
         figures = [(best[line, mode] - best["none", mode]) * scale
                    for mode in range(len(modes))]
-        print(f"{notes:5d}  {line:14s}" + "".join(f"{x:13.1f}" for x in figures),
+        print(f"{notes:5d}  {line:20s}" + "".join(f"{x:13.1f}" for x in figures),
               flush=True)
 
 
@@ -204,7 +319,7 @@ def main():
     programs = [os.path.abspath(program) for program in args.programs]
     for name in FILTERS:
         check(programs, name)
-    print("notes  filter          interpreter"
+    print("notes  filter                interpreter"
           + "".join(f"        jit {i + 1}" for i in range(len(programs))))
     for notes in args.notes:
         measure(programs, notes, max(args.seconds // notes, 1), args.runs)

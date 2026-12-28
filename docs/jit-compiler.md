@@ -155,28 +155,41 @@ For one note the UDO is up to 1.5 times slower than the opcode. For eight it is 
 three times faster, since the opcode can't share its work between notes. All of them give
 the same samples.
 
-### Two filters to run again
+### Three filters to run again
 
-[`jit_filters.py`](../tests/benchmarks/jit_filters.py) times two opcodes in C against
-the same filters as UDOs. One is the filter above, with `tan` inside. The other is
-`mvclpf1`, a Moog ladder, with a cutoff at audio rate. That takes a `log2`, a `floor`
-and a power of two for every sample. The UDOs come within 1e-16 of the opcodes. The
-figures are ns per voice-sample for the filter alone, at `ksmps` 64, on a busy M3 Pro and on
-the N100 described below.
+[`jit_filters.py`](../tests/benchmarks/jit_filters.py) times three opcodes in C against
+the same filters as UDOs. The first is the filter above, with `tan` inside. `mvclpf1` is a
+Moog ladder, with a cutoff at audio rate. That takes a `log2`, a `floor` and a power of two
+for every sample. `biquad` is five multiplications and four additions, with coefficients
+that change in every block. The UDOs come within 1e-15 of the opcodes. The figures are ns
+per voice-sample for the filter alone, at `ksmps` 64, on a busy M3 Pro and on the N100
+described below.
 
-| Machine | Filter | Notes | In C | UDO, interpreter | UDO, compiled |
-| --- | --- | ---: | ---: | ---: | ---: |
-| M3 Pro | `zdf2pole` | 1 | 9.3 | 80.5 | 8.8 |
-| | | 8 | 9.3 | 78.9 | 2.8 |
-| | `mvclpf1` | 1 | 16.0 | 207.2 | 21.0 |
-| | | 2 | 16.2 | 197.5 | 20.4 |
-| | | 8 | 16.0 | 190.0 | 33.7 |
-| N100 | `zdf2pole` | 1 | 13.7 | 147.2 | 12.1 |
-| | `mvclpf1` | 1 | 35.7 | 225.3 | 50.7 |
+Each filter is there twice: with `setksmps 1`, and with a loop such as
+`while kn < ksmps do ... aout[kn] = kout ... od`, which computes what only changes
+with the block before the loop.
 
-Running notes together doesn't pay for `mvclpf1`. C functions still run for one note after
-the other, and a sample of one pair of notes is then so long that the processor can't
-start on the next pair meanwhile. For 8 notes, one at a time would be faster.
+| Machine | Filter | Notes | In C | `setksmps 1`, interpreter | `setksmps 1`, compiled | Loop, interpreter | Loop, compiled |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M3 Pro | `zdf2pole` | 1 | 9.4 | 82.1 | 9.1 | 70.6 | 9.4 |
+| | | 8 | 9.6 | 77.3 | 3.3 | 84.9 | 9.9 |
+| | `mvclpf1` | 1 | 16.0 | 190.4 | 21.6 | 223.1 | 25.2 |
+| | | 8 | 16.3 | 192.4 | 20.4 | 234.8 | 25.5 |
+| | `biquad` | 1 | 1.8 | 47.5 | 3.8 | 68.0 | 4.2 |
+| | | 8 | 1.9 | 47.9 | 1.7 | 73.2 | 4.3 |
+| N100 | `zdf2pole` | 1 | 15.1 | 92.1 | 11.1 | 78.6 | 14.5 |
+| | `mvclpf1` | 1 | 35.3 | 237.1 | 38.4 | 246.3 | 44.3 |
+| | `biquad` | 1 | 4.1 | 73.5 | 4.1 | 71.6 | 6.1 |
+
+A loop costs somewhat more, since it counts in floating point and checks the index of every
+sample. Notes with a loop also don't run together. While each `ain[kn]` and `aout[kn]` was an
+opcode call, one note of the loops on the M3 Pro took 16.2, 34.7 and 6.6.
+
+`mvclpf1` calls `log2` for every sample. C functions still run for one note after the other,
+and with 8 notes the code for a sample of one pair is so long that the processor can't start
+on the next pair meanwhile. So 2 notes gain more than 8: they take 13.0. While
+the power of two was a call to `pow` as well, 8 notes took 33.2 and 2 notes 20.4, and one
+note on the N100 50.7.
 
 A filter of four poles gains the most from inline `+=`, since a call also kept its notes
 from running together. The figures are for its UDO, whose four state lines are
