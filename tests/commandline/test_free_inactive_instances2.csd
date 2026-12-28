@@ -2,8 +2,8 @@
 description = "Test inactive instance deallocation"
 
 [expect]
-exit = "nonzero"
-stderr = ["freeinactive is non-op with numthreads > 1 and -realtime"]
+exit = 1
+output = ["freeinactive is non-op with numthreads > 1 and -realtime"]
 
 [profiles.wasm]
 skip = "WASI builds disable PARCS (--num-threads)."
