@@ -71,7 +71,7 @@ protected:
 // Squaring a subnormal double sample gives zero. Only builds with float
 // samples keep the energy of their smallest input.
 #define SKIP_IF_DOUBLE_SAMPLES()                                   \
-    if (sizeof(cs_float) == sizeof(double))                        \
+    if (sizeof(cs_float) == sizeof(cs_float64))                    \
         GTEST_SKIP() << "needs float samples"
 
 TEST_F(RmsTests, DecayDoesNotRoundASubnormalScale)
@@ -106,7 +106,7 @@ TEST_F(RmsTests, SilentDecayCanResumeAtTheSmallestInput)
 TEST_F(RmsTests, FullScaleInputsStayFinite)
 {
     // The float range is the full scale in every build.
-    const cs_float maximum = (std::numeric_limits<float>::max)();
+    const cs_float maximum = (std::numeric_limits<cs_float32>::max)();
     for (cs_float frequency : {FL(.0001), FL(10.0), FL(24000.0)}) {
         cutoff = frequency;
         ASSERT_EQ(rmsset(nullptr, &detector), OK);
