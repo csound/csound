@@ -702,6 +702,12 @@ that case calls the opcode, as for arrays below. There is no test if the base or
 exponent is a constant other than zero. With the test, notes run one by one. That
 includes `x ^ -1.5`, since code at init works out what the minus gives.
 
+`2 ^ n` needs no call if `n` is a whole number from -512 to 512. Compiled code tests for
+that while it runs, since `n` is mostly a variable, and then puts `n` into the exponent of the
+result. `pow` is exact for those, so the bits are the same. Any other `n`, as in
+`2 ^ (k/12)`, takes the test and then the call. The test costs about 1 ns or less. For
+`2 ^ floor(k)`, leaving out the call saves 3 to 7 ns on the M3 Pro and about 19 on the N100.
+
 A call can overwrite registers, so the code around it saves the ones that still
 hold something that is needed. To keep that short:
 
@@ -797,7 +803,7 @@ tests therefore compare against the same build on the same machine.
 
 **IR.** A flat list over numbered values: `load_input`, `store_output`,
 `move`, `add`, `sub`, `mul`, `div`, `abs`, `sqrt`, `floor`, `ceil`, `round`,
-`trunc`, `fraction`, `check_divisor`, `check_power`,
+`trunc`, `fraction`, `power_of_two`, `check_divisor`, `check_power`,
 `function`, `finite_or`, comparisons, logic, `call`, `label`, `may_jump`,
 `jump`, `jump_if` and `jump_if_not`. Audio loops add `loop_begin`, `loop_end`,
 `load_audio`, `store_audio`, `splat`, `clear_edges` and `first_sample`.

@@ -311,7 +311,9 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
             return std::string(functions[pick(5)]) + "(" + left + " * 3)";
         }
         case 7: // a constant keeps it from failing
-            switch (pick(4)) {
+            switch (pick(6)) {
+            case 4: return "(2 ^ (" + left + "))";
+            case 5: return "(2 ^ floor(" + left + " * 3))";
             case 0: return "(" + left + " % " + right + ")";
             case 1: return "taninv2(" + left + ", " + right + ")";
             case 2: return "((" + left + ") ^ " + (pick(2) ? "2" : "1.7") + ")";
@@ -495,6 +497,8 @@ TEST(Jit, InstructionsMatchTheSystemAssembler) {
         {"frintz v17.2d, v6.2d", A64_FRINTZ_2D(17, 6)},
         {"fneg v17.2d, v6.2d", A64_FNEG_2D(17, 6)},
         {"movi v30.2d, #0", A64_ZERO_2D(30)},
+        {"shl d17, d6, #52", A64_SHL_52(17, 6)},
+        {"shl v17.2d, v6.2d, #52", A64_SHL_52_2D(17, 6)},
         {"fmov d17, d6", A64_FMOV(17, 6)},
         {"fcmp d17, d6", A64_FCMP(17, 6)},
         {"fcmp d17, #0.0", A64_FCMP_ZERO(17)},
@@ -2237,6 +2241,57 @@ std::string notes(int count, double apart = 0, double length = 0.05) {
 }
 const char *voiceBody = "a1 oscili 0.5 + p5, 330 + p4\nk1 line 0.1, 0.1, 0.4\n"
                         "a1 Test a1, k1, p5\nout a1";
+
+// 2 ^ k has code of its own for whole numbers from -512 to 512, and calls pow() for
+// the rest. Notes that run together get different exponents.
+TEST(Jit, PowersOfTwo) {
+    std::vector<double> exponents = oddNumbers();
+    for (double n : {3., 7., 12., 100., 510., 511., 512., 513., 1022., 1023., 1024., 1074., 1075.,
+                     1e6, 4503599627370496., 6755399441055744., 5e-324, 1. / 12, 7. / 12})
+        for (double sign : {1., -1.}) {
+            exponents.push_back(sign * n);
+            exponents.push_back(sign * std::nextafter(n, 0));
+            exponents.push_back(sign * std::nextafter(n, 1e308));
+        }
+    const int count = static_cast<int>(exponents.size());
+    const std::string size = std::to_string(count);
+    const struct { const char *rate, *code; } bodies[] = {
+        {" setksmps 1\n", " k1 = 2 ^ kx\n"},
+        {" setksmps 1\n", " kx = 2 ^ kx\n k1 = kx\n"}, // over the exponent
+        {" setksmps 1\n", " k1 = 0.5\n if kx < 3 then\n  k1 = 2 ^ kx\n endif\n"},
+        {" setksmps 1\n", " k1 pow 2, floor(kx)\n k1 = k1 + 2 ^ (kx / 12)\n"},
+        {" setksmps 1\n", " ky = kx * 0.5 + 1\n k1 = 2 ^ kx + 2 ^ (kx + 1) * ky\n k1 = k1 - ky\n"},
+        {"", " k1 = 2 ^ kx\n"}};
+    for (const auto &body : bodies)
+        for (int notes : {1, 2, 3, 8}) {
+            const std::string udo = std::string("opcode Test,a,a\n") + body.rate +
+                                    " ax xin\n kx = k(ax)\n" + body.code + " xout a(k1)\nendop\n";
+            SCOPED_TRACE(udo + std::to_string(notes));
+            Program program{"giX ftgen 1, 0, -" + size + ", -2, 0\n" + udo,
+                            "aat init 0\nkat init p4\nkat = (kat + 1) % " + size +
+                            "\nax table a(kat), giX\na1 Test ax\noutch p4 + 1, a1"};
+            program.score.clear();
+            for (int i = 0; i < notes; ++i) program.score += "i1 0 1 " + std::to_string(i) + "\n";
+            program.channels = notes;
+            program.ksmps = body.rate[0] ? 2 : 1;
+            program.blocks = count + 1;
+            program.step = [exponents, count](CSOUND *cs, int block) {
+                cs_float *x;
+                if (block > 0) return;
+                ASSERT_EQ(count, csoundGetTable(cs, &x, 1));
+                std::copy(exponents.begin(), exponents.end(), x);
+            };
+            if (notes == 1) checkBoth(program);
+            else checkVoices(program, body.rate[0] != 0); // or it is not a loop
+            if (testing::Test::HasFailure()) return;
+        }
+    Engine cs = engine(JIT_ON);
+    ASSERT_EQ(0, csoundCompileOrc(cs.get(), "ksmps = 64\n0dbfs = 1\nopcode Test,k,k\n setksmps 1\n"
+                                            " kx xin\n xout 2 ^ kx\nendop\n", 0));
+    const JIT_CODE &code = jitCode(cs.get(), "Test")->shapes[JIT_SAMPLE_LOOP];
+    EXPECT_EQ(0, code.calls + code.arrays);
+    EXPECT_EQ(runsNotesTogether, code.voices[0] != nullptr);
+}
 
 TEST(JitVoices, AnyNumberOfNotes) {
     for (int count : {1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 23, 64, 65, 70, 131}) {

@@ -32,6 +32,8 @@ typedef enum {
   JIR_ABS, JIR_SQRT,
   JIR_FLOOR, JIR_CEIL, JIR_ROUND, JIR_TRUNC, /* these keep the sign of zero */
   JIR_FRACTION,                        /* a - trunc(a), with the sign of a */
+  JIR_POWER_OF_TWO,                    /* dst = 2^n for a = n +
+                                          JIR_EXPONENT_BIAS, |n| < 1023 */
   JIR_FINITE_OR,                       /* dst = isfinite(a) ? a : b */
   JIR_GT, JIR_GE, JIR_LT, JIR_LE, JIR_EQ, JIR_NE,
   JIR_AND, JIR_OR, JIR_NOT,
@@ -69,6 +71,10 @@ typedef enum {
   JIR_JUMP, JIR_JUMP_IF, JIR_JUMP_IF_NOT,
   JIR_JUMP_IF_NONE                     /* if a holds for no voice */
 } JIR_OP;
+
+/* A whole number added to 1.5 * 2^52 ends up in the lowest bits of the double.
+   With the bias of exponents added too, those are the exponent field of 2^n. */
+#define JIR_EXPONENT_BIAS (6755399441055744.0 + 1023.0)
 
 typedef enum { JIR_BLOCK, JIR_SAMPLE } JIR_RATE;
 

@@ -175,7 +175,7 @@ static void put_array(TEXT_BUFFER *out, const JIR *ir, const JIR_INSTR *in) {
 
 char *jit_c_emit(CSOUND *csound, const JIR *ir) {
   static const char *operators[] = {"", "+", "-", "*", "/", "", "", "",
-                                    "", "", "", "", "", ">",
+                                    "", "", "", "", "", "", ">",
                                     ">=", "<", "<=", "==", "!=", "&&", "||"};
   static const char *unary[] = {"fabs", "sqrt", "floor", "ceil", "nearbyint",
                                 "trunc"};
@@ -254,6 +254,12 @@ char *jit_c_emit(CSOUND *csound, const JIR *ir) {
     case JIR_FRACTION:
       put(&out, "    { double whole; %s = modf(%s, &whole); }\n", dst.text,
           a.text);
+      break;
+    case JIR_POWER_OF_TWO:
+      put(&out, "    { uint64_t bits; double from = %s;\n"
+                "      memcpy(&bits, &from, 8); bits <<= 52;\n"
+                "      memcpy(&from, &bits, 8); %s = from; }\n",
+          a.text, dst.text);
       break;
     case JIR_FUNCTION:
       if (in->c >= 0)

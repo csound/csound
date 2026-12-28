@@ -410,6 +410,7 @@ static void put_operation(VOICES *v, int32_t i, int32_t p) {
   case JIR_ROUND:
   case JIR_TRUNC:
   case JIR_FRACTION: put_unary(out, in->op, 1, d, a); break;
+  case JIR_POWER_OF_TWO: put(out, A64_SHL_52_2D(d, a)); break;
   case JIR_FINITE_OR: /* a - a is NaN unless a is finite */
     put(out, A64_FSUB_2D(SCRATCH_D, a, a));
     put(out, A64_FCMEQ_2D(SCRATCH_D, SCRATCH_D, SCRATCH_D));

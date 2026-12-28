@@ -167,6 +167,12 @@ static inline X64_INSTR x64_equal_pd(int32_t d, int32_t s) {
   x64_byte(&in, 0);
   return in;
 }
+/* The bits of two doubles as whole numbers, times 2^52 */
+static inline X64_INSTR x64_shift_left_52(int32_t d) {
+  X64_INSTR in = x64_code(X64_66 | X64_0F | 0x73, 6, d, NULL);
+  x64_byte(&in, 52);
+  return in;
+}
 /* The memory must be aligned to 16 bytes. */
 static inline X64_INSTR x64_bits_mem(X64_BITS op, int32_t d, X64_MEM s) {
   return x64_code(X64_66 | X64_0F | (int32_t)op, d, 0, &s);

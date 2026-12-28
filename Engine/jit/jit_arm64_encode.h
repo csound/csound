@@ -44,6 +44,8 @@ enum { A64_EQ = 0, A64_NE = 1, A64_HS = 2, A64_LO = 3, A64_MI = 4, A64_VC = 7,
 #define A64_FRINTP(d, n) A64_3(0x1E64C000u, 0, n, d)
 #define A64_FRINTI(d, n) A64_3(0x1E67C000u, 0, n, d)
 #define A64_FRINTZ(d, n) A64_3(0x1E65C000u, 0, n, d)
+/* the bits as a whole number, times 2^52 */
+#define A64_SHL_52(d, n) A64_3(0x5F745400u, 0, n, d)
 #define A64_FMOV(d, n) A64_3(0x1E604000u, 0, n, d)
 #define A64_FZERO(d) (0x9E6703E0u | (uint32_t)(d))
 #define A64_FCMP(n, m) A64_3(0x1E602000u, m, n, 0)
@@ -63,6 +65,7 @@ enum { A64_EQ = 0, A64_NE = 1, A64_HS = 2, A64_LO = 3, A64_MI = 4, A64_VC = 7,
 #define A64_FRINTI_2D(d, n) A64_3(0x6EE19800u, 0, n, d)
 #define A64_FRINTZ_2D(d, n) A64_3(0x4EE19800u, 0, n, d)
 #define A64_FNEG_2D(d, n) A64_3(0x6EE0F800u, 0, n, d)
+#define A64_SHL_52_2D(d, n) A64_3(0x4F745400u, 0, n, d)
 #define A64_ZERO_2D(d) (0x6F00E400u | (uint32_t)(d))
 #define A64_FDIV_2D(d, n, m) A64_3(0x6E60FC00u, m, n, d)
 #define A64_FCMGT_2D(d, n, m) A64_3(0x6EE0E400u, m, n, d)

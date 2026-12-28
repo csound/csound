@@ -569,6 +569,7 @@ static void put_operation(CODE *out, int32_t i, const int32_t *pointers) {
   case JIR_ROUND:
   case JIR_TRUNC:
   case JIR_FRACTION: put_unary(out, in->op, 0, d, a); break;
+  case JIR_POWER_OF_TWO: put(out, A64_SHL_52(d, a)); break;
   case JIR_FINITE_OR: /* a - a is NaN unless a is finite */
     put(out, A64_FSUB(SCRATCH_D, a, a));
     put(out, A64_FCMP(SCRATCH_D, SCRATCH_D));

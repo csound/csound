@@ -526,6 +526,34 @@ static void lower_interp(CSOUND *csound, JIR *ir, int32_t dst, int32_t x,
   emit(csound, ir, JIR_MOVE, JIR_BLOCK, prev, x, -1, -1);
 }
 
+/* dst = 2^y, without a call if y is a whole number that is not too large.
+   pow() is exact for those. Adding and taking away the bias rounds y to a whole
+   number, so that changes any other y. */
+static void lower_power_of_two(CSOUND *csound, JIR *ir, int32_t dst, int32_t x,
+                               int32_t y, int32_t function) {
+  int32_t bias = constant_value(csound, ir, (cs_float)JIR_EXPONENT_BIAS);
+  int32_t limit = constant_value(csound, ir, FL(512.0));
+  int32_t size = add_value(csound, ir, JIR_TEMPORARY, 0, NULL);
+  int32_t biased = add_value(csound, ir, JIR_TEMPORARY, 0, NULL);
+  int32_t whole = add_value(csound, ir, JIR_TEMPORARY, 0, NULL);
+  int32_t small = add_value(csound, ir, JIR_TEMPORARY, 1, NULL);
+  int32_t same = add_value(csound, ir, JIR_TEMPORARY, 1, NULL);
+  int32_t other = ir->labelCount++, end = ir->labelCount++;
+  emit(csound, ir, JIR_ABS, JIR_BLOCK, size, y, -1, -1);
+  emit(csound, ir, JIR_ADD, JIR_BLOCK, biased, y, bias, -1);
+  emit(csound, ir, JIR_SUB, JIR_BLOCK, whole, biased, bias, -1);
+  emit(csound, ir, JIR_LE, JIR_BLOCK, small, size, limit, -1);
+  emit(csound, ir, JIR_JUMP_IF_NOT, JIR_BLOCK, -1, small, -1, other);
+  emit(csound, ir, JIR_EQ, JIR_BLOCK, same, whole, y, -1);
+  emit(csound, ir, JIR_JUMP_IF_NOT, JIR_BLOCK, -1, same, -1, other);
+  emit(csound, ir, JIR_POWER_OF_TWO, JIR_BLOCK, dst, biased, -1, -1);
+  emit(csound, ir, JIR_JUMP, JIR_BLOCK, -1, -1, -1, end);
+  emit(csound, ir, JIR_LABEL, JIR_BLOCK, -1, -1, -1, other);
+  emit(csound, ir, JIR_FUNCTION, JIR_BLOCK, dst, x, -1, function);
+  ir->code[ir->codeCount - 1].c = y;
+  emit(csound, ir, JIR_LABEL, JIR_BLOCK, -1, -1, -1, end);
+}
+
 /* x / y as x * (1 / y), if that is exact. */
 static int32_t exact_reciprocal(CSOUND *csound, JIR *ir, int32_t y) {
   int exponent;
@@ -694,7 +722,10 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
            stateOffset);
       ir->arrays++;
     }
-    if (code == JIR_FUNCTION) {
+    if (kernel == KERNEL_POWER && ir->values[x].kind == JIR_CONSTANT &&
+        ir->values[x].number == FL(2.0)) {
+      lower_power_of_two(csound, ir, dst, x, y, kernels[i].function);
+    } else if (code == JIR_FUNCTION) {
       emit(csound, ir, code, kernels[i].rate, dst, x, -1, kernels[i].function);
       ir->code[ir->codeCount - 1].c = y;
     } else {
@@ -1376,7 +1407,8 @@ static void dump_value(CSOUND *csound, const JIR *ir, int32_t index) {
 void jit_ir_dump(CSOUND *csound, const JIR *ir) {
   static const char *names[] = {
       "move", "add", "sub", "mul", "div", "abs", "sqrt",
-      "floor", "ceil", "round", "trunc", "fraction", "finite_or",
+      "floor", "ceil", "round", "trunc", "fraction", "power_of_two",
+      "finite_or",
       "gt", "ge", "lt", "le", "eq", "ne", "and", "or", "not", "function",
       "check_divisor", "and_not",
       "select", "load_input", "store_output", "call",

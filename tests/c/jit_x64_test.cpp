@@ -64,6 +64,8 @@ std::vector<Case> cases() {
         {X64_BE, "be"}, {X64_A, "a"}, {X64_P, "p"}, {X64_NP, "np"},
         {X64_L, "l"}, {X64_GE, "ge"}, {X64_LE, "le"}, {X64_G, "g"}};
 
+    for (int d = 0; d < 16; ++d) add("psllq " + xmm(d) + ", 52", x64_shift_left_52(d));
+
     // two registers, in every combination
     for (int d = 0; d < 16; ++d)
         for (int s = 0; s < 16; ++s) {
