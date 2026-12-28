@@ -174,6 +174,22 @@ program.
 The two filters would also gain from running notes together, which only arm64 does so
 far.
 
+Rounding, `%`, `^` and `taninv2` were opcode calls at first, and became inline code
+later. On the same machine, these are the figures for a small UDO with one line that
+uses them, `oscili` and `out` included:
+
+| In the UDO | Interpreter | Compiled, opcode calls | Compiled, inline |
+| --- | ---: | ---: | ---: |
+| None of them | 48.1 | 7.4 | 7.6 |
+| `floor` and `frac` | 67.7 | 21.4 | 9.2 |
+| `round`, `ceil` and `int` | 75.4 | 21.8 | 9.6 |
+| `x % 1` | 80.1 | 44.8 | 36.3 |
+| `x ^ 2.5` | 58.0 | 17.5 | 14.1 |
+| `x ^ y` | 86.5 | 36.3 | 30.2 |
+| `taninv2` | 68.6 | 27.3 | 23.7 |
+
+The last four still call a function of the C library.
+
 ### Same output
 
 Output is bit-identical to the interpreter in every test, including 2,000 random
@@ -332,8 +348,8 @@ If a check fails, that instance is interpreted.
 compiled with `-ffast-math`, which can change their arithmetic for larger blocks.
 To keep the same bits, compiled code calls those opcodes. Dividing by a constant
 power of two is the exception, since multiplying by its reciprocal is exact.
-Functions such as `sin` of audio are also opcode calls there, but `abs` and
-`sqrt` are single instructions, and compiled.
+Functions such as `sin` of audio are also opcode calls there. `abs`, `sqrt` and
+the rounding opcodes take a few instructions at most, and are compiled.
 
 ## Whole instruments
 
@@ -560,7 +576,9 @@ These become inline code. Match on the `perf` function pointer, as
 | Arithmetic | `addkk`, `subkk`, `mulkk`, and the `ak`, `ka`, `aa` forms |
 | Division | `divkk`, and `divak`, `divka`, `divaa` for one sample at a time |
 | `abs`, `sqrt` | `abs1`, `sqrt1`, `absa`, `sqrta` |
+| Rounding | `floor`, `ceil`, `round`, `int` and `frac`, for control and audio signals |
 | Functions | `sin`, `cos`, `tan`, `sininv`, `cosinv`, `taninv`, `sinh`, `cosh`, `tanh`, `exp`, `log`, `log2` and `log10`, for control signals or one sample at a time |
+| Functions of two numbers | `%`, `taninv2`, and `^` or `pow` without a third argument, in the same cases |
 | Assignment | `assign`, `minit`, `laassign`, `gaassign` with one value |
 | Rate conversion | `downsamp`, `upsamp`, `interp` |
 | Arrays | `array_get` and `array_set` with one or two indexes, for control, init and audio arrays, and `tablength`, which is `lenarray` |
@@ -638,6 +656,11 @@ no opcode calls, and several notes can run it together.
   the way after the loop. Notes that a branch leaves out don't warn. `divka`
   never warns, so compiled code doesn't either.
 
+**Powers.** `0^0` is an error that ends the note. Compiled code tests for it, and in
+that case calls the opcode, as for arrays below. There is no test if the base or the
+exponent is a constant other than zero. With the test, notes run one by one. That
+includes `x ^ -1.5`, since code at init works out what the minus gives.
+
 A call can overwrite registers, so the code around it saves the ones that still
 hold something that is needed.
 
@@ -687,6 +710,9 @@ operations in the same order.
   with NaN counts as false. The arm64 condition has to be chosen to match. On x86-64,
   `<` is compiled as `>` with the operands swapped, and `==` and `!=` also test the
   parity flag.
+- **The sign of zero.** GCC compiles the `floor` and `ceil` opcodes to code that gives
+  0 for -0, where the C library and the processor's own instructions give -0. The
+  compiler tries the opcode to see what this build does, and adds 0 if it has to.
 - **Inputs are copied for every sample.** A UDO that changes its own k-rate
   input sees the caller's value again on the next sample.
 - **In-place calls.** `a1 Filter a1` shares one buffer. Read the inputs at a
@@ -721,7 +747,8 @@ tests therefore compare against the same build on the same machine.
 | `jit_mem.c` | Executable memory |
 
 **IR.** A flat list over numbered values: `load_input`, `store_output`,
-`move`, `add`, `sub`, `mul`, `div`, `abs`, `sqrt`, `check_divisor`,
+`move`, `add`, `sub`, `mul`, `div`, `abs`, `sqrt`, `floor`, `ceil`, `round`,
+`trunc`, `fraction`, `check_divisor`, `check_power`,
 `function`, `finite_or`, comparisons, logic, `call`, `label`, `may_jump`,
 `jump`, `jump_if` and `jump_if_not`. Audio loops add `loop_begin`, `loop_end`,
 `load_audio`, `store_audio`, `splat`, `clear_edges` and `first_sample`.
@@ -743,7 +770,9 @@ whole loop, because a call can overwrite the others.
 
 On x86-64 there are 13 for numbers and 8 for the rest, plus the scratch ones. A call on
 Linux can overwrite all of the 13, so in code with opcode calls every named local is loaded and
-stored around its use. The code needs only SSE2, which every x86-64 processor has.
+stored around its use. The code needs only SSE2, which every x86-64 processor has,
+except for rounding. That needs SSE4.1, which came in 2008. Without it, code that rounds
+is left to the interpreter.
 
 **Long code.** On arm64 a conditional branch reaches 1 MB. If any branch would have to go
 further, that piece of code is dropped, and the rest are kept. About 800 calls to

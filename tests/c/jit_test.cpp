@@ -294,7 +294,7 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
     std::function<std::string(int)> expression = [&](int depth) -> std::string {
         if (depth == 0) return pick(4) ? k[pick(6)] : number();
         const std::string left = expression(depth - 1), right = expression(pick(depth));
-        switch (pick(7)) {
+        switch (pick(9)) {
         case 0: return "(" + left + " + " + right + ")";
         case 1: return "(" + left + " - " + right + ")";
         case 2: return "(" + left + " * " + right + ")";
@@ -306,6 +306,17 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
                 "cosh", "sininv", "cosinv", "taninv", "log2", "log10"};
             return std::string(functions[pick(15)]) + "(" + left + ")";
         }
+        case 6: { // times 3, for more than one whole number
+            static const char *functions[] = {"floor", "ceil", "round", "int", "frac"};
+            return std::string(functions[pick(5)]) + "(" + left + " * 3)";
+        }
+        case 7: // a constant keeps it from failing
+            switch (pick(4)) {
+            case 0: return "(" + left + " % " + right + ")";
+            case 1: return "taninv2(" + left + ", " + right + ")";
+            case 2: return "((" + left + ") ^ " + (pick(2) ? "2" : "1.7") + ")";
+            default: return "(1.5 ^ (" + left + "))";
+            }
         default: return "(" + left + " * 0.5)";
         }
     };
@@ -337,7 +348,8 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
     };
     auto call = [&](int i) {
         const std::string to = k[pick(4)], from = k[pick(6)], id = std::to_string(i);
-        switch (pick(15)) {
+        switch (pick(16)) {
+        case 14: udo << " " << to << " = (abs(" << from << ") + 0.1) ^ " << k[pick(6)] << "\n"; break;
         case 0: udo << " " << to << " tonek " << from << ", 900\n"; break;
         case 1: udo << " " << to << " = " << from << " / (abs(" << k[pick(6)] << ") + 1)\n"; break;
         case 2: udo << " " << to << " portk " << from << ", 0.001\n"; break;
@@ -386,7 +398,15 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
     const std::vector<std::string> audio = {"a2", "a3", "ain"};
     auto audioStatement = [&] {
         const std::string to = audio[pick(3)], x = audio[pick(3)], y = audio[pick(3)];
-        switch (pick(11)) {
+        switch (pick(14)) {
+        case 11: {
+            static const char *functions[] = {"floor", "ceil", "round", "int", "frac"};
+            udo << " " << to << " = " << functions[pick(5)] << "(" << x << " * 3) * 0.3 + "
+                << functions[pick(5)] << "(" << y << ")\n";
+            break;
+        }
+        case 12: udo << " " << to << " = " << x << " % " << (pick(2) ? y : k[pick(6)]) << "\n"; break;
+        case 13: udo << " " << to << " = taninv2(" << x << ", " << y << ") + " << x << " ^ 2\n"; break;
         case 7: udo << " " << to << " = " << x << " / " << (pick(2) ? y : k[pick(6)]) << "\n"; break;
         case 8: udo << " " << to << " = " << k[pick(6)] << " / tan(" << y << ")\n"; break;
         case 9: udo << " " << to << " = sqrt(abs(" << x << ")) - abs(" << y << ") * " << number() << "\n"; break;
@@ -454,6 +474,16 @@ TEST(Jit, InstructionsMatchTheSystemAssembler) {
         {"fsqrt d17, d6", A64_FSQRT(17, 6)},
         {"fabs v17.2d, v6.2d", A64_FABS_2D(17, 6)},
         {"fsqrt v17.2d, v6.2d", A64_FSQRT_2D(17, 6)},
+        {"frintm d17, d6", A64_FRINTM(17, 6)},
+        {"frintp d17, d6", A64_FRINTP(17, 6)},
+        {"frinti d17, d6", A64_FRINTI(17, 6)},
+        {"frintz d17, d6", A64_FRINTZ(17, 6)},
+        {"frintm v17.2d, v6.2d", A64_FRINTM_2D(17, 6)},
+        {"frintp v17.2d, v6.2d", A64_FRINTP_2D(17, 6)},
+        {"frinti v17.2d, v6.2d", A64_FRINTI_2D(17, 6)},
+        {"frintz v17.2d, v6.2d", A64_FRINTZ_2D(17, 6)},
+        {"fneg v17.2d, v6.2d", A64_FNEG_2D(17, 6)},
+        {"movi v30.2d, #0", A64_ZERO_2D(30)},
         {"fmov d17, d6", A64_FMOV(17, 6)},
         {"fcmp d17, d6", A64_FCMP(17, 6)},
         {"fcmp d17, #0.0", A64_FCMP_ZERO(17)},
@@ -863,7 +893,7 @@ TEST(Jit, DivisionAndTangentsWithManyValues) {
             for (int i = 0; i < count; ++i) {
                 const std::string k = "ks" + std::to_string(i);
                 udo << " " << k << " init 0." << i + 1 << "\n " << k << " = " << k << " * 0.5 + (kx * 0."
-                    << i + 1 << " + tan(kin * " << i << ")) / (kin + kx * 0." << i << ")\n if "
+                    << i + 1 << " + tan(kin * " << i << ") + taninv2(kx, kin * " << i << ")) / (kin + kx * 0." << i << ")\n if "
                     << k << " > 9 || !(" << k << " > -9) then\n  " << k << " = 0." << i << "\n endif\n";
             }
             udo << " ksum = kt";
@@ -876,13 +906,39 @@ TEST(Jit, DivisionAndTangentsWithManyValues) {
 // Each function in and out of its domain, for control and audio signals.
 const std::vector<std::string> maths = {"sin", "cos", "tan", "sininv", "cosinv", "taninv",
                                         "sinh", "cosh", "tanh", "exp", "log", "log10",
-                                        "log2", "sqrt", "abs"};
+                                        "log2", "sqrt", "abs", "floor", "ceil",
+                                        "round", "int", "frac"};
+// The same with two operands, x and y.
+const std::vector<std::string> maths2 = {"(x % y)", "(x % 0.3)", "(1 % y)", "taninv2(x, y)",
+                                         "taninv2(x, -1)", "(x ^ 2)", "(1.5 ^ y)"};
+// Whether it is there for audio too.
+bool takesAudio(const std::string &f) {
+    return f != "(1.5 ^ y)" && f != "(0 ^ y)" && f != "taninv2(x, -1)";
+}
+std::string withOperands(std::string text, const std::string &x, const std::string &y) {
+    for (size_t at = 0; at < text.size(); ++at) {
+        if (at > 0 && isalpha(text[at - 1])) continue;
+        const std::string &name = text[at] == 'x' ? x : y;
+        if ((text[at] != 'x' && text[at] != 'y')) continue;
+        text.replace(at, 1, name);
+        at += name.size() - 1;
+    }
+    return text;
+}
 std::string mathsBody() {
     std::string text = " k1 = 0\n a1 = 0\n a2 = ain * 4\n kin = k(ain) * 3\n";
     for (const std::string &f : maths)
         text += " ky = " + f + "(kin)\n k1 = k1 * 0.7 + (ky < 20 ? ky : 0.5)\n"
                 " if kin > kx then\n  k1 = k1 + " + f + "(kx) * 0.1\n endif\n"
                 " a3 = " + f + "(a2)\n ky = k(a3)\n if ky < 20 then\n  a1 = a1 * 0.7 + a3\n endif\n";
+    for (const std::string &f : maths2) {
+        text += " ky = " + withOperands(f, "kin", "kx") + "\n k1 = k1 * 0.7 + (ky < 20 ? ky : 0.5)\n"
+                " if kin > kx then\n  ky = " + withOperands(f, "kx", "kin") +
+                "\n  k1 = k1 + (ky < 20 ? ky : 0.5) * 0.1\n endif\n";
+        if (takesAudio(f))
+            text += " a3 = " + withOperands(f, "a2", "ain") + "\n ky = k(a3)\n if ky < 20 then\n"
+                    "  a1 = a1 * 0.7 + a3\n endif\n";
+    }
     return text;
 }
 std::string mathsUdo() {
@@ -896,6 +952,114 @@ TEST(Jit, MathsFunctions) {
     program.channels = 2;
     checkBoth(program);
     EXPECT_EQ("(none)", reason(program.udo, "sample loop"));
+}
+
+// Pairs of numbers where functions of them are special.
+const std::vector<double> &oddNumbers() {
+    const double inf = std::numeric_limits<double>::infinity();
+    static const std::vector<double> numbers = {
+        0.0, -0.0, 0.3, -0.3, 0.5, -0.5, 1, -1, 1.5, -1.5, 2, -2, 2.5, -2.5, 3.7, -3.7,
+        std::nextafter(0.5, 0), -std::nextafter(0.5, 0), std::nextafter(1, 0), -std::nextafter(1, 0),
+        2147483648.5, -2147483648.5, 4503599627370495.5, -4503599627370495.5, 4503599627370497.0,
+        -9007199254740992.0, 1e19, -1e19, 1e300, -1e300, 1e-310, -1e-310, inf, -inf,
+        std::numeric_limits<double>::quiet_NaN()};
+    return numbers;
+}
+Program oddProgram(const std::string &udo) {
+    const int count = static_cast<int>(oddNumbers().size()), pairs = count * count;
+    const std::string size = std::to_string(pairs);
+    Program program{"giX ftgen 1, 0, -" + size + ", -2, 0\ngiY ftgen 2, 0, -" + size +
+                    ", -2, 0\n" + udo,
+                    "aat phasor sr / " + size + "\naat = aat * " + size + " + 0.5\n"
+                    "a1 table aat, giX\na2 table aat, giY\na1, a2 Test a1, a2\nouts a1, a2"};
+    program.channels = 2;
+    program.blocks = pairs / program.ksmps + 1;
+    program.step = [count](CSOUND *cs, int block) {
+        cs_float *x, *y;
+        if (block > 0) return;
+        ASSERT_EQ(count * count, csoundGetTable(cs, &x, 1));
+        ASSERT_EQ(count * count, csoundGetTable(cs, &y, 2));
+        for (int i = 0; i < count * count; ++i) {
+            x[i] = oddNumbers()[i % count];
+            y[i] = oddNumbers()[i / count];
+        }
+    };
+    return program;
+}
+
+// Whole numbers, infinities and the sign of zero, which the angle shows. Each
+// expression has code without any opcode call.
+TEST(Jit, RoundingRemaindersAnglesAndPowers) {
+    std::vector<std::string> all = {"floor(x)", "ceil(x)", "round(x)", "int(x)", "frac(x)",
+                                    "(x ^ y)", "(0 ^ y)", "(x ^ 0)", "(x ^ -1.5)"};
+    all.insert(all.end(), maths2.begin(), maths2.end());
+    for (const std::string &f : all)
+        for (const char *rate : {" setksmps 1\n", ""}) {
+            const bool fails = f == "(x ^ y)" || f == "(0 ^ y)" || f == "(x ^ 0)";
+            const std::string result =
+                takesAudio(f) ? withOperands(f, "ax", f[3] == '^' ? "ky" : "ay")
+                              : "a(" + withOperands(f, "kx", "ky") + ")";
+            const std::string zero = f == "(x ^ y)" ? "kx == 0 && ky == 0"
+                                     : f == "(0 ^ y)" ? "ky == 0" : "kx == 0";
+            const std::string udo = std::string("opcode Test,aa,aa\n") + rate +
+                " ax,ay xin\n kx = k(ax)\n ky = k(ay)\n" +
+                (fails ? " if " + zero + " then\n  kx = 1\n  ky = 1\n  ax = a(kx)\n endif\n" : "") +
+                " a1 = " + result + "\n k1 = " + withOperands(f, "kx", "ky") +
+                "\n k2 = taninv2(k1, -1)\n a3 = a(-1)\n a2 = taninv2(a1, a3)\n"
+                " xout a1 + a2 * 1e-3, a(k1) + a(k2) * 1e-3\nendop\n";
+            for (int ksmps : {1, 64}) {
+                SCOPED_TRACE(udo + std::to_string(ksmps));
+                if (fails && ksmps > 1 && !rate[0]) continue; // 0^0 within the block
+                Program program = oddProgram(udo);
+                program.blocks *= program.ksmps / ksmps;
+                program.ksmps = ksmps;
+                if (ksmps > 1 && rate[0]) checkBoth(program);
+                else checkJit(program);
+                if (testing::Test::HasFailure()) return;
+            }
+            if (!rate[0]) continue;
+            Engine cs = engine(JIT_ON);
+            ASSERT_EQ(0, csoundCompileOrc(cs.get(), ("ksmps = 64\n0dbfs = 1\n" + udo).c_str(), 0));
+            const JIT_CODE &code = jitCode(cs.get(), "Test")->shapes[JIT_SAMPLE_LOOP];
+            // init code works out what a minus gives, so that could be zero
+            const bool mayFail = fails || f == "(x ^ -1.5)";
+            EXPECT_EQ(0, code.calls) << f;
+            EXPECT_EQ(mayFail ? 2 : 0, code.arrays) << f;
+            EXPECT_EQ(runsNotesTogether && !mayFail, code.voices[0] != nullptr) << f;
+        }
+}
+
+// In blocks, rounding shares the loop of the arithmetic around it.
+TEST(Jit, RoundingInBlocksOfAudio) {
+    const std::string udo = "opcode Test,aa,aa\n ax,ay xin\n a1 = floor(ax) + ceil(ay) * 0.5\n"
+                            " a2 = round(ax - ay)\n a2 = int(a2 * 0.3) - frac(ax * 0.7)\n"
+                            " ax = ceil(ax)\n a1 = frac(a1) + ax\n ay = frac(ay)\n"
+                            " xout a1, a2 + ay\nendop\n";
+    for (int ksmps : {2, 7, 64}) {
+        SCOPED_TRACE(ksmps);
+        Program program = oddProgram(udo);
+        program.blocks *= program.ksmps / ksmps;
+        program.ksmps = ksmps;
+        checkBoth(program);
+        EXPECT_GT(shapeRuns[JIT_ANY_BLOCK], 0);
+    }
+    Engine cs = engine(JIT_ON);
+    ASSERT_EQ(0, csoundCompileOrc(cs.get(), ("ksmps = 64\n0dbfs = 1\n" + udo).c_str(), 0));
+    EXPECT_EQ(0, jitCode(cs.get(), "Test")->shapes[JIT_ANY_BLOCK].calls);
+}
+
+// A third argument divides the result.
+TEST(Jit, PowersWithANorm) {
+    for (const char *norm : {"", ", 0", ", 1", ", 3", ", inorm"}) {
+        SCOPED_TRACE(norm);
+        Program program{std::string("opcode Test,aa,ak\n setksmps 1\n ain,kx xin\n"
+                                    " inorm = 3\n k1 pow abs(kx), 1.5") + norm +
+                        "\n a1 pow abs(ain) + 0.1, kx" + norm + "\n xout a1, a(k1)\nendop\n",
+                        "a1 oscili 0.5, 330\nk1 line 0.1, 0.1, 0.9\n"
+                        "a1, a2 Test a1, k1\nouts a1, a2"};
+        program.channels = 2;
+        checkBoth(program);
+    }
 }
 
 TEST(Jit, WrittenInputsComeBackEverySample) {
@@ -1320,6 +1484,13 @@ TEST(JitArrays, ErrorsAreThoseOfTheOpcode) {
     checkArrayError("a3 = av[kt]", "Array index 2 out of range (0,1) for dimension 1");
     checkArrayError("kv[1][0] = kx", "Array dimension 2 does not match for dimensions 1");
     checkArrayError("k1 = kv[1e30 * kx]", "out of range (0,2) for dimension 1");
+}
+
+TEST(Jit, PowersOfZeroFailAsTheOpcodeDoes) {
+    const std::string zero = "kq = kt * 0\n";
+    for (const char *power : {"k1 = kq ^ kq", "k1 = 0 ^ kq", "k1 = kq ^ 0",
+                              "kq = kq * -1\nk1 = kq ^ (kq * 2)", "a3 = a(kq) ^ kq"})
+        checkArrayError(zero + power, "NaN in pow");
 }
 
 TEST(JitArrays, OthersCallTheirOpcode) {
@@ -2196,6 +2367,9 @@ TEST(JitVoices, BuiltInOpcodesAroundTheCall) {
              "a1 vco2 0.5, 330 + p4\nk1 limit p5, 0, 0.5\na1 Test a1, k1, p5\nouts a1, a1",
              "a1 oscili 0.5, 330 + p4\nk1 madsr 0.01, 0.01, 0.5, 0.01\na2 = a1 * k1 + a1\n"
              "a2 limit a2, -0.4, 0.4\na1 Test a2, 0.2, p5\nk2 rms a1\noutch 1, a1 * k2",
+             "a1 oscili 0.5, 330 + p4\nk1 = floor(p5 * 9) % 3 + ceil(p5) + round(p4)\n"
+             "k1 = 0.1 + frac(k1 * 0.3) ^ 2 + int(p5) + taninv2(p5, 9)\n"
+             "a1 Test a1, k1, p5\nout a1",
              "a1 oscili 0.5, 330 + p4\na1 moogladder a1, 2000, 0.4\na1 butterlp a1, 3000\n"
              "a1 Test a1, 0.2, p5\na1, a2 pan2 a1, 0.3\nouts a1, a2"}) {
         SCOPED_TRACE(body);

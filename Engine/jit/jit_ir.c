@@ -30,13 +30,21 @@
 #define MAX_VALUES 16384
 
 enum { KERNEL_BINARY, KERNEL_COMPARE, KERNEL_LOGIC, KERNEL_NOT, KERNEL_MATH,
-       KERNEL_MOVE, KERNEL_DOWNSAMP, KERNEL_INTERP, KERNEL_BRANCH };
+       KERNEL_MATH2, KERNEL_POWER, KERNEL_MOVE, KERNEL_DOWNSAMP,
+       KERNEL_INTERP, KERNEL_BRANCH };
 
 /* log2 opcodes multiply a logarithm, which can differ from log2(). */
 static cs_float log_base_2(cs_float x) { return LOG2(x); }
 
+/* The opcode for audio looks for this first. A denormal can compare equal to
+   zero where pow() would see it. */
+static cs_float audio_power(cs_float x, cs_float y) {
+  return y == FL(0.0) ? FL(1.0) : POWER(x, y);
+}
+
 enum { FN_SIN, FN_COS, FN_TAN, FN_ASIN, FN_ACOS, FN_ATAN, FN_SINH, FN_COSH,
-       FN_TANH, FN_EXP, FN_LOG, FN_LOG10, FN_LOG2 };
+       FN_TANH, FN_EXP, FN_LOG, FN_LOG10, FN_LOG2, FN_MOD, FN_ATAN2, FN_POW,
+       FN_AUDIO_POW };
 const JIT_FUNCTION jit_functions[] = {
     [FN_SIN] = {"sin", SIN},
     [FN_COS] = {"cos", COS},
@@ -51,6 +59,10 @@ const JIT_FUNCTION jit_functions[] = {
     [FN_LOG] = {"log", LOG},
     [FN_LOG10] = {"log10", LOG10},
     [FN_LOG2] = {"log2", log_base_2},
+    [FN_MOD] = {"mod", NULL, MOD},
+    [FN_ATAN2] = {"atan2", NULL, ATAN2},
+    [FN_POW] = {"pow", NULL, POWER},
+    [FN_AUDIO_POW] = {"audio_pow", NULL, audio_power},
 };
 
 /* Match resolved callbacks, not names, so an overload or a plugin opcode
@@ -108,6 +120,26 @@ static const struct {
     {(SUBR)log10a, KERNEL_MATH, JIR_FUNCTION, JIR_SAMPLE, FN_LOG10},
     {(SUBR)log21, KERNEL_MATH, JIR_FUNCTION, JIR_BLOCK, FN_LOG2},
     {(SUBR)log2a, KERNEL_MATH, JIR_FUNCTION, JIR_SAMPLE, FN_LOG2},
+    {(SUBR)int1_floor, KERNEL_MATH, JIR_FLOOR, JIR_BLOCK},
+    {(SUBR)int1a_floor, KERNEL_MATH, JIR_FLOOR, JIR_SAMPLE},
+    {(SUBR)int1_ceil, KERNEL_MATH, JIR_CEIL, JIR_BLOCK},
+    {(SUBR)int1a_ceil, KERNEL_MATH, JIR_CEIL, JIR_SAMPLE},
+#ifdef USE_LRINT /* without it, round can take halves away from zero */
+    {(SUBR)int1_round, KERNEL_MATH, JIR_ROUND, JIR_BLOCK},
+    {(SUBR)int1a_round, KERNEL_MATH, JIR_ROUND, JIR_SAMPLE},
+#endif
+    {(SUBR)int1, KERNEL_MATH, JIR_TRUNC, JIR_BLOCK},
+    {(SUBR)int1a, KERNEL_MATH, JIR_TRUNC, JIR_SAMPLE},
+    {(SUBR)frac1, KERNEL_MATH, JIR_FRACTION, JIR_BLOCK},
+    {(SUBR)frac1a, KERNEL_MATH, JIR_FRACTION, JIR_SAMPLE},
+    {(SUBR)modkk, KERNEL_MATH2, JIR_FUNCTION, JIR_BLOCK, FN_MOD},
+    {(SUBR)modak, KERNEL_MATH2, JIR_FUNCTION, JIR_SAMPLE, FN_MOD},
+    {(SUBR)modka, KERNEL_MATH2, JIR_FUNCTION, JIR_SAMPLE, FN_MOD},
+    {(SUBR)modaa, KERNEL_MATH2, JIR_FUNCTION, JIR_SAMPLE, FN_MOD},
+    {(SUBR)atan21, KERNEL_MATH2, JIR_FUNCTION, JIR_BLOCK, FN_ATAN2},
+    {(SUBR)atan2aa, KERNEL_MATH2, JIR_FUNCTION, JIR_SAMPLE, FN_ATAN2},
+    {(SUBR)ipow, KERNEL_POWER, JIR_FUNCTION, JIR_BLOCK, FN_POW},
+    {(SUBR)apow, KERNEL_POWER, JIR_FUNCTION, JIR_SAMPLE, FN_AUDIO_POW},
     {(SUBR)gt, KERNEL_COMPARE, JIR_GT, JIR_BLOCK},
     {(SUBR)ge, KERNEL_COMPARE, JIR_GE, JIR_BLOCK},
     {(SUBR)lt, KERNEL_COMPARE, JIR_LT, JIR_BLOCK},
@@ -486,6 +518,52 @@ static int32_t exact_reciprocal(CSOUND *csound, JIR *ir, int32_t y) {
   return constant_value(csound, ir, FL(1.0) / ir->values[y].number);
 }
 
+/* An op that can fail can move ahead of pending audio ops, unless they write
+   what outlives the note. */
+static void before_failure(CSOUND *csound, JIR *ir) {
+  for (int32_t i = 0; i < ir->pendingCount; i++) {
+    const JIR_VALUE *dst = &ir->values[ir->pending[i].dst];
+    if (dst->shared || dst->io || dst->output) {
+      flush_audio(csound, ir);
+      return;
+    }
+  }
+}
+
+/* Compilers have their own code for floor and ceil, which with -ffast-math can
+   give 0 in place of -0. Whether the interpreter's opcodes were built so. */
+static int32_t loses_sign_of_zero(CSOUND *csound, JIR_OP op) {
+  cs_float in = op == JIR_CEIL ? -FL(0.5) : (cs_float)copysign(0.0, -1.0);
+  cs_float out = FL(1.0);
+  EVAL eval = {.r = &out, .a = &in};
+  if (op == JIR_FLOOR)
+    int1_floor(csound, &eval);
+  else if (op == JIR_CEIL)
+    int1_ceil(csound, &eval);
+  else
+    return 0;
+  return !signbit(out);
+}
+
+/* A power is just that if it is not divided by a third argument. */
+static int32_t is_plain_power(const TEXT *op) {
+  const ARG *norm;
+  if (op->inArgCount == 2)
+    return 1;
+  if (op->inArgCount != 3)
+    return 0;
+  norm = op->inArgs->next->next;
+  if (norm->type != ARG_CONSTANT)
+    return 0;
+  const cs_float number = ((const CS_VAR_MEM *)norm->argPtr)->value;
+  return number == FL(1.0) || number == FL(0.0); /* 0 stands for 1 */
+}
+
+static int32_t is_never_zero(const JIR *ir, int32_t value) {
+  return ir->values[value].kind == JIR_CONSTANT &&
+         ir->values[value].number != FL(0.0);
+}
+
 /* Returns 0, having emitted nothing, if there is no inline code for this
    opcode or not for these arguments. */
 static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
@@ -520,12 +598,14 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
   }
 
   int32_t two = kernel == KERNEL_BINARY || kernel == KERNEL_COMPARE ||
-                kernel == KERNEL_LOGIC;
+                kernel == KERNEL_LOGIC || kernel == KERNEL_MATH2 ||
+                kernel == KERNEL_POWER;
   int32_t boolIn = kernel == KERNEL_LOGIC || kernel == KERNEL_NOT;
   int32_t boolOut = boolIn || kernel == KERNEL_COMPARE;
   if (op->outArgCount != 1 ||
       /* downsamp takes an option that a block of one makes no use of */
-      (op->inArgCount != (two ? 2 : 1) &&
+      (kernel == KERNEL_POWER ? !is_plain_power(op)
+       : op->inArgCount != (two ? 2 : 1) &&
        (blocks || (kernel != KERNEL_DOWNSAMP && kernel != KERNEL_INTERP))))
     return 0;
   /* With -ffast-math, the compiler of the interpreter can turn this ramp into
@@ -557,6 +637,11 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
                     (kernel == KERNEL_BINARY &&
                      (op->oentry->flags & AOP_PRESERVE_INACTIVE));
     add_audio(csound, ir, (JIR_AUDIO_OP){code, dst, x, y, !keeps});
+    if (loses_sign_of_zero(csound, code)) { /* -0 + 0 is 0 */
+      ir->values[dst].names += 2; /* as if the body did this */
+      add_audio(csound, ir, (JIR_AUDIO_OP){
+          JIR_ADD, dst, dst, constant_value(csound, ir, FL(0.0)), 1});
+    }
   } else if (first) {
     flush_audio(csound, ir);
     emit(csound, ir, JIR_FIRST_SAMPLE, JIR_BLOCK, dst, -1, -1, x);
@@ -569,22 +654,24 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
         (ir->values[y].kind != JIR_CONSTANT ||
          ir->values[y].number == FL(0.0)))
       emit(csound, ir, JIR_CHECK_DIVISOR, kernels[i].rate, -1, y, -1, -1);
-    emit(csound, ir, code, kernels[i].rate, dst, x, y,
-         code == JIR_FUNCTION ? kernels[i].function : -1);
+    if (kernel == KERNEL_POWER && !is_never_zero(ir, x) &&
+        !is_never_zero(ir, y)) {
+      before_failure(csound, ir);
+      emit(csound, ir, JIR_CHECK_POWER, kernels[i].rate, -1, x, y,
+           stateOffset);
+      ir->arrays++;
+    }
+    if (code == JIR_FUNCTION) {
+      emit(csound, ir, code, kernels[i].rate, dst, x, -1, kernels[i].function);
+      ir->code[ir->codeCount - 1].c = y;
+    } else {
+      emit(csound, ir, code, kernels[i].rate, dst, x, y, -1);
+    }
+    if (loses_sign_of_zero(csound, code))
+      emit(csound, ir, JIR_ADD, kernels[i].rate, dst, dst,
+           constant_value(csound, ir, FL(0.0)), -1);
   }
   return 1;
-}
-
-/* An op that can fail can move ahead of pending audio ops, unless they write
-   what outlives the note. */
-static void before_failure(CSOUND *csound, JIR *ir) {
-  for (int32_t i = 0; i < ir->pendingCount; i++) {
-    const JIR_VALUE *dst = &ir->values[ir->pending[i].dst];
-    if (dst->shared || dst->io || dst->output) {
-      flush_audio(csound, ir);
-      return;
-    }
-  }
 }
 
 static int32_t is_audio(const ARG *arg) {
@@ -1113,6 +1200,7 @@ static void drop_unused(JIR *ir) {
         ir->values[in.dst].uses == 0) {
       if (in.a >= 0) ir->values[in.a].uses--;
       if (in.b >= 0) ir->values[in.b].uses--;
+      if (in.c >= 0) ir->values[in.c].uses--;
     } else {
       ir->code[--kept] = in;
     }
@@ -1134,7 +1222,7 @@ int32_t jit_ir_mask(CSOUND *csound, JIR *ir) {
   if (ir->shape != JIT_SAMPLE_LOOP || ir->calls)
     return jit_ir_reject(ir, "it calls %s", ir->called);
   if (ir->arrays)
-    return jit_ir_reject(ir, "it uses arrays");
+    return jit_ir_reject(ir, "it uses arrays, or a power that could be 0^0");
   for (int32_t i = 0; i < ir->valueCount; i++)
     if (ir->values[i].kind == JIR_MEMORY &&
         (ir->values[i].shared || ir->values[i].inMemory))
@@ -1175,12 +1263,14 @@ int32_t jit_ir_mask(CSOUND *csound, JIR *ir) {
                 !defined[in->dst])) {
       /* what the other voices get here is never read */
       emit(csound, ir, in->op, in->rate, in->dst, in->a, b, in->arg);
+      ir->code[ir->codeCount - 1].c = in->c;
     } else {
       int32_t result = in->a;
       if (in->op != JIR_MOVE) {
         result = add_value(csound, ir, JIR_TEMPORARY,
                            ir->values[in->dst].isBool, NULL);
         emit(csound, ir, in->op, in->rate, result, in->a, b, in->arg);
+        ir->code[ir->codeCount - 1].c = in->c;
       }
       emit(csound, ir, JIR_SELECT, in->rate, in->dst, result, m.active, -1);
     }
@@ -1222,12 +1312,13 @@ static void dump_value(CSOUND *csound, const JIR *ir, int32_t index) {
 
 void jit_ir_dump(CSOUND *csound, const JIR *ir) {
   static const char *names[] = {
-      "move", "add", "sub", "mul", "div", "abs", "sqrt", "finite_or",
+      "move", "add", "sub", "mul", "div", "abs", "sqrt",
+      "floor", "ceil", "round", "trunc", "fraction", "finite_or",
       "gt", "ge", "lt", "le", "eq", "ne", "and", "or", "not", "function",
       "check_divisor", "and_not",
       "select", "load_input", "store_output", "call",
       "array_get", "array_set", "array_get_block", "array_set_block",
-      "array_length",
+      "array_length", "check_power",
       "splat", "loop_begin", "loop_end", "load_audio", "store_audio",
       "clear_edges", "first_sample",
       "label", "may_jump", "jump", "jump_if", "jump_if_not",

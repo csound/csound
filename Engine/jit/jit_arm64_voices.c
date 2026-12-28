@@ -102,8 +102,8 @@ static int32_t try_allocate(VOICES *v, int32_t limit) {
   }
   for (int32_t at = 0; at < ir->codeCount; at++) {
     const JIR_INSTR *in = &ir->code[at];
-    const int32_t operands[3] = {in->a, in->b, in->dst};
-    for (int32_t j = 0; j < 3; j++) {
+    const int32_t operands[4] = {in->a, in->b, in->c, in->dst};
+    for (int32_t j = 0; j < 4; j++) {
       const JIR_VALUE *value = operands[j] < 0 ? NULL : &ir->values[operands[j]];
       if (value != NULL && value->kind == JIR_TEMPORARY && value->last == at &&
           value->first != at)
@@ -316,17 +316,24 @@ static void put_any(CODE *out, int32_t mask) {
   put(out, A64_FMOV_X_D(SCRATCH_X, SCRATCH_D));
 }
 
-/* For one voice after the other, of those where mask holds if it isn't -1. */
-static void put_maths(CODE *out, int32_t number, int32_t d, int32_t a,
-                      int32_t mask, REGISTERS live) {
-  enum { VALUES = 0, MASK = 16, ROOM = 32 };
+/* Op i for one voice after the other, of those where mask holds if it isn't
+   -1. */
+static void put_maths(VOICES *v, int32_t i, int32_t p, int32_t d, int32_t a,
+                      int32_t mask) {
+  enum { VALUES = 0, MASK = 16, SECOND = 32, ROOM = 48 };
+  CODE *out = &v->code;
+  const JIR_INSTR *in = &out->ir->code[i];
+  const REGISTERS live = live_registers(v, i);
   size_t nobody = 0;
   if (mask >= 0) {
     put_any(out, mask);
     nobody = put_skip(out, A64_CBZ_X(SCRATCH_X, 0));
   }
+  int32_t second = operand(v, in->c, p, SCRATCH_D);
   put_registers(out, live, 1, ROOM, 0);
   put(out, A64_STR_Q(a, STACK, VALUES));
+  if (in->c >= 0)
+    put(out, A64_STR_Q(second, STACK, SECOND));
   if (mask >= 0)
     put(out, A64_STR_Q(mask, STACK, MASK));
   for (int32_t half = 0; half < 2; half++) {
@@ -336,7 +343,9 @@ static void put_maths(CODE *out, int32_t number, int32_t d, int32_t a,
       not = put_skip(out, A64_CBZ_X(SCRATCH_X, 0));
     }
     put(out, A64_LDR_D(0, STACK, VALUES + half * 8));
-    put_function(out, (uintptr_t)jit_functions[number].call);
+    if (in->c >= 0)
+      put(out, A64_LDR_D(1, STACK, SECOND + half * 8));
+    put_function(out, jit_function_address(in->arg));
     put(out, A64_STR_D(0, STACK, VALUES + half * 8));
     if (mask >= 0)
       end_skip(out, not);
@@ -387,8 +396,13 @@ static void put_operation(VOICES *v, int32_t i, int32_t p) {
   case JIR_SUB: put(out, A64_FSUB_2D(d, a, b)); break;
   case JIR_MUL: put(out, A64_FMUL_2D(d, a, b)); break;
   case JIR_DIV: put(out, A64_FDIV_2D(d, a, b)); break;
-  case JIR_ABS: put(out, A64_FABS_2D(d, a)); break;
-  case JIR_SQRT: put(out, A64_FSQRT_2D(d, a)); break;
+  case JIR_ABS:
+  case JIR_SQRT:
+  case JIR_FLOOR:
+  case JIR_CEIL:
+  case JIR_ROUND:
+  case JIR_TRUNC:
+  case JIR_FRACTION: put_unary(out, in->op, 1, d, a); break;
   case JIR_FINITE_OR: /* a - a is NaN unless a is finite */
     put(out, A64_FSUB_2D(SCRATCH_D, a, a));
     put(out, A64_FCMEQ_2D(SCRATCH_D, SCRATCH_D, SCRATCH_D));
@@ -414,7 +428,7 @@ static void put_operation(VOICES *v, int32_t i, int32_t p) {
     put(out, A64_BIT_V(d, a, b));
     break;
   case JIR_FUNCTION:
-    put_maths(out, in->arg, d, a, in->b < 0 ? -1 : b, live_registers(v, i));
+    put_maths(v, i, p, d, a, in->b < 0 ? -1 : b);
     break;
   case JIR_CHECK_DIVISOR:
     put(out, A64_FCMEQ_ZERO_2D(SCRATCH_D, a));

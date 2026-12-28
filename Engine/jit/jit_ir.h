@@ -30,11 +30,14 @@ typedef enum {
   JIR_MOVE,
   JIR_ADD, JIR_SUB, JIR_MUL, JIR_DIV,
   JIR_ABS, JIR_SQRT,
+  JIR_FLOOR, JIR_CEIL, JIR_ROUND, JIR_TRUNC, /* these keep the sign of zero */
+  JIR_FRACTION,                        /* a - trunc(a), with the sign of a */
   JIR_FINITE_OR,                       /* dst = isfinite(a) ? a : b */
   JIR_GT, JIR_GE, JIR_LT, JIR_LE, JIR_EQ, JIR_NE,
   JIR_AND, JIR_OR, JIR_NOT,
   /* These two leave out the voices where b, if it is given, doesn't hold */
-  JIR_FUNCTION,                        /* dst = jit_functions[arg](a) */
+  JIR_FUNCTION,                        /* dst = jit_functions[arg](a), or of
+                                          a and c if that is given */
   JIR_CHECK_DIVISOR,                   /* warn if a is zero */
   /* Only in code for several voices, which has no other branches than
      JIR_JUMP_IF_NONE and has a bool for each voice */
@@ -50,8 +53,10 @@ typedef enum {
   JIR_ARRAY_GET_BLOCK,                 /* the same for audio in blocks, by the */
   JIR_ARRAY_SET_BLOCK,                 /* opcode's own pointers */
   JIR_ARRAY_LENGTH,                    /* dst = size of dimension fixed[0] */
-  /* Audio in blocks. Between the loop marks only audio loads and stores and
-     ADD, SUB, MUL, ABS and SQRT appear, and they run for every active
+  JIR_CHECK_POWER,                     /* if a and b are zero, call the opcode
+                                          at offset arg, which fails */
+  /* Audio in blocks. Between the loop marks only audio loads and stores, ADD,
+     SUB, MUL and ABS to FRACTION appear, and they run for every active
      sample. */
   JIR_SPLAT,                           /* dst = a, for use in a loop */
   JIR_LOOP_BEGIN, JIR_LOOP_END,
@@ -138,7 +143,7 @@ typedef struct {
   int32_t codeCount, codeSpace;
   int32_t labelCount;
   int32_t calls;     /* number of JIR_CALL */
-  int32_t arrays;    /* number of array ops */
+  int32_t arrays;    /* number of ops that can fail */
   int32_t reinit;    /* a call can rerun the init pass of this instance */
   int32_t sharedWrites; /* a shared variable is written */
   JIR_AUDIO_OP pending[JIR_MAX_FUSED]; /* audio ops that will share a loop */
@@ -169,8 +174,14 @@ int32_t jit_ir_reject(JIR *ir, const char *format, ...);
 typedef struct {
   const char *name;
   cs_float (*call)(cs_float);
+  cs_float (*call2)(cs_float, cs_float); /* or this, if it takes two */
 } JIT_FUNCTION;
 extern const JIT_FUNCTION jit_functions[];
+static inline uintptr_t jit_function_address(int32_t number) {
+  const JIT_FUNCTION *function = &jit_functions[number];
+  return function->call != NULL ? (uintptr_t)function->call
+                                : (uintptr_t)function->call2;
+}
 
 /* What JIR_CHECK_DIVISOR calls: warn as division opcodes do, once for each of
    this many voices. */
@@ -180,8 +191,9 @@ void jit_warn_zero_divisor(CSOUND *csound, int64_t voices);
 static inline int32_t jit_ir_array_reads(JIR_OP op) {
   return op == JIR_ARRAY_GET || op == JIR_ARRAY_GET_BLOCK;
 }
-static inline int32_t jit_ir_is_array_op(const JIR_INSTR *in) {
-  return in->op >= JIR_ARRAY_GET && in->op <= JIR_ARRAY_LENGTH;
+/* Those, and the others that call their opcode in a rare case. */
+static inline int32_t jit_ir_can_fail(const JIR_INSTR *in) {
+  return in->op >= JIR_ARRAY_GET && in->op <= JIR_CHECK_POWER;
 }
 static inline int32_t jit_ir_array_slot(JIR_OP op) {
   return (int32_t)(jit_ir_array_reads(op) ? offsetof(ARRAY_GET, arrayDat)

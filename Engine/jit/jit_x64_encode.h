@@ -72,6 +72,7 @@ static inline int32_t x64_is_int8(int32_t number) {
 enum { X64_WIDE = 0x100,    /* 64-bit operands */
        X64_0F = 0x200,      /* 0F comes first */
        X64_BYTE_REG = 0x400, /* a register names its low byte */
+       X64_3A = 0x800,      /* 3A comes after that 0F */
        X64_66 = 0x660000, X64_F2 = 0xF20000 };
 
 /* An opcode with a register, or part of the opcode in its place, and either a
@@ -91,6 +92,8 @@ static inline X64_INSTR x64_code(int32_t opcode, int32_t reg, int32_t rm,
     x64_byte(&in, 0x40 | rex);
   if (opcode & X64_0F)
     x64_byte(&in, 0x0F);
+  if (opcode & X64_3A)
+    x64_byte(&in, 0x3A);
   x64_byte(&in, opcode);
   reg = (reg & 7) << 3;
   if (mem == NULL) {
@@ -143,6 +146,26 @@ static inline X64_INSTR x64_pd(X64_MATHS op, int32_t d, int32_t s) {
 }
 static inline X64_INSTR x64_bits(X64_BITS op, int32_t d, int32_t s) {
   return x64_code(X64_66 | X64_0F | (int32_t)op, d, s, NULL);
+}
+/* SSE4.1: d = s as a whole number, for one double or two. X64_CURRENT goes by
+   the current rounding mode. The 8 is for no exception if s was not whole. */
+typedef enum { X64_DOWN = 8 | 1, X64_UP = 8 | 2, X64_TO_ZERO = 8 | 3,
+               X64_CURRENT = 8 | 4 } X64_ROUND;
+static inline X64_INSTR x64_round_sd(int32_t d, int32_t s, X64_ROUND how) {
+  X64_INSTR in = x64_code(X64_66 | X64_0F | X64_3A | 0x0B, d, s, NULL);
+  x64_byte(&in, (int32_t)how);
+  return in;
+}
+static inline X64_INSTR x64_round_pd(int32_t d, int32_t s, X64_ROUND how) {
+  X64_INSTR in = x64_code(X64_66 | X64_0F | X64_3A | 0x09, d, s, NULL);
+  x64_byte(&in, (int32_t)how);
+  return in;
+}
+/* d = all ones where d == s, and otherwise zeros, for two doubles */
+static inline X64_INSTR x64_equal_pd(int32_t d, int32_t s) {
+  X64_INSTR in = x64_code(X64_66 | X64_0F | 0xC2, d, s, NULL);
+  x64_byte(&in, 0);
+  return in;
 }
 /* The memory must be aligned to 16 bytes. */
 static inline X64_INSTR x64_bits_mem(X64_BITS op, int32_t d, X64_MEM s) {

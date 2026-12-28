@@ -74,6 +74,11 @@ std::vector<Case> cases() {
             }
             for (const auto &l : logic) add(l.name + x, x64_bits(l.op, d, s));
             add("ucomisd " + x, x64_ucomisd(d, s));
+            add("cmpeqpd " + x, x64_equal_pd(d, s));
+            for (const X64_ROUND how : {X64_DOWN, X64_UP, X64_TO_ZERO, X64_CURRENT}) {
+                add("roundsd " + x + ", " + std::to_string(how), x64_round_sd(d, s, how));
+                add("roundpd " + x + ", " + std::to_string(how), x64_round_pd(d, s, how));
+            }
             add("cvttsd2si " + std::string(r32[d]) + ", " + xmm(s), x64_cvttsd2si(d, s));
             add("cvtsi2sd " + xmm(d) + ", " + r32[s], x64_cvtsi2sd(d, s));
             add(std::string("movzx ") + r32[d] + ", " + r8[s], x64_movzx_byte(d, s));

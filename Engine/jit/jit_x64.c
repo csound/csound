@@ -28,7 +28,8 @@
 enum { FRAME = X64_RBX, LOCALS = X64_RBP, SAMPLE = 12, ARGS = 15,
        INSTANCE = 13, OPCODE = 14, STACK = X64_RSP,
        SCRATCH_X = X64_RAX, SCRATCH_Y = 10, SCRATCH_Z = 11,
-       SCRATCH_A = 13, SCRATCH_B = 14, SCRATCH_D = 15 };
+       SCRATCH_A = 13, SCRATCH_B = 14, SCRATCH_D = 15,
+       SCRATCH_C = 12 }; /* only in code with JIR_FRACTION */
 /* In audio loops, the sample's offset and the end, both in bytes. */
 enum { INDEX = SCRATCH_Z, LOOP_END = SCRATCH_Y };
 /* The arguments of a function */
@@ -222,15 +223,51 @@ static void put_binary(CODE *out, JIR_OP op, int32_t two, int32_t d, int32_t a,
   put_move(out, d, to);
 }
 
-/* d = abs(a) or sqrt(a), for one double or two */
+static void put_round(CODE *out, int32_t two, int32_t d, int32_t a,
+                      X64_ROUND how) {
+  if (!__builtin_cpu_supports("sse4.1"))
+    jit_ir_reject(out->ir, "rounding needs a processor with SSE4.1");
+  if (!two && d != a) /* it leaves the high half, so would wait for d */
+    put_move(out, d, a);
+  put(out, two ? x64_round_pd(d, a, how) : x64_round_sd(d, d, how));
+}
+
+/* An op from ABS to FRACTION, for one double or two */
 static void put_unary(CODE *out, JIR_OP op, int32_t two, int32_t d,
                       int32_t a) {
-  put_move(out, d, a);
-  if (op == JIR_ABS)
+  switch (op) {
+  case JIR_ABS:
+    put_move(out, d, a);
     put_to(out, x64_bits_mem(X64_AND, d, x64_at(X64_NONE, 0)),
            sign_label(out->ir));
-  else
+    break;
+  case JIR_SQRT:
+    put_move(out, d, a);
     put(out, two ? x64_pd(X64_SQRT, d, d) : x64_sd(X64_SQRT, d, d));
+    break;
+  case JIR_FLOOR: put_round(out, two, d, a, X64_DOWN); break;
+  case JIR_CEIL: put_round(out, two, d, a, X64_UP); break;
+  case JIR_ROUND: put_round(out, two, d, a, X64_CURRENT); break;
+  case JIR_TRUNC: put_round(out, two, d, a, X64_TO_ZERO); break;
+  default: { /* JIR_FRACTION, for two in any case */
+    const int32_t t = SCRATCH_B, whole = SCRATCH_D, rest = SCRATCH_C;
+    put_round(out, two, whole, a, X64_TO_ZERO);
+    put_move(out, t, a);
+    put(out, x64_pd(X64_SUB, t, whole));
+    put_move(out, rest, whole);
+    put(out, x64_equal_pd(rest, a));
+    put(out, x64_bits(X64_ANDN, rest, t)); /* infinity leaves 0, not NaN */
+    /* Add the sign of a, or all of a if there is no more to it, as arithmetic
+       can lose denormals. */
+    put_zero(out, t);
+    put(out, x64_equal_pd(whole, t));
+    put_to(out, x64_bits_mem(X64_ANDN, whole, x64_at(X64_NONE, 0)),
+           sign_label(out->ir));
+    put(out, x64_bits(X64_ANDN, whole, a));
+    put(out, x64_bits(X64_OR, rest, whole));
+    put_move(out, d, rest);
+  }
+  }
 }
 
 /* Set the flags to compare a with b. Returns the condition under which it
@@ -316,12 +353,13 @@ static void put_loop_body(CODE *out, int32_t begin, const int32_t *pointers,
     case JIR_STORE_AUDIO:
       put(out, two ? x64_store_pd(mem, a) : x64_store_sd(mem, a));
       break;
-    case JIR_ABS:
-    case JIR_SQRT:
-      put_unary(out, in->op, two, d, a);
+    case JIR_ADD:
+    case JIR_SUB:
+    case JIR_MUL:
+      put_binary(out, in->op, two, d, a, b);
       break;
     default:
-      put_binary(out, in->op, two, d, a, b);
+      put_unary(out, in->op, two, d, a);
     }
   }
 }
@@ -453,11 +491,16 @@ static void put_function(CODE *out, uintptr_t function) {
   put(out, x64_call(SCRATCH_X));
 }
 
+/* d = a function of a, and of c if two */
 static void put_maths(CODE *out, int32_t number, int32_t d, int32_t a,
-                      REGISTERS live) {
+                      int32_t two, int32_t c, REGISTERS live) {
   put_registers(out, live, 0);
+  if (two) /* c can be in xmm0 */
+    put_move(out, SCRATCH_D, c);
   put_move(out, 0, a);
-  put_function(out, (uintptr_t)jit_functions[number].call);
+  if (two)
+    put_move(out, 1, SCRATCH_D);
+  put_function(out, jit_function_address(number));
   put_move(out, SCRATCH_D, 0);
   put_registers(out, live, 1);
   put_move(out, d, SCRATCH_D);
@@ -466,6 +509,22 @@ static void put_maths(CODE *out, int32_t number, int32_t d, int32_t a,
 /* Leave for the opcode if the last comparison came out like this. */
 static void put_unusual(CODE *out, int32_t cond, int32_t i) {
   put_to(out, x64_jcc(cond, 0), jit_rare_label(out->ir, i));
+}
+
+/* Leave for the opcode if both a and b are zero. */
+static void put_power_check(CODE *out, int32_t i) {
+  const JIR_INSTR *in = &out->ir->code[i];
+  int32_t b = operand(out, in->b, SCRATCH_B, SCRATCH_X);
+  int32_t a = operand(out, in->a, SCRATCH_A, SCRATCH_X);
+  put_zero(out, SCRATCH_D);
+  put(out, x64_ucomisd(a, SCRATCH_D));
+  size_t fine = put_skip(out, x64_jcc(X64_NE, 0));
+  size_t none = put_skip(out, x64_jcc(X64_P, 0));
+  put(out, x64_ucomisd(b, SCRATCH_D));
+  put_branch(out, X64_E, 1, jit_rare_label(out->ir, i));
+  end_skip(out, fine);
+  end_skip(out, none);
+  out->labels[jit_rare_label(out->ir, i) + 1] = out->size;
 }
 
 /* Compare an index with the size in SCRATCH_X, and leave it in reg. The value
@@ -596,7 +655,7 @@ static void put_array(CODE *out, int32_t i) {
 
 /* Call the opcode of array op i, which finds its operands in memory and
    leaves its result there. */
-static void put_array_opcode(CODE *out, int32_t i, REGISTERS live) {
+static void put_opcode(CODE *out, int32_t i, REGISTERS live) {
   const JIR_INSTR *in = &out->ir->code[i];
   const int32_t operands[3] = {in->a, in->b, in->c};
   for (int32_t j = 0; j < 3; j++) {
@@ -624,12 +683,12 @@ static void put_array_opcode(CODE *out, int32_t i, REGISTERS live) {
 static void put_rare_cases(CODE *out, const int32_t *pointers) {
   for (int32_t i = 0; i < out->ir->codeCount; i++) {
     const JIR_INSTR *in = &out->ir->code[i];
-    if (in->op != JIR_CHECK_DIVISOR && !jit_ir_is_array_op(in))
+    if (in->op != JIR_CHECK_DIVISOR && !jit_ir_can_fail(in))
       continue;
     REGISTERS live = live_registers(out, i, pointers);
     out->labels[jit_rare_label(out->ir, i)] = out->size;
-    if (jit_ir_is_array_op(in)) {
-      put_array_opcode(out, i, live);
+    if (jit_ir_can_fail(in)) {
+      put_opcode(out, i, live);
     } else {
       put_registers(out, live, 0);
       put(out, x64_load(1, FIRST, in_frame(offsetof(JIT_FRAME, csound))));
@@ -645,7 +704,8 @@ static void put_operation(CODE *out, int32_t i, const int32_t *pointers) {
   const JIR *ir = out->ir;
   const JIR_INSTR *in = &ir->code[i];
   const JIR_VALUE *result = in->dst >= 0 ? &ir->values[in->dst] : NULL;
-  int32_t b = operand(out, in->b, SCRATCH_B, SCRATCH_Y);
+  /* no op here has both b and c */
+  int32_t b = operand(out, in->c >= 0 ? in->c : in->b, SCRATCH_B, SCRATCH_Y);
   int32_t a = operand(out, in->a, SCRATCH_A, SCRATCH_X);
   int32_t d = result == NULL ? 0 : result->reg >= 0 ? result->reg
               : result->isBool ? SCRATCH_X : SCRATCH_A;
@@ -659,7 +719,12 @@ static void put_operation(CODE *out, int32_t i, const int32_t *pointers) {
   case JIR_MUL:
   case JIR_DIV: put_binary(out, in->op, 0, d, a, b); break;
   case JIR_ABS:
-  case JIR_SQRT: put_unary(out, in->op, 0, d, a); break;
+  case JIR_SQRT:
+  case JIR_FLOOR:
+  case JIR_CEIL:
+  case JIR_ROUND:
+  case JIR_TRUNC:
+  case JIR_FRACTION: put_unary(out, in->op, 0, d, a); break;
   case JIR_FINITE_OR: { /* a - a is NaN unless a is finite */
     put_move(out, SCRATCH_D, a);
     put(out, x64_sd(X64_SUB, SCRATCH_D, SCRATCH_D));
@@ -687,7 +752,8 @@ static void put_operation(CODE *out, int32_t i, const int32_t *pointers) {
     put(out, x64_movzx_byte(d, SCRATCH_X));
     break;
   case JIR_FUNCTION:
-    put_maths(out, in->arg, d, a, live_registers(out, i, pointers));
+    put_maths(out, in->arg, d, a, in->c >= 0, b,
+              live_registers(out, i, pointers));
     break;
   case JIR_CHECK_DIVISOR:
     put_zero(out, SCRATCH_D);
@@ -769,7 +835,7 @@ static void put_constants(CODE *out) {
   put_padding(out);
   out->labels[sign_label(ir)] = out->size;
   for (int32_t i = 0; i < ir->codeCount; i++)
-    if (ir->code[i].op == JIR_ABS) {
+    if (ir->code[i].op == JIR_ABS || ir->code[i].op == JIR_FRACTION) {
       put_bytes(out, unsigned_bits, sizeof(unsigned_bits));
       break;
     }
@@ -816,7 +882,9 @@ static void put_code(CODE *out, const int32_t *pointers) {
     if (ir->code[i].op == JIR_LOOP_BEGIN) {
       put_audio_loop(out, i, pointers);
       while (ir->code[i].op != JIR_LOOP_END) i++;
-    } else if (jit_ir_is_array_op(&ir->code[i])) {
+    } else if (ir->code[i].op == JIR_CHECK_POWER) {
+      put_power_check(out, i);
+    } else if (jit_ir_can_fail(&ir->code[i])) {
       put_array(out, i);
     } else if (put_compare_and_branch(out, i)) {
       i++;
@@ -870,8 +938,11 @@ static void put_code(CODE *out, const int32_t *pointers) {
 }
 
 int32_t jit_emit(CSOUND *csound, JIR *ir, JIT_BYTES *code) {
+  int32_t fractions = 0;
+  for (int32_t i = 0; i < ir->codeCount; i++)
+    fractions |= ir->code[i].op == JIR_FRACTION;
   const JIT_REGISTERS registers = {
-      fp_order, FP_REGS, 0, general_order,
+      fp_order, fractions ? FP_REGS - 1 : FP_REGS, 0, general_order,
       ir->calls ? GENERAL_REGS_WITH_CALLS : GENERAL_REGS};
   if (sizeof(cs_float) != 8)
     return jit_ir_reject(ir, "this build uses single precision");

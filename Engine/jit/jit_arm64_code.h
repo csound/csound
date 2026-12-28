@@ -93,6 +93,32 @@ static inline void end_skip(CODE *out, size_t from) {
     out->code[from] |= A64_IMM19(out->count - from);
 }
 
+/* An op from ABS to FRACTION on one double, or on two. */
+static inline void put_unary(CODE *out, JIR_OP op, int32_t two, int32_t d,
+                             int32_t a) {
+  enum { MASK = 31, REST = 30 }; /* scratch in all code */
+  switch (op) {
+  case JIR_ABS: put(out, two ? A64_FABS_2D(d, a) : A64_FABS(d, a)); break;
+  case JIR_SQRT: put(out, two ? A64_FSQRT_2D(d, a) : A64_FSQRT(d, a)); break;
+  case JIR_FLOOR: put(out, two ? A64_FRINTM_2D(d, a) : A64_FRINTM(d, a)); break;
+  case JIR_CEIL: put(out, two ? A64_FRINTP_2D(d, a) : A64_FRINTP(d, a)); break;
+  case JIR_ROUND: put(out, two ? A64_FRINTI_2D(d, a) : A64_FRINTI(d, a)); break;
+  case JIR_TRUNC: put(out, two ? A64_FRINTZ_2D(d, a) : A64_FRINTZ(d, a)); break;
+  default: /* JIR_FRACTION, where a single double can leave its high half */
+    put(out, A64_FRINTZ_2D(MASK, a));
+    put(out, A64_FSUB_2D(REST, a, MASK));
+    put(out, A64_FCMEQ_2D(MASK, MASK, a));
+    put(out, A64_BIC_V(REST, REST, MASK)); /* infinity leaves 0, not NaN */
+    put(out, A64_FRINTZ_2D(MASK, a)); /* arithmetic can lose denormals, so */
+    put(out, A64_FCMEQ_ZERO_2D(MASK, MASK)); /* use a if there is no more */
+    put(out, A64_BIT_V(REST, a, MASK));
+    put(out, A64_ZERO_2D(MASK));
+    put(out, A64_FNEG_2D(MASK, MASK)); /* the sign bits */
+    put(out, A64_BIT_V(REST, a, MASK));
+    put(out, A64_ORR_V(d, REST, REST));
+  }
+}
+
 /* Registers by number, one bit each. */
 typedef struct {
   uint32_t x, v;

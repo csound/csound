@@ -91,7 +91,7 @@ typedef struct {
   JIT_FN fn;         /* NULL if this shape was not compiled */
   int32_t loop;      /* it is a JIT_SAMPLE_LOOP */
   int32_t calls;     /* it calls opcodes */
-  int32_t arrays;    /* it has array ops, which can fail */
+  int32_t arrays;    /* it has ops that can fail, as array ops can */
   int32_t bindingCount;
   JIT_BINDING *bindings;
   /* For a loop, unless its body needs one voice at a time */

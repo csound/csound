@@ -124,10 +124,26 @@ static OPERAND element_index(const JIR *ir, int32_t value, int32_t fixed) {
   return result;
 }
 
+/* Call the opcode at op, which finds its operands in memory. */
+static void put_opcode(TEXT_BUFFER *out, const JIR *ir, const JIR_INSTR *in) {
+  const int32_t operands[3] = {in->a, in->b, in->c};
+  for (int32_t j = 0; j < 3; j++) {
+    const JIR_VALUE *value = operands[j] < 0 ? NULL : &ir->values[operands[j]];
+    if (value != NULL && value->kind != JIR_CONSTANT && !value->inMemory &&
+        value->defs > 0)
+      put(out, "        %s = v%d;\n", place(ir, operands[j]).text,
+          (int)operands[j]);
+  }
+  put(out, "        PTR(ip, %d) = op;\n", INSTANCE_FIELD(pds));
+  put(out, "        if ((error = ((CALL)PTR(op, %d))(csound, op))) goto failed;"
+           "\n", (int)offsetof(OPDS, perf));
+  if (in->dst >= 0 && !ir->values[in->dst].inMemory)
+    put(out, "        v%d = %s;\n", (int)in->dst, place(ir, in->dst).text);
+}
+
 static void put_array(TEXT_BUFFER *out, const JIR *ir, const JIR_INSTR *in) {
   const int32_t blocks =
       in->op == JIR_ARRAY_GET_BLOCK || in->op == JIR_ARRAY_SET_BLOCK;
-  const int32_t operands[3] = {in->a, in->b, in->c};
   put(out, "    { char *op = l + %d, *array = PTR(op, %d);\n", (int)in->arg,
       (int)jit_ir_array_slot(in->op));
   if (in->op == JIR_ARRAY_LENGTH) {
@@ -153,24 +169,16 @@ static void put_array(TEXT_BUFFER *out, const JIR *ir, const JIR_INSTR *in) {
           (int)offsetof(ARRAY_SET, value));
   }
   put(out, "      else {\n");
-  for (int32_t j = 0; j < 3; j++) {
-    const JIR_VALUE *value = operands[j] < 0 ? NULL : &ir->values[operands[j]];
-    if (value != NULL && value->kind != JIR_CONSTANT && !value->inMemory &&
-        value->defs > 0)
-      put(out, "        %s = v%d;\n", place(ir, operands[j]).text,
-          (int)operands[j]);
-  }
-  put(out, "        PTR(ip, %d) = op;\n", INSTANCE_FIELD(pds));
-  put(out, "        if ((error = ((CALL)PTR(op, %d))(csound, op))) goto failed;"
-           "\n", (int)offsetof(OPDS, perf));
-  if (in->dst >= 0 && !ir->values[in->dst].inMemory)
-    put(out, "        v%d = %s;\n", (int)in->dst, place(ir, in->dst).text);
+  put_opcode(out, ir, in);
   put(out, "      } }\n");
 }
 
 char *jit_c_emit(CSOUND *csound, const JIR *ir) {
-  static const char *operators[] = {"", "+", "-", "*", "/", "", "", "", ">",
+  static const char *operators[] = {"", "+", "-", "*", "/", "", "", "",
+                                    "", "", "", "", "", ">",
                                     ">=", "<", "<=", "==", "!=", "&&", "||"};
+  static const char *unary[] = {"fabs", "sqrt", "floor", "ceil", "nearbyint",
+                                "trunc"};
   TEXT_BUFFER out = {csound, NULL, 0, 0};
   put(&out, "#include <math.h>\n#include <stdint.h>\n#include <string.h>\n"
             "typedef %s real;\n",
@@ -236,12 +244,31 @@ char *jit_c_emit(CSOUND *csound, const JIR *ir) {
       break;
     case JIR_ABS:
     case JIR_SQRT:
-      put(&out, "    %s = %s(%s);\n", dst.text,
-          in->op == JIR_ABS ? "fabs" : "sqrt", a.text);
+    case JIR_FLOOR:
+    case JIR_CEIL:
+    case JIR_ROUND:
+    case JIR_TRUNC:
+      put(&out, "    %s = %s(%s);\n", dst.text, unary[in->op - JIR_ABS],
+          a.text);
+      break;
+    case JIR_FRACTION:
+      put(&out, "    { double whole; %s = modf(%s, &whole); }\n", dst.text,
+          a.text);
       break;
     case JIR_FUNCTION:
-      put(&out, "    %s = ((real (*)(real))%lluu)(%s);\n", dst.text,
-          (unsigned long long)(uintptr_t)jit_functions[in->arg].call, a.text);
+      if (in->c >= 0)
+        put(&out, "    %s = ((real (*)(real, real))%lluu)(%s, %s);\n",
+            dst.text, (unsigned long long)jit_function_address(in->arg),
+            a.text, operand(ir, in->c).text);
+      else
+        put(&out, "    %s = ((real (*)(real))%lluu)(%s);\n", dst.text,
+            (unsigned long long)jit_function_address(in->arg), a.text);
+      break;
+    case JIR_CHECK_POWER:
+      put(&out, "    if (%s == 0 && %s == 0) { char *op = l + %d;\n", a.text,
+          b.text, (int)in->arg);
+      put_opcode(&out, ir, in);
+      put(&out, "    }\n");
       break;
     case JIR_CHECK_DIVISOR:
       put(&out, "    if (%s == 0)\n"
