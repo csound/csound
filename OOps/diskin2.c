@@ -3388,7 +3388,7 @@ int32_t soundout_deinit(CSOUND *csound, void *pp)
     char    *opname = GetOpcodeName(pp);
     SNDCOM  *q;
 
-    if (strcmp(opname, "soundouts") == 0)
+    if (strcmp(opname, "soundouts") == 0 || strcmp(opname, "soundouts.i") == 0)
       q = &(((SNDOUTS*) pp)->c);
     else
       q = &(((SNDOUT*) pp)->c);

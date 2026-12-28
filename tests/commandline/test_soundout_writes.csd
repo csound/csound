@@ -10,7 +10,8 @@ output = ["test_soundout_0.raw: 4000 frames read back as written",
           "test_soundout_6.raw: 4000 frames read back as written",
           "test_soundouts_4.raw: 4000 frames read back as written",
           "test_soundouts_6.raw: 4000 frames read back as written",
-          "soundout.3676: 4000 frames read back as written"]
+          "soundout.3676: 4000 frames read back as written",
+          "soundout.3677: 4000 frames read back as written"]
 </CsTest>
 <CsoundSynthesizer>
 <CsOptions>
@@ -29,7 +30,8 @@ nchnls = 1
 ; the signals are whole numbers, small enough for 8 bits where 8 bits hold
 ; them. ksmps does not divide the opcodes' buffer of 1024 samples, so a block
 ; is split across two writes, and the last write is the one made when the
-; note ends.
+; note ends. A name given as a number takes the opcodes' other entries, and
+; soundouts' closed its file through soundout's structure, which crashed.
 
 opcode Signals, aa, i
   iPeak xin
@@ -49,6 +51,7 @@ instr 1
   soundouts aLeft, aRight, "test_soundouts_4.raw", 4
   soundouts aLeft, aRight, "test_soundouts_6.raw", 6
   soundout aLeft, 3676, 4
+  soundouts aLeft, aRight, 3677, 4
 endin
 
 ; Says how many frames of the file were as written. The frames after the
@@ -99,6 +102,7 @@ i 2 1 0.6 "test_soundout_6.raw" -7 10000 32768
 i 3 1 0.6 "test_soundouts_4.raw" -5 10000 1
 i 3 1 0.6 "test_soundouts_6.raw" -7 10000 32768
 i 2 1 0.6 "soundout.3676" -5 10000 1
+i 3 1 0.6 "soundout.3677" -5 10000 1
 e
 </CsScore>
 </CsoundSynthesizer>
