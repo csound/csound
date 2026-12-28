@@ -1011,6 +1011,11 @@ TEST(SoundinTests, SoundinOnSeveralThreadsKeepsItsArgument)
         'd', 'a', 't', 'a', 0, 0x77, 1, 0};
     std::ofstream(file, std::ios::binary)
         << std::string(header, header + sizeof(header)) << std::string(96000, '\1');
+    // Declared before the engine, so that it runs after soundin closes the file
+    struct FileRemover {
+        const std::string &path;
+        ~FileRemover() { EXPECT_EQ(0, removeAfterDeferredClose(path)); }
+    } remover{file};
     std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
         csoundCreate(nullptr, nullptr), csoundDestroy);
     CSOUND *csound = engine.get();
@@ -1032,5 +1037,4 @@ TEST(SoundinTests, SoundinOnSeveralThreadsKeepsItsArgument)
         ASSERT_NE(FL(0.0), csoundGetSpout(csound)[0]) << block;
         ASSERT_EQ(FL(0.0), csoundGetControlChannel(csound, "zero", nullptr)) << block;
     }
-    std::remove(file.c_str());
 }
