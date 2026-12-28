@@ -130,6 +130,8 @@ enum { A64_EQ = 0, A64_NE = 1, A64_HS = 2, A64_LO = 3, A64_MI = 4, A64_VC = 7,
   (0xF2800000u | (uint32_t)((shift) / 16) << 21 | (uint32_t)(imm) << 5 | \
    (uint32_t)(d))
 #define A64_ADD_IMM(d, n, imm) A64_MEM(0x91000000u, d, n, imm)
+/* imm * 4096 */
+#define A64_ADD_IMM_LSL12(d, n, imm) (A64_ADD_IMM(d, n, imm) | 1u << 22)
 #define A64_SUB_IMM(d, n, imm) A64_MEM(0xD1000000u, d, n, imm)
 #define A64_ADD_X(d, n, m) A64_3(0x8B000000u, m, n, d)
 #define A64_MOV_X(d, m) A64_3(0xAA0003E0u, m, 0, d)

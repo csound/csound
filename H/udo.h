@@ -27,6 +27,9 @@ typedef struct {                /* IV - Sep 8 2002: new structure: UOPCODE */
     int32_t isolate_outputs;
     /* compiled code for the body, or NULL: see jit.h */
     const void *jit;
+    /* The JIT_BASE for this call in the caller's compiled code, if that has the
+       body inlined and is known to fit. Cleared by what can change that. */
+    const void *inlined;
     /* What a by-reference call copies in each block, a set of UDO_COPIES_*.
        It depends only on which storage the arguments and xout's sources are
        bound to, so whatever binds one sets this to UDO_COPIES_UNKNOWN, and
@@ -164,6 +167,12 @@ int32_t user_opcode_recycled_init_only(const UOPCODE *);
 void build_user_opcode_rewire_plan(CSOUND *, OPCODINFO *);
 void free_opcode_info_chain(CSOUND *);
 void csound_publish_latest_udos(CSOUND *);
+
+/* Whether a call just runs the body once for each block, by reference or by
+   copy as asked for. By reference, it must also copy some of its inputs or
+   none, as copiesInputs says, and no outputs. */
+int32_t user_opcode_can_inline(UOPCODE *, int32_t byReference,
+                               int32_t copiesInputs);
 
 /* Storage a pass-by-ref UDO argument was rewired onto (a caller argument or
    output work buffer), or NULL for an ordinary local or a pass-by-copy call.

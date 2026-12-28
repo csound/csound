@@ -148,9 +148,19 @@ static void put_slot(CODE *out, int32_t reg, int32_t offset) {
   put(out, x64_load(1, reg, x64_at(LOCALS, offset)));
 }
 
+/* Load one of the frame's bases. */
+static void put_base(CODE *out, int32_t reg, int32_t number) {
+  put(out, x64_load(1, reg, in_frame(offsetof(JIT_FRAME, bases) +
+                                     (size_t)number * 8)));
+}
+
 /* The address of a value's memory. */
 static void put_address(CODE *out, int32_t reg, const JIR_VALUE *value) {
-  if (value->slot >= 0)
+  if (value->base > 0) {
+    put_base(out, reg, value->base);
+    if (value->offset != 0)
+      put(out, x64_alu_number(X64_ADD_R, 1, reg, NULL, value->offset));
+  } else if (value->slot >= 0)
     put_slot(out, reg, value->slot);
   else
     put(out, x64_lea(reg, x64_at(LOCALS, value->offset)));
@@ -161,10 +171,13 @@ static void put_address(CODE *out, int32_t reg, const JIR_VALUE *value) {
 static void put_local(CODE *out, const JIR_VALUE *value, int32_t t,
                       int32_t store) {
   X64_MEM mem = x64_at(LOCALS, value->offset);
-  if (value->slot >= 0) {
-    int32_t address = !value->isBool ? SCRATCH_X
-                      : !store ? t
-                      : t == SCRATCH_X ? SCRATCH_Y : SCRATCH_X;
+  int32_t address = !value->isBool ? SCRATCH_X
+                    : !store ? t
+                    : t == SCRATCH_X ? SCRATCH_Y : SCRATCH_X;
+  if (value->base > 0) {
+    put_base(out, address, value->base);
+    mem = x64_at(address, value->offset);
+  } else if (value->slot >= 0) {
     put_slot(out, address, value->slot);
     mem = x64_at(address, 0);
   }
@@ -415,6 +428,33 @@ static void put_clear_edges(CODE *out, const JIR_VALUE *value) {
   put(out, x64_load(1, SCRATCH_X, in_frame(offsetof(JIT_FRAME, endByte))));
   put(out, x64_load(1, SCRATCH_Z, in_frame(offsetof(JIT_FRAME, blockBytes))));
   put_zeros(out, pointer);
+  end_skip(out, whole);
+}
+
+/* Copy from one variable to another, from the offset in SCRATCH_X up to the one
+   at limit in the frame. */
+static void put_edge(CODE *out, const JIR_VALUE *to, const JIR_VALUE *from,
+                     size_t limit) {
+  size_t loop = out->size;
+  put(out, x64_alu_mem(X64_CMP_R, 1, SCRATCH_X, in_frame(limit)));
+  size_t end = put_skip(out, x64_jcc(X64_AE, 0));
+  put_address(out, SCRATCH_Y, from);
+  put(out, x64_load_sd(SCRATCH_A, x64_indexed(SCRATCH_Y, SCRATCH_X, 0, 0)));
+  put_address(out, SCRATCH_Y, to);
+  put(out, x64_store_sd(x64_indexed(SCRATCH_Y, SCRATCH_X, 0, 0), SCRATCH_A));
+  put(out, x64_alu_number(X64_ADD_R, 1, SCRATCH_X, NULL, 8));
+  put_back(out, x64_jmp(0), loop);
+  end_skip(out, end);
+}
+
+static void put_copy_edges(CODE *out, const JIR_VALUE *to,
+                           const JIR_VALUE *from) {
+  put_compare_field(out, 1, in_frame(offsetof(JIT_FRAME, edges)), 0);
+  size_t whole = put_skip(out, x64_jcc(X64_E, 0));
+  put_number(out, SCRATCH_X, 0);
+  put_edge(out, to, from, offsetof(JIT_FRAME, firstByte));
+  put(out, x64_load(1, SCRATCH_X, in_frame(offsetof(JIT_FRAME, endByte))));
+  put_edge(out, to, from, offsetof(JIT_FRAME, blockBytes));
   end_skip(out, whole);
 }
 
@@ -813,6 +853,9 @@ static void put_operation(CODE *out, int32_t i, const int32_t *pointers) {
     break;
   case JIR_CLEAR_EDGES:
     put_clear_edges(out, &ir->values[in->arg]);
+    break;
+  case JIR_COPY_EDGES:
+    put_copy_edges(out, &ir->values[in->arg], &ir->values[in->fixed[0]]);
     break;
   case JIR_FIRST_SAMPLE:
     put_first_sample(out, d, &ir->values[in->arg]);

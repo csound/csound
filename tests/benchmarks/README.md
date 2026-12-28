@@ -40,6 +40,14 @@ It needs a build with `USE_JIT`. Give it several programs to compare builds:
 python3 tests/benchmarks/jit_filters.py build/csound [other/csound] --notes 1 8
 ```
 
+`jit_inlining.py` does the same for UDOs that spend much of their time in calls to other UDOs,
+such as ten one-pole filters in a row. It adds `--enable-jit-udo-inline`, and the same code with the
+UDOs written out by hand:
+
+```sh
+python3 tests/benchmarks/jit_inlining.py build/csound --notes 1 8
+```
+
 ## Range for-in loops
 
 [`range_loop/`](range_loop/README.md) compares a for-in loop over a literal

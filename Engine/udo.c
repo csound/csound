@@ -1813,6 +1813,7 @@ static inline void rewire_argpp(CSOUND *csound, OPDS *chain, int32_t index,
 
     uop->ar[index] = target_ptr;
     uop->copies = UDO_COPIES_UNKNOWN;
+    uop->inlined = NULL;
   }
 }
 
@@ -2134,6 +2135,7 @@ int32_t user_opcode_rebind_args(CSOUND *csound, UOPCODE *p) {
   }
 
   p->copies = UDO_COPIES_UNKNOWN;
+  p->inlined = NULL;
   udoinfo = p->buf->opcode_info;
   if (!udo_call_is_pass_by_ref(p, udoinfo)) {
     XOUT *xout = udo_find_xout(p->ip);
@@ -2310,6 +2312,7 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
   OPCODINFO    *inm;
   OPCOD_IOBUFS *buf = p->buf;
   p->jit = NULL;
+  p->inlined = NULL;
   /* Entered after a jump, by a caller that goes on (an Opcode[] loop): no
      opcode runs, and nothing is taken or allocated. */
   if (init_jump_pending(csound))
@@ -2653,6 +2656,11 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
   /* Under --realtime this is not the audio thread, which may use the answer
      as soon as init_done is set. */
   p->copies = UDO_COPIES_UNKNOWN;
+  p->inlined = NULL;
+  /* Init may have skipped some of the calls in the body. */
+  for (OPDS *op = (OPDS *)lcurip->nxti; op != NULL; op = op->nxti)
+    if (op->optext->t.oentry->useropinfo != NULL)
+      ((UOPCODE *)op)->inlined = NULL;
   ATOMIC_SET(p->ip->init_done,
              initResult == INSTANCE_INIT_COMPLETE);
 
@@ -2887,10 +2895,13 @@ static int32_t run_jit_loop(CSOUND *csound, UOPCODE *p,
   INSDS *ip = p->ip;
   if (end <= *sample)
     end = *sample + 1; /* the interpreter always runs one local block */
-  JIT_FRAME frame = {
-    .csound = csound, .udo = p, .ip = ip, .lclbas = ip->lclbas, .ar = p->ar,
-    .sample = (uint64_t)*sample, .end = (uint64_t)end,
-    .spinStep = (uint64_t)csound->inchnls * sizeof(cs_float)};
+  JIT_FRAME frame;
+  jit_frame_init(&frame, csound, p, ip);
+  frame.ar = p->ar;
+  frame.sample = (uint64_t)*sample;
+  frame.end = (uint64_t)end;
+  frame.spinStep = (uint64_t)csound->inchnls * sizeof(cs_float);
+  jit = jit_inlined(jit, &frame);
   int32_t status;
   if (jit->calls || jit->arrays) {
     OPCODE_EXECUTION execution;
@@ -2900,9 +2911,11 @@ static int32_t run_jit_loop(CSOUND *csound, UOPCODE *p,
   } else {
     status = jit->fn(&frame);
   }
+  uint64_t runs = (status == JIT_DONE ? frame.end : frame.sample + 1) -
+                  (uint64_t)*sample;
   if (!jit->calls) /* otherwise it counts them itself */
-    ip->kcounter += (status == JIT_DONE ? frame.end : frame.sample + 1) -
-                    (uint64_t)*sample;
+    ip->kcounter += runs;
+  jit_count_inlined(jit, &frame, runs);
   *sample = (int32_t)frame.sample;
   *error = frame.error;
   return status;
@@ -3213,7 +3226,7 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
 
 #ifdef USE_JIT
 /* The code this call can run with others that have it too, or NULL. */
-static const JIT_CODE *find_jit_voices(CSOUND *csound, const UOPCODE *p)
+static const JIT_CODE *find_jit_voices(CSOUND *csound, UOPCODE *p)
 {
   const INSDS *caller = p->h.insdshead;
   if (p->h.perf != (SUBR)useropcd_local_ksmps || p->ip == NULL ||
@@ -3221,6 +3234,11 @@ static const JIT_CODE *find_jit_voices(CSOUND *csound, const UOPCODE *p)
       !ATOMIC_GET(p->ip->init_done))
     return NULL;
   const JIT_CODE *jit = find_jit_code(csound, p, 1);
+  if (jit != NULL && jit->voices[0] == NULL) {
+    JIT_FRAME frame;
+    jit_frame_init(&frame, csound, p, p->ip);
+    jit = jit_inlined(jit, &frame);
+  }
   return jit != NULL && jit->voices[0] != NULL ? jit : NULL;
 }
 
@@ -3267,13 +3285,16 @@ void useropcd_run_voices(CSOUND *csound, UOPCODE **calls, int32_t count,
       ip->ksmps_offset = 0;
       ip->ksmps_no_end = 0;
       ip->kcounter += CS_KSMPS;
-      frames[i] = (JIT_FRAME){
-        .csound = csound, .udo = p, .ip = ip, .lclbas = ip->lclbas,
-        .ar = p->ar, .end = CS_KSMPS};
+      jit_frame_init(&frames[i], csound, p, ip);
+      frames[i].ar = p->ar;
+      frames[i].end = CS_KSMPS;
+      if (jit->baseCount > 0) /* find_jit_voices has made sure of this */
+        jit_inlined(p->jit, &frames[i]);
     }
     jit->voices[which](frames);
     for (int32_t i = 0; i < size; i++) {
       UOPCODE *p = calls[joined[from + i]];
+      jit_count_inlined(jit, &frames[i], CS_KSMPS);
       execution->instrument = p->h.insdshead;
       errors[joined[from + i]] =
         udo_finish_local_ksmps(csound, p, 0, 0, (int32_t)CS_KSMPS);
@@ -3512,6 +3533,30 @@ static void pbr_find_copies(UOPCODE *p)
       copies |= UDO_COPIES_OUTPUTS;
   }
   p->copies = copies;
+}
+
+int32_t user_opcode_can_inline(UOPCODE *p, int32_t byReference,
+                               int32_t copiesInputs)
+{
+  const INSDS *caller = p->h.insdshead;
+  if (p->parent_ip != caller || p->ip->ksmps != caller->ksmps ||
+      p->ip->esr != caller->esr)
+    return 0;
+  if (byReference) {
+    if (p->h.perf != (SUBR)useropcd_pass_by_ref)
+      return 0;
+    if (p->copies == UDO_COPIES_UNKNOWN)
+      pbr_find_copies(p);
+    return p->copies ==
+      (UDO_COPIES_KNOWN | (copiesInputs ? UDO_COPIES_INPUTS : 0));
+  }
+  if (p->h.perf != (SUBR)useropcd_pass_by_copy)
+    return 0;
+  for (const UDO_OUTPUT_SNAPSHOT *snapshot = p->output_snapshots;
+       snapshot != NULL; snapshot = snapshot->next)
+    if (snapshot->active)
+      return 0;
+  return 1;
 }
 
 /** Runs perf-time chain*/

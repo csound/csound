@@ -67,6 +67,7 @@ typedef enum {
   JIR_LOAD_AUDIO,                      /* dst = this sample of value arg */
   JIR_STORE_AUDIO,                     /* this sample of value arg = a */
   JIR_CLEAR_EDGES,                     /* zero value arg's inactive samples */
+  JIR_COPY_EDGES,                      /* copy those of fixed[0] there */
   JIR_FIRST_SAMPLE,                    /* dst = first active one of arg, or 0 */
   JIR_LABEL,
   JIR_MAY_JUMP,                        /* the call before can jump to arg */
@@ -95,10 +96,15 @@ typedef struct {
   int32_t inMemory;  /* load for every use and store every result */
   int32_t shared;    /* other names or instances can reach the storage */
   int32_t written;   /* audio: an op here writes it */
+  int32_t local;     /* of an inlined body, and read only by its opcodes */
+  int32_t counter;   /* counts the runs of an inlined body */
+  const void *global; /* the CS_VARIABLE, if it is one */
   /* Where it is: at offset bytes from lclbas or, if slot is not -1, where the
-     opcode argument pointer at that offset points. */
+     opcode argument pointer at that offset points. But if base is not 0, at
+     offset bytes from that one of the frame's bases. */
   int32_t offset;
   int32_t slot;
+  int32_t base;
   int32_t leader;    /* the binding for that slot */
   int32_t names;     /* how often the body names it */
   int32_t io;        /* xin or xout names it */
@@ -125,8 +131,9 @@ typedef struct {
 typedef struct {
   JIR_OP op;
   int32_t dst, a, b;
-  int32_t clear;     /* the opcode zeroes inactive samples */
+  int32_t clear;     /* the opcode zeroes inactive samples, or copies them */
 } JIR_AUDIO_OP;
+enum { JIR_KEEP_EDGES, JIR_ZERO_EDGES, JIR_TAKE_EDGES };
 
 enum { JIR_MAX_FUSED = 64 };
 
@@ -137,12 +144,37 @@ typedef struct {
   int32_t count;       /* how often it is named */
   int32_t io;          /* xin or xout names it */
   int32_t outside;     /* so does an opcode that this code leaves out */
+  int32_t written;     /* an opcode other than xin can write it */
+  int32_t initial;     /* the init pass can read it */
+  /* In an inlined body, value can be the caller's. The pointer to it is then
+     that of the binding leader, unless that is -1 and the variable is unused
+     but still what the pointer leads to. */
+  int32_t replaced, leader;
 } JIR_NAME;
+
+/* What one attempt at inlining tells the next. */
+enum { JIR_MAX_SKIPPED = 32 };
+typedef struct {
+  const TEXT *skipped[JIR_MAX_SKIPPED]; /* calls to leave alone */
+  int32_t skippedCount;
+  const TEXT *culprit; /* the call that the last attempt failed at */
+  int32_t done;        /* how many it has inlined */
+} JIR_INLINING;
 
 typedef struct {
   int32_t shape;
   const INSTRTXT *instr;
   int32_t byReference; /* xin and xout variables can be the caller's */
+  /* For inlining. In an inlined body, instr to nameMask are those of the body
+     while it is translated. */
+  JIR_INLINING *inlining; /* or NULL */
+  int32_t depth;       /* how many calls the body is inside */
+  int32_t base;        /* where its own variables are */
+  int32_t firstLabel;
+  const INSTRTXT *bodies[8]; /* the ones it is inside, by depth */
+  JIT_BASE *bases;     /* the first is not used */
+  int32_t baseCount, baseSpace;
+  int32_t counterCount;
   JIR_NAME *names;     /* hash table */
   size_t nameMask;
   JIR_VALUE *values;
@@ -169,6 +201,10 @@ int32_t jit_ir_build(CSOUND *csound, JIR *ir, INSTRTXT *instr,
    branch leads in or out. The rest run separately, before or after. */
 int32_t jit_ir_build_part(CSOUND *csound, JIR *ir, INSTRTXT *instr,
                           int32_t shape, int32_t from, int32_t to);
+/* The same as jit_ir_build, with the bodies of UDOs in place of calls as far as
+   that can be done. Repeats itself without the calls that don't work out. */
+int32_t jit_ir_build_inlined(CSOUND *csound, JIR *ir, INSTRTXT *instr,
+                             int32_t shape);
 /* Turn a sample loop without calls into one that several voices can run in
    step, by writing under masks in place of branches. Like jit_ir_build. */
 int32_t jit_ir_mask(CSOUND *csound, JIR *ir);
@@ -222,6 +258,10 @@ static inline int32_t jit_ir_outlasts(const JIR_VALUE *value, int32_t i) {
 /* Whether what a variable holds after op i of a sample loop, or at its start if
    i is -1, is certain to be replaced before anything reads it. */
 int32_t jit_ir_is_dead(const JIR *ir, int32_t value, int32_t i);
+
+/* For want of registers: give a variable of an inlined body that doesn't need
+   its place in memory that place after all. Returns 0 if there is none. */
+int32_t jit_ir_demote(JIR *ir);
 
 /* Whether a constant is best loaded where it is used. In a register, it has to
    be loaded again after every C function that the code calls. */

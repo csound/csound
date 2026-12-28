@@ -272,13 +272,21 @@ static void mark_branches(PLACED_OP *ops, int32_t count) {
   }
 }
 
+/* The code of a UDO for several voices, or NULL. */
+static const JIT_CODE *voices_code(const JIT_TEMPLATE *jit) {
+  const JIT_CODE *code = &jit->shapes[JIT_SAMPLE_LOOP];
+  if (code->voices[0] == NULL)
+    code = code->inlined;
+  return code != NULL && code->voices[0] != NULL ? code : NULL;
+}
+
 /* Whether the call can be bound to code for several voices. */
 static int32_t can_join(const PLACED_OP *op) {
   if (op->reach != LOCAL_UDO || op->spanned > 0)
     return 0;
   const INSTRTXT *body = udo_of(op->op)->ip;
   return body != NULL && body->jit != NULL &&
-         body->jit->shapes[JIT_SAMPLE_LOOP].voices[0] != NULL;
+         voices_code(body->jit) != NULL;
 }
 
 /* The number of opcodes up to and with the last call that notes can run
@@ -361,8 +369,9 @@ void jit_voices_plan(CSOUND *csound, JIT_TEMPLATE *jit) {
   }
   if (jit->instr->opcode_info != NULL) {
     /* what has code for several voices is local whatever its opcodes */
-    jit->local =
-        local || jit->shapes[JIT_SAMPLE_LOOP].voices[0] != NULL;
+    const JIT_CODE *code = voices_code(jit);
+    jit->local = local || code == &jit->shapes[JIT_SAMPLE_LOOP] ? 1
+                 : code != NULL ? JIT_LOCAL_INLINED : 0;
     csound->Free(csound, ops);
     return;
   }
@@ -488,10 +497,18 @@ static int32_t runs_in_steps(CSOUND *csound, const INSDS *ip) {
     return 0;
   /* The UDOs may have been defined anew since the steps were made. */
   for (int32_t i = 0; i < jit->localCallCount; i++) {
-    const UOPCODE *call = call_at(ip, jit->localCalls[i]);
+    UOPCODE *call = call_at(ip, jit->localCalls[i]);
     if (call->ip == NULL || call->ip->instr->jit == NULL ||
         !call->ip->instr->jit->local)
       return 0;
+    if (call->ip->instr->jit->local == JIT_LOCAL_INLINED) {
+      JIT_FRAME frame;
+      const JIT_CODE *code = call->jit;
+      jit_frame_init(&frame, csound, call, call->ip);
+      if (code == NULL || !ATOMIC_GET(call->ip->init_done) ||
+          jit_inlined(code, &frame) == code)
+        return 0;
+    }
   }
   return 1;
 }

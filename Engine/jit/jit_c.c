@@ -49,9 +49,14 @@ typedef struct { char text[64]; } OPERAND;
 static OPERAND address(const JIR *ir, int32_t index) {
   const JIR_VALUE *v = &ir->values[index];
   OPERAND result;
-  snprintf(result.text, sizeof(result.text),
-           v->slot >= 0 ? "PTR(l, %d)" : "l + %d",
-           (int)(v->slot >= 0 ? v->slot : v->offset));
+  if (v->base > 0)
+    snprintf(result.text, sizeof(result.text), "PTR(f, %d) + %d",
+             (int)offsetof(JIT_FRAME, bases) + 8 * (int)v->base,
+             (int)v->offset);
+  else
+    snprintf(result.text, sizeof(result.text),
+             v->slot >= 0 ? "PTR(l, %d)" : "l + %d",
+             (int)(v->slot >= 0 ? v->slot : v->offset));
   return result;
 }
 
@@ -340,6 +345,12 @@ char *jit_c_emit(CSOUND *csound, const JIR *ir) {
       put(&out, "    for (i = 0; edges && i < size; i += sizeof(real))\n"
                 "      if (i < first || i >= last) REAL(%s, i) = 0;\n",
           address(ir, in->arg).text);
+      break;
+    case JIR_COPY_EDGES:
+      put(&out, "    for (i = 0; edges && i < size; i += sizeof(real))\n"
+                "      if (i < first || i >= last)\n"
+                "        REAL(%s, i) = REAL(%s, i);\n",
+          address(ir, in->arg).text, address(ir, in->fixed[0]).text);
       break;
     case JIR_FIRST_SAMPLE:
       put(&out, "    %s = first < last ? REAL(%s, first) : 0;\n", dst.text,

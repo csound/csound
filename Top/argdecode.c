@@ -309,6 +309,8 @@ static const char *longUsageList[] = {
 #ifdef USE_JIT
     Str_noop("--enable-jit             compile UDOs and instruments to machine code"),
     Str_noop("                          (experimental)"),
+    Str_noop("--enable-jit-udo-inline  the same, with the bodies of small UDOs in place"),
+    Str_noop("                          of calls to them (experimental)"),
 #endif
     Str_noop("--optimize-audio-mul-add"),
     Str_noop("                          fuse adjacent audio multiply-then-add operations"),
@@ -1100,11 +1102,13 @@ static int32_t decode_long(CSOUND *csound, char *s, int32_t argc, char **argv) {
     return 1;
   }
 #ifdef USE_JIT
-  else if (!strcmp(s, "enable-jit")) {
+  else if (!strcmp(s, "enable-jit") || !strcmp(s, "enable-jit-udo-inline")) {
     JIT_STATE *state = csoundQueryGlobalVariable(csound, "__jit");
     if (UNLIKELY(state == NULL))
       dieu(csound, Str("JIT settings are unavailable\n"));
     state->mode = JIT_ON;
+    if (s[10] != '\0')
+      state->inlining = 1;
     return 1;
   }
 #endif

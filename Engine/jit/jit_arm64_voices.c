@@ -133,8 +133,11 @@ static int32_t allocate(VOICES *v) {
   JIR *ir = v->code.ir;
   int32_t limit = VECTORS, size = 0;
   while (!try_allocate(v, limit))
-    if (--limit < 0)
-      return jit_ir_reject(ir, "an expression needs too many registers");
+    if (--limit < 0) {
+      if (!jit_ir_demote(ir))
+        return jit_ir_reject(ir, "an expression needs too many registers");
+      limit = VECTORS;
+    }
   for (int32_t i = 0; i < ir->valueCount; i++)
     if (ir->values[i].kind == JIR_MEMORY && ir->values[i].first >= 0 &&
         v->places[i].reg[0] < 0) {
@@ -207,6 +210,18 @@ static int32_t frame_offset(int32_t voice, size_t field) {
   return voice * (int32_t)sizeof(JIT_FRAME) + (int32_t)field;
 }
 
+/* Have the place that a variable of this voice is counted from in SCRATCH_Y,
+   where that of base *now is. */
+static void put_base(VOICES *v, const JIR_VALUE *value, int32_t voice,
+                     int32_t *now) {
+  size_t field = value->base == 0
+                     ? offsetof(JIT_FRAME, lclbas)
+                     : offsetof(JIT_FRAME, bases) + (size_t)value->base * 8;
+  if (*now != value->base)
+    put(&v->code, A64_LDR_X(SCRATCH_Y, FRAMES, frame_offset(voice, field)));
+  *now = value->base;
+}
+
 /* Put a voice's half of a value, which is in v31 or x16, in its place. */
 static void put_in_place(VOICES *v, int32_t index, int32_t voice) {
   CODE *out = &v->code;
@@ -226,12 +241,12 @@ static void put_in_place(VOICES *v, int32_t index, int32_t voice) {
 static void put_gather(VOICES *v, int32_t voice) {
   CODE *out = &v->code;
   const JIR *ir = out->ir;
-  put(out, A64_LDR_X(SCRATCH_Y, FRAMES,
-                     frame_offset(voice, offsetof(JIT_FRAME, lclbas))));
+  int32_t base = -1;
   for (int32_t i = 0; i < ir->valueCount; i++) {
     const JIR_VALUE *value = &ir->values[i];
     if (value->kind != JIR_MEMORY || value->first < 0)
       continue;
+    put_base(v, value, voice, &base);
     put_variable(v, value, value->isBool ? SCRATCH_X : SCRATCH_D, SCRATCH_Y, 0);
     if (value->isBool) {
       put(out, A64_CMP_W0(SCRATCH_X));
@@ -268,15 +283,14 @@ static void put_gather(VOICES *v, int32_t voice) {
 static void put_scatter(VOICES *v, int32_t voice) {
   CODE *out = &v->code;
   const JIR *ir = out->ir;
-  int32_t half = voice & 1;
-  put(out, A64_LDR_X(SCRATCH_Y, FRAMES,
-                     frame_offset(voice, offsetof(JIT_FRAME, lclbas))));
+  int32_t half = voice & 1, base = -1;
   for (int32_t i = 0; i < ir->valueCount; i++) {
     const JIR_VALUE *value = &ir->values[i];
     const PLACE *place = &v->places[i];
     int32_t from = value->isBool ? SCRATCH_X : SCRATCH_D;
     if (value->kind != JIR_MEMORY || value->defs == 0)
       continue;
+    put_base(v, value, voice, &base);
     if (place->reg[0] < 0)
       put(out, value->isBool
                    ? A64_LDR_X(from, STACK, place->stack + voice * 8)

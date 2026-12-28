@@ -13,6 +13,7 @@ lets a compiled UDO use any opcode, by calling the ones that have no inline
 version. Step 3 drops the `setksmps 1` requirement, and accepts any argument types.
 Step 4 compiles whole instruments the same way. Step 5 runs a UDO for up to eight
 notes at a time. Steps 1 to 4 also work on x86-64 Linux, where notes run one at a time.
+A further option compiles small UDOs into the code that calls them.
 
 ## Results
 
@@ -240,6 +241,34 @@ uses them, `oscili` and `out` included:
 
 The last four still call a function of the C library.
 
+### UDOs compiled into their callers
+
+With `--enable-jit-udo-inline`, ns per voice-sample at `ksmps` 64, one note, the best of five
+runs. `tests/benchmarks/jit_inlining.py` makes these. The last column is the same code with the
+UDOs written out by hand. The Mac is an Apple M3 Pro and the PC an Intel N100.
+
+| On arm64 | Interpreter | Compiled | Inlined | By hand |
+| --- | ---: | ---: | ---: | ---: |
+| 10 one-pole filters, in a loop over the samples | 223.9 | 177.8 | 7.2 | 6.9 |
+| The same, in new-style UDOs | 358.2 | 223.2 | 8.4 | 6.3 |
+| 10 one-pole filters, with `setksmps 1` | 220.2 | 180.0 | 6.5 | 6.0 |
+| 10 filter sections, in a loop | 496.1 | 197.1 | 16.2 | 15.5 |
+| 1 solver, in a loop | 218.9 | 27.8 | 6.9 | 6.6 |
+| 10 mixes of audio blocks | 12.8 | 9.2 | 3.7 | 2.3 |
+
+| On x86-64 | Interpreter | Compiled | Inlined | By hand |
+| --- | ---: | ---: | ---: | ---: |
+| 10 one-pole filters, in a loop over the samples | 463.4 | 405.9 | 19.0 | 18.3 |
+| The same, in new-style UDOs | 542.8 | 464.9 | 20.1 | 15.6 |
+| 10 one-pole filters, with `setksmps 1` | 448.3 | 409.8 | 18.9 | 18.7 |
+| 10 filter sections, in a loop | 935.9 | 454.7 | 34.3 | 39.5 |
+| 1 solver, in a loop | 262.6 | 70.3 | 19.6 | 20.0 |
+| 10 mixes of audio blocks | 36.0 | 28.1 | 10.7 | 2.6 |
+
+These are made to show the cost of calls. Of 18 UDOs from the libsyi library, measured on
+arm64, two spend much of their time in calls. An equaliser that makes ten calls for each sample went from 285
+compiled to 93 inlined, and a wavefolder from 66 to 36. The others stayed the same.
+
 ### Same output
 
 Output is bit-identical to the interpreter in every test, including 2,000 random
@@ -266,6 +295,7 @@ small. They are not requirements of the design.
 | Notes only share calls to UDOs with `setksmps 1` that call no opcodes | Larger blocks and more opcodes, if it pays (see "Batching at other block sizes") |
 | Notes run one by one with `-j` | Groups for each thread |
 | Notes run one by one through code that uses arrays | Together, like the rest |
+| UDOs that call opcodes or use arrays stay calls in the code that uses them, with `--enable-jit-udo-inline` | Inlined |
 | On x86-64, notes run one by one | Together, as on arm64 |
 | arm64 macOS and x86-64 Linux | Other platforms through new backends |
 
@@ -693,6 +723,50 @@ updates them for every sample. Code without calls leaves them alone, and
 once per block. With calls it is loaded for every sample, since an opcode might
 change the caller's variable if that is a global.
 
+## Compiling UDOs into their callers
+
+With `--enable-jit-udo-inline`, a call to a UDO is replaced by the code of its body.
+That saves the call itself, which costs more than the body of a short filter, and lets
+the caller keep the UDO's variables in registers. It works for UDOs that call UDOs, for
+any block size, and for several notes together on arm64.
+
+**A second piece of code.** The code described so far stays as it is, with its calls.
+When an instrument first plays, each piece of it is compiled again with the calls
+inlined, and the result is attached to the first one. If a body turns out not to fit
+after all, that call stays a call, and the translation starts again.
+
+**Each call keeps its instance.** The init pass still makes an instance of the UDO for
+each call. Its variables stay in that instance's memory, so the interpreter, `reinit` and
+the plain code can take over in any block and find everything where they left it. The
+code reaches them through one pointer for each call, which it gets at the start of a block.
+
+**A check at the start of each block.** The inlined code only runs if each call is still
+what it was compiled for: the same version of the UDO, called the usual way, with an
+instance that has finished its init pass, and with arguments that lead to the same
+variables. For a UDO that takes arguments by reference, two of them can turn out to be
+one variable. The result is remembered in the call until it is set up again or its
+arguments change, so most blocks only compare one pointer for each call. If the check
+fails, the plain code runs.
+
+**Arguments.** By reference, the body works on the caller's variables. By copy, an input
+that the body doesn't change is also just another name for the caller's variable, and
+other arguments are copied. Audio by copy brings along the samples outside the note.
+
+**What the init pass can see.** It reads some variables that nothing has set yet in this
+note. They still have what the last note with the same instance left there. Those are
+always written to memory. Other variables of an inlined body need not be, if each block
+sets them before it reads them.
+
+**Looking at variables.** A variable that nothing else reads isn't written to memory. So a host
+that lists a UDO's variables without turning the debugger on can see old values. With the
+debugger on, the interpreter runs and they are current.
+
+**What stays a call.** UDOs with opcode calls or arrays in their body, single audio
+samples, powers that could be 0 to the power 0, a sample rate or block size of their own
+(`setksmps 1` is fine if the caller also runs one sample at a time), nothing to do during
+performance, or a call to themselves. Also new-style UDOs that change an argument
+which is a constant.
+
 ## Calling C functions
 
 Two things in inline code call a C function, not an opcode. These calls can't
@@ -906,6 +980,8 @@ builds, so leave the entitlement decision until after it.
 - `USE_JIT`, a CMake option, off by default. It needs double precision, and arm64
   macOS or x86-64 Linux. CMake picks the backend.
 - `--enable-jit`, a command-line option, off by default.
+- `--enable-jit-udo-inline`, a command-line option, off by default. It turns the JIT on,
+  and compiles UDOs into the code that calls them.
 - `--verbose=0x200` also prints, for each shape of a UDO, whether it was compiled
   or the first reason it was not, plus its IR. It also says whether an instrument's
   notes can run together, or which opcode prevents it.
@@ -953,7 +1029,13 @@ many. That is the most that running together could gain. Notes are not counted w
 11. **Arrays:** each kind of element and index, arrays that grow, shrink or are shared
     with a slice, and errors, with their messages. The tests count how often
     the opcodes themselves run, so a check that always fails shows up.
-12. **Existing suites:** run them with the option on and off, and compare the
+12. **UDOs compiled into their callers:** the same comparison with this on, and with notes
+    that go back and forth between it and the plain code in each block. Calls with one
+    variable twice, notes that use an instance again, redefinition, init passes that skip
+    a call, and random UDOs that call each other. The tests also compare how many blocks
+    each instance has counted. To find gaps, 27 bugs were planted in the checks above one at
+    a time.
+13. **Existing suites:** run them with the option on and off, and compare the
    samples that every test file renders.
 
 ## Continue or stop

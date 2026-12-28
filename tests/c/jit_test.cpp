@@ -33,14 +33,19 @@ const bool runsNotesTogether = false; // the x86-64 code is for one at a time
 
 using Engine = std::unique_ptr<CSOUND, decltype(&csoundDestroy)>;
 
+// Not a mode of the engine: JIT_ON, and with --enable-jit-udo-inline.
+const int JIT_INLINING = 100;
+
 Engine engine(int mode, const std::string &options = "") {
     Engine cs(csoundCreate(nullptr, nullptr), csoundDestroy);
     csoundCreateMessageBuffer(cs.get(), 0);
     EXPECT_EQ(0, csoundSetOption(cs.get(), ("-n -d -m0 " + options).c_str()));
     if (mode != JIT_OFF) {
-        EXPECT_EQ(0, csoundSetOption(cs.get(), "--enable-jit"));
-        *static_cast<int32_t *>(
-            csoundQueryGlobalVariable(cs.get(), "__jit")) = mode;
+        const bool inlining = mode == JIT_INLINING;
+        EXPECT_EQ(0, csoundSetOption(cs.get(), inlining ? "--enable-jit-udo-inline"
+                                                        : "--enable-jit"));
+        *static_cast<int32_t *>(csoundQueryGlobalVariable(cs.get(), "__jit")) =
+            inlining ? JIT_ON : mode;
     }
     return cs;
 }
@@ -58,7 +63,7 @@ std::string messages(CSOUND *cs) {
 INSTRTXT *findTemplate(CSOUND *cs, const std::string &name) {
     if (isdigit(name[0])) {
         const int number = std::stoi(name);
-        return number <= cs->engineState.maxinsno ? cs->engineState.instrtxtp[number]
+        return cs->engineState.instrtxtp && number <= cs->engineState.maxinsno ? cs->engineState.instrtxtp[number]
                                                   : nullptr;
     }
     for (OPCODINFO *info = cs->opcodeInfo; info; info = info->prv)
@@ -113,7 +118,20 @@ struct Program {
     Step step = nullptr;
     bool bare = false; // udo is the whole orchestra after the header
     Setup before = nullptr; // runs before the orchestra is compiled
+    bool clocks = false; // compare the clocks of all instances too
 };
+
+// What the clocks of all playing instances add up to.
+uint64_t clocks(const CSOUND *cs) {
+    uint64_t sum = 0;
+    const auto add = [&](const INSTRTXT *instr) {
+        for (const INSDS *ip = instr ? instr->instance : nullptr; ip; ip = ip->nxtinstance)
+            if (ip->actflg) sum += ip->kcounter;
+    };
+    for (int i = 0; i <= cs->engineState.maxinsno; ++i) add(cs->engineState.instrtxtp[i]);
+    for (const OPCODINFO *info = cs->opcodeInfo; info; info = info->prv) add(info->ip);
+    return sum;
+}
 
 // The samples, and at the end how many warnings there were of a zero divisor, or of
 // a sample outside a sample-accurate note.
@@ -138,6 +156,7 @@ std::vector<uint64_t> render(const Program &program, int mode,
         if (csoundPerformKsmps(cs.get())) break;
         for (int i = 0; i < program.ksmps * program.channels; ++i)
             output.push_back(bits(spout[i]));
+        if (program.clocks) output.push_back(clocks(cs.get()) << 1);
     }
     const std::string log = messages(cs.get());
     output.push_back(0);
@@ -2350,6 +2369,878 @@ std::string notes(int count, double apart = 0, double length = 0.05) {
 }
 const char *voiceBody = "a1 oscili 0.5 + p5, 330 + p4\nk1 line 0.1, 0.1, 0.4\n"
                         "a1 Test a1, k1, p5\nout a1";
+
+// ---- UDOs compiled into the code that calls them
+
+std::atomic<int> inlinedRuns[JIT_SHAPES];
+JIT_FN countedInlined[JIT_SHAPES];
+template <int shape> int32_t countInlined(JIT_FRAME *frame) {
+    ++inlinedRuns[shape];
+    return countedInlined[shape](frame);
+}
+int allInlinedRuns() { return inlinedRuns[0] + inlinedRuns[1] + inlinedRuns[2]; }
+
+// Counts the runs of the code with inlined UDOs, and those for several voices. With viaC,
+// C for the same IR runs in its place.
+void watchInlined(CSOUND *cs, const std::string &name, bool viaC = false) {
+    const JIT_FN counters[] = {countInlined<0>, countInlined<1>, countInlined<2>};
+    const JIT_VOICES_FN voices[] = {countTogether<0>, countTogether<1>, countTogether<2>};
+    JIT_TEMPLATE *jit = jitCode(cs, name);
+    // An instrument that has the UDO inlined itself would leave it nothing to do.
+    if (JIT_TEMPLATE *caller = name == "1" ? nullptr : jitCode(cs, "1"))
+        for (JIT_CODE &shape : caller->shapes) shape.inlined = nullptr;
+    for (int i = 0; i < JIT_SHAPES; ++i) inlinedRuns[i] = 0;
+    for (int i = 0; i < JIT_VOICE_SIZES; ++i) together[i] = 0;
+    if (!jit) return;
+    for (int i = 0; i < JIT_SHAPES; ++i) {
+        JIT_CODE *code = jit->shapes[i].inlined;
+        if (!code) continue;
+        if (viaC) {
+            char *source = jit_c_source_inlined(cs, findTemplate(cs, name), i);
+            ASSERT_NE(nullptr, source);
+            code->fn = reinterpret_cast<JIT_FN>(systemCompile(source, "c", "jit_code"));
+            ASSERT_NE(nullptr, code->fn) << source;
+            cs->Free(cs, source);
+            for (auto &voice : code->voices) voice = nullptr;
+        }
+        countedInlined[i] = code->fn;
+        code->fn = counters[i];
+        for (int j = 0; j < JIT_VOICE_SIZES; ++j)
+            if (code->voices[j]) {
+                countedVoices[j] = code->voices[j];
+                code->voices[j] = voices[j];
+            }
+    }
+}
+
+// Has notes go back and forth between code with inlined UDOs and code that calls them,
+// which only works if either leaves everything as the other expects it.
+struct Alternation {
+    std::string name;
+    std::map<const CSOUND *, std::vector<JIT_CODE *>> codes;
+    void step(CSOUND *cs, int block) {
+        JIT_TEMPLATE *jit = jitCode(cs, name);
+        if (!jit) return;
+        std::vector<JIT_CODE *> &saved = codes[cs];
+        if (block == 0) {
+            saved.clear();
+            for (JIT_CODE &shape : jit->shapes) saved.push_back(shape.inlined);
+        }
+        const bool on = block % 5 < 3 || block == lastBlock;
+        for (int i = 0; i < JIT_SHAPES; ++i) jit->shapes[i].inlined = on ? saved[i] : nullptr;
+    }
+    int lastBlock;
+};
+
+enum Expect { INLINED, REFUSED, NOTHING, EITHER };
+
+// The interpreter against code with inlined UDOs. If that is REFUSED, there is such code,
+// but what plays doesn't fit it.
+void checkInlined(Program program, Expect expect = INLINED, const char *name = "Test",
+                  bool viaC = true) {
+    program.clocks = true;
+    const auto expected = render(program, JIT_OFF);
+    EXPECT_TRUE(notSilent(expected)) << "the test proves nothing";
+    const auto check = [&](const char *how, const Program &run, bool viaC) {
+        SCOPED_TRACE(how);
+        int calls = 0;
+        const auto actual = render(run, JIT_INLINING, [&](CSOUND *cs) {
+            watchInlined(cs, name, viaC);
+            JIT_TEMPLATE *jit = jitCode(cs, name);
+            for (int i = 0; jit && i < JIT_SHAPES; ++i)
+                for (int j = 1; jit->shapes[i].inlined && j < jit->shapes[i].inlined->baseCount; ++j)
+                    calls += jit->shapes[i].inlined->bases[j].kind == JIT_BASE_CALL;
+        });
+        expectSame(expected, actual);
+        if (expect == EITHER) return; // as long as it is right
+        if (expect == NOTHING) EXPECT_EQ(0, calls);
+        else EXPECT_GT(calls, 0);
+        if (expect == INLINED) EXPECT_GT(allInlinedRuns() + runsTogether(), 0);
+        else EXPECT_EQ(0, allInlinedRuns() + runsTogether());
+    };
+    expectSame(expected, render(program, JIT_INLINING)); // on every level
+    check("inlined", program, false);
+    if (testing::Test::HasFailure() || expect == NOTHING) return;
+    Program changing = program;
+    Alternation turns{name, {}, program.blocks - 1};
+    changing.step = [&](CSOUND *cs, int block) {
+        if (program.step) program.step(cs, block);
+        turns.step(cs, block);
+    };
+    check("back and forth", changing, false);
+    if (viaC && haveSystemCompiler()) check("generated C", program, true);
+}
+
+// The same body for each way to call code: in a UDO with blocks of one sample, one with the
+// blocks of its caller, and one with other blocks, and in instruments.
+void checkInlinedEverywhere(const std::string &udos, const std::string &body,
+                            Expect expect = INLINED) {
+    struct Way { const char *rate; int ksmps; const char *options; };
+    int count = 0;
+    for (const Way &way : {Way{" setksmps 1\n", 64, ""}, Way{"", 64, "--sample-accurate"},
+                           Way{" setksmps 8\n", 64, ""}, Way{"", 1, ""},
+                           Way{" setksmps 1\n", 1, ""}, Way{"", 7, "-j2 --sample-accurate"}})
+        for (int style = 0; style < 3; ++style) {
+            const std::string code = "\n k1 init 0.1\n k2 init 0.2\n a2 init 0\n" + body + "\n";
+            Program program;
+            program.score = "i1 0.00071 0.0123 0.4\ni1 0.0052 0.0101 0.7\n";
+            program.ksmps = way.ksmps;
+            program.blocks = 1000 / way.ksmps;
+            program.options = way.options;
+            program.channels = 2;
+            program.udo = udos;
+            const std::string source = "ain oscili 0.5, 330\nkin line -0.5, 0.01, 0.9\n";
+            const std::string sink = "outs ain*0.1 + a2, a(k1 + k2*0.5)";
+            if (style == 2) {
+                program.bare = true;
+                program.udo += std::string("instr 1\n") + way.rate + source + code + sink + "\nendin\n";
+            } else {
+                program.udo += style ? "opcode Test(ain:a, kin:k):(a,k,k)\n" : "opcode Test,akk,ak\n";
+                program.udo += way.rate + std::string(style ? "" : " ain,kin xin\n") + code +
+                               " xout a2, k1, k2\nendop\n";
+                program.body = source + "a2, k1, k2 Test ain, kin\n" + sink;
+            }
+            SCOPED_TRACE(program.udo + " ksmps " + std::to_string(way.ksmps) + " " + way.options);
+            // C for one style of each way, as it takes long
+            checkInlined(program, expect, style == 2 ? "1" : "Test", count++ % 4 == 0);
+            if (testing::Test::HasFailure()) return;
+        }
+}
+
+const char *onePole = "opcode Pole,k,kk\n kx,kc xin\n ks init 0\n ks = ks + kc*(kx - ks)\n"
+                      " xout ks\nendop\n";
+const char *onePoleByReference = "opcode Pole(kx:k, kc:k):k\n ks:k init 0\n"
+                                 " ks = ks + kc*(kx - ks)\n xout ks\nendop\n";
+
+TEST(JitInline, OffUnlessAskedFor) {
+    Engine plain = engine(JIT_ON), inlining = engine(JIT_INLINING);
+    const std::string orc = std::string(onePole) + "opcode Test,k,k\n kx xin\n xout Pole(kx, 0.1)\n"
+                            "endop\ninstr 1\nk1 Test 1\nendin\n";
+    for (CSOUND *cs : {plain.get(), inlining.get()}) {
+        ASSERT_EQ(0, csoundCompileOrc(cs, orc.c_str(), 0));
+        const JIT_TEMPLATE *jit = jitCode(cs, "Test");
+        ASSERT_NE(nullptr, jit);
+        EXPECT_EQ(cs == inlining.get(), jit->shapes[JIT_ANY_BLOCK].inlined != nullptr);
+        EXPECT_NE(nullptr, jit->shapes[JIT_ANY_BLOCK].fn); // to fall back on
+    }
+    csoundReset(inlining.get());
+    csoundSetOption(inlining.get(), "-n -d -m0 --enable-jit");
+    ASSERT_EQ(0, csoundCompileOrc(inlining.get(), orc.c_str(), 0));
+    EXPECT_EQ(nullptr, jitCode(inlining.get(), "Test")->shapes[JIT_ANY_BLOCK].inlined);
+}
+
+TEST(JitInline, EachCallHasItsOwnState) {
+    for (const char *pole : {onePole, onePoleByReference})
+        checkInlinedEverywhere(pole, " k1 Pole kin, 0.1\n k2 Pole k1*kin, 0.2\n k3 Pole k2, 0.05\n"
+                                     " a2 = ain*k3");
+}
+
+TEST(JitInline, AudioInputsAndOutputs) {
+    for (bool byReference : {false, true}) {
+        const std::string head = byReference ? "opcode Mix(ax:a, ay:a, kg:k):(a,a)\n"
+                                             : "opcode Mix,aa,aak\n ax,ay,kg xin\n";
+        checkInlinedEverywhere(head + " as init 0\n as = as*0.5 + ax*kg\n ad = ay - as\n"
+                                      " xout as, ad\nendop\n",
+                               " a3, a4 Mix ain, a2, kin\n a2, a5 Mix a4, a3, 0.3\n k1 = k(a5)");
+    }
+}
+
+TEST(JitInline, OneVariableUnderSeveralNames) {
+    for (bool byReference : {false, true}) {
+        const std::string head = byReference ? "opcode Two(kx:k, ky:k, ax:a):(k,k,a)\n"
+                                             : "opcode Two,kka,kka\n kx,ky,ax xin\n";
+        const std::string udo = head + " kp = kx*0.5 + ky*0.25 + k(ax)*0.1\n kq = kx - kp*0.3\n"
+                                       " aq = ax*0.5 + kq\n xout kp, kq, aq\nendop\n";
+        checkInlinedEverywhere(udo, " k1, k2, a2 Two k1, k2, a2\n k2, k1, a2 Two k1, k1, ain\n"
+                                    " k3, k4, a3 Two kin, kin, ain\n k1 = k1 + k3\n a2 = a2 + a3*0.1");
+        // it writes its inputs
+        checkInlinedEverywhere(head + " kx = kx*0.5\n ky = ky + kx\n ax = ax*0.5 + kx\n"
+                                      " kp = kx + ky*0.2\n kq = kx*ky\n aq = ax\n"
+                                      " xout kp, kq, aq\nendop\n",
+                               " k3 = kin\n k4 = k3*0.3\n a3 = ain\n k5, k6, a4 Two k3, k4, a3\n"
+                               " k1 = k3 + k4 + k5*0.1\n k2 = k6\n a2 = a3 + a4");
+    }
+}
+
+TEST(JitInline, InputsHandedStraightBack) {
+    for (const char *work : {"", " kx *= 0.99\n", " kz = kx + 1\n"}) // or nothing to run
+        checkInlinedEverywhere(std::string("opcode Swap,kkaa,kkaa\n kx,ky,ax,ay xin\n") + work +
+                                   " xout ky,kx,ay,ax\nendop\n",
+                               " a3 init 0\n k1, k2, a2, a3 Swap k1, kin, ain, a2\n"
+                               " k3, k4, a4, a5 Swap k1, k2, a2, a3\n k1 = k3*0.5 + k4\n a2 = a4 - a5",
+                               *work ? INLINED : NOTHING);
+    // into the variables that they came from
+    checkInlinedEverywhere("opcode Swap,kk,kk\n kx,ky xin\n kz = kx + 1\n xout ky,kx\nendop\n",
+                           " k1 = kin\n k2 = kin*0.5\n k1, k2 Swap k1, k2\n a2 = ain*k1 + k2");
+}
+
+TEST(JitInline, ConstantsPfieldsAndInitValues) {
+    for (bool byReference : {false, true}) {
+        const std::string head = byReference ? "opcode Gain(kx:k, kg:k, iadd:i, imul:i):k\n"
+                                             : "opcode Gain,k,kkii\n kx,kg,iadd,imul xin\n";
+        checkInlinedEverywhere(head + " xout kx*kg*imul + iadd*p4 + kx/ksmps\nendop\n",
+                               " i1 = p4*0.3\n k1 Gain kin, 0.5, 0.25, i1\n k2 Gain p4, k1, i1, 2\n"
+                               " a2 = ain*k2");
+        // it changes them
+        checkInlinedEverywhere(head + " iadd = iadd*3\n ilate = imul + 1\n kx = kx + iadd\n"
+                                      " xout kx*kg + ilate\nendop\n",
+                               " i1 = p4*0.3\n k3 = kin\n k1 Gain k3, 0.5, 0.25, i1\n a2 = ain*k1",
+                               byReference ? NOTHING : INLINED); // by reference, not a constant
+    }
+}
+
+TEST(JitInline, GlobalsInTheirBody) {
+    for (const char *head : {"opcode Shared,k,k\n kx xin\n", "opcode Shared(kx:k):k\n"}) {
+        const std::string udo = std::string("gkSum init 0.1\ngaBus init 0\n") + head +
+            " gkSum = gkSum*0.9 + kx*0.1\n kres = gkSum*0.5 + kx\n xout kres\nendop\n";
+        checkInlinedEverywhere(udo, " k1 Shared kin\n gkSum = gkSum + 0.01\n k2 Shared gkSum\n a2 = ain*gkSum");
+    }
+    checkInlinedEverywhere("gkOut init 0\nopcode Copy,k,k\n kx xin\n gkOut = kx + gkOut*0.5\n"
+                           " xout gkOut\nendop\n",
+                           " gkOut Copy kin\n k1 Copy gkOut\n k2 = gkOut");
+}
+
+TEST(JitInline, Nested) {
+    for (const char *pole : {onePole, onePoleByReference}) {
+        const std::string udos = std::string(pole) +
+            "opcode Two,k,kk\n kx,kc xin\n k1 Pole kx, kc\n k2 Pole k1, kc*0.5\n xout k1 - k2\nendop\n"
+            "opcode Three(kx:k, ax:a):(k,a)\n ky:k Two kx, 0.2\n kz:k Pole ky, 0.1\n ay:a = ax*kz\n"
+            " kx2:k = kz + kx\n xout kx2, ay\nendop\n";
+        checkInlinedEverywhere(udos, " k1, a2 Three kin, ain\n k2, a3 Three k1, a2\n a2 = a2 + a3");
+        checkInlinedEverywhere(udos, " k3 = 0\n while k3 < 3 do\n  k1 Two kin + k3, 0.1\n  k3 += 1\n od\n"
+                                     " a2 = ain*k1");
+    }
+}
+
+TEST(JitInline, InBranchesAndLoops) {
+    for (const char *pole : {onePole, onePoleByReference})
+        checkInlinedEverywhere(pole, " if kin > 0 then\n  k1 Pole kin, 0.3\n  a2 = ain*k1\n elseif kin > -0.2 then\n"
+                                     "  k1 Pole kin*2, 0.1\n  k2 Pole k1, 0.2\n endif\n"
+                                     " kn = 0\n loop:\n k2 Pole k2 + kin, 0.01\n kn += 1\n if kn < 3 kgoto loop");
+    // branches of its own
+    checkInlinedEverywhere("opcode Fold,k,k\n kx xin\n kn = 0\nagain:\n if kx > 0.3 then\n  kx = kx - 0.3\n"
+                           "  kn += 1\n  if kn < 5 kgoto again\n elseif kx < -0.3 then\n  kx = -0.3\n endif\n"
+                           " xout kx + kn*0.1\nendop\n",
+                           " k1 Fold kin\n if k1 > 0.1 then\n  k2 Fold k1*3\n endif\n a2 = ain*k2");
+}
+
+TEST(JitInline, NextToOpcodesThatAreCalled) {
+    for (const char *pole : {onePole, onePoleByReference})
+        checkInlinedEverywhere(pole, " k1 Pole kin, 0.3\n k3 portk k1, 0.001\n k2 Pole k3, 0.2\n"
+                                     " a3 tone ain*k2, 900\n a2 = a3 + k(ain)\n k2 limit k2, -1, 1");
+}
+
+TEST(JitInline, OnesThatCallOpcodesStayCalls) {
+    const std::string calls = "opcode Soft,k,k\n kx xin\n kx portk kx, 0.001\n xout kx\nendop\n";
+    checkInlinedEverywhere(calls, " k1 Soft kin\n a2 = ain*k1", NOTHING);
+    // the others don't mind
+    checkInlinedEverywhere(calls + onePole + "opcode Both,k,k\n kx xin\n kx Pole kx, 0.1\n"
+                                             " kx Soft kx\n xout kx\nendop\n",
+                           " k1 Soft kin\n k3 Pole k1, 0.1\n k2 Both k3\n k1 Pole k2, 0.2\n a2 = ain*k1");
+}
+
+TEST(JitInline, UnusualBodiesAndCalls) {
+    const char *body = " k1 Odd kin\n a2 = ain*k1";
+    checkInlinedEverywhere("opcode Odd,k,k\n kx xin\n kArr[] init 2\n kArr[0] = kx\n xout kArr[0]\nendop\n",
+                           body, NOTHING);
+    checkInlinedEverywhere("opcode Odd,k,k\n kx xin\n ky init 0.4\n xout ky\nendop\n", body, NOTHING);
+    checkInlinedEverywhere("opcode Odd,k,k\n kx xin\n ky = (kx > 0 ? kx : 0)^(kx + 1)\n xout ky\nendop\n",
+                           body, NOTHING); // could be 0^0
+    checkInlinedEverywhere("opcode Odd,k,k\n kx xin\n xout kx*kx + 1/(kx - 0.1)\nendop\n", body);
+}
+
+TEST(JitInline, UnusualInputsAndOutputs) {
+    const char *body = " k1 Odd kin\n a2 = ain*k1";
+    checkInlinedEverywhere("opcode Odd,k,ko\n kx,iopt xin\n xout kx*(iopt + 0.5)\nendop\n",
+                           " k3 Odd kin\n k1 Odd k3, 0.3\n a2 = ain*k1"); // an optional input
+    checkInlinedEverywhere("opcode Odd,k,K\n kx xin\n k0 init i(kx)\n k0 = k0*0.9 + kx\n xout k0\nendop\n", body);
+    checkInlinedEverywhere("opcode Odd,K,k\n kx xin\n k0 init 0.4\n k0 = k0*0.9 + kx\n xout k0\nendop\n",
+                           " k1 Odd kin\n k2 init i(k1)\n k2 = k2*0.99\n a2 = ain*k1");
+    checkInlinedEverywhere("opcode Odd,ki,k\n kx xin\n ir = p4*2\n xout kx*ir, ir\nendop\n",
+                           " k1, i1 Odd kin\n a2 = ain*i1");
+    checkInlinedEverywhere("opcode Odd(kx:k):(k,i)\n ir:i = p4*2\n kr:k = kx*ir\n xout kr, ir\nendop\n",
+                           " k1:k, i1:i Odd kin\n a2 = ain*i1");
+}
+
+TEST(JitInline, VariablesFarFromTheStart) {
+    std::ostringstream many;
+    many << "opcode Far,k,k\n kx xin\n kd init 1\n if kd > 2 then\n";
+    for (int i = 0; i < 2600; ++i) many << "  kv" << i << " = kx + " << i << "\n";
+    many << " endif\n klast init 0\n klast = klast*0.9 + kx*0.1\n kb = (klast > 0.1 && kx < 0.5 ? 1 : 0.5)\n"
+            " xout klast*kb\nendop\n";
+    for (const char *rate : {"", " setksmps 1\n"}) {
+        Program program{many.str() + "opcode Test,a,k\n" + rate + " kx xin\n k1 Far kx\n k2 Far k1\n xout a(k1 + k2)\nendop\n",
+                        "k1 line -0.5, 0.05, 0.9\nout Test(k1)"};
+        program.blocks = 10;
+        checkInlined(program);
+    }
+    std::string audio = "opcode Far,a,a\n ax xin\n kd init 0\n if kd > 2 then\n";
+    for (int i = 0; i < 900; ++i) audio += "  kv" + std::to_string(i) + " = kd\n";
+    audio += " endif\n as init 0.2\n ax += 0.1\n as = as*0.5 + ax\n xout as\nendop\n";
+    checkInlined({audio + "opcode Test,a,a\n ax xin\n a1 Far ax\n a2 Far a1\n xout a2\nendop\n",
+                  "a1 oscili 0.5, 330\nout Test(a1)", "i1 0.0005 0.02\n", "--sample-accurate"});
+}
+
+TEST(JitInline, MoreValuesThanThereAreRegisters) {
+    // each stage keeps values from its start to its end
+    std::ostringstream stage;
+    stage << "opcode Stage,k,k\n kx xin\n";
+    for (int i = 0; i < 40; ++i) stage << " kt" << i << " = kx*" << i + 1 << " + 0.1\n";
+    stage << " ks init 0\n ks = ks*0.5";
+    for (int i = 0; i < 40; ++i) stage << " + kt" << i << "*0.0" << i + 10;
+    stage << "\n xout ks*0.01\nendop\n";
+    checkInlinedEverywhere(stage.str(), " k1 Stage kin\n k2 Stage k1\n k3 Stage k2 + sin(k1)\n a2 = ain*k3");
+    std::ostringstream chain; // and many calls
+    for (int i = 0; i < 60; ++i) chain << " k1 Pole k1 + kin, 0.0" << i + 10 << "\n";
+    checkInlinedEverywhere(onePole, chain.str() + " a2 = ain*k1");
+}
+
+TEST(JitInline, RecursionStaysACall) {
+    checkInlinedEverywhere("opcode Down,k,ki\n kx,in xin\n kd = kx*0.5\n if in > 0 then\n"
+                           "  kd Down kd, in - 1\n endif\n xout kd + 0.01\nendop\n",
+                           " k1 Down kin, 3\n a2 = ain*k1", NOTHING);
+}
+
+TEST(JitInline, LocalBlocksInTheBody) {
+    // one with blocks of one sample only fits code that has the same
+    for (const char *udo : {"opcode Slow,a,ak\n setksmps 1\n ax,kc xin\n ks init 0\n ks = ks + kc*(k(ax) - ks)\n"
+                            " xout a(ks)\nendop\n",
+                            "opcode Slow(ax:a, kc:k):a\n setksmps 1\n ks:k init 0\n ks = ks + kc*(k(ax) - ks)\n"
+                            " ar:a = a(ks)\n xout ar\nendop\n"}) {
+        for (int ksmps : {1, 64}) {
+            Program program{std::string(udo) + "opcode Test,a,a\n setksmps 1\n ax xin\n a1 Slow ax, 0.1\n"
+                                               " a2 Slow a1, 0.2\n xout a2\nendop\n",
+                            "a1 oscili 0.5, 330\nout Test(a1)"};
+            program.ksmps = ksmps;
+            program.blocks = 1000 / ksmps;
+            checkInlined(program);
+        }
+        Program program{std::string(udo) + "opcode Test,a,a\n ax xin\n a1 Slow ax, 0.1\n xout a1\nendop\n",
+                        "a1 oscili 0.5, 330\nout Test(a1)"};
+        checkInlined(program, REFUSED); // it is in the code for blocks of one sample
+    }
+    // other rates
+    for (const char *rate : {" setksmps 2\n", " oversample 2\n", " undersample 2\n"}) {
+        Program program{std::string("opcode Rate,a,a\n") + rate + " ax xin\n xout ax*0.5\nendop\n"
+                        "opcode Test,a,a\n ax xin\n a1 Rate ax\n xout a1\nendop\n",
+                        "a1 oscili 0.5, 330\nout Test(a1)"};
+        checkInlined(program, NOTHING);
+    }
+}
+
+TEST(JitInline, DefinedAgainWhileNotesPlay) {
+    for (const char *pole : {onePole, onePoleByReference}) {
+        std::string second = pole;
+        second.replace(second.find("kx - ks"), 7, "kx + ks");
+        for (const char *rate : {"", " setksmps 1\n"}) {
+            Program program{std::string(pole) + "opcode Test,a,k\n" + rate +
+                                " kx xin\n k1 Pole kx, 0.1\n xout a(k1)\nendop\n",
+                            "k1 line -0.5, 0.05, 0.9\nout Test(k1)", "i1 0 0.1\n"};
+            program.step = [&, pole](CSOUND *cs, int block) {
+                if (block == 5 || block == 12) {
+                    // the caller's code has the first definition, which new notes don't use
+                    EXPECT_EQ(0, csoundCompileOrc(cs, block == 5 ? second.c_str() : pole, 0));
+                    csoundEventString(cs, "i1 0 0.03\n", 0);
+                }
+            };
+            checkInlined(program);
+        }
+    }
+    // It is not what the code was made for when the first note starts.
+    Program before{std::string(onePole) + "opcode Test,a,k\n kx xin\n k1 Pole kx, 0.1\n xout a(k1)\nendop\n",
+                   "k1 line -0.5, 0.05, 0.9\nout Test(k1)"};
+    before.step = [](CSOUND *cs, int block) {
+        if (block == 0)
+            EXPECT_EQ(0, csoundCompileOrc(cs, "opcode Pole,k,kk\n kx,kc xin\n xout kx*kc\nendop\n", 0));
+    };
+    checkInlined(before, REFUSED);
+}
+
+TEST(JitInline, NotesSetUpAgain) {
+    for (const char *pole : {onePole, onePoleByReference}) {
+        const std::string udo = std::string(pole) +
+            "opcode Test,a,ki\n kx,iskip xin\n if iskip == 0 igoto all\n igoto over\nall:\n k1 init iskip\n"
+            "over:\n k1 Pole kx + k1*0.1, 0.1\n k2 Pole k1, 0.3\n xout a(k1 + k2)\nendop\n";
+        // reinit, ties and held notes
+        checkInlined({udo, "k1 line -0.5, 0.05, 0.9\nkt metro 200\nif kt == 1 then\n reinit again\nendif\n"
+                           "again:\na1 Test k1, 0\nrireturn\nout a1"});
+        checkInlined({udo, "k1 line -0.5, 0.05, 0.9\na1 Test k1, 0\nout a1",
+                      "i1 0 -0.02\ni1 0.02 -0.02\ni1 0.04 0.02\ni1 0.09 0.01\ni1 0.095 0.01\n"});
+        checkInlined({udo, "tigoto skip\ni1 = p4\nskip:\nk1 line -0.5, 0.05, 0.9\na1 Test k1, i1\nout a1",
+                      "i1 0 -0.02 0\ni1 0.02 -0.02 1\ni1 0.04 0.02 2\n"});
+        // instances used again by other notes, and by other instruments
+        Program reused{udo + "instr 1\nk1 line -0.5, 0.05, 0.9\na1 Test k1, 0\nout a1\nendin\n"
+                             "instr 2\nk1 line 0.5, 0.05, 0.9\nk2 Pole k1, 0.3\na1 Test k2, 0\nout a1\nendin\n", "",
+                       "i1 0 0.01\ni2 0.005 0.01\ni1 0.016 0.01\ni2 0.02 0.01\ni1 0.027 0.01\n"};
+        reused.bare = true;
+        checkInlined(reused);
+    }
+    // a call that init leaves out
+    checkInlined({std::string(onePole) + "opcode Test,a,k\n kx xin\n k1 init 0.2\n igoto over\n k3 init 1\nover:\n"
+                      " if kx > 2 then\n  k1 Pole kx, 0.1\n endif\n k2 Pole kx, 0.1\n xout a(k1 + k2)\nendop\n",
+                  "k1 line -0.5, 0.05, 0.9\nout Test(k1)"});
+}
+
+TEST(JitInline, InstancesUsedAgainAfterARedefinition) {
+    for (const char *pole : {onePole, onePoleByReference}) {
+        std::string second = pole;
+        second.replace(second.find("kx - ks"), 7, "kx + ks");
+        Program program{std::string(pole) + "opcode Test,a,k\n kx xin\n k1 Pole kx, 0.1\n xout a(k1)\nendop\n",
+                        "k1 line -0.5, 0.05, 0.9\nout Test(k1)", "i1 0 0.004\ni1 0.016 0.004\ni1 0.032 0.004\n"};
+        program.step = [=](CSOUND *cs, int block) {
+            if (block == 8 || block == 18)
+                EXPECT_EQ(0, csoundCompileOrc(cs, block == 8 ? second.c_str() : pole, 0));
+        };
+        checkInlined(program);
+    }
+}
+
+TEST(JitInline, WhatInitReadsOfTheLastBlock) {
+    const std::string inner = "opcode Inner(kz:k):k\n iz:i = i(kz)\n kr:k = kz*0.5 + iz\n xout kr\nendop\n";
+    for (const char *udo : {"opcode Odd,k,k\n kx xin\n kt = kx*2\n i0 = i(kt)\n xout kt*0.5 + i0\nendop\n",
+                            "opcode Odd,k,k\n kx xin\n i0 = i(kx)\n xout kx*0.5 + i0\nendop\n",
+                            "opcode Odd,k,k\n kx xin\n kt = kx*2\n kz Inner kt\n xout kz\nendop\n",
+                            "opcode Odd,k,k\n kx xin\n kz Inner kx\n xout kz\nendop\n",
+                            "opcode Odd(kx:k):k\n i0:i = i(kx)\n kt:k = kx*0.5 + i0\n xout kt\nendop\n"})
+        for (const char *rate : {"", " setksmps 1\n"})
+            checkInlined({inner + udo + "opcode Test,a,k\n" + rate + " kx xin\n k2 = kx*0.9\n k1 Odd k2\n k2 = k2*0.7\n xout a(k1)\nendop\n",
+                          "k1 line -0.5, 0.05, 0.9\nkt metro 200\nif kt == 1 then\n reinit again\nendif\n"
+                          "again:\na1 Test k1\nrireturn\nout a1"});
+}
+
+TEST(JitInline, WhatInitReadsOfTheLastNote) {
+    // A variable that nothing has set yet has what the last note with the same instance
+    // left there. By copy, init gives that to a caller's variable that is not k-rate,
+    // which one that takes its arguments by reference can pass on.
+    const std::string inner = "opcode Inner(kz:k):k\n iz:i = i(kz)\n kr1:k = kz*0.5 + iz\n xout kr1\nendop\n";
+    for (const char *old : {"opcode Old,k,k\n kx xin\n kx += 0.1\n xout kx\nendop\n",
+                            "opcode Old,k,k\n kx xin\n xout kx*0.5 + 0.3\nendop\n",
+                            "opcode Old,k,k\n kx xin\n ky = kx + 1\n kz = ky*0.5\n xout kz\nendop\n",
+                            "opcode Old,k,k\n kx xin\n ky = kx + 1\n xout kx\nendop\n",
+                            "opcode Old,k,k\n kx xin\n kz Inner kx*2\n xout kz\nendop\n",
+                            "opcode Old(kx:k):k\n setksmps 1\n ky:k = kx + 0.1\n xout ky\nendop\n"})
+        for (const char *rate : {"", " setksmps 1\n"})
+            for (const char *passed : {"p4", "i1", "k2", "gk1"})
+                for (int ksmps : {1, 32}) {
+                    Program program{"gk1 init 0.1\n" + inner + old + "opcode Test(kx:k, ky:k):k\n" + rate +
+                                        " i1:i = p4*0.5\n kx Old ky\n kz:k = kx + i1\n xout kz\nendop\n",
+                                    std::string("i1 = p4\nk1 line -0.5, 0.05, 0.9\nk2 = k1\nk3 Test ") + passed +
+                                        ", k1\nk4 Test " + passed + ", k3\nout a(k3 + k4 + p4)",
+                                    "i1 0 0.004 0.4\ni1 0.01 0.004 0.5\ni1 0.02 0.004 0.6\ni1 0.022 0.004 0.7\n"};
+                    program.ksmps = ksmps;
+                    program.blocks = 1500 / ksmps;
+                    SCOPED_TRACE(program.udo + program.body);
+                    checkInlined(program, EITHER, "Test", false);
+                    if (testing::Test::HasFailure()) return;
+                }
+}
+
+TEST(JitInline, SamplesOutsideTheNote) {
+    // instrument 2 hears what a note leaves in the rest of its first and last block
+    for (bool byReference : {false, true})
+        for (const char *work : {"ax += 0.1", "ax = ax*0.5", "ax = ax + 1\n ax *= 0.3", "ay = ax\n ay += 0.2\n ax = ay",
+                                 "ay = ax*0.5\n ay += ax\n ax += ay"})
+            for (const char *use : {" a1 += 0.05\n gaBus Keep a1\n", " a2 Keep a1\n a1 Keep a2\n gaBus Keep a1\n",
+                                    " a1 Keep a1\n gaBus = a1\n gaBus += 0.1\n", " a2 = a1\n gaBus Keep a2\n a1 Keep gaBus\n gaBus += a1\n"}) {
+                Program program;
+                program.bare = true;
+                program.udo = std::string("gaBus init 0\n") +
+                    (byReference ? "opcode Keep(ax:a):a\n ay:a init 0.4\n ar:a init 0.2\n " : "opcode Keep,a,a\n ax xin\n ay init 0.4\n ar init 0.2\n ") +
+                    work + (byReference ? "\n ar = ar + ax\n ar = ar*0.5" : "\n ar += ax\n ar *= 0.5") + "\n xout ar\nendop\nopcode Test,0,0\n a1 init 0.3\n a2 init 0.7\n" + use +
+                    "endop\ninstr 1\n Test\nendin\ninstr 2\nout gaBus\ngaBus = 0.25\nendin\n";
+                program.score = "i2 0 0.1\ni1 0.00171 0.0123\ni1 0.0202 0.0004\ni1 0.0304 0.00001\n";
+                program.options = "--sample-accurate";
+                SCOPED_TRACE(program.udo);
+                // += on what may be another's variable takes a lock, so it stays an opcode
+                checkInlined(program, byReference && (strstr(work, "ax +=") || strstr(work, "ax *=")) ? EITHER : INLINED, "Test",
+                             !strcmp(work, "ax = ax*0.5"));
+                if (testing::Test::HasFailure()) return;
+            }
+}
+
+TEST(JitInline, SamplesOutsideTheNoteOfALocalVariable) {
+    for (const char *work : {"ay = ax*0.5", "ay = ax + 0.1", "ay = -ax", "ay = ax", "ay = ax*kx\n ay = ay + 1"})
+        for (const char *use : {"gaBus Keep a1", "a2 Keep a1\n gaBus = a2", "a2 Keep a1\n gaBus Keep a2",
+                                "a1 Keep a1\n a2 Keep a1\n gaBus = a1 + a2"}) {
+            Program program;
+            program.bare = true;
+            program.udo = std::string("gaBus init 0\nopcode Keep,a,a\n ax xin\n ay init 0.4\n kx init 0.3\n ") + work +
+                "\n xout ay\nendop\nopcode Test,0,0\n a1 init 0.3\n a2 init 0.7\n a1 = a1*0.9 + 0.1\n " + use +
+                "\nendop\ninstr 1\n Test\nendin\ninstr 2\nout gaBus\ngaBus = 0.25\nendin\n";
+            program.score = "i2 0 0.1\ni1 0.00171 0.0123\ni1 0.0202 0.0004\n";
+            program.options = "--sample-accurate";
+            SCOPED_TRACE(program.udo);
+            checkInlined(program, INLINED, "Test", false);
+            if (testing::Test::HasFailure()) return;
+        }
+}
+
+TEST(JitInline, BlocksWithNoSampleOfTheNote) {
+    for (int ksmps : {1, 3, 32})
+    for (const char *head : {"opcode Count,k,k\n kx xin\n", "opcode Count(kx:k):k\n"}) {
+        Program program;
+        program.ksmps = ksmps;
+        program.blocks = 2000 / ksmps;
+        program.bare = true;
+        program.udo = std::string("gkSum init 0\n") + head + " gkSum = gkSum + kx\n kres = gkSum*0.5\n xout kres\nendop\n"
+                      "opcode Test,k,k\n kx xin\n k1 Count kx\n xout k1\nendop\n"
+                      "instr 1\nk1 Test 0.01\nendin\ninstr 2\nout a(gkSum)\nendin\n";
+        program.score = "i2 0 0.1\n";
+        for (int i = 1; i < 40; ++i)
+            program.score += "i1 " + std::to_string(i * 0.0013) + " " + std::to_string(i % 5 * 0.000009) + "\n";
+        program.options = "--sample-accurate";
+        checkInlined(program);
+    }
+}
+
+TEST(JitInline, ArgumentsThatAreOneVariable) {
+    // The compiler can't know that a caller passes the same variable twice.
+    const std::string udo = std::string(onePole) +
+        "opcode Test(kx:k, ky:k):k\n kx Pole ky, 0.3\n kz:k Pole kx + ky, 0.2\n ky Pole kz*0.5, 0.1\n"
+        " kr1:k = kx + ky*0.5\n xout kr1\nendop\n";
+    checkInlined({udo, "k1 line -0.5, 0.05, 0.9\nk2 = k1*0.5\nk3 Test k1, k2\nout a(k3 + k1*0.1 + k2)"});
+    checkInlined({udo, "k1 line -0.5, 0.05, 0.9\nk3 Test k1, k1\nout a(k3 + k1*0.1)"}, REFUSED);
+    // It can change from call to call.
+    checkInlined({udo, "op:Opcode = create(Test)\nk1 line -0.5, 0.05, 0.9\nk2 = k1*0.5\nk3 init 0\n"
+                       "kn init 0\nkn += 1\nif kn % 3 == 1 then\n k3 = run(op, k1, k1)\nelse\n"
+                       " k3 = run(op, k2, k1)\nendif\nout a(k3 + k1*0.1 + k2)"});
+    // or that two outputs are one, or read what another has written
+    for (const char *call : {"gkA, k1 Two kin", "k1, gkA Two kin", "gkA, gkA Two kin", "k1, k1 Two kin"})
+        for (const char *results : {"kx, gkA", "gkA, kx", "gkA, gkA"})
+            checkInlinedEverywhere(std::string("gkA init 0.3\nopcode Two,kk,k\n kx xin\n kx = kx*0.5 + gkA*0.25\n xout ") +
+                                       results + "\nendop\n",
+                                   std::string(" ") + call + "\n k2 = gkA\n a2 = ain*k1", EITHER);
+}
+
+TEST(JitInline, StopsAndErrors) {
+    for (const char *pole : {onePole, onePoleByReference}) {
+        checkInlined({std::string(pole) + "opcode Test,a,k\n kx xin\n k1 Pole kx, 0.1\n if kx > 0.2 then\n"
+                          "  turnoff\n endif\n k2 Pole k1, 0.2\n xout a(k1 + k2)\nendop\n",
+                      "k1 line -0.5, 0.05, 0.9\nout Test(k1)", "i1 0 0.1\ni1 0.01 0.1\n"});
+        checkInlined({std::string(pole) + "opcode Test,a,k\n setksmps 1\n kx xin\n k1 Pole kx, 0.1\n kArr[] init 2\n"
+                          " kArr[kx > 0.2 ? 2 : 1] = k1\n k3 = kArr[kx > 0.3 ? 9 : 0]\n k2 Pole k1, 0.2\n"
+                          " xout a(k1 + k2)\nendop\n",
+                      "k1 line -0.5, 0.05, 0.9\nout Test(k1)", "i1 0 0.1\ni1 0.01 0.1\n"});
+    }
+}
+
+TEST(JitInline, CallsThatABlockDoesNotReach) {
+    // A note that lives on after turnoff runs nothing below it in that block. The
+    // calls there count one block less.
+    for (const char *pole : {onePole, onePoleByReference})
+        checkInlined({std::string(pole) + "opcode Test,a,k\n kx xin\n k1 Pole kx, 0.1\n xout a(k1)\nendop\n",
+                      "xtratim 0.05\nkn init 0\nkn += 1\nk1 line -0.5, 0.05, 0.9\na1 Test k1\n"
+                      "if kn == 5 then\n turnoff\nendif\nk2 Pole k1, 0.3\na2 Test k2\nout a1 + a2"});
+}
+
+TEST(JitInline, InitThatLeavesCallsOut) {
+    for (const char *pole : {onePole, onePoleByReference})
+        checkInlined({std::string(pole) + "opcode Test(kx:k, ky:k):k\n if i(kx) > 0.2 igoto past\n k1:k Pole ky, 0.1\npast:\n"
+                          " k2:k Pole k1 + kx, 0.2\n xout k2\nendop\n",
+                      "k1 line -0.5, 0.05, 0.9\nk2 = k1*0.5\nkt metro 200\nif kt == 1 then\n reinit again\nendif\n"
+                      "again:\nk3 Test k1, k2\nrireturn\nout a(k3)"});
+}
+
+TEST(JitInline, ThroughOpcodeObjects) {
+    for (const char *pole : {onePole, onePoleByReference}) {
+        Program program{std::string(pole) + "opcode Test(kx:k, kc:k):k\n k1:k Pole kx, kc\n k2:k Pole k1, kc\n"
+                                            " xout k2\nendop\n",
+                        "op:Opcode = create(Test)\nk1 line -0.5, 0.05, 0.9\nk2 = k1*0.5\nk3 init 0\n"
+                        "if k1 > 0 then\n k3 = run(op, k1, k2)\nelse\n k3 = run(op, k2, k1)\nendif\nout a(k3)"};
+        checkInlined(program);
+    }
+}
+
+TEST(JitInline, SeveralNotesTogether) {
+    for (const char *pole : {onePole, onePoleByReference}) {
+        const std::string udo = std::string(pole) +
+            "opcode Test,a,akk\n setksmps 1\n ax,kc,kq xin\n k1 Pole k(ax), kc\n if k1 > kq*0.3 then\n"
+            "  k1 Pole k1*0.5, 0.2\n endif\n k2 Pole k1, kc\n xout a(k1 + k2)\nendop\n";
+        for (int count : {1, 2, 3, 7, 15, 23}) {
+            SCOPED_TRACE(count);
+            Program program{udo, voiceBody, notes(count)};
+            program.blocks = 12;
+            checkInlined(program);
+            if (count > 1 && runsNotesTogether) {
+                render(program, JIT_INLINING, [](CSOUND *cs) { watchInlined(cs, "Test"); });
+                EXPECT_GT(runsTogether(), 0);
+            }
+        }
+        checkInlined({udo, voiceBody, notes(12, 0.0031, 0.0177), "--sample-accurate"});
+        checkInlined({udo, voiceBody, notes(2), "-j3"}); // more would mix in any order
+        // one of them is defined again
+        std::string second = pole;
+        second.replace(second.find("kx - ks"), 7, "kx + ks");
+        Program program{udo, voiceBody, notes(5)};
+        program.step = [&](CSOUND *cs, int block) {
+            if (block == 5) {
+                EXPECT_EQ(0, csoundCompileOrc(cs, second.c_str(), 0));
+                csoundEventString(cs, notes(4, 0.001, 0.02).c_str(), 0);
+            }
+        };
+        checkInlined(program);
+        // or as something that can only be called. The interpreter crashes when one that
+        // takes its arguments by reference changes this much while notes play.
+        if (pole == onePoleByReference) continue;
+        second.replace(second.find("kx + ks"), 7, "kx - tablei:k(ks, giSine, 1)");
+        program.udo = "giSine ftgen 1, 0, 64, 10, 1\n" + udo;
+        program.step = [&](CSOUND *cs, int block) {
+            if (block == 5 || block == 15) {
+                EXPECT_EQ(0, csoundCompileOrc(cs, block == 5 ? second.c_str() : pole, 0));
+                csoundEventString(cs, notes(4, 0.001, 0.02).c_str(), 0);
+            }
+        };
+        checkInlined(program);
+        // or as something that notes hear from each other, so their order matters
+        second = "gkLast init 0\nopcode Pole,k,kk\n kx,kc xin\n ks init 0\n ks = ks + (kx - gkLast)*kc\n"
+                 " gkLast = gkLast*0.5 + ks\n xout ks\nendop\n";
+        program.body = "a1 oscili 0.4, 300 + p4*50\na2 Test a1, 0.1, 0.3\na3 Test a2, 0.2, 0.4\nout a2 + a3";
+        checkInlined(program);
+    }
+}
+
+TEST(JitInline, RunsTheOriginalUnderTheDebugger) {
+    Program program{std::string(onePole) + "opcode Test,a,k\n kx xin\n k1 Pole kx, 0.1\n xout a(k1)\nendop\n",
+                    "k1 line -0.5, 0.05, 0.9\nout Test(k1)"};
+    program.step = [](CSOUND *cs, int block) {
+        if (block == 10) csoundDebuggerInit(cs);
+        if (block == 20) csoundDebuggerClean(cs);
+    };
+    checkInlined(program);
+}
+
+// UDOs that call each other with whatever is at hand: the same variable twice, in and
+// out, globals, constants, inside branches and loops.
+class RandomUdos {
+    std::mt19937 random;
+    struct Udo { std::string name, in, out; };
+    std::vector<Udo> udos;
+    bool globals;
+    int serial = 0;
+    int pick(int n) { return static_cast<int>(random() % n); }
+    std::string of(const std::vector<std::string> &from) { return from[pick(from.size())]; }
+    std::string number() { return of({"0.5", "-0.25", "1", "0.125", "0.9", "-1.5"}); }
+
+    struct Scope {
+        std::vector<std::string> k, a, i, written;
+        bool opcodes, blocks;
+    };
+    std::string reading(const Scope &s) {
+        const int from = pick(12);
+        if (from == 0) return "p4";
+        if (from == 1) return of(s.i);
+        if (from == 2) return number();
+        if (from == 3 && globals) return "gk1";
+        return of(s.k);
+    }
+    std::string sound(const Scope &s) { return globals && !pick(9) ? "ga1" : of(s.a); }
+    std::string expression(const Scope &s) {
+        const std::string x = reading(s), y = reading(s);
+        switch (pick(14)) {
+        case 0: return "(" + x + " + " + y + ")*0.5";
+        case 1: return x + "*" + y;
+        case 2: return "sin(" + x + ")*" + y;
+        case 3: return "(" + x + " > " + y + " ? " + x + " : " + reading(s) + ")";
+        case 4: return x + "/(abs(" + y + ") + 1)";
+        case 5: return "floor(" + x + "*3)*0.25";
+        case 6: return "k(" + of(s.a) + ")*0.5 + " + x + "*0.5";
+        case 7: return "2^(" + x + ")*0.3";
+        case 8: return "tanh(" + x + " - " + y + ")";
+        case 9: return x;
+        case 10: return "frac(" + x + ") + " + y + "*0.1";
+        default: return x + "*0.6 - " + y + "*0.3";
+        }
+    }
+    std::string wrapped(const std::string &to) { // so that nothing grows, or stays NaN
+        return " " + to + " = (abs(" + to + ") < 2 ? " + to + " : 0.3)\n";
+    }
+    std::string call(const Scope &s, const std::string &indent) {
+        const Udo &udo = udos[pick(udos.size())];
+        std::ostringstream text;
+        std::string bounds;
+        std::vector<std::string> used;
+        text << indent;
+        for (size_t i = 0; i < udo.out.size(); ++i) {
+            std::string to;
+            do to = udo.out[i] == 'a' ? sound(s)
+                    : globals && !pick(8) ? "gk1" : of(s.k);
+            while (std::count(used.begin(), used.end(), to) && pick(20));
+            used.push_back(to);
+            text << (i ? ", " : "") << to;
+            if (udo.out[i] == 'k') bounds += indent + wrapped(to);
+        }
+        text << " " << udo.name << " ";
+        for (size_t i = 0; i < udo.in.size(); ++i)
+            text << (i ? ", " : "")
+                 << (udo.in[i] == 'a' ? sound(s)
+                     : udo.in[i] == 'i' ? of({of(s.i), number(), "p4"})
+                     : pick(3) ? of(s.k) : reading(s));
+        return text.str() + "\n" + bounds;
+    }
+    std::string audio(const Scope &s) {
+        const std::string to = sound(s), x = sound(s), y = of(s.a);
+        switch (pick(6)) {
+        case 0: return " " + to + " = (" + x + " + " + y + ")*0.4\n";
+        case 5: if (to != "ga1") return " " + to + " += " + x + "*0.3\n " + to + " *= 0.4\n"; [[fallthrough]];
+        case 1: return " " + to + " = " + x + "*" + y + "*0.4\n";
+        case 2: return " " + to + " = " + x + "*" + of(s.k) + "*0.4 - 0.1\n";
+        case 3: return " " + to + " = a(" + of(s.k) + ")*0.5\n";
+        default: return " " + to + " = " + x + "\n";
+        }
+    }
+    std::string statement(Scope &s, int depth) {
+        const std::string to = globals && !pick(9) ? "gk1" : of(s.k);
+        const std::string id = std::to_string(++serial);
+        switch (pick(depth > 0 ? 12 : 9)) {
+        case 0: case 1: return audio(s);
+        case 2: case 3: case 4: if (!udos.empty()) return call(s, " "); [[fallthrough]];
+        case 5: case 6: return " " + to + " = " + expression(s) + "\n" + wrapped(to);
+        case 7:
+            if (s.opcodes) {
+                const std::string from = of(s.k);
+                return pick(2) ? " " + to + " portk " + from + ", 0.001\n" + wrapped(to)
+                               : " " + of(s.a) + " tone " + of(s.a) + ", 900\n";
+            }
+            return " " + of(s.k) + " += " + reading(s) + "*0.1\n" + wrapped(of(s.k));
+        case 8: return " " + of(s.a) + " *= " + number() + "*0.6\n";
+        case 9: {
+            std::string text = " if " + reading(s) + of({" > ", " < ", " >= "}) + reading(s) + " then\n" +
+                               statement(s, depth - 1);
+            if (pick(2)) text += " else\n" + statement(s, depth - 1);
+            return text + " endif\n";
+        }
+        case 10:
+            return " kn" + id + " = 0\n while kn" + id + " < " + std::to_string(1 + pick(3)) + " do\n" +
+                   statement(s, depth - 1) + " kn" + id + " += 1\n od\n";
+        default:
+            return " if " + reading(s) + " > " + number() + " kgoto skip" + id + "\n" +
+                   statement(s, depth - 1) + "skip" + id + ":\n";
+        }
+    }
+    std::string locals(Scope &s, bool declared) {
+        std::string text;
+        for (const char *name : {"k1", "k2", "k3"}) {
+            if (pick(5)) text += std::string(" ") + name + (declared ? ":k" : "") + " init " + number() + "\n";
+            else text += std::string(" ") + name + (declared ? ":k" : "") + " = " + number() + "\n";
+            s.k.push_back(name);
+        }
+        for (const char *name : {"a1", "a2"}) {
+            text += std::string(" ") + name + (declared ? ":a" : "") + " init " + (pick(2) ? "0" : "0.1") + "\n";
+            s.a.push_back(name);
+        }
+        text += std::string(" i1") + (declared ? ":i" : "") + " = " + (pick(3) ? "p4*0.5" : "i(" + of(s.k) + ")*0.5") + "\n";
+        s.i.push_back("i1");
+        return text;
+    }
+    std::string results(const Scope &s, const std::string &out) {
+        std::string text = " xout ";
+        for (size_t i = 0; i < out.size(); ++i)
+            text += (i ? ", " : "") + (out[i] == 'a' ? of(s.a) : pick(6) ? of(s.k) : expression(s));
+        return text + "\nendop\n";
+    }
+    std::string types(int count, const std::string &from) {
+        std::string text;
+        for (int i = 0; i < count; ++i) text += from[pick(from.size())];
+        return text;
+    }
+
+public:
+    RandomUdos(unsigned seed, bool globals) : random(seed), globals(globals) {}
+    std::string text(const std::string &rate, bool instrument) {
+        std::string text = "gk1 init 0.2\nga1 init 0.1\n";
+        for (int n = 0, count = 1 + pick(4); n < count; ++n) {
+            Udo udo{"U" + std::to_string(n), types(1 + pick(4), "kkkaaai"), types(1 + pick(3), "kka")};
+            Scope s{{}, {}, {}, {}, pick(25) == 0, false};
+            const bool declared = pick(2);
+            std::string head = "opcode " + udo.name, names;
+            for (size_t i = 0; i < udo.in.size(); ++i) {
+                const std::string name = std::string(1, udo.in[i]) + "x" + std::to_string(i);
+                (udo.in[i] == 'a' ? s.a : udo.in[i] == 'k' ? s.k : s.i).push_back(name);
+                names += (i ? ", " : "") + name + (declared ? std::string(":") + udo.in[i] : "");
+            }
+            if (declared) {
+                head += "(" + names + "):(";
+                for (size_t i = 0; i < udo.out.size(); ++i) head += (i ? "," : "") + std::string(1, udo.out[i]);
+                head += ")\n";
+            } else {
+                head += "," + udo.out + "," + udo.in + "\n";
+            }
+            if (rate == " setksmps 1\n" && !pick(3)) head += rate;
+            if (!declared) head += " " + names + " xin\n";
+            text += head + locals(s, declared);
+            for (int i = 0, lines = 1 + pick(5); i < lines; ++i) text += statement(s, 2);
+            text += results(s, udo.out);
+            udos.push_back(udo);
+        }
+        Scope s{{"kin"}, {"ain"}, {}, {}, pick(3) == 0, false};
+        std::string body = locals(s, false);
+        for (int i = 0, lines = 2 + pick(5); i < lines; ++i) body += pick(2) ? call(s, " ") : statement(s, 2);
+        body += " a3 = (a1 + a2)*0.3 + ain*0.1\n k4 = (k1 + k2 + k3)*0.2\n";
+        const std::string sources = " ain oscili 0.5, 330\n kin line -0.9, 0.02, 0.9\n";
+        // it hears what notes leave outside their own samples
+        const std::string listener = "instr 2\n outs ga1, a(gk1)\n ga1 = 0.2\nendin\n";
+        const bool again = pick(4) == 0;
+        if (instrument)
+            return text + "instr 1\n" + rate + sources + body + " outs a3, a(k4)\nendin\n" + listener;
+        const bool declared = pick(2);
+        return text + (declared ? "opcode Test(ain:a, kin:k):(a,k)\n" + rate
+                                : "opcode Test,ak,ak\n" + rate + " ain,kin xin\n") +
+               body + " xout a3, k4\nendop\ninstr 1\n" + sources +
+               (again ? " kt metro 300\n if kt == 1 then\n  reinit again\n endif\nagain:\n" : "") +
+               " ain, kin Test ain, kin\n" + (again ? " rireturn\n" : "") + " outs ain, a(kin)\nendin\n" + listener;
+    }
+};
+
+class JitInlineRandom : public testing::TestWithParam<int> {};
+TEST_P(JitInlineRandom, SameSamples) {
+    int ran = 0, voices = 0, codes = 0;
+    const int programs = 60;
+    for (int i = 0; i < programs; ++i) {
+        const unsigned seed = 90000 + GetParam() * 1000 + i;
+        const char *rates[] = {" setksmps 1\n", "", " setksmps 1\n", " setksmps 8\n"};
+        const int sizes[] = {64, 10, 33, 1};
+        const bool threads = i % 7 == 6, instrument = i % 5 == 4;
+        Program program;
+        program.udo = RandomUdos(seed, !threads && i % 3 == 0).text(rates[i % 4], instrument);
+        program.bare = true;
+        program.clocks = true;
+        program.channels = 2;
+        program.ksmps = i % 4 == 3 ? 64 : sizes[i / 4 % 4];
+        program.blocks = 800 / program.ksmps;
+        program.score = "i1 0.00031 0.01 0.4\ni1 0.0021 0.0073 -0.3\ni1 0.0105 0.00004 0.7\n"
+                        "i1 0.004 0.02 0.2\ni1 0.004 0.02 0.9\n"
+                        // these get instances that others have left
+                        "i1 0.0111 0.0014 0.6\ni1 0.0113 0.003 -0.8\ni1 0.0131 0.02 0.35\n";
+        if (threads) // the order in which threads mix three notes varies
+            program.score = "i1 0.00031 0.01 0.4\ni1 0.0021 0.0073 0.3\n";
+        else if (i % 3 == 0)
+            program.score += "i2 0 0.1\n";
+        program.options = threads ? "-j2" : i % 5 ? "--sample-accurate" : "";
+        const char *name = instrument ? "1" : "Test";
+        SCOPED_TRACE("seed " + std::to_string(seed) + " ksmps " + std::to_string(program.ksmps) + " " +
+                     program.options + "\n" + program.udo);
+        const auto expected = render(program, JIT_OFF);
+        expectSame(expected, render(program, JIT_INLINING));
+        expectSame(expected, render(program, JIT_INLINING, [&](CSOUND *cs) {
+            watchInlined(cs, name);
+            const JIT_TEMPLATE *jit = jitCode(cs, name);
+            for (int shape = 0; jit && shape < JIT_SHAPES; ++shape)
+                codes += jit->shapes[shape].inlined != nullptr;
+        }));
+        ran += allInlinedRuns() + runsTogether() > 0;
+        voices += runsTogether() > 0;
+        if (testing::Test::HasFailure()) return;
+        Alternation turns{name, {}, program.blocks - 1};
+        program.step = [&](CSOUND *cs, int block) { turns.step(cs, block); };
+        expectSame(expected, render(program, JIT_INLINING));
+        if (testing::Test::HasFailure()) return;
+    }
+    RecordProperty("ran", ran);
+    printf("%d programs ran inlined code, %d for voices together, %d pieces of code\n", ran, voices, codes);
+    EXPECT_GT(ran, programs / 3);
+    RecordProperty("voices", voices); // SeveralNotesTogether makes sure of these
+}
+INSTANTIATE_TEST_SUITE_P(Seeds, JitInlineRandom, testing::Range(1, 9));
 
 // 2 ^ k has code of its own for whole numbers from -512 to 512, and calls pow() for
 // the rest. Notes that run together get different exponents.

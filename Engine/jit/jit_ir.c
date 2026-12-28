@@ -226,15 +226,50 @@ static int32_t constant_value(CSOUND *csound, JIR *ir, cs_float number) {
   return value;
 }
 
+/* The number of a new base. The first, 0, is lclbas. */
+static int32_t add_base(CSOUND *csound, JIR *ir, JIT_BASE_KIND kind,
+                        int32_t from, int32_t offset) {
+  if (ir->baseCount == 0)
+    ir->baseCount = 1;
+  ir->bases = grow(csound, ir->bases, ir->baseCount, &ir->baseSpace,
+                   sizeof(JIT_BASE));
+  if (ir->baseCount > JIT_MAX_BASES) {
+    jit_ir_reject(ir, "it inlines too much");
+    return 0;
+  }
+  ir->bases[ir->baseCount] =
+      (JIT_BASE){.kind = kind, .from = from, .offset = offset};
+  return ir->baseCount++;
+}
+
+/* Put a value at this offset in the memory of the body it belongs to. */
+static void place_value(CSOUND *csound, JIR *ir, int32_t value,
+                        int32_t offset) {
+  enum { REACH = 4096 * 4 }; /* of one load of any type, in all backends */
+  int32_t base = ir->base, start = offset - offset % REACH;
+  if (base != 0 && start > 0) {
+    base = 1;
+    while (base < ir->baseCount && (ir->bases[base].kind != JIT_BASE_OFFSET ||
+                                    ir->bases[base].from != ir->base ||
+                                    ir->bases[base].offset != start))
+      base++;
+    if (base == ir->baseCount)
+      base = add_base(csound, ir, JIT_BASE_OFFSET, ir->base, start);
+    offset -= start;
+  }
+  ir->values[value].base = base;
+  ir->values[value].offset = offset;
+}
+
 /* A place at a fixed offset from lclbas. */
 static int32_t memory_value(CSOUND *csound, JIR *ir, int32_t offset,
                             int32_t isBool, const char *name) {
   for (int32_t i = 0; i < ir->valueCount; i++)
     if (ir->values[i].kind == JIR_MEMORY && !ir->values[i].shared &&
-        ir->values[i].offset == offset)
+        ir->values[i].offset == offset && ir->values[i].base == ir->base)
       return i;
   int32_t value = add_value(csound, ir, JIR_MEMORY, isBool, name);
-  ir->values[value].offset = offset;
+  place_value(csound, ir, value, offset);
   return value;
 }
 
@@ -253,15 +288,39 @@ static JIR_NAME *find_name(JIR *ir, const void *key) {
   return &ir->names[at];
 }
 
-static void count_names(JIR *ir, const ARG *arg, int32_t io, int32_t outside) {
+/* How an opcode uses its arguments */
+enum { READS = 0, WRITES = 1, REFERS = 2 };
+
+static void count_names(JIR *ir, const ARG *arg, int32_t io, int32_t outside,
+                        int32_t written, int32_t initial, int32_t counts) {
   for (; arg != NULL; arg = arg->next)
     if ((arg->type == ARG_LOCAL || arg->type == ARG_GLOBAL) &&
         arg->argPtr != NULL) {
       JIR_NAME *name = find_name(ir, arg->argPtr);
-      name->count++;
+      name->count += counts;
       name->io |= io;
       name->outside |= outside;
+      name->written |= written;
+      name->initial |= initial;
     }
+}
+
+/* Whether the init pass can read the inputs of an opcode, or later through a
+   pointer that it leaves. */
+static int32_t reads_at_init(const JIR *ir, const TEXT *op) {
+  const OENTRY *entry = op->oentry;
+  const OPCODINFO *udo = entry->useropinfo;
+  if (!strcmp(entry->opname, "xin"))
+    return 0;
+  if (!strcmp(entry->opname, "xout"))
+    udo = ir->instr->opcode_info;
+  else if (udo == NULL)
+    return entry->init != NULL || entry->perf == NULL;
+  else if (udo->newStyle)
+    return 1; /* its body can have the variable itself */
+  /* these take what is k at init too if its type is K */
+  return udo == NULL || strchr(udo->intypes, 'K') != NULL ||
+         strchr(udo->outtypes, 'K') != NULL;
 }
 
 /* Note how often the body names each variable, and which ones xin and xout
@@ -280,12 +339,30 @@ static void collect_names(CSOUND *csound, JIR *ir, int32_t from, int32_t to) {
   ir->names = csound->Calloc(csound, size * sizeof(JIR_NAME));
   ir->nameMask = size - 1;
   for (const OPTXT *op = ir->instr->nxtop; op != NULL; op = op->nxtop, at++) {
+    const OPCODINFO *udo = op->t.oentry->useropinfo;
     int32_t outside = at < from || at >= to;
-    int32_t io = !strcmp(op->t.oentry->opname, "xin") ||
-                 !strcmp(op->t.oentry->opname, "xout");
-    count_names(ir, op->t.inArgs, io, outside);
-    count_names(ir, op->t.outArgs, io, outside);
+    int32_t xin = !strcmp(op->t.oentry->opname, "xin");
+    int32_t io = xin || !strcmp(op->t.oentry->opname, "xout");
+    count_names(ir, op->t.inArgs, io, outside,
+                udo != NULL && udo->newStyle ? REFERS : READS,
+                reads_at_init(ir, &op->t), 1);
+    /* What only the init pass writes in an inlined body doesn't count, as the
+       names are there to tell who reads a variable. */
+    count_names(ir, op->t.outArgs, io, outside, xin ? READS : WRITES, 0,
+                ir->depth == 0 || io || op->t.oentry->perf != NULL);
   }
+}
+
+/* A binding for the pointer at slot. Its own leader is -1 here. */
+static void add_binding(CSOUND *csound, JIR *ir, int32_t slot, int32_t base,
+                        int32_t offset, int32_t leader) {
+  ir->bindings = grow(csound, ir->bindings, ir->bindingCount,
+                      &ir->bindingSpace, sizeof(JIT_BINDING));
+  ir->bindings[ir->bindingCount] = (JIT_BINDING){
+      .slot = slot, .offset = offset,
+      .leader = leader < 0 ? ir->bindingCount : leader,
+      .slotBase = ir->base, .base = base};
+  ir->bindingCount++;
 }
 
 /* Record that the pointer at slot leads to this value. Each slot is bound
@@ -295,19 +372,24 @@ static void bind_value(CSOUND *csound, JIR *ir, int32_t value, int32_t slot) {
   if (v->shared && v->slot < 0) {
     v->slot = slot;
     v->leader = ir->bindingCount;
+    if (ir->base != 0)
+      v->base = add_base(csound, ir, JIT_BASE_POINTER, ir->base, slot);
   }
-  ir->bindings = grow(csound, ir->bindings, ir->bindingCount,
-                      &ir->bindingSpace, sizeof(JIT_BINDING));
-  ir->bindings[ir->bindingCount] = (JIT_BINDING){
-      slot, v->shared ? -1 : v->offset,
-      v->shared ? v->leader : ir->bindingCount, 0};
-  ir->bindingCount++;
+  add_binding(csound, ir, slot, v->shared ? 0 : v->base,
+              v->shared ? -1 : v->offset, v->shared ? v->leader : -1);
 }
+
+/* How the pointers to a variable of an inlined body are bound, if its value is
+   the caller's. */
+enum { NOT_REPLACED, BY_REFERENCE, BY_LEADER, BY_COPY };
 
 /* Whether other names or instances can reach the storage of a variable. */
 static int32_t is_shared(JIR *ir, const ARG *arg) {
-  return arg->type != ARG_LOCAL ||
-         (ir->byReference && find_name(ir, arg->argPtr)->io);
+  if (arg->type != ARG_LOCAL)
+    return 1;
+  const JIR_NAME *name = find_name(ir, arg->argPtr);
+  return name->replaced ? ir->values[name->value].shared
+                        : ir->byReference && name->io;
 }
 
 /* The value an argument names, or -1 if it is not a scalar, audio or a finite
@@ -343,19 +425,36 @@ static int32_t argument_value(CSOUND *csound, JIR *ir, const ARG *arg,
     return -1;
   }
   JIR_NAME *name = find_name(ir, key);
+  /* Each body has its own names, but one global is one variable. */
+  for (int32_t i = 0; ir->inlining != NULL && arg->type == ARG_GLOBAL &&
+                      name->value < 0 && i < ir->valueCount; i++)
+    if (ir->values[i].global == key) {
+      name->value = i;
+      ir->values[i].names += name->count;
+    }
   int32_t value = name->value;
   if (value < 0) {
     int32_t shared = is_shared(ir, arg);
     name->value = value = add_value(csound, ir, audio ? JIR_AUDIO : JIR_MEMORY, isBool,
                       var != NULL ? var->varName : "(p-field)");
     ir->values[value].names = name->count;
-    ir->values[value].output = name->outside;
-    ir->values[value].io = name->io;
+    ir->values[value].output = name->outside || name->initial;
+    ir->values[value].io = name->io && ir->depth == 0;
     ir->values[value].shared = shared;
+    ir->values[value].global = arg->type == ARG_GLOBAL ? key : NULL;
+    ir->values[value].local = ir->depth > 0 && !shared && !name->initial;
     if (!shared)
-      ir->values[value].offset = var->memBlockIndex * (int32_t)sizeof(cs_float);
+      place_value(csound, ir, value,
+                  var->memBlockIndex * (int32_t)sizeof(cs_float));
   }
-  if (slot >= 0)
+  if (slot < 0)
+    return value;
+  if (name->replaced == BY_COPY) /* the body has a variable all the same */
+    add_binding(csound, ir, slot, ir->base,
+                var->memBlockIndex * (int32_t)sizeof(cs_float), -1);
+  else if (name->replaced == BY_LEADER)
+    add_binding(csound, ir, slot, 0, -1, name->leader);
+  else
     bind_value(csound, ir, value, slot);
   return value;
 }
@@ -391,11 +490,65 @@ static int32_t find_label(const INSTRTXT *instr, const char *name) {
   return -1;
 }
 
+/* Whether a loop of the pending audio ops has to store what they write to this
+   variable. It doesn't for a compiler temporary, or one that only an inlined
+   body reads, if nothing outside the loop names it. */
+static int32_t is_stored(const JIR *ir, int32_t value) {
+  const JIR_VALUE *dst = &ir->values[value];
+  int32_t names = 0, first = 0, keeps = 1;
+  if ((dst->name[0] != '#' && !dst->local) || dst->shared)
+    return 1;
+  for (int32_t j = 0; j < ir->pendingCount; j++) {
+    const JIR_AUDIO_OP *op = &ir->pending[j];
+    int32_t reads = (op->a == value) + (op->b == value);
+    if (first == 0 && (reads || op->dst == value))
+      first = reads ? -1 : 1;
+    if (op->clear == JIR_TAKE_EDGES && op->a == value && keeps)
+      return 1; /* its memory has the inactive samples */
+    if (op->dst == value)
+      keeps = op->clear == JIR_KEEP_EDGES;
+    names += reads + (op->dst == value);
+  }
+  return first < 0 || names != dst->names;
+}
+
+/* What op i of the pending ones does to the inactive samples of its result,
+   where some of them copy those. */
+static void emit_edges(CSOUND *csound, JIR *ir, int32_t i) {
+  const int32_t dst = ir->pending[i].dst;
+  int32_t clear = ir->pending[i].clear, from = ir->pending[i].a;
+  if (clear == JIR_KEEP_EDGES || !is_stored(ir, dst))
+    return;
+  /* what is not stored gets its inactive samples from an op in this loop */
+  for (int32_t at = i; clear == JIR_TAKE_EDGES && !is_stored(ir, from);) {
+    int32_t last = at - 1;
+    while (last >= 0 && ir->pending[last].dst != from) last--;
+    if (last < 0) {
+      jit_ir_reject(ir, "an audio variable has no first value");
+      return;
+    }
+    clear = ir->pending[last].clear;
+    from = ir->pending[last].a;
+    for (int32_t j = last + 1; clear == JIR_TAKE_EDGES && j < i; j++)
+      if (ir->pending[j].dst == from) {
+        jit_ir_reject(ir, "an audio variable changes after it was copied");
+        return;
+      }
+    at = last;
+  }
+  if (clear == JIR_ZERO_EDGES) {
+    emit(csound, ir, JIR_CLEAR_EDGES, JIR_BLOCK, -1, -1, -1, dst);
+  } else if (from != dst) {
+    emit(csound, ir, JIR_COPY_EDGES, JIR_BLOCK, -1, -1, -1, dst);
+    ir->code[ir->codeCount - 1].fixed[0] = from;
+  }
+}
+
 /* Emit the pending audio ops as one loop. They all work sample by sample on
    whole blocks, so running them together for each sample gives what running
    them one after another does. */
 static void flush_audio(CSOUND *csound, JIR *ir) {
-  int32_t count = ir->pendingCount, known = 0;
+  int32_t count = ir->pendingCount, known = 0, copies = 0;
   struct { int32_t value, temporary; } now[JIR_MAX_FUSED * 3];
   if (count == 0)
     return;
@@ -444,25 +597,19 @@ static void flush_audio(CSOUND *csound, JIR *ir) {
     now[k].temporary = result;
     known += k == known;
 
-    /* Store the last value it gets here, unless it is a compiler temporary
-       that nothing outside this loop names. */
-    int32_t names = 0, first = -1, last = -1;
-    for (int32_t j = 0; j < count; j++) {
-      const JIR_AUDIO_OP *other = &ir->pending[j];
-      int32_t reads = (other->a == op->dst) + (other->b == op->dst);
-      if (first < 0 && (reads || other->dst == op->dst))
-        first = reads ? count : j;
-      if (other->dst == op->dst) last = j;
-      names += reads + (other->dst == op->dst);
-    }
-    const JIR_VALUE *dst = &ir->values[op->dst];
-    if (last == i && (dst->name[0] != '#' || dst->shared || first == count ||
-                      names != dst->names))
+    /* Store the last value it gets here. */
+    int32_t last = i;
+    for (int32_t j = i + 1; j < count; j++)
+      if (ir->pending[j].dst == op->dst) last = j;
+    if (last == i && is_stored(ir, op->dst))
       emit(csound, ir, JIR_STORE_AUDIO, JIR_SAMPLE, -1, result, -1, op->dst);
+    copies |= op->clear == JIR_TAKE_EDGES;
   }
   emit(csound, ir, JIR_LOOP_END, JIR_SAMPLE, -1, -1, -1, -1);
   int32_t end = ir->codeCount;
-  for (int32_t i = end - 1; ir->code[i].op != JIR_LOOP_BEGIN; i--) {
+  for (int32_t i = 0; copies && i < count; i++)
+    emit_edges(csound, ir, i);
+  for (int32_t i = end - 1; !copies && ir->code[i].op != JIR_LOOP_BEGIN; i--) {
     int32_t clear = 0;
     if (ir->code[i].op != JIR_STORE_AUDIO)
       continue;
@@ -639,7 +786,7 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
     if (label < 0)
       return 0;
     flush_audio(csound, ir);
-    emit(csound, ir, code, JIR_BLOCK, -1, x, -1, label);
+    emit(csound, ir, code, JIR_BLOCK, -1, x, -1, ir->firstLabel + label);
     return 1;
   }
 
@@ -717,6 +864,8 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
       emit(csound, ir, JIR_CHECK_DIVISOR, kernels[i].rate, -1, y, -1, -1);
     if (kernel == KERNEL_POWER && !is_never_zero(ir, x) &&
         !is_never_zero(ir, y)) {
+      if (ir->depth > 0) /* the opcode's errors need its instance */
+        return 0;
       before_failure(csound, ir);
       emit(csound, ir, JIR_CHECK_POWER, kernels[i].rate, -1, x, y,
            stateOffset);
@@ -753,8 +902,8 @@ static int32_t lower_array(CSOUND *csound, JIR *ir, const TEXT *op,
   const ARG *array = op->inArgs, *index, *value;
   JIR_INSTR in = {.rate = JIR_BLOCK, .dst = -1, .a = -1, .b = -1, .c = -1,
                   .arg = stateOffset, .fixed = {-1, -1}};
-  if ((!get && !set && perf != (SUBR)tablength) || array == NULL ||
-      array->structPath != NULL || array->argPtr == NULL ||
+  if (ir->depth > 0 || (!get && !set && perf != (SUBR)tablength) ||
+      array == NULL || array->structPath != NULL || array->argPtr == NULL ||
       (array->type != ARG_LOCAL && array->type != ARG_GLOBAL))
     return 0;
   const CS_VARIABLE *var = array->argPtr;
@@ -821,12 +970,7 @@ static int32_t lower_array(CSOUND *csound, JIR *ir, const TEXT *op,
   }
 
   /* All that this checks is that there is an array. */
-  ir->bindings = grow(csound, ir->bindings, ir->bindingCount,
-                      &ir->bindingSpace, sizeof(JIT_BINDING));
-  ir->bindings[ir->bindingCount] =
-      (JIT_BINDING){stateOffset + jit_ir_array_slot(in.op), -1,
-                    ir->bindingCount, 0};
-  ir->bindingCount++;
+  add_binding(csound, ir, stateOffset + jit_ir_array_slot(in.op), 0, -1, -1);
   if (in.op == JIR_ARRAY_GET_BLOCK || in.op == JIR_ARRAY_SET_BLOCK)
     flush_audio(csound, ir);
   else
@@ -845,7 +989,7 @@ static int32_t lower_sample(CSOUND *csound, JIR *ir, const TEXT *op,
                             int32_t stateOffset) {
   const JIR_OP code = jit_sample_access(csound, op);
   int32_t slot = stateOffset + (int32_t)sizeof(OPDS), known[3], count = 0;
-  if (code == JIR_CALL || ir->shape != JIT_ANY_BLOCK)
+  if (code == JIR_CALL || ir->shape != JIT_ANY_BLOCK || ir->depth > 0)
     return 0;
   /* a result, an index and the audio, or a number in place of the result */
   for (int32_t out = 1; out >= 0; out--)
@@ -892,6 +1036,8 @@ static int32_t expose(CSOUND *csound, JIR *ir, const ARG *arg) {
 /* Any other opcode runs as it does in the interpreter. */
 static int32_t lower_call(CSOUND *csound, JIR *ir, const TEXT *op,
                           int32_t stateOffset) {
+  if (ir->depth > 0)
+    return jit_ir_reject(ir, "%s can't be inlined", op->oentry->opname);
   /* the size of its block is not known until it is defined */
   if (op->oentry->flags & UNDEFINED)
     return jit_ir_reject(ir, "%s is not defined yet", op->oentry->opname);
@@ -991,6 +1137,426 @@ static int32_t lower_outputs(CSOUND *csound, JIR *ir, const OPCODINFO *info,
     arg = arg->next;
   }
   return 1;
+}
+
+static int32_t sets_rate(const char *name) {
+  return !strcmp(name, "setksmps") || !strcmp(name, "oversample") ||
+         !strcmp(name, "undersample");
+}
+
+/* What inlining needs to know of a body. */
+typedef struct {
+  const TEXT *xin, *xout;
+  int32_t xoutOffset; /* from lclbas, in bytes */
+  int32_t labels;
+  int32_t calls;      /* to UDOs, with those in their bodies */
+  int32_t runs;       /* it has opcodes that perform */
+  int32_t setsRate;
+} BODY;
+
+/* The opcode memory layout that instantiate() lays out after the locals. */
+static int32_t first_opcode(const INSTRTXT *instr) {
+  const CS_VAR_POOL *pool = instr->varPool;
+  return pool->poolSize + pool->varCount * CS_FLOAT_ALIGN(CS_VAR_TYPE_OFFSET);
+}
+
+/* Look over the body of a UDO. Returns 0 if it can't be inlined for sure, so
+   that it is not worth trying. */
+static int32_t examine_body(CSOUND *csound, const JIR *ir,
+                            const INSTRTXT *instr, int32_t depth, BODY *body) {
+  int32_t offset = first_opcode(instr);
+  memset(body, 0, sizeof(*body));
+  if (depth >= (int32_t)(sizeof(ir->bodies) / sizeof(ir->bodies[0])))
+    return 0;
+  for (int32_t i = 0; i < depth && i <= ir->depth; i++)
+    if (ir->bodies[i] == instr)
+      return 0; /* it calls itself */
+  for (const OPTXT *node = instr->nxtop; node != NULL; node = node->nxtop) {
+    const TEXT *op = &node->t;
+    size_t i = 0;
+    if (op->oentry == NULL || op->oentry->opname == NULL)
+      return 0;
+    if (is_end(op))
+      break;
+    if (!strcmp(op->oentry->opname, "xin")) {
+      if (body->xin != NULL)
+        return 0;
+      body->xin = op;
+    } else if (!strcmp(op->oentry->opname, "xout")) {
+      if (body->xout != NULL)
+        return 0;
+      body->xout = op;
+      body->xoutOffset = offset;
+    } else if (sets_rate(op->oentry->opname)) {
+      body->setsRate = 1;
+    } else if (is_label(op)) {
+      body->labels++;
+    } else if (op->oentry->useropinfo != NULL) {
+      const OPCODINFO *info = op->oentry->useropinfo;
+      BODY inner;
+      if (info->ip == NULL ||
+          !examine_body(csound, ir, info->ip, depth + 1, &inner))
+        return 0;
+      body->calls += 1 + inner.calls;
+      if (body->calls > JIT_MAX_BASES)
+        return 0;
+      body->runs = 1;
+    } else if (op->oentry->perf != NULL) {
+      while (i < sizeof(kernels) / sizeof(kernels[0]) &&
+             kernels[i].perf != op->oentry->perf)
+        i++;
+      if (i == sizeof(kernels) / sizeof(kernels[0]))
+        return 0;
+      body->runs = 1;
+    }
+    offset += (int32_t)op->oentry->dsblksiz;
+  }
+  /* A rate can only be the caller's, which one sample is. */
+  return body->runs && instr->jit != NULL &&
+         (!body->setsRate ||
+          (ir->shape != JIT_ANY_BLOCK && jit_ir_sets_one_sample(instr)));
+}
+
+static int32_t lower_body(CSOUND *csound, JIR *ir, int32_t from, int32_t to);
+
+/* dst = src for a whole variable, with its inactive samples */
+static void lower_copy(CSOUND *csound, JIR *ir, int32_t dst, int32_t src) {
+  if (ir->values[dst].kind == JIR_AUDIO) {
+    add_audio(csound, ir,
+              (JIR_AUDIO_OP){JIR_MOVE, dst, src, -1, JIR_TAKE_EDGES});
+  } else {
+    before_scalar(csound, ir, dst);
+    emit(csound, ir, JIR_MOVE, JIR_BLOCK, dst, src, -1, -1);
+  }
+}
+
+/* An argument of a call that is inlined */
+typedef struct {
+  const CS_TYPE *type; /* that the UDO declares */
+  int32_t value;       /* in the caller, or -1 if the call doesn't use it */
+  int32_t leader;      /* the binding of the call's pointer to a constant */
+  int32_t atInit;      /* the init pass can copy this output too */
+} PASSED;
+enum { MAX_PASSED = 64 };
+
+/* Whether a UDO by copy gives its caller this output at init too, whatever its
+   body's variable has then. It does unless the caller's is k or a. What is
+   behind a caller's own arguments isn't known here. */
+static int32_t gives_at_init(JIR *ir, const ARG *arg) {
+  if (arg->type == ARG_LOCAL) {
+    const JIR_NAME *name = find_name(ir, arg->argPtr);
+    if (name->replaced || (ir->byReference && name->io))
+      return 1;
+  } else if (arg->type != ARG_GLOBAL) {
+    return 1;
+  }
+  const CS_TYPE *type = ((const CS_VARIABLE *)arg->argPtr)->varType;
+  return type != &CS_VAR_TYPE_K && type != &CS_VAR_TYPE_A;
+}
+
+/* The caller's side of the arguments, inputs or outputs. */
+static int32_t lower_passed(CSOUND *csound, JIR *ir, const CS_VARIABLE *type,
+                            const ARG *arg, int32_t count, int32_t slot,
+                            int32_t output, int32_t byReference,
+                            PASSED *passed) {
+  for (int32_t i = 0; i < count; i++, type = type->next, arg = arg->next,
+               slot += (int32_t)sizeof(cs_float *)) {
+    if (type == NULL || arg == NULL)
+      return 0;
+    const int32_t audio = type->varType == &CS_VAR_TYPE_A;
+    passed[i] = (PASSED){type->varType, -1, -1,
+                         output && !byReference && gives_at_init(ir, arg)};
+    if (!audio && type->varType != &CS_VAR_TYPE_K &&
+        type->varType != &CS_VAR_TYPE_I)
+      return 0;
+    /* By copy, the init pass gives these. It is as good as a constant then. */
+    if (type->varType == &CS_VAR_TYPE_I && !byReference &&
+        (output || arg->type != ARG_CONSTANT))
+      continue;
+    int32_t value = argument_value(csound, ir, arg, 0, slot);
+    if (value < 0)
+      return 0;
+    const int32_t constant = ir->values[value].kind == JIR_CONSTANT;
+    if (constant ? output || audio : is_audio(arg) != audio)
+      return 0;
+    if (constant) {
+      passed[i].leader = ir->bindingCount;
+      add_binding(csound, ir, slot, 0, -1, -1);
+    }
+    passed[i].value = value;
+  }
+  return arg == NULL;
+}
+
+/* In an inlined body, let a variable stand for a value of the caller. */
+static void replace_variable(JIR *ir, JIR_NAME *name, int32_t value,
+                             int32_t how, int32_t leader) {
+  name->value = value;
+  name->replaced = how;
+  name->leader = leader;
+  /* neither the call nor the body's xin or xout is a use of it now */
+  ir->values[value].names += name->count - 2;
+}
+
+static int32_t names_argument(const TEXT *op, const void *variable) {
+  if (op != NULL)
+    for (const ARG *arg = op->inArgs; arg != NULL; arg = arg->next)
+      if (arg->type == ARG_LOCAL && arg->argPtr == variable)
+        return 1;
+  return 0;
+}
+
+static int32_t is_passed(const PASSED *passed, int32_t count, int32_t value) {
+  for (int32_t i = 0; i < count; i++)
+    if (passed[i].value == value)
+      return 1;
+  return 0;
+}
+
+/* What each variable of xin and, by reference, of xout is. The names are those
+   of the body. */
+static int32_t lower_received(CSOUND *csound, JIR *ir, const BODY *body,
+                              const PASSED *in, int32_t inputs,
+                              const PASSED *out, int32_t outputs,
+                              int32_t byReference) {
+  const ARG *arg = body->xin != NULL ? body->xin->outArgs : NULL;
+  for (int32_t i = 0; i < inputs; i++, arg = arg->next) {
+    if (arg == NULL || arg->type != ARG_LOCAL || arg->structPath != NULL ||
+        ((const CS_VARIABLE *)arg->argPtr)->varType != in[i].type)
+      return 0;
+    JIR_NAME *name = find_name(ir, arg->argPtr);
+    const int32_t value = in[i].value;
+    const int32_t given = is_passed(out, outputs, value);
+    int32_t atInit = 0;
+    for (int32_t j = 0; j < outputs; j++)
+      atInit |= out[j].atInit;
+    if (name->value >= 0)
+      return 0; /* xin repeats it */
+    if (value < 0) /* it has what the init pass put there */
+      continue;
+    const int32_t constant = ir->values[value].kind == JIR_CONSTANT;
+    if (byReference && !given) {
+      if (constant && name->written)
+        return 0;
+      replace_variable(ir, name, value, constant ? BY_LEADER : BY_REFERENCE,
+                       in[i].leader);
+    } else if (!byReference && !name->written &&
+               (!name->initial || in[i].type == &CS_VAR_TYPE_I) &&
+               !ir->values[value].shared &&
+               !((given || atInit) &&
+                 names_argument(body->xout, arg->argPtr))) {
+      /* Nothing can tell the copy from the caller's variable. */
+      replace_variable(ir, name, value, BY_COPY, -1);
+    } else if (in[i].type != &CS_VAR_TYPE_I || byReference) {
+      int32_t copy = argument_value(csound, ir, arg, 0, -1);
+      if (copy < 0)
+        return 0;
+      lower_copy(csound, ir, copy, value);
+    }
+  }
+  if (arg != NULL)
+    return 0;
+  arg = body->xout != NULL ? body->xout->inArgs : NULL;
+  for (int32_t i = 0; byReference && i < outputs; i++, arg = arg->next) {
+    if (arg == NULL || arg->type != ARG_LOCAL || arg->structPath != NULL)
+      return 0;
+    JIR_NAME *name = find_name(ir, arg->argPtr);
+    /* anything else is copied, by rules of its own */
+    if (name->value >= 0 || !(name->written & WRITES))
+      return 0;
+    replace_variable(ir, name, out[i].value, BY_REFERENCE, -1);
+  }
+  return 1;
+}
+
+/* By copy, the caller gets what xout names, one after another. By reference
+   it has them, and this checks that the engine sees it like that. */
+static int32_t lower_returned(CSOUND *csound, JIR *ir, const BODY *body,
+                              const PASSED *out, int32_t outputs,
+                              int32_t byReference) {
+  const ARG *arg = body->xout != NULL ? body->xout->inArgs : NULL;
+  int32_t slot = body->xoutOffset + (int32_t)offsetof(XOUT, args);
+  for (int32_t i = 0; i < outputs; i++, arg = arg->next,
+               slot += (int32_t)sizeof(cs_float *)) {
+    if (arg == NULL)
+      return 0;
+    if (out[i].value < 0)
+      continue;
+    int32_t value = argument_value(csound, ir, arg, 0, slot);
+    if (value < 0)
+      return 0;
+    if (byReference)
+      continue;
+    ir->values[value].output |= out[i].atInit;
+    if ((ir->values[value].kind == JIR_AUDIO) !=
+            (ir->values[out[i].value].kind == JIR_AUDIO) ||
+        is_passed(out, outputs, value)) /* the engine keeps old values here */
+      return 0;
+    lower_copy(csound, ir, out[i].value, value);
+  }
+  return arg == NULL;
+}
+
+/* A call to a UDO, by the ops of its body. Returns 0 if it stays a call. If it
+   can't be done after all, that is the reason to start again. */
+static int32_t lower_udo(CSOUND *csound, JIR *ir, const TEXT *op,
+                         int32_t stateOffset) {
+  const OPCODINFO *info = op->oentry->useropinfo;
+  JIR_INLINING *inlining = ir->inlining;
+  PASSED in[MAX_PASSED], out[MAX_PASSED];
+  BODY body;
+  if (inlining == NULL || info == NULL || info->ip == NULL ||
+      (op->oentry->flags & UNDEFINED) || info->inchns > MAX_PASSED ||
+      info->outchns > MAX_PASSED)
+    return 0;
+  for (int32_t i = 0; i < inlining->skippedCount; i++)
+    if (inlining->skipped[i] == op)
+      return 0;
+  if (!examine_body(csound, ir, info->ip, ir->depth + 1, &body) ||
+      ir->baseCount + body.calls > JIT_MAX_BASES - 8) /* some for variables */
+    return 0;
+
+  const int32_t byReference = info->newStyle && !body.setsRate;
+  const int32_t slot = stateOffset + (int32_t)offsetof(UOPCODE, ar);
+  const int32_t inputs = info->inchns, outputs = info->outchns;
+  const JIR outer = *ir; /* for the names that the body replaces */
+  int32_t copiesInputs = 0;
+  int32_t done =
+      lower_passed(csound, ir, info->out_arg_pool->head, op->outArgs, outputs,
+                   slot, 1, byReference, out) &&
+      lower_passed(csound, ir, info->in_arg_pool->head, op->inArgs, inputs,
+                   slot + outputs * (int32_t)sizeof(cs_float *), 0,
+                   byReference, in);
+  if (info->newStyle && !byReference) /* these can be given again */
+    for (int32_t i = 0; done && i < outputs; i++)
+      done = out[i].type != &CS_VAR_TYPE_I;
+  if (done) {
+    for (int32_t i = 0; byReference && i < inputs; i++)
+      copiesInputs |= is_passed(out, outputs, in[i].value);
+    const int32_t base =
+        add_base(csound, ir, JIT_BASE_CALL, ir->base, stateOffset);
+    if (ir->counterCount == 0)
+      add_base(csound, ir, JIT_BASE_COUNTS, 0, 0);
+    ir->bases[base].body = info->ip;
+    ir->bases[base].serial = info->ip->jit->serial;
+    ir->bases[base].byReference = byReference;
+    ir->bases[base].copiesInputs = copiesInputs;
+    int32_t counter = add_value(csound, ir, JIR_MEMORY, 0, "(runs)");
+    ir->values[counter].counter = base;
+    ir->counterCount++;
+    emit(csound, ir, JIR_ADD, JIR_BLOCK, counter, counter,
+         constant_value(csound, ir, FL(1.0)), -1);
+
+    ir->instr = info->ip;
+    ir->byReference = 0; /* its variables are all accounted for */
+    ir->base = base;
+    ir->firstLabel = ir->labelCount;
+    ir->labelCount += body.labels;
+    ir->bodies[++ir->depth] = info->ip;
+    collect_names(csound, ir, 0, INT32_MAX);
+    done = ir->reason[0] == '\0' &&
+           lower_received(csound, ir, &body, in, inputs, out, outputs,
+                          byReference) &&
+           lower_body(csound, ir, 0, INT32_MAX) &&
+           lower_returned(csound, ir, &body, out, outputs, byReference);
+    csound->Free(csound, ir->names);
+    ir->instr = outer.instr;
+    ir->byReference = outer.byReference;
+    ir->base = outer.base;
+    ir->firstLabel = outer.firstLabel;
+    ir->depth = outer.depth;
+    ir->names = outer.names;
+    ir->nameMask = outer.nameMask;
+  }
+  if (!done || ir->reason[0] != '\0') {
+    if (inlining->culprit == NULL)
+      inlining->culprit = op;
+    return jit_ir_reject(ir, "%s can't be inlined", info->name);
+  }
+  inlining->done++;
+  return 1;
+}
+
+/* The opcodes numbered from up to but not including to. */
+static int32_t lower_body(CSOUND *csound, JIR *ir, int32_t from, int32_t to) {
+  const int32_t loop = ir->shape == JIT_SAMPLE_LOOP;
+  int32_t stateOffset = first_opcode(ir->instr), label = ir->firstLabel;
+  int32_t at = 0;
+  for (const OPTXT *node = ir->instr->nxtop;
+       node != NULL && !is_end(&node->t); node = node->nxtop, at++) {
+    const TEXT *op = &node->t;
+    int32_t outside = at < from || at >= to;
+    if (is_label(op)) {
+      if (!outside) {
+        flush_audio(csound, ir);
+        emit(csound, ir, JIR_LABEL, JIR_BLOCK, -1, -1, -1, label);
+      }
+      label++;
+    } else if (op->oentry->perf == NULL) {
+      if (!loop && ir->depth == 0 && !strcmp(op->oentry->opname, "xout"))
+        keep_outputs(csound, ir, op->inArgs);
+      lower_init_only(csound, ir, op);
+    } else if (!outside && !lower_udo(csound, ir, op, stateOffset) &&
+               ir->reason[0] == '\0' &&
+               !lower_inline(csound, ir, op, stateOffset) &&
+               !lower_array(csound, ir, op, stateOffset) &&
+               !lower_sample(csound, ir, op, stateOffset) &&
+               !lower_call(csound, ir, op, stateOffset)) {
+      return 0;
+    }
+    if (ir->reason[0] != '\0')
+      return 0; /* it is too large */
+    stateOffset += (int32_t)op->oentry->dsblksiz;
+  }
+  return 1;
+}
+
+/* Keep as few counters as will do. A body that runs whenever the code does
+   needs none, and those that follow each other can have one together. */
+static void share_counters(CSOUND *csound, JIR *ir) {
+  int32_t *labels = csound->Calloc(
+      csound, ((size_t)ir->labelCount + 1) * sizeof(int32_t));
+  int32_t *spans = csound->Calloc(
+      csound, ((size_t)ir->codeCount + 2) * sizeof(int32_t));
+  int32_t spanned = 0, exits = 0, last = -1, kept = 0;
+  ir->counterCount = 0;
+  for (int32_t i = 0; i < ir->codeCount; i++)
+    if (ir->code[i].op == JIR_LABEL)
+      labels[ir->code[i].arg] = i;
+  for (int32_t i = 0; i < ir->codeCount; i++)
+    if (ir->code[i].op > JIR_LABEL) { /* some paths leave these out, or */
+      int32_t to = labels[ir->code[i].arg]; /* pass them again */
+      spans[to > i ? i + 1 : to]++;
+      spans[to > i ? to : i + 1]--;
+    }
+  for (int32_t i = 0; i < ir->codeCount; i++) {
+    const JIR_INSTR in = ir->code[i];
+    spanned += spans[i];
+    if (in.dst >= 0 && ir->values[in.dst].counter) {
+      JIT_BASE *call = &ir->bases[ir->values[in.dst].counter];
+      if (spanned == 0 && !exits) {
+        call->counter = -1;
+        continue;
+      }
+      if (last >= 0) {
+        call->counter = last;
+        continue;
+      }
+      call->counter = last = ir->counterCount++;
+      for (int32_t j = 1; j < ir->baseCount; j++)
+        if (ir->bases[j].kind == JIT_BASE_COUNTS)
+          ir->values[in.dst].base = j;
+      ir->values[in.dst].offset = last * (int32_t)sizeof(cs_float);
+    } else if (in.op >= JIR_LABEL || in.op == JIR_CALL ||
+               jit_ir_can_fail(&in)) {
+      last = -1;
+      exits |= in.op == JIR_CALL || jit_ir_can_fail(&in);
+    }
+    ir->code[kept++] = in;
+  }
+  ir->codeCount = kept;
+  csound->Free(csound, spans);
+  csound->Free(csound, labels);
 }
 
 int32_t jit_ir_is_dead(const JIR *ir, int32_t value, int32_t i) {
@@ -1102,7 +1668,8 @@ static void place_values(CSOUND *csound, JIR *ir) {
     JIR_VALUE *value = &ir->values[v];
     if (value->kind != JIR_MEMORY)
       continue;
-    int32_t temporary = value->name != NULL && value->name[0] == '#' &&
+    int32_t temporary = ((value->name != NULL && value->name[0] == '#') ||
+                         value->local) &&
                         value->defs > 0 && !stale[v] && !value->exposed &&
                         !value->output && !value->shared;
     for (int32_t i = value->first + 1; temporary && i < value->last; i++)
@@ -1147,21 +1714,16 @@ int32_t jit_ir_sets_one_sample(const INSTRTXT *instr) {
   return one;
 }
 
-int32_t jit_ir_build(CSOUND *csound, JIR *ir, INSTRTXT *instr,
-                     int32_t shape) {
-  return jit_ir_build_part(csound, ir, instr, shape, 0, INT32_MAX);
-}
-
-int32_t jit_ir_build_part(CSOUND *csound, JIR *ir, INSTRTXT *instr,
-                          int32_t shape, int32_t from, int32_t to) {
+static int32_t build(CSOUND *csound, JIR *ir, INSTRTXT *instr, int32_t shape,
+                     int32_t from, int32_t to, JIR_INLINING *inlining) {
   const OPCODINFO *info = instr->opcode_info;
   const TEXT *xin = NULL, *xout = NULL;
-  const CS_VAR_POOL *pool = instr->varPool;
-  int32_t loop = shape == JIT_SAMPLE_LOOP;
+  int32_t loop = shape == JIT_SAMPLE_LOOP, labels = 0;
   memset(ir, 0, sizeof(*ir));
   ir->shape = shape;
-  ir->instr = instr;
+  ir->instr = ir->bodies[0] = instr;
   ir->byReference = info != NULL && info->newStyle;
+  ir->inlining = inlining;
 
   for (OPTXT *node = instr->nxtop; node != NULL; node = node->nxtop) {
     const TEXT *op = &node->t;
@@ -1176,8 +1738,7 @@ int32_t jit_ir_build_part(CSOUND *csound, JIR *ir, INSTRTXT *instr,
       if (xout != NULL && loop)
         return jit_ir_reject(ir, "more than one xout");
       xout = op;
-    } else if (!strcmp(name, "setksmps") || !strcmp(name, "oversample") ||
-               !strcmp(name, "undersample")) {
+    } else if (sets_rate(name)) {
       ir->byReference = 0; /* as udo_call_is_pass_by_ref has it */
     } else if (is_label(op)) {
       ir->labelCount++;
@@ -1186,45 +1747,49 @@ int32_t jit_ir_build_part(CSOUND *csound, JIR *ir, INSTRTXT *instr,
   collect_names(csound, ir, from, to);
   if (loop && info != NULL && !lower_inputs(csound, ir, info, xin))
     return 0;
-
-  /* The opcode memory layout that instantiate() lays out after the locals. */
-  int32_t stateOffset = pool->poolSize +
-      pool->varCount * CS_FLOAT_ALIGN(CS_VAR_TYPE_OFFSET);
-  int32_t label = 0, labels = 0, at = 0;
-  for (OPTXT *node = instr->nxtop; node != NULL && !is_end(&node->t);
-       node = node->nxtop, at++) {
-    int32_t outside = at < from || at >= to;
-    if (is_label(&node->t)) {
-      if (!outside) {
-        flush_audio(csound, ir);
-        emit(csound, ir, JIR_LABEL, JIR_BLOCK, -1, -1, -1, label);
-        labels++;
-      }
-      label++;
-    } else if (node->t.oentry->perf == NULL) {
-      if (!loop && !strcmp(node->t.oentry->opname, "xout"))
-        keep_outputs(csound, ir, node->t.inArgs);
-      lower_init_only(csound, ir, &node->t);
-    } else if (!outside && !lower_inline(csound, ir, &node->t, stateOffset) &&
-               !lower_array(csound, ir, &node->t, stateOffset) &&
-               !lower_sample(csound, ir, &node->t, stateOffset) &&
-               !lower_call(csound, ir, &node->t, stateOffset)) {
-      return 0;
-    }
-    if (ir->reason[0] != '\0')
-      return 0; /* it is too large */
-    stateOffset += (int32_t)node->t.oentry->dsblksiz;
-  }
+  if (!lower_body(csound, ir, from, to))
+    return 0;
   flush_audio(csound, ir);
   if (loop && info != NULL && !lower_outputs(csound, ir, info, xout))
     return 0;
+  for (int32_t i = 0; i < ir->codeCount; i++)
+    labels += ir->code[i].op == JIR_LABEL;
   if ((!loop || info == NULL) && ir->codeCount == labels)
     jit_ir_reject(ir, "it has no performance code");
   if (ir->reason[0] != '\0')
     return 0;
+  if (ir->baseCount > 0)
+    share_counters(csound, ir);
   find_ranges(ir);
   place_values(csound, ir);
   return 1;
+}
+
+int32_t jit_ir_build(CSOUND *csound, JIR *ir, INSTRTXT *instr,
+                     int32_t shape) {
+  return build(csound, ir, instr, shape, 0, INT32_MAX, NULL);
+}
+
+int32_t jit_ir_build_part(CSOUND *csound, JIR *ir, INSTRTXT *instr,
+                          int32_t shape, int32_t from, int32_t to) {
+  return build(csound, ir, instr, shape, from, to, NULL);
+}
+
+int32_t jit_ir_build_inlined(CSOUND *csound, JIR *ir, INSTRTXT *instr,
+                             int32_t shape) {
+  JIR_INLINING inlining = {.skippedCount = 0};
+  for (;;) {
+    inlining.culprit = NULL;
+    inlining.done = 0;
+    int32_t built = build(csound, ir, instr, shape, 0, INT32_MAX, &inlining);
+    ir->inlining = NULL;
+    if (built)
+      return inlining.done > 0;
+    if (inlining.culprit == NULL || inlining.skippedCount == JIR_MAX_SKIPPED)
+      return 0;
+    inlining.skipped[inlining.skippedCount++] = inlining.culprit;
+    jit_ir_free(csound, ir);
+  }
 }
 
 /* The voices that go on from some point: some of them, by a bool value, or
@@ -1351,7 +1916,7 @@ int32_t jit_ir_mask(CSOUND *csound, JIR *ir) {
   if (ir->arrays)
     return jit_ir_reject(ir, "it uses arrays, or a power that could be 0^0");
   for (int32_t i = 0; i < ir->valueCount; i++)
-    if (ir->values[i].kind == JIR_MEMORY &&
+    if (ir->values[i].kind == JIR_MEMORY && ir->values[i].first >= 0 &&
         (ir->values[i].shared || ir->values[i].inMemory))
       return jit_ir_reject(ir, "it uses a variable that is not its own");
 
@@ -1420,7 +1985,9 @@ void jit_ir_free(CSOUND *csound, JIR *ir) {
   csound->Free(csound, ir->code);
   csound->Free(csound, ir->bindings);
   csound->Free(csound, ir->names);
+  csound->Free(csound, ir->bases);
   ir->names = NULL;
+  ir->bases = NULL;
   ir->values = NULL;
   ir->code = NULL;
   ir->bindings = NULL;
@@ -1448,7 +2015,7 @@ void jit_ir_dump(CSOUND *csound, const JIR *ir) {
       "array_get", "array_set", "array_get_block", "array_set_block",
       "array_length", "sample_get", "sample_set", "check_power",
       "splat", "loop_begin", "loop_end", "load_audio", "store_audio",
-      "clear_edges", "first_sample",
+      "clear_edges", "copy_edges", "first_sample",
       "label", "may_jump", "jump", "jump_if", "jump_if_not",
       "jump_if_none"};
   for (int32_t i = 0; i < ir->codeCount; i++) {
@@ -1470,7 +2037,8 @@ void jit_ir_dump(CSOUND *csound, const JIR *ir) {
                         in->op <= JIR_ARRAY_LENGTH && j < 2; j++)
       if (in->fixed[j] >= 0)
         csound->Message(csound, " [%d]", (int)in->fixed[j]);
-    if (in->op == JIR_SAMPLE_GET || in->op == JIR_SAMPLE_SET)
+    if (in->op == JIR_SAMPLE_GET || in->op == JIR_SAMPLE_SET ||
+        in->op == JIR_COPY_EDGES)
       dump_value(csound, ir, in->fixed[0]);
     csound->Message(csound, "\n");
   }

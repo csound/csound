@@ -45,11 +45,24 @@ static void name_template(CSOUND *csound, const INSTRTXT *instr, char *name,
   }
 }
 
+static void free_inlined(CSOUND *csound, JIT_CODE *code) {
+  if (code->inlined != NULL) {
+    csound->Free(csound, code->inlined->bindings);
+    csound->Free(csound, code->inlined->bases);
+  }
+  csound->Free(csound, code->inlined);
+  code->inlined = NULL;
+}
+
 static void free_template(CSOUND *csound, JIT_TEMPLATE *jit) {
   jit_voices_free(csound, jit);
-  for (int32_t i = 0; i < JIT_SHAPES; i++)
+  for (int32_t i = 0; i < JIT_SHAPES; i++) {
     csound->Free(csound, jit->shapes[i].bindings);
+    free_inlined(csound, &jit->shapes[i]);
+  }
   jit_code_free(jit->code, jit->codeSize);
+  if (jit->inlinedCode != NULL)
+    jit_code_free(jit->inlinedCode, jit->inlinedSize);
   csound->Free(csound, jit);
 }
 
@@ -64,12 +77,58 @@ static uintptr_t gather(CSOUND *csound, JIT_BYTES *all, JIT_BYTES *code) {
   return (uintptr_t)at + 1;
 }
 
-static uint8_t *mapped(const JIT_TEMPLATE *jit, uintptr_t place) {
-  return (uint8_t *)jit->code + (place - 1);
+/* Have these point into the memory that the code was copied to. */
+static void set_places(JIT_CODE *code, void *memory) {
+  uint8_t *start = (uint8_t *)memory - 1;
+  if (code->fn != NULL)
+    code->fn = (JIT_FN)(start + (uintptr_t)code->fn);
+  for (int32_t i = 0; i < JIT_VOICE_SIZES; i++)
+    if (code->voices[i] != NULL)
+      code->voices[i] = (JIT_VOICES_FN)(start + (uintptr_t)code->voices[i]);
 }
 
+/* Add what this IR gives to all. The functions are places there until
+   set_places. Returns 0 if there is no code. */
+static int32_t emit_shape(CSOUND *csound, JIR *ir, JIT_CODE *result,
+                          JIT_BYTES *all) {
+  JIT_BYTES code;
+  if (!jit_emit(csound, ir, &code))
+    return 0;
+  result->fn = (JIT_FN)gather(csound, all, &code);
+  result->loop = ir->shape == JIT_SAMPLE_LOOP;
+  result->calls = ir->calls;
+  result->arrays = ir->arrays;
+  result->bindings = ir->bindings;
+  result->bindingCount = ir->bindingCount;
+  result->bases = ir->bases;
+  result->baseCount = ir->baseCount;
+  result->counterCount = ir->counterCount;
+  ir->bindings = NULL;
+  ir->bases = NULL;
+  result->instructions = code.instructions;
+  return 1;
+}
+
+/* The same for several voices, as far as there is code for them. Returns for
+   how many. */
+static int32_t emit_voices(CSOUND *csound, JIR *ir, JIT_CODE *result,
+                           JIT_BYTES *all) {
+  JIT_BYTES code;
+  int32_t most = 0; /* long code can be left out for the most voices */
+  if (jit_ir_mask(csound, ir))
+    for (int32_t i = 0; i < JIT_VOICE_SIZES; i++) {
+      if (!jit_emit_voices(csound, ir, 2 << i, &code))
+        break;
+      result->voices[i] = (JIT_VOICES_FN)gather(csound, all, &code);
+      most = 2 << i;
+    }
+  return most;
+}
+
+static const char *const shape_names[] = {"sample loop", "one sample",
+                                          "any block"};
+
 void jit_compile(CSOUND *csound, INSTRTXT *instr) {
-  static const char *names[] = {"sample loop", "one sample", "any block"};
   JIT_STATE *state = jit_state(csound);
   if (state == NULL || state->mode == JIT_OFF ||
       instr->varPool == NULL || instr->jit != NULL)
@@ -90,36 +149,21 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
 
   /* The shapes share one piece of memory, which is mapped in whole pages. */
   for (int32_t shape = 0; shape < JIT_SHAPES; shape++) {
-    JIT_BYTES code;
+    JIT_CODE *result = &jit->shapes[shape];
     JIR ir;
     if (shape == (oneSample ? JIT_ANY_BLOCK : JIT_SAMPLE_LOOP))
       continue;
     if (jit_ir_build(csound, &ir, instr, shape) &&
-        jit_emit(csound, &ir, &code)) {
-      jit->shapes[shape].fn = (JIT_FN)gather(csound, &all, &code);
-      jit->shapes[shape].loop = shape == JIT_SAMPLE_LOOP;
-      jit->shapes[shape].calls = ir.calls;
-      jit->shapes[shape].arrays = ir.arrays;
-      jit->shapes[shape].bindings = ir.bindings;
-      jit->shapes[shape].bindingCount = ir.bindingCount;
-      ir.bindings = NULL;
+        emit_shape(csound, &ir, result, &all)) {
       if (dump) {
         csound->Message(csound, "JIT %s compiled for %s: "
                         "%d instructions, %d opcode calls\n",
-                        name, names[shape], (int)code.instructions,
+                        name, shape_names[shape], (int)result->instructions,
                         (int)ir.calls);
         jit_ir_dump(csound, &ir);
       }
       if (shape == JIT_SAMPLE_LOOP && instr->opcode_info != NULL) {
-        int32_t most = 0; /* long code can be left out for the most voices */
-        if (jit_ir_mask(csound, &ir))
-          for (int32_t i = 0; i < JIT_VOICE_SIZES; i++) {
-            if (!jit_emit_voices(csound, &ir, 2 << i, &code))
-              break;
-            jit->shapes[shape].voices[i] =
-                (JIT_VOICES_FN)gather(csound, &all, &code);
-            most = 2 << i;
-          }
+        int32_t most = emit_voices(csound, &ir, result, &all);
         if (dump && most > 0) {
           csound->Message(csound, "JIT %s for up to %d voices:\n", name,
                           (int)most);
@@ -134,7 +178,7 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
       snprintf(reason, sizeof(reason), "%s", ir.reason);
       if (dump) {
         csound->Message(csound, "JIT %s not compiled for %s: %s\n",
-                        name, names[shape], reason);
+                        name, shape_names[shape], reason);
         if (shape != JIT_ONE_SAMPLE && counts->code[0] == '\0')
           snprintf(counts->code, sizeof(counts->code), "%s", reason);
       }
@@ -156,15 +200,9 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
     csound->Free(csound, jit);
     return;
   }
-  for (int32_t i = 0; i < JIT_SHAPES; i++) {
-    JIT_CODE *shape = &jit->shapes[i];
-    if (shape->fn != NULL)
-      shape->fn = (JIT_FN)mapped(jit, (uintptr_t)shape->fn);
-    for (int32_t j = 0; j < JIT_VOICE_SIZES; j++)
-      if (shape->voices[j] != NULL)
-        shape->voices[j] =
-            (JIT_VOICES_FN)mapped(jit, (uintptr_t)shape->voices[j]);
-  }
+  for (int32_t i = 0; i < JIT_SHAPES; i++)
+    set_places(&jit->shapes[i], jit->code);
+  jit->serial = ++state->templates;
   jit->instr = instr;
   jit->counts = counts;
   jit->poolSize = instr->varPool->poolSize;
@@ -173,8 +211,65 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
   instr->jit = jit;
 }
 
+/* Compile the code again with the bodies of the UDOs that it calls, for the
+   shapes where some can be put in. */
+static void inline_calls(CSOUND *csound, JIT_TEMPLATE *jit) {
+  int32_t dump = csoundGetDebug(csound) & DEBUG_OPTIMIZER;
+  JIT_BYTES all = {NULL, 0, 0};
+  char name[128];
+  if (dump)
+    name_template(csound, jit->instr, name, sizeof(name));
+  for (int32_t shape = 0; shape < JIT_SHAPES; shape++) {
+    JIT_CODE *plain = &jit->shapes[shape];
+    int32_t done = 0;
+    JIR ir;
+    if (plain->fn == NULL || !plain->calls)
+      continue;
+    JIT_CODE *result = csound->Calloc(csound, sizeof(JIT_CODE));
+    if (jit_ir_build_inlined(csound, &ir, jit->instr, shape) &&
+        emit_shape(csound, &ir, result, &all)) {
+      plain->inlined = result;
+      for (int32_t i = 1; i < result->baseCount; i++)
+        done += result->bases[i].kind == JIT_BASE_CALL;
+      if (dump) {
+        csound->Message(csound, "JIT %s inlined %d UDO calls for %s: "
+                        "%d instructions, %d opcode calls\n", name, (int)done,
+                        shape_names[shape], (int)result->instructions,
+                        (int)result->calls);
+        jit_ir_dump(csound, &ir);
+      }
+      if (shape == JIT_SAMPLE_LOOP && jit->instr->opcode_info != NULL &&
+          emit_voices(csound, &ir, result, &all) > 0 && jit->counts != NULL)
+        jit->counts->code[0] = '\0';
+    } else {
+      if (dump)
+        csound->Message(csound, "JIT %s inlined no UDO calls for %s%s%s\n",
+                        name, shape_names[shape],
+                        ir.reason[0] != '\0' ? ": " : "", ir.reason);
+      csound->Free(csound, result);
+    }
+    jit_ir_free(csound, &ir);
+  }
+  if (all.size > 0)
+    jit->inlinedCode = jit_code_alloc(all.bytes, all.size, &jit->inlinedSize);
+  csound->Free(csound, all.bytes);
+  for (int32_t i = 0; i < JIT_SHAPES; i++) {
+    if (jit->inlinedCode == NULL)
+      free_inlined(csound, &jit->shapes[i]);
+    else if (jit->shapes[i].inlined != NULL)
+      set_places(jit->shapes[i].inlined, jit->inlinedCode);
+  }
+}
+
 void jit_plan(CSOUND *csound, INSTRTXT *instr) {
+  const JIT_STATE *state = jit_state(csound);
   JIT_COUNTS *counts;
+  for (INSTRTXT *at = instr; at != NULL; at = at->nxtinstxt)
+    if (at->jit != NULL && !at->jit->planned) {
+      at->jit->planned = 1;
+      if (state->inlining)
+        inline_calls(csound, at->jit);
+    }
   for (INSTRTXT *at = instr; at != NULL; at = at->nxtinstxt)
     if (at->jit != NULL && at->jit->stepCount == 0)
       jit_voices_plan(csound, at->jit);
@@ -187,31 +282,38 @@ void jit_plan(CSOUND *csound, INSTRTXT *instr) {
 
 /* Whether the opcodes' argument pointers are what the code was made for. A
    by-reference call can pass one variable under two names, and code that
-   keeps values in registers must not then write to either. */
-static int32_t bindings_hold(const JIT_CODE *code, const char *lclbas) {
+   keeps values in registers must not then write to either. bases are those of
+   the frame. */
+static int32_t bindings_hold(const JIT_CODE *code, char *const *bases) {
   for (int32_t i = 0; i < code->bindingCount; i++) {
     const JIT_BINDING *binding = &code->bindings[i];
-    const char *target = *(char *const *)(lclbas + binding->slot);
+    const char *target =
+        *(char *const *)(bases[binding->slotBase] + binding->slot);
     if (target == NULL)
       return 0;
     if (binding->offset >= 0) {
-      if (target != lclbas + binding->offset)
+      if (target != bases[binding->base] + binding->offset)
         return 0;
     } else if (binding->leader != i) {
-      if (target != *(char *const *)(lclbas +
-                                     code->bindings[binding->leader].slot))
+      const JIT_BINDING *leader = &code->bindings[binding->leader];
+      if (target != *(char *const *)(bases[leader->slotBase] + leader->slot))
         return 0;
     } else {
       for (int32_t j = 0; j < i; j++) {
         const JIT_BINDING *other = &code->bindings[j];
         if (other->offset < 0 && other->leader == j &&
             (binding->written || other->written) &&
-            target == *(char *const *)(lclbas + other->slot))
+            target == *(char *const *)(bases[other->slotBase] + other->slot))
           return 0;
       }
     }
   }
   return 1;
+}
+/* The same for code without inlined UDOs */
+static int32_t plain_bindings_hold(const JIT_CODE *code, const INSDS *ip) {
+  char *const bases[1] = {(char *)ip->lclbas};
+  return bindings_hold(code, bases);
 }
 
 /* The code of a template, unless its variables have moved since. */
@@ -235,7 +337,7 @@ const JIT_CODE *jit_bind(const INSDS *ip, int32_t loop) {
   if (jit == NULL)
     return NULL;
   const JIT_CODE *code = shape_code(jit, ip->ksmps, loop);
-  return code->fn != NULL && bindings_hold(code, (const char *)ip->lclbas)
+  return code->fn != NULL && plain_bindings_hold(code, ip)
              ? code : NULL;
 }
 
@@ -247,14 +349,85 @@ void jit_instr_check(const INSDS *ip) {
      discard code that no instance has run yet. */
   for (int32_t i = 0; i < JIT_SHAPES; i++)
     if (jit->shapes[i].fn != NULL &&
-        !bindings_hold(&jit->shapes[i], (const char *)ip->lclbas))
+        !plain_bindings_hold(&jit->shapes[i], ip))
       jit->shapes[i].fn = NULL;
   for (int32_t i = 0; i < jit->stepCount; i++)
     if (jit->steps[i].code.fn != NULL &&
-        !bindings_hold(&jit->steps[i].code, (const char *)ip->lclbas)) {
+        !plain_bindings_hold(&jit->steps[i].code, ip)) {
       jit_voices_free(ip->csound, jit);
       break;
     }
+}
+
+/* UOPCODE.inlined for a call that does not fit the code */
+static const JIT_BASE refused;
+
+/* Whether this call is what the code was made for. */
+static int32_t call_fits(const JIT_BASE *base, UOPCODE *call) {
+  const JIT_TEMPLATE *body = template_code(call->ip);
+  return body != NULL && body->serial == base->serial &&
+         user_opcode_can_inline(call, base->byReference, base->copiesInputs);
+}
+
+const JIT_CODE *jit_find_inlined(const JIT_CODE *code, JIT_FRAME *frame) {
+  const JIT_CODE *inlined = code->inlined;
+  int32_t known = 1;
+  char **bases = frame->bases;
+  bases[0] = (char *)frame->lclbas;
+  for (int32_t i = 1; i < inlined->baseCount; i++) {
+    const JIT_BASE *base = &inlined->bases[i];
+    char *at = bases[base->from] + base->offset;
+    switch (base->kind) {
+    case JIT_BASE_CALL: {
+      UOPCODE *call = (UOPCODE *)at;
+      if (call->ip == NULL || call->inlined == &refused ||
+          !ATOMIC_GET(call->ip->init_done) || !ATOMIC_GET8(call->ip->actflg))
+        return code;
+      if (call->inlined != base) {
+        if (!call_fits(base, call)) {
+          call->inlined = &refused;
+          return code;
+        }
+        known = 0;
+      }
+      bases[i] = (char *)call->ip->lclbas;
+      break;
+    }
+    case JIT_BASE_POINTER:
+      if ((bases[i] = *(char **)at) == NULL)
+        return code;
+      break;
+    case JIT_BASE_OFFSET: bases[i] = at; break;
+    case JIT_BASE_COUNTS: bases[i] = (char *)frame->counts; break;
+    }
+  }
+  if (!known) { /* This holds until a call is set up again or bound anew. */
+    const int32_t fits = bindings_hold(inlined, bases);
+    for (int32_t i = 1; i < inlined->baseCount; i++) {
+      const JIT_BASE *base = &inlined->bases[i];
+      if (base->kind == JIT_BASE_CALL)
+        ((UOPCODE *)(bases[base->from] + base->offset))->inlined =
+            fits ? base : &refused;
+    }
+    if (!fits)
+      return code;
+  }
+  for (int32_t i = 0; i < inlined->counterCount; i++)
+    frame->counts[i] = FL(0.0);
+  return inlined;
+}
+
+void jit_add_counts(const JIT_CODE *code, const JIT_FRAME *frame,
+                    uint64_t runs) {
+  for (int32_t i = 1; i < code->baseCount; i++) {
+    const JIT_BASE *base = &code->bases[i];
+    if (base->kind != JIT_BASE_CALL)
+      continue;
+    INSDS *ip = ((UOPCODE *)(frame->bases[base->from] + base->offset))->ip;
+    if (ip != NULL)
+      ip->kcounter += base->counter < 0
+                          ? runs : (uint64_t)frame->counts[base->counter];
+  }
 }
 
 int32_t jit_run(CSOUND *csound, const JIT_CODE *code, UOPCODE *udo,
@@ -264,11 +437,17 @@ int32_t jit_run(CSOUND *csound, const JIT_CODE *code, UOPCODE *udo,
     first = ip->ksmps_offset;
     end -= ip->ksmps_no_end;
   }
-  JIT_FRAME frame = {
-      .csound = csound, .udo = udo, .ip = ip, .lclbas = ip->lclbas,
-      .firstByte = first * sizeof(cs_float), .endByte = end * sizeof(cs_float),
-      .blockBytes = size * sizeof(cs_float), .edges = first | (size - end)};
+  JIT_FRAME frame;
+  jit_frame_init(&frame, csound, udo, ip);
+  frame.firstByte = first * sizeof(cs_float);
+  frame.endByte = end * sizeof(cs_float);
+  frame.blockBytes = size * sizeof(cs_float);
+  frame.edges = first | (size - end);
+  /* In a block with no sample of the note, UDOs can leave their body out. */
+  if ((uint64_t)ip->ksmps_offset + ip->ksmps_no_end < size)
+    code = jit_inlined(code, &frame);
   int32_t status = code->fn(&frame);
+  jit_count_inlined(code, &frame, 1);
   *next = status == JIT_RESUME && (udo == NULL || udo->ip != NULL) &&
                   ip->pds != NULL
               ? ip->pds->nxtp : NULL;
@@ -292,13 +471,16 @@ int32_t jit_instr_run(CSOUND *csound, INSDS *ip, int32_t cycles,
   }
   uint64_t kcounter = ip->kcounter, more;
   cs_float *spin = ip->spin, *spout = ip->spout;
-  JIT_FRAME frame = {
-      .csound = csound, .ip = ip, .lclbas = ip->lclbas,
-      .end = cycles > 1 ? (uint64_t)cycles : 1,
-      .spinStep = (uint64_t)csound->inchnls * sizeof(cs_float)};
+  JIT_FRAME frame;
+  jit_frame_init(&frame, csound, NULL, ip);
+  frame.end = cycles > 1 ? (uint64_t)cycles : 1;
+  frame.spinStep = (uint64_t)csound->inchnls * sizeof(cs_float);
+  if (ip->ksmps_offset == 0 && ip->ksmps_no_end == 0)
+    code = jit_inlined(code, &frame);
   ip->kcounter--; /* the code counts a cycle as it begins */
   int32_t status = code->fn(&frame);
   more = status == JIT_DONE ? frame.end - 1 : frame.sample;
+  jit_count_inlined(code, &frame, more + 1);
   ip->kcounter = kcounter + more;
   ip->spin = spin + more * (uint64_t)csound->inchnls;
   ip->spout = spout + more;
@@ -345,6 +527,15 @@ char *jit_c_source(CSOUND *csound, INSTRTXT *instr, int32_t shape) {
   JIR ir;
   char *source = NULL;
   if (jit_ir_build(csound, &ir, instr, shape))
+    source = jit_c_emit(csound, &ir);
+  jit_ir_free(csound, &ir);
+  return source;
+}
+
+char *jit_c_source_inlined(CSOUND *csound, INSTRTXT *instr, int32_t shape) {
+  JIR ir;
+  char *source = NULL;
+  if (jit_ir_build_inlined(csound, &ir, instr, shape))
     source = jit_c_emit(csound, &ir);
   jit_ir_free(csound, &ir);
   return source;

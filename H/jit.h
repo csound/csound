@@ -25,6 +25,7 @@
 
 #include "csoundCore.h"
 #include "udo.h"
+#include <stddef.h>
 
 /* Values of JIT_STATE.mode. */
 enum {
@@ -32,6 +33,10 @@ enum {
   JIT_ON = 1,
   JIT_NO_MEMORY = 2 /* tests: executable memory cannot be had */
 };
+
+/* How many places outside the instance one piece of code can use, and how many
+   counters it can have. */
+enum { JIT_MAX_BASES = 48 };
 
 /* What compiled code needs from one run. Its layout is known to that code. */
 typedef struct {
@@ -50,6 +55,10 @@ typedef struct {
   uint64_t endByte;
   uint64_t blockBytes;
   uint64_t edges;      /* not 0 if part of the block is inactive */
+  /* For code with inlined UDOs, by JIT_BASE from 1 on. The first is lclbas.
+     These and the counts are only set as far as the code needs them. */
+  char *bases[JIT_MAX_BASES + 1];
+  cs_float counts[JIT_MAX_BASES];
 } JIT_FRAME;
 
 enum {
@@ -85,17 +94,45 @@ typedef struct {
   int32_t offset;  /* the pointer must be lclbas plus this, unless it is -1 */
   int32_t leader;  /* the binding it must equal, which can be itself */
   int32_t written; /* the code writes through it */
+  /* In code with inlined UDOs, the places that these offsets count from */
+  int32_t slotBase, base;
 } JIT_BINDING;
 
+/* A place that code with inlined UDOs finds its variables from. */
+typedef enum {
+  JIT_BASE_CALL,    /* lclbas of the UDO called by the opcode at offset */
+  JIT_BASE_POINTER, /* where the pointer at offset leads */
+  JIT_BASE_OFFSET,  /* that offset itself, for what is far away */
+  JIT_BASE_COUNTS   /* the frame's counts */
+} JIT_BASE_KIND;
+
 typedef struct {
+  JIT_BASE_KIND kind;
+  int32_t from, offset; /* offset bytes from an earlier base, or from lclbas */
+  /* For a call: */
+  const INSTRTXT *body;
+  uint64_t serial;     /* of the code of that body */
+  int32_t byReference; /* how the UDO must be called */
+  int32_t copiesInputs; /* and a by-reference call must copy some, or none */
+  int32_t counter;     /* what counts the runs, or -1 if each run of the code
+                          runs it */
+} JIT_BASE;
+
+typedef struct jit_code {
   JIT_FN fn;         /* NULL if this shape was not compiled */
   int32_t loop;      /* it is a JIT_SAMPLE_LOOP */
   int32_t calls;     /* it calls opcodes */
+  int32_t instructions; /* in fn */
   int32_t arrays;    /* it has ops that can fail, as array ops can */
   int32_t bindingCount;
   JIT_BINDING *bindings;
   /* For a loop, unless its body needs one voice at a time */
   JIT_VOICES_FN voices[JIT_VOICE_SIZES];
+  /* The same with the bodies of UDOs in place of calls to them, or NULL. It can
+     only run where jit_inlined says so. */
+  struct jit_code *inlined;
+  int32_t baseCount, counterCount;
+  JIT_BASE *bases;
 } JIT_CODE;
 
 /* A part of an instrument that notes run one after another, and then a UDO
@@ -130,16 +167,23 @@ typedef struct jit_counts {
   uint64_t calls[JIT_VOICE_SIZES + 1];
 } JIT_COUNTS;
 
+enum { JIT_LOCAL_INLINED = 2 };
+
 /* Code for the template of one UDO or instrument, at instr->jit. */
 typedef struct jit_template {
   struct jit_template *next; /* all that the engine has */
   INSTRTXT *instr;
+  uint64_t serial;   /* no other template of the engine has had it */
   int32_t poolSize;
   JIT_CODE shapes[JIT_SHAPES];
   void *code;
   size_t codeSize;   /* bytes mapped */
+  int32_t planned;   /* inlining has been tried */
+  void *inlinedCode;
+  size_t inlinedSize;
   JIT_COUNTS *counts; /* NULL unless notes are counted */
-  /* For a UDO: it touches nothing outside its instance. */
+  /* For a UDO: it touches nothing outside its instance. If this is
+     JIT_LOCAL_INLINED, that holds while its inlined code can run. */
   int32_t local;
   /* For an instrument whose notes can run together, see jit_voices.c */
   int32_t stepCount;
@@ -158,6 +202,8 @@ typedef struct {
 /* The "__jit" engine variable. */
 typedef struct {
   int32_t mode;
+  int32_t inlining; /* --enable-jit-udo-inline */
+  uint64_t templates; /* how many there have been */
   JIT_TEMPLATE *all;
   JIT_BUILTIN *builtins; /* those that the compiler knows by name, sorted */
   size_t builtinCount;
@@ -176,6 +222,36 @@ const JIT_CODE *jit_bind(const INSDS *ip, int32_t loop);
 /* Check a new instance of an instrument, whose arguments never move, against
    the code of its template. Discards code that does not fit. */
 void jit_instr_check(const INSDS *ip);
+
+/* Set up a frame, all but its bases and counts. */
+static inline void jit_frame_init(JIT_FRAME *frame, CSOUND *csound,
+                                  UOPCODE *udo, INSDS *ip) {
+  memset(frame, 0, offsetof(JIT_FRAME, bases));
+  frame->csound = csound;
+  frame->udo = udo;
+  frame->ip = ip;
+  frame->lclbas = ip->lclbas;
+}
+
+/* The code to run in place of this code, which has some, or the same code if
+   that doesn't fit now. With its bases in the frame. */
+const JIT_CODE *jit_find_inlined(const JIT_CODE *code, JIT_FRAME *frame);
+void jit_add_counts(const JIT_CODE *code, const JIT_FRAME *frame,
+                    uint64_t runs);
+
+/* The inlined code to run in place of this code, or the same code. */
+static inline const JIT_CODE *jit_inlined(const JIT_CODE *code,
+                                          JIT_FRAME *frame) {
+  return code->inlined != NULL ? jit_find_inlined(code, frame) : code;
+}
+
+/* After running what jit_inlined gave: let the clocks of inlined UDOs pass this
+   many runs of the code. */
+static inline void jit_count_inlined(const JIT_CODE *code,
+                                     const JIT_FRAME *frame, uint64_t runs) {
+  if (code->baseCount > 0)
+    jit_add_counts(code, frame, runs);
+}
 
 /* Run the opcode chain of ip once. Returns the error of the opcode that
    failed. *next is the opcode for the interpreter to go on from, or NULL if
@@ -217,5 +293,7 @@ void jit_free_all(CSOUND *csound);
 /* C for the same IR, as a function named jit_code, or NULL. Free the
    result with csound->Free. The tests use it as a reference. */
 char *jit_c_source(CSOUND *csound, INSTRTXT *instr, int32_t shape);
+/* The same for its code with inlined UDOs. */
+char *jit_c_source_inlined(CSOUND *csound, INSTRTXT *instr, int32_t shape);
 
 #endif

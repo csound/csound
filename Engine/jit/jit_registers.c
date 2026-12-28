@@ -133,13 +133,31 @@ static int32_t *try_allocate(JIR *ir, const JIT_REGISTERS *set,
   return NULL;
 }
 
+int32_t jit_ir_demote(JIR *ir) {
+  JIR_VALUE *longest = NULL;
+  for (int32_t i = 0; i < ir->valueCount; i++) {
+    JIR_VALUE *value = &ir->values[i];
+    if (value->kind == JIR_TEMPORARY && value->base > 0 && value->first >= 0 &&
+        (longest == NULL ||
+         value->last - value->first > longest->last - longest->first))
+      longest = value;
+  }
+  if (longest != NULL)
+    longest->kind = JIR_MEMORY;
+  return longest != NULL;
+}
+
 int32_t jit_allocate(JIR *ir, const JIT_REGISTERS *set, int32_t *pointers) {
-  int32_t fpLimit = ir->calls ? set->fpSaved : set->fpCount;
-  int32_t generalLimit = ir->calls ? 0 : set->generalCount;
-  int32_t *over;
+  const int32_t mostFp = ir->calls ? set->fpSaved : set->fpCount;
+  const int32_t mostGeneral = ir->calls ? 0 : set->generalCount;
+  int32_t fpLimit = mostFp, generalLimit = mostGeneral, *over;
   while ((over = try_allocate(ir, set, pointers, &fpLimit, &generalLimit)) !=
          NULL)
-    if (--*over < 0)
-      return jit_ir_reject(ir, "an expression needs too many registers");
+    if (--*over < 0) {
+      if (!jit_ir_demote(ir))
+        return jit_ir_reject(ir, "an expression needs too many registers");
+      fpLimit = mostFp;
+      generalLimit = mostGeneral;
+    }
   return 1;
 }
