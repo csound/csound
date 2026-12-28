@@ -57,7 +57,7 @@ static OPERAND address(const JIR *ir, int32_t index) {
 
 static OPERAND place(const JIR *ir, int32_t index) {
   OPERAND result;
-  snprintf(result.text, sizeof(result.text), "%s(%s, 0)",
+  snprintf(result.text, sizeof(result.text), "%s(%.40s, 0)",
            ir->values[index].isBool ? "INT" : "REAL",
            address(ir, index).text);
   return result;
@@ -92,6 +92,11 @@ static void put_call(TEXT_BUFFER *out, const JIR *ir, int32_t offset) {
 
 /* The address of an element for the inline code, or NULL to call the opcode. */
 static void put_element_function(TEXT_BUFFER *out) {
+  /* C does not say what a number that does not fit becomes. Here it is out of
+     range, and what is not a number is what the processor makes of it. */
+  put(out, "static int32_t whole(real x) {\n"
+           "#ifdef __aarch64__\n  if (x != x) return 0;\n#endif\n"
+           "  return x > -1 && x < 2147483648.0 ? (int32_t)x : -1;\n}\n");
   put(out, "static char *element(char *array, char *type, int64_t size,\n"
            "                     int32_t write, int32_t count, int32_t i,\n"
            "                     int32_t j) {\n");
@@ -112,7 +117,7 @@ static void put_element_function(TEXT_BUFFER *out) {
 static OPERAND element_index(const JIR *ir, int32_t value, int32_t fixed) {
   OPERAND result;
   if (value >= 0)
-    snprintf(result.text, sizeof(result.text), "(int32_t)%s",
+    snprintf(result.text, sizeof(result.text), "whole(%.50s)",
              operand(ir, value).text);
   else
     snprintf(result.text, sizeof(result.text), "%d", (int)fixed);

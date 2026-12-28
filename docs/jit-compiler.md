@@ -4,17 +4,19 @@ Status: steps 1 to 5 below are implemented, experimental and off by default.
 Written 26 December 2026 against `b1896aea6`.
 
 Csound turns UDOs and instruments into machine code itself, without LLVM, clang or
-any other compiler at run time. It covers any block size, on arm64
-macOS. Everything else keeps running in the interpreter.
+any other compiler at run time. It covers any block size, on arm64 macOS and x86-64
+Linux. Everything else keeps running in the interpreter.
 
 Step 1, the spike, asked whether a small in-tree code generator can get most of
 the speed of compiled C while matching the interpreter exactly. It can. Step 2
 lets a compiled UDO use any opcode, by calling the ones that have no inline
 version. Step 3 drops the `setksmps 1` requirement, and accepts any argument types.
 Step 4 compiles whole instruments the same way. Step 5 runs a UDO for up to eight
-notes at a time.
+notes at a time. Steps 1 to 4 also work on x86-64 Linux, where notes run one at a time.
 
 ## Results
+
+These are from arm64 macOS, except in "x86-64 Linux".
 
 ### `setksmps 1`
 
@@ -153,6 +155,25 @@ For one note the UDO is up to 1.5 times slower than the opcode. For eight it is 
 three times faster, since the opcode can't share its work between notes. All of them give
 the same samples.
 
+### x86-64 Linux
+
+An Intel N100 with Ubuntu 24.04 and GCC 13.3, one note, in CPU time. The figures are ns
+per voice-sample for the code named, beyond an instrument with only its `oscili`,
+`line` and `out`. Each is the fastest of five runs. The last column is the whole
+program.
+
+| Code | `ksmps` | Interpreter | Compiled | Faster | Whole program |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| UDO: the filter | 64 | 52.5 | 5.8 | 9.1 times | 4.5 times |
+| UDO: `zdf2pole` low-pass, `tan` inside | 64 | 97.8 | 21.5 | 4.5 times | 3.6 times |
+| UDO: `tonek` and `portk` | 64 | 46.0 | 10.9 | 4.2 times | 2.9 times |
+| UDO: a delay line in an array | 64 | 113.7 | 8.5 | 13.4 times | 7.5 times |
+| Instrument: 24 lines of audio operations | 64 | 27.8 | 6.1 | 4.6 times | 2.6 times |
+| Instrument: 40 lines of k-rate code | 16 | 56.6 | 15.8 | 3.6 times | 2.7 times |
+
+The two filters would also gain from running notes together, which only arm64 does so
+far.
+
 ### Same output
 
 Output is bit-identical to the interpreter in every test, including 2,000 random
@@ -162,6 +183,9 @@ same samples: 1,322 files with audio, and none that differ. 15 more could not be
 compared, because the interpreter's own output varies from run to run, and 5 ran
 past the time limit. None of these files has an instrument whose notes can run
 together, so step 5 rests on its own tests.
+
+The same comparison on x86-64 Linux gave no differences either: 2,099 files with
+audio, 17 whose own output varies, and 8 past the time limit.
 
 ## Where this is going
 
@@ -176,7 +200,8 @@ small. They are not requirements of the design.
 | Notes only share calls to UDOs with `setksmps 1` that call no opcodes | Larger blocks and more opcodes, if it pays (see "Batching at other block sizes") |
 | Notes run one by one with `-j` | Groups for each thread |
 | Notes run one by one through code that uses arrays | Together, like the rest |
-| arm64 macOS | Other platforms through new backends |
+| On x86-64, notes run one by one | Together, as on arm64 |
+| arm64 macOS and x86-64 Linux | Other platforms through new backends |
 
 The planned order is:
 
@@ -192,7 +217,8 @@ The planned order is:
 
 Per-sample versions of more opcodes, such as `limit`, tables and oscillators,
 are speed improvements that can come in any
-order. So can the x86-64 and WebAssembly backends.
+order. So can a WebAssembly backend, and x86-64 on macOS and Windows. Windows has
+another calling convention.
 
 Some limits are real. Most of Csound's roughly 1,300 opcode names will probably
 never need a per-sample version, because large opcodes spend their time inside
@@ -632,7 +658,8 @@ messages come from the opcode itself. The checks run at every access, as
 any opcode can replace or resize an array.
 
 An index is cut off toward zero with the same instruction as in the
-interpreter, which makes one that is not a number 0.
+interpreter. One that is not a number becomes 0 on arm64, and an index error on
+x86-64, with the JIT on or off.
 
 These opcodes can fail but not jump. So, unlike an opcode call, one can sit
 between uses of a temporary that is only in a register, and it doesn't force
@@ -657,7 +684,9 @@ operations in the same order.
   first-call flag and a check for non-finite values. The inline code does all
   of this and stores the state back.
 - **Not a number.** `kcgoto` and `kngoto` test a stored result, so a comparison
-  with NaN counts as false. The arm64 condition has to be chosen to match.
+  with NaN counts as false. The arm64 condition has to be chosen to match. On x86-64,
+  `<` is compiled as `>` with the operands swapped, and `==` and `!=` also test the
+  parity flag.
 - **Inputs are copied for every sample.** A UDO that changes its own k-rate
   input sees the caller's value again on the next sample.
 - **In-place calls.** `a1 Filter a1` shares one buffer. Read the inputs at a
@@ -680,10 +709,14 @@ tests therefore compare against the same build on the same machine.
 | `jit_ir.c` | Eligibility, opcode list to IR, what stays in memory, text dump |
 | `jit_voices.c` | Which notes can run together, and running them |
 | `jit_counts.c` | Counts of how notes ran, for `--verbose=0x200` |
-| `jit_arm64.c` | IR to arm64 instructions, register choice |
+| `jit_backend.h` | What a backend provides, and what backends share |
+| `jit_registers.c` | Register choice, for any processor |
+| `jit_arm64.c` | IR to arm64 instructions |
 | `jit_arm64_voices.c` | The same for several notes |
 | `jit_arm64_code.h` | Code buffer and labels, shared by those two |
 | `jit_arm64_encode.h` | Instruction encodings |
+| `jit_x64.c` | IR to x86-64 instructions, for one note |
+| `jit_x64_encode.h` | Instruction encodings for x86-64 |
 | `jit_c.c` | IR to C source, for tests only |
 | `jit_mem.c` | Executable memory |
 
@@ -704,13 +737,17 @@ opcode it came from. With a block of 1 both run once per sample.
 **Registers.** Temporaries hold a register between their first and last use. Named
 locals and constants keep one for the whole loop. If there are too few, the
 ones used least are loaded and stored around each use instead, and constants are
-read from a table after the code. There are 29 registers to give out, and three
+read from a table after the code. On arm64 there are 29 registers to give out, and three
 more are scratch. In code with calls, only `d8` to `d15` can hold values for the
 whole loop, because a call can overwrite the others.
 
-**Long code.** A conditional branch reaches 1 MB. If any branch would have to go
+On x86-64 there are 13 for numbers and 8 for the rest, plus the scratch ones. A call on
+Linux can overwrite all of the 13, so in code with opcode calls every named local is loaded and
+stored around its use. The code needs only SSE2, which every x86-64 processor has.
+
+**Long code.** On arm64 a conditional branch reaches 1 MB. If any branch would have to go
 further, that piece of code is dropped, and the rest are kept. About 800 calls to
-`sin` in one UDO are enough to lose the code for 8 notes.
+`sin` in one UDO are enough to lose the code for 8 notes. Branches on x86-64 reach 2 GB.
 
 **The loop for the filter.** This leaves out the `interp` checks for the first
 call and for non-finite values:
@@ -739,13 +776,15 @@ L1:   fsub  d7, d1, d3
 ```
 
 **The C backend** is the reference. Tests build its output with
-`-ffp-contract=off` and compare it with the interpreter and the arm64 code. When
+`-ffp-contract=off` and compare it with the interpreter and the machine code. When
 results differ, that shows whether the IR or the encoder is wrong. It is also a
 starting point for iOS and ahead-of-time export.
 
-**Executable memory.** Allocate with `MAP_JIT`, switch write access with
-`pthread_jit_write_protect_np`, and call `sys_icache_invalidate` before use. If
-any step fails, discard the code and interpret, with no error to the user.
+**Executable memory.** On macOS, allocate with `MAP_JIT`, switch write access with
+`pthread_jit_write_protect_np`, and call `sys_icache_invalidate` before use. On
+Linux, write the code to ordinary memory and then make it executable and read-only
+with `mprotect`. If any step fails, discard the code and interpret, with no error
+to the user.
 
 An app using the hardened runtime needs `com.apple.security.cs.allow-jit`.
 `platform/osx/csound.entitlements` does not have it. When another app loads the
@@ -754,8 +793,8 @@ builds, so leave the entitlement decision until after it.
 
 ## Turning it on
 
-- `USE_JIT`, a CMake option, off by default. It needs arm64 macOS and
-  double precision.
+- `USE_JIT`, a CMake option, off by default. It needs double precision, and arm64
+  macOS or x86-64 Linux. CMake picks the backend.
 - `--enable-jit`, a command-line option, off by default.
 - `--verbose=0x200` also prints, for each shape of a UDO, whether it was compiled
   or the first reason it was not, plus its IR. It also says whether an instrument's
@@ -781,7 +820,7 @@ many. That is the most that running together could gain. Notes are not counted w
 
 1. **Encoder:** compare each instruction form with bytes from the system
    assembler.
-2. **Same output:** run each case interpreted, through C and through arm64, and
+2. **Same output:** run each case interpreted, through C and as machine code, and
    compare bits and the number of warnings about division by zero. Cover blocks of 1, 2, 7, 64 and more, on every call path.
 3. **Engine behaviour:** notes that start and end inside a block, overlapping
    notes, `reinit`, `turnoff`, ties, in-place calls, NaN and infinity, and

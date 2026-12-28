@@ -25,6 +25,12 @@ extern "C" {
 #include <vector>
 
 namespace {
+#ifdef __aarch64__
+const bool runsNotesTogether = true;
+#else
+const bool runsNotesTogether = false; // the x86-64 code is for one at a time
+#endif
+
 using Engine = std::unique_ptr<CSOUND, decltype(&csoundDestroy)>;
 
 Engine engine(int mode, const std::string &options = "") {
@@ -182,7 +188,12 @@ void *systemCompile(const std::string &text, const char *extension,
     const std::string source = files.base + "/code." + extension;
     const std::string library = files.base + "/code.dylib";
     std::ofstream(source) << text;
-    const std::string command = "cc -O1 -ffp-contract=off -dynamiclib -o " +
+#ifdef __APPLE__
+    const std::string kind = "-dynamiclib";
+#else
+    const std::string kind = "-shared -fPIC";
+#endif
+    const std::string command = "cc -O1 -ffp-contract=off " + kind + " -o " +
                                 library + " " + source;
     if (system(command.c_str()) != 0) return nullptr;
     void *handle = dlopen(library.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -431,6 +442,7 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
 const char *randomBody = "a1 oscili 0.7, 523\nk1 line -1, 0.1, 1\n"
                          "a1, k2 Test a1, k1\nouts a1, a(k2)";
 
+#ifdef __aarch64__
 TEST(Jit, InstructionsMatchTheSystemAssembler) {
     if (!haveSystemCompiler()) GTEST_SKIP() << "no system compiler";
     const std::pair<const char *, uint32_t> cases[] = {
@@ -543,6 +555,7 @@ TEST(Jit, InstructionsMatchTheSystemAssembler) {
     for (size_t i = 0; i < std::size(cases); ++i)
         EXPECT_EQ(words[i], cases[i].second) << cases[i].first;
 }
+#endif
 
 // A UDO with this many instructions' worth of calls to sin in its loop.
 std::string longUdo(int count) {
@@ -551,6 +564,7 @@ std::string longUdo(int count) {
     return udo + " xout a(kx)\nendop\n";
 }
 
+#ifdef __aarch64__
 // The loop has the only B.LO, which must lead back into the same function.
 // Read the code without running it, since a wrong branch can lead anywhere.
 void checkLoopBranch(const JIT_TEMPLATE *jit, const void *function) {
@@ -567,10 +581,18 @@ void checkLoopBranch(const JIT_TEMPLATE *jit, const void *function) {
     }
     ASSERT_EQ(1, found);
 }
+#else
+// These branches reach any distance.
+void checkLoopBranch(const JIT_TEMPLATE *, const void *) {}
+#endif
 
 TEST(Jit, CodeTooLongForItsBranches) {
     struct { int count; bool loop; int sizes; } cases[] = {
+#ifdef __aarch64__
         {50, true, 3}, {900, true, 2}, {8200, false, 0}};
+#else
+        {50, true, 0}, {900, true, 0}, {8200, true, 0}};
+#endif
     for (const auto &c : cases) {
         SCOPED_TRACE(c.count);
         Program program{longUdo(c.count), "a1 oscili 0.5, 330 + p4\nout Test(a1)",
@@ -595,12 +617,14 @@ TEST(Jit, CodeTooLongForItsBranches) {
         });
         expectSame(expected, actual);
     }
+#ifdef __aarch64__
     EXPECT_EQ("the code is too long", reason(longUdo(8200), "sample loop"));
     Engine cs = engine(JIT_ON, "--verbose=0x200");
     ASSERT_EQ(0, csoundCompileOrc(cs.get(), longUdo(900).c_str(), 0));
     const std::string log = messages(cs.get());
     EXPECT_NE(std::string::npos, log.find("JIT Test for up to 4 voices")) << log.substr(0, 500);
     EXPECT_EQ(std::string::npos, log.find("JIT Test runs one voice at a time"));
+#endif
 }
 
 TEST(Jit, GlobalsAsXinVariables) {
@@ -1155,10 +1179,23 @@ TEST(JitArrays, GrowingOnes) {
 }
 
 TEST(JitArrays, OddIndexes) {
-    // towards zero, so -0.9 is 0, as is what is not a number
-    checkArraysEverywhere("kv[] fillarray 0.1, 0.2, 0.3\nkn = -0.9 + kx\nkz = 0\n"
-                          "ko = log(kz - 1)\nkv[kn + 1.4] = kx\n"
-                          "aout = ain * kv[kn] + a(kv[ko]) + a(kv[2.99]) + a(kv[-0.5])");
+    // towards zero, so -0.9 is 0
+    checkArraysEverywhere("kv[] fillarray 0.1, 0.2, 0.3\nkn = -0.9 + kx\n"
+                          "kv[kn + 1.4] = kx\n"
+                          "aout = ain * kv[kn] + a(kv[2.99]) + a(kv[-0.5])");
+    // What is not a number is 0 on arm64 and out of range on x86-64, where the
+    // opcode fails. So are numbers that do not fit.
+    for (const char *index : {"log(kz - 1)", "kz + 1e10", "kz - 1e10"}) {
+        SCOPED_TRACE(index);
+#ifdef __aarch64__
+        const bool fails = index[0] != 'l';
+#else
+        const bool fails = true;
+#endif
+        checkArraysEverywhere("kv[] fillarray 0.1, 0.2, 0.3\nkz = 0\nko = 1\n"
+                              "if kx > 0.11 then\nko = " + std::string(index) +
+                              "\nendif\naout = ain * kv[ko]", "", fails ? ANY : 0);
+    }
 }
 
 TEST(JitArrays, SlicesAndTrimmedOnes) {
@@ -1874,7 +1911,7 @@ void checkVoices(const Program &program, bool expected = true, const char *name 
     EXPECT_TRUE(notSilent(reference)) << "the test proves nothing";
     expectSame(reference, render(program, JIT_ON,
                                  [&](CSOUND *cs) { countVoices(cs, name); }));
-    if (expected) EXPECT_GT(runsTogether(), 0);
+    if (expected && runsNotesTogether) EXPECT_GT(runsTogether(), 0);
     else EXPECT_EQ(0, runsTogether());
 }
 
@@ -2240,7 +2277,7 @@ TEST(JitVoices, ThreadsAndResets) {
                                                  voiceBody + "\nendin\n").c_str(), 0));
         const JIT_TEMPLATE *jit = jitCode(cs.get(), "1");
         ASSERT_NE(nullptr, jit);
-        EXPECT_EQ(2, jit->stepCount);
+        if (runsNotesTogether) EXPECT_EQ(2, jit->stepCount);
         csoundEventString(cs.get(), notes(5).c_str(), 0);
         ASSERT_EQ(0, csoundStart(cs.get()));
         for (int i = 0; i < 5; ++i) csoundPerformKsmps(cs.get());
@@ -2278,6 +2315,7 @@ std::string instrument(const std::string &body, int number = 1) {
 const std::string countedBody = "a1 oscili 0.5, 330 + p4\na1 Test a1, 0.2, 0.4\nout a1";
 
 TEST(JitCounts, WidthsAndSingleNotes) {
+    if (!runsNotesTogether) GTEST_SKIP() << "no code for notes together";
     const std::string orchestra = svf + instrument(countedBody);
     EXPECT_EQ((Lines{"count instr 1: 150 note blocks, 150 together",
                      "count instr 1: UDO calls run by 8: 80, by 4: 40, by 2: 20, alone: 10"}),
@@ -2298,7 +2336,16 @@ TEST(JitCounts, WidthsAndSingleNotes) {
               countLines(orchestra, "i1 0 1 0\ni1 0.0017 1 0\n", 15, "--sample-accurate"));
 }
 
+TEST(JitCounts, CodeForOneVoice) {
+    if (runsNotesTogether) GTEST_SKIP() << "there is code for more";
+    const Lines lines = countLines(svf + instrument(countedBody), notes(3, 0, 1), 4);
+    ASSERT_EQ(4u, lines.size());
+    EXPECT_EQ("count instr 1: 12 alone, it cannot run with others", lines[1]);
+    EXPECT_EQ("count instr 1: Test cannot be shared (the x86-64 code is for one voice)", lines[3]);
+}
+
 TEST(JitCounts, WhyNotesRunAlone) {
+    if (!runsNotesTogether) GTEST_SKIP() << "no code for notes together";
     const std::string calls = "opcode Slow,a,a\n setksmps 1\n ain xin\n kx tonek k(ain), 900\n"
                               " ky portk kx, 0.1\n kx tonek ky, 9\n xout a(kx + ky)\nendop\n"
                               "opcode Block,a,a\n ain xin\n xout ain * 0.5\nendop\n";
@@ -2342,7 +2389,7 @@ TEST(JitCounts, RedefinitionsThreadsAndResets) {
     int redefined = 0;
     for (const std::string &line : lines)
         redefined += line.find("a UDO was defined again") != std::string::npos;
-    EXPECT_EQ(1, redefined) << testing::PrintToString(lines);
+    if (runsNotesTogether) EXPECT_EQ(1, redefined) << testing::PrintToString(lines);
     // an instrument that is defined again has a count of its own
     const Lines both = countLines(orchestra, "f0 1\ni1 0 0.01 0\ni1 0 0.01 0\n", 40, "",
                                   [&](CSOUND *cs, int block) {
@@ -2426,7 +2473,7 @@ TEST_P(JitVoicesRandom, SameSamples) {
         expectSame(expected, actual);
         if (testing::Test::HasFailure()) return;
     }
-    EXPECT_GE(runs, 48);
+    if (runsNotesTogether) EXPECT_GE(runs, 48);
 }
 INSTANTIATE_TEST_SUITE_P(Seeds, JitVoicesRandom, testing::Range(1, 9));
 

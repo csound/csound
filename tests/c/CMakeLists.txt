@@ -175,6 +175,9 @@ if(BUILD_TESTS)
 
     if(USE_JIT)
         target_sources(unittests PRIVATE jit_test.cpp)
+        if(JIT_BACKEND STREQUAL "x64")
+            target_sources(unittests PRIVATE jit_x64_test.cpp)
+        endif()
     endif()
 
     if(REQUIRE_PTHREADS)
