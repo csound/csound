@@ -5753,6 +5753,181 @@ endin
     }
 }
 
+/* A note started after a UDO was redefined runs the new body, called from an
+   instrument compiled against the old one. */
+class UdoRedefinitionTests : public ::testing::Test {
+protected:
+    // For arguments 3 and 5 the bodies give 15, 19 and 25. SwappedBody has the
+    // opcodes of ShortBody, with other arguments.
+    static constexpr const char *ShortBody = R"(
+opcode Body(kx:k, kg:k):k
+  ky = kx * kg
+  xout ky
+endop
+)";
+    static constexpr const char *LongBody = R"(
+opcode Body(kx:k, kg:k):k
+  ka = kx + kg
+  kb = ka * tablei:k(kx, giThree, 0)
+  kc = kb - kg
+  xout kc
+endop
+)";
+    static constexpr const char *SwappedBody = R"(
+opcode Body(kx:k, kg:k):k
+  ky = kg * kg
+  xout ky
+endop
+)";
+    CSOUND *csound = nullptr;
+
+    void SetUp() override
+    {
+        csound = csoundCreate(nullptr, nullptr);
+        ASSERT_NE(nullptr, csound);
+        for (const char *option : {"-n", "-d", "-m0"})
+            ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, option));
+    }
+
+    void TearDown() override { csoundDestroy(csound); }
+
+    void start(const std::string &body, const std::string &instrument)
+    {
+        const std::string orc =
+            "sr = 48000\nksmps = 32\nnchnls = 1\n0dbfs = 1\n"
+            "giThree ftgen 1, 0, 8, -2, 3, 3, 3, 3, 3, 3, 3, 3\n" +
+            body + instrument;
+        ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, orc.c_str()));
+        ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    }
+
+    void event(const char *text)
+    {
+        csoundEventString(csound, text, 0);
+        run(4);
+    }
+
+    void run(int cycles)
+    {
+        for (int i = 0; i < cycles; i++)
+            ASSERT_EQ(0, csoundPerformKsmps(csound));
+    }
+
+    cs_float channel(const char *name)
+    {
+        int32_t err = 0;
+        const cs_float value = csoundGetControlChannel(csound, name, &err);
+        EXPECT_EQ(0, err) << name;
+        return value;
+    }
+
+    void redefineUnderNotes(const char *before, cs_float beforeValue,
+                            const char *after, cs_float afterValue)
+    {
+        ASSERT_NO_FATAL_FAILURE(start(before, R"(
+instr 1
+  Sout sprintf "out%d", p4
+  kx init 3
+  kg init 5
+  ky Body kx, kg
+  chnset ky, Sout
+  chnset kx, "x"
+  chnset kg, "g"
+endin
+)"));
+        ASSERT_NO_FATAL_FAILURE(event("i 1.1 0 -1 1"));
+        EXPECT_EQ(beforeValue, channel("out1"));
+
+        ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, after));
+        ASSERT_NO_FATAL_FAILURE(event("i 1.2 0 -1 2"));
+        EXPECT_EQ(afterValue, channel("out2"));
+        // The held note keeps the body it started with.
+        csoundSetControlChannel(csound, "out1", FL(0.0));
+        ASSERT_NO_FATAL_FAILURE(run(2));
+        EXPECT_EQ(beforeValue, channel("out1"));
+
+        // Both notes end. The next two reuse their instances.
+        ASSERT_NO_FATAL_FAILURE(event("i -1.1 0 0 1"));
+        ASSERT_NO_FATAL_FAILURE(event("i -1.2 0 0 2"));
+        ASSERT_NO_FATAL_FAILURE(event("i 1.3 0 -1 3"));
+        ASSERT_NO_FATAL_FAILURE(event("i 1.4 0 -1 4"));
+        EXPECT_EQ(afterValue, channel("out3"));
+        EXPECT_EQ(afterValue, channel("out4"));
+        EXPECT_EQ(FL(3.0), channel("x"));
+        EXPECT_EQ(FL(5.0), channel("g"));
+    }
+};
+
+TEST_F(UdoRedefinitionTests, LongerBody)
+{
+    redefineUnderNotes(ShortBody, FL(15.0), LongBody, FL(19.0));
+}
+
+TEST_F(UdoRedefinitionTests, ShorterBody)
+{
+    redefineUnderNotes(LongBody, FL(19.0), ShortBody, FL(15.0));
+}
+
+TEST_F(UdoRedefinitionTests, SameOpcodesOtherArguments)
+{
+    redefineUnderNotes(ShortBody, FL(15.0), SwappedBody, FL(25.0));
+}
+
+/* A reinit keeps the UDO instance, and so the body it was made from, whatever
+   was compiled before or after it. */
+TEST_F(UdoRedefinitionTests, ReinitKeepsTheBodyOfTheInstance)
+{
+    ASSERT_NO_FATAL_FAILURE(start(ShortBody, R"(
+instr 1
+  kx init 3
+  kg init 5
+  if chnget:k("again") == 1 then
+    chnset k(0), "again"
+    reinit again
+  endif
+again:
+  ky Body kx, kg
+  ires = p16
+  rireturn
+  chnset ky, "out"
+endin
+)"));
+    // The count has no init, so a reinit that leaves it alone keeps it.
+    csoundSetControlChannel(csound, "fresh", FL(1.0));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
+opcode Body(kx:k, kg:k):k
+  if chnget:k("fresh") == 1 then
+    kcount = 0
+    chnset k(0), "fresh"
+  endif
+  kcount = kcount + 1
+  chnset kcount, "count"
+  ka = kx + kg
+  kb = ka * tablei:k(kx, giThree, 0)
+  kc = kb - kg
+  xout kc
+endop
+)"));
+    ASSERT_NO_FATAL_FAILURE(
+        event("i 1 0 -1 4 5 6 7 8 9 10 11 12 13 14 15 16"));
+    EXPECT_EQ(FL(19.0), channel("out"));
+    const cs_float count = channel("count");
+
+    // More p-fields than the running body has room for.
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
+opcode Body(kx:k, kg:k):k
+  ky = kx * kg + p16
+  xout ky
+endop
+)"));
+    csoundSetControlChannel(csound, "again", FL(1.0));
+    csoundSetControlChannel(csound, "out", FL(0.0));
+    ASSERT_NO_FATAL_FAILURE(run(4));
+    EXPECT_EQ(FL(0.0), channel("again"));
+    EXPECT_EQ(FL(19.0), channel("out"));
+    EXPECT_EQ(count + FL(4.0), channel("count"));
+}
+
 TEST(ParcsTests, LiveRedefinedUdoBoundTemplateOrdering)
 {
     for (int threads : {2, 4}) {

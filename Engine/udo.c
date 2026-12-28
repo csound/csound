@@ -1886,8 +1886,10 @@ static cs_float *pbr_resolve_struct_target(CSOUND *csound, cs_float *argPtr,
  */
 static int32_t handle_pass_by_ref(CSOUND* csound, UOPCODE* p,
                                   INSDS* lcurip) {
-  OPCODINFO *udoinfo = (OPCODINFO*) p->h.optext->t.oentry->useropinfo;
-  PBR_REWIRE_PLAN *plan = udoinfo != NULL ? udoinfo->pbr_plan : NULL;
+  /* The plan holds offsets into one body's opcodes, so take the one of the
+     definition the instance was made from. The call was compiled against
+     another if the UDO has been redefined since. */
+  PBR_REWIRE_PLAN *plan = p->buf->opcode_info->pbr_plan;
   char *op_mem_start = pbr_get_opcode_mem_start(lcurip);
   XIN *xin;
   int32_t copyResult;
@@ -2309,7 +2311,12 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
     return NOTOK;
   /* look up the 'fake' instr number, and opcode name */
   inm = (OPCODINFO*) p->h.optext->t.oentry->useropinfo;
-  if (inm != NULL) {
+  if (p->ip != NULL) {
+    /* A reinit runs the instance the call already has, which keeps the
+       definition it was made from: its p-fields and variables have the sizes
+       that one gives. */
+    inm = buf->opcode_info;
+  } else if (inm != NULL) {
     /* Find the latest OPCODINFO for this UDO signature, in case it was
        redefined after this instrument was compiled. */
     OPCODINFO *latest = find_latest_useropinfo(csound, inm->name,
