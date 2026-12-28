@@ -178,6 +178,16 @@ Running notes together doesn't pay for `mvclpf1`. C functions still run for one 
 the other, and a sample of one pair of notes is then so long that the processor can't
 start on the next pair meanwhile. For 8 notes, one at a time would be faster.
 
+A filter of four poles gains the most from inline `+=`, since a call also kept its notes
+from running together. The figures are for its UDO, whose four state lines are
+`ks1 = ks1 + ...` or `ks1 += ...`:
+
+| Machine | Notes | With `=` | With `+=`, as calls | With `+=`, inline |
+| --- | ---: | ---: | ---: | ---: |
+| M3 Pro | 1 | 13.4 | 21.7 | 12.9 |
+| | 8 | 2.6 | 21.6 | 2.6 |
+| N100 | 1 | 13.1 | 39.0 | 13.4 |
+
 ### x86-64 Linux
 
 An Intel N100 with Ubuntu 24.04 and GCC 13.3, one note, in CPU time. The figures are ns
@@ -598,6 +608,7 @@ These become inline code. Match on the `perf` function pointer, as
 | --- | --- |
 | Arithmetic | `addkk`, `subkk`, `mulkk`, and the `ak`, `ka`, `aa` forms |
 | Division | `divkk`, and `divak`, `divka`, `divaa` for one sample at a time |
+| `+=`, `-=`, `*=`, `/=` | `addin`, `addinak`, `addina` and the like, except for shared variables, and `/=` of audio by a number |
 | `abs`, `sqrt` | `abs1`, `sqrt1`, `absa`, `sqrta` |
 | Rounding | `floor`, `ceil`, `round`, `int` and `frac`, for control and audio signals |
 | Functions | `sin`, `cos`, `tan`, `sininv`, `cosinv`, `taninv`, `sinh`, `cosh`, `tanh`, `exp`, `log`, `log2` and `log10`, for control signals or one sample at a time |
@@ -678,6 +689,13 @@ no opcode calls, and several notes can run it together.
   it happens. Compiled code tests the divisor, and the call that warns is out of
   the way after the loop. Notes that a branch leaves out don't warn. `divka`
   never warns, so compiled code doesn't either.
+
+**Compound assignments.** The opcodes for `+=` and the like hold a lock, so that notes on
+several threads can add to one global. Compiled code calls them for globals, and for `xin`
+and `xout` variables that can be the caller's. Other variables belong to one
+note, so there the lock is left out. `/=` never warns about zero. The C compiler turns
+`a1 /= k1` into a multiplication by the reciprocal, even for one sample, so that also stays
+a call unless `k1` is a constant power of two.
 
 **Powers.** `0^0` is an error that ends the note. Compiled code tests for it, and in
 that case calls the opcode, as for arrays below. There is no test if the base or the

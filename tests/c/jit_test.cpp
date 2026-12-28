@@ -344,7 +344,9 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
     udo << " k1 init 0.1\n k2 init -0.2\n k3 init 0\n k4 init 0.3\n a2 init 0\n"
            " a3 init 0.1\n kin = k(ain)\n";
     auto assign = [&](const char *indent) {
-        udo << indent << k[pick(pick(5) ? 4 : 6)] << " = " << expression(1 + pick(3)) << "\n";
+        static const char *updates[] = {" += ", " -= ", " *= ", " /= "};
+        udo << indent << k[pick(pick(5) ? 4 : 6)] << (pick(3) ? " = " : updates[pick(4)])
+            << expression(1 + pick(3)) << "\n";
     };
     auto call = [&](int i) {
         const std::string to = k[pick(4)], from = k[pick(6)], id = std::to_string(i);
@@ -355,7 +357,10 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
         case 2: udo << " " << to << " portk " << from << ", 0.001\n"; break;
         case 3: udo << " a2 tone ain * " << from << ", 900\n"; break;
         case 4: udo << " " << to << " = " << from << " * gkShared\n"; break;
-        case 5: udo << " gkShared = " << expression(1) << " * 0.1\n"; break;
+        case 5:
+            if (pick(2)) udo << " gkShared *= 0.4\n gkShared += " << expression(1) << " * 0.1\n";
+            else udo << " gkShared = " << expression(1) << " * 0.1\n";
+            break;
         case 6: udo << " " << to << " = " << from << " * p1 + timeinstk() * 0.0001\n"; break;
         case 7: // the index must be a finite number
             udo << " kx" << id << " = (abs(" << from << ") < 100 ? " << from << " : 0.3)\n "
@@ -398,7 +403,13 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
     const std::vector<std::string> audio = {"a2", "a3", "ain"};
     auto audioStatement = [&] {
         const std::string to = audio[pick(3)], x = audio[pick(3)], y = audio[pick(3)];
-        switch (pick(14)) {
+        switch (pick(17)) {
+        case 14: case 15: case 16: {
+            static const char *updates[] = {" += ", " -= ", " *= ", " /= "};
+            udo << " " << to << updates[pick(4)]
+                << (pick(2) ? x : pick(2) ? k[pick(6)] : number()) << "\n";
+            break;
+        }
         case 11: {
             static const char *functions[] = {"floor", "ceil", "round", "int", "frac"};
             udo << " " << to << " = " << functions[pick(5)] << "(" << x << " * 3) * 0.3 + "
@@ -1102,6 +1113,74 @@ TEST(Jit, RoundingInBlocksOfAudio) {
     EXPECT_EQ(0, jitCode(cs.get(), "Test")->shapes[JIT_ANY_BLOCK].calls);
 }
 
+TEST(Jit, CompoundAssignments) {
+    // of numbers and audio, by a variable, itself, constants and zero
+    const std::string udo =
+        "opcode Test,aa,akk\n setksmps 1\n ain,kx,kz xin\n k1 init 0.2\n k2 init 1\n"
+        " a1 init 0.1\n a2 init 0.3\n k1 += kx\n k1 *= 0.7\n k1 -= k2 * 0.1\n k2 += k2\n"
+        " k2 /= 3\n k2 /= kx + 1\n kx -= 0.25\n a1 += ain\n a1 *= 0.5\n a1 -= kx\n"
+        " a2 += a1\n a2 /= 4\n a2 /= a(kx + 2)\n a1 *= ain\n a1 -= a1\n a1 += a2\n"
+        " k3 = kx\n k3 /= kz\n k3 = (k3 > 1000 || k3 < -1000 ? 0.5 : -0.5)\n"
+        " k2 += 0.1\n xout a1 + a(k1), a2 + a(k2) + a(k3)\nendop\n";
+    for (int local : {1, 0}) for (int ksmps : {1, 7, 64}) {
+        SCOPED_TRACE(std::to_string(local) + ", " + std::to_string(ksmps));
+        std::string text = udo;
+        if (!local)
+            text.erase(text.find(" setksmps 1\n"), 12);
+        Program program{text, "a1 oscili 0.5, 330 + p4\nk1 line 0.1, 0.1, 0.9\n"
+                              "a1, a2 Test a1, k1, 0\nouts a1, a2",
+                        "i1 0 0.1 0\ni1 0 0.07 20\ni1 0.01 0.05 50\n"};
+        program.channels = 2;
+        program.ksmps = ksmps;
+        program.blocks = 2560 / ksmps;
+        checkBoth(program);
+    }
+    Engine cs = engine(JIT_ON);
+    ASSERT_EQ(0, csoundCompileOrc(cs.get(), ("ksmps = 64\n0dbfs = 1\n" + udo).c_str(), 0));
+    EXPECT_EQ(0, jitCode(cs.get(), "Test")->shapes[JIT_SAMPLE_LOOP].calls);
+}
+
+TEST(Jit, CompoundAssignmentsInBlocksOfAudio) {
+    const std::string udo = "opcode Test,aa,aa\n ax,ay xin\n k1 init 0\n k1 += 0.01\n"
+                            " a1 = ax\n a1 += ay\n a1 *= 0.7\n a1 -= k1\n a1 /= 4\n a2 = ay\n"
+                            " a2 *= a1\n a2 += a2\n a2 -= 0.1\n a1 -= a2\n xout a1, a2\nendop\n";
+    for (int ksmps : {2, 7, 64}) {
+        SCOPED_TRACE(ksmps);
+        Program program = oddProgram(udo);
+        program.blocks *= program.ksmps / ksmps;
+        program.ksmps = ksmps;
+        checkBoth(program);
+        EXPECT_GT(shapeRuns[JIT_ANY_BLOCK], 0);
+    }
+    Engine cs = engine(JIT_ON);
+    ASSERT_EQ(0, csoundCompileOrc(cs.get(), ("ksmps = 64\n0dbfs = 1\n" + udo).c_str(), 0));
+    EXPECT_EQ(0, jitCode(cs.get(), "Test")->shapes[JIT_ANY_BLOCK].calls);
+}
+
+// The opcodes hold a lock, for notes on several threads that add to one variable.
+TEST(Jit, CompoundAssignmentsThatStayCalls) {
+    const struct { const char *udo; int calls; } cases[] = {
+        {"opcode Test,a,ak\n setksmps 1\n ain,kx xin\n gkBus += kx\n xout ain\nendop\n", 1},
+        {"opcode Test,a,ak\n setksmps 1\n ain,kx xin\n kx += gkBus\n xout ain * kx\nendop\n", 0},
+        {"opcode Test(ain:a,kx:k):a\n kx += 1\n xout ain * kx\nendop\n", 1},
+        {"opcode Test(ain:a,kx:k):a\n ky = kx\n ky += 1\n xout ain * ky\nendop\n", 0},
+        // the C compiler makes this a multiplication by the reciprocal
+        {"opcode Test,a,ak\n setksmps 1\n ain,kx xin\n a1 = ain\n a1 /= kx\n xout a1\nendop\n", 1},
+        {"opcode Test,a,ak\n setksmps 1\n ain,kx xin\n a1 = ain\n a1 /= 8\n xout a1\nendop\n", 0},
+        {"opcode Test(ain:a,kx:k):a\n gaBus += ain\n xout ain * kx\nendop\n", 1}};
+    for (const auto &c : cases) {
+        SCOPED_TRACE(c.udo);
+        Engine cs = engine(JIT_ON);
+        ASSERT_EQ(0, csoundCompileOrc(cs.get(), (std::string("ksmps = 64\n0dbfs = 1\n"
+                  "gkBus init 0.1\ngaBus init 0\n") + c.udo).c_str(), 0));
+        const JIT_CODE *shapes = jitCode(cs.get(), "Test")->shapes;
+        EXPECT_EQ(c.calls, shapes[shapes[JIT_SAMPLE_LOOP].fn ? JIT_SAMPLE_LOOP
+                                                             : JIT_ANY_BLOCK].calls);
+        checkJit({std::string("gkBus init 0.1\ngaBus init 0\n") + c.udo,
+                  "a1 oscili 0.5, 330\nk1 line 0.1, 0.1, 0.9\na1 Test a1, k1\nout a1 + gkBus*0.001"});
+    }
+}
+
 // A third argument divides the result.
 TEST(Jit, PowersWithANorm) {
     for (const char *norm : {"", ", 0", ", 1", ", 3", ", inorm"}) {
@@ -1773,6 +1852,14 @@ TEST(Jit, BlocksTreatTheSamplesOutsideTheNoteAsOpcodesDo) {
         checkBlocks("a2 init 1\n" + name + " = ain*kx + 0.5\nk1 vaget 0, " + name +
                     "\nk2 vaget ksmps-1, " + name + "\nxout " + name + " + a(k1)*0.3 + a(k2)*0.2");
     }
+}
+
+// Compound assignments leave those samples as they are.
+TEST(Jit, CompoundAssignmentsLeaveTheSamplesOutsideTheNote) {
+    for (const char *update : {"a2 += ain", "a2 -= kx", "a2 *= ain", "a2 *= kx", "a2 /= 4"})
+        checkBlocks(std::string("a2 init 1\n") + update +
+                    "\nk1 vaget 0, a2\nk2 vaget ksmps-1, a2\n"
+                    "a3 = ain*0.5 + a(k1)*0.3 + a(k2)*0.2\nxout a3");
 }
 
 TEST(Jit, BlocksWithMoreThanFitsInRegisters) {

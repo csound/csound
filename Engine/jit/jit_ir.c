@@ -30,7 +30,7 @@
 #define MAX_VALUES 16384
 
 enum { KERNEL_BINARY, KERNEL_COMPARE, KERNEL_LOGIC, KERNEL_NOT, KERNEL_MATH,
-       KERNEL_MATH2, KERNEL_POWER, KERNEL_MOVE, KERNEL_DOWNSAMP,
+       KERNEL_MATH2, KERNEL_POWER, KERNEL_UPDATE, KERNEL_MOVE, KERNEL_DOWNSAMP,
        KERNEL_INTERP, KERNEL_BRANCH };
 
 /* log2 opcodes multiply a logarithm, which can differ from log2(). */
@@ -90,6 +90,18 @@ static const struct {
     {(SUBR)subaa, KERNEL_BINARY, JIR_SUB, JIR_SAMPLE},
     {(SUBR)mulaa, KERNEL_BINARY, JIR_MUL, JIR_SAMPLE},
     {(SUBR)divaa, KERNEL_BINARY, JIR_DIV, JIR_SAMPLE},
+    {(SUBR)addin, KERNEL_UPDATE, JIR_ADD, JIR_BLOCK},
+    {(SUBR)subin, KERNEL_UPDATE, JIR_SUB, JIR_BLOCK},
+    {(SUBR)mulin, KERNEL_UPDATE, JIR_MUL, JIR_BLOCK},
+    {(SUBR)divin, KERNEL_UPDATE, JIR_DIV, JIR_BLOCK},
+    {(SUBR)addinak, KERNEL_UPDATE, JIR_ADD, JIR_SAMPLE},
+    {(SUBR)subinak, KERNEL_UPDATE, JIR_SUB, JIR_SAMPLE},
+    {(SUBR)mulinak, KERNEL_UPDATE, JIR_MUL, JIR_SAMPLE},
+    {(SUBR)divinak, KERNEL_UPDATE, JIR_DIV, JIR_SAMPLE},
+    {(SUBR)addina, KERNEL_UPDATE, JIR_ADD, JIR_SAMPLE},
+    {(SUBR)subina, KERNEL_UPDATE, JIR_SUB, JIR_SAMPLE},
+    {(SUBR)mulina, KERNEL_UPDATE, JIR_MUL, JIR_SAMPLE},
+    {(SUBR)divina, KERNEL_UPDATE, JIR_DIV, JIR_SAMPLE},
     {(SUBR)abs1, KERNEL_MATH, JIR_ABS, JIR_BLOCK},
     {(SUBR)absa, KERNEL_MATH, JIR_ABS, JIR_SAMPLE},
     {(SUBR)sqrt1, KERNEL_MATH, JIR_SQRT, JIR_BLOCK},
@@ -292,6 +304,12 @@ static void bind_value(CSOUND *csound, JIR *ir, int32_t value, int32_t slot) {
   ir->bindingCount++;
 }
 
+/* Whether other names or instances can reach the storage of a variable. */
+static int32_t is_shared(JIR *ir, const ARG *arg) {
+  return arg->type != ARG_LOCAL ||
+         (ir->byReference && find_name(ir, arg->argPtr)->io);
+}
+
 /* The value an argument names, or -1 if it is not a scalar, audio or a finite
    constant. slot is where the opcode keeps its pointer, or -1 if the code will
    not use it. */
@@ -327,7 +345,7 @@ static int32_t argument_value(CSOUND *csound, JIR *ir, const ARG *arg,
   JIR_NAME *name = find_name(ir, key);
   int32_t value = name->value;
   if (value < 0) {
-    int32_t shared = arg->type != ARG_LOCAL || (ir->byReference && name->io);
+    int32_t shared = is_shared(ir, arg);
     name->value = value = add_value(csound, ir, audio ? JIR_AUDIO : JIR_MEMORY, isBool,
                       var != NULL ? var->varName : "(p-field)");
     ir->values[value].names = name->count;
@@ -612,6 +630,10 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
      other arithmetic. Only the opcode itself gives the same bits. */
   if (blocks && kernel == KERNEL_INTERP)
     return 0;
+  /* These opcodes hold a lock, so that notes on several threads can add to one
+     variable. Without it, one of the results could be lost. */
+  if (kernel == KERNEL_UPDATE && is_shared(ir, op->outArgs))
+    return 0;
   if (audio && code == JIR_FUNCTION)
     return 0;
   inSlot = outSlot +
@@ -619,13 +641,22 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
   if ((x = argument_value(csound, ir, a, boolIn, inSlot)) < 0 ||
       (two && (y = argument_value(csound, ir, b, boolIn, inSlot + pointer)) < 0))
     return 0;
-  if (code == JIR_DIV && audio) { /* the same goes for division */
+  if (kernel == KERNEL_UPDATE) { /* dst = dst op a */
+    y = x;
+    x = -1;
+  }
+  /* The same goes for division, and for a /= k even of one sample. */
+  if (code == JIR_DIV && (audio || kernels[i].perf == (SUBR)divinak)) {
     if ((y = exact_reciprocal(csound, ir, y)) < 0)
       return 0;
     code = JIR_MUL;
   }
   if ((dst = argument_value(csound, ir, op->outArgs, boolOut, outSlot)) < 0)
     return 0;
+  if (kernel == KERNEL_UPDATE) {
+    x = dst;
+    ir->values[dst].names++; /* the body names it once for both */
+  }
 
   int32_t first = blocks && kernel == KERNEL_DOWNSAMP;
   if ((ir->values[dst].kind == JIR_AUDIO) != audio ||
@@ -634,6 +665,7 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
     return 0;
   if (audio) {
     int32_t keeps = kernels[i].perf == (SUBR)gaassign ||
+                    kernel == KERNEL_UPDATE ||
                     (kernel == KERNEL_BINARY &&
                      (op->oentry->flags & AOP_PRESERVE_INACTIVE));
     add_audio(csound, ir, (JIR_AUDIO_OP){code, dst, x, y, !keeps});
@@ -649,8 +681,9 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
     lower_interp(csound, ir, dst, x, stateOffset);
   } else {
     before_scalar(csound, ir, dst);
-    /* The interpreter warns when it divides by zero, but not for divka. */
+    /* The interpreter warns when it divides by zero, but not for divka or /=. */
     if (code == JIR_DIV && kernels[i].perf != (SUBR)divka &&
+        kernel != KERNEL_UPDATE &&
         (ir->values[y].kind != JIR_CONSTANT ||
          ir->values[y].number == FL(0.0)))
       emit(csound, ir, JIR_CHECK_DIVISOR, kernels[i].rate, -1, y, -1, -1);
