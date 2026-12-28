@@ -58,7 +58,9 @@ static const char *const output_opcodes[] = {
     "outs2", "outx"};
 
 /* Others that the compiler knows by name. */
-static const char *const init_opcodes[] = {"init", "setksmps", "xin", "xout"};
+static const char *const other_opcodes[] = {
+    "init", "setksmps", "xin", "xout", "##array_get", "##array_set", "vaget",
+    "vaset"};
 
 static int compare_builtins(const void *first, const void *second) {
   const JIT_BUILTIN *a = first, *b = second;
@@ -104,8 +106,8 @@ void jit_create(CSOUND *csound) {
                  sizeof(local_opcodes) / sizeof(local_opcodes[0]));
     add_builtins(csound, state, output_opcodes,
                  sizeof(output_opcodes) / sizeof(output_opcodes[0]));
-    add_builtins(csound, state, init_opcodes,
-                 sizeof(init_opcodes) / sizeof(init_opcodes[0]));
+    add_builtins(csound, state, other_opcodes,
+                 sizeof(other_opcodes) / sizeof(other_opcodes[0]));
   }
   memcpy(state->builtins + state->builtinCount, unregistered,
          sizeof(unregistered));
@@ -140,8 +142,39 @@ static int32_t is_named(const char *name, const char *const *names,
   return 0;
 }
 
+JIR_OP jit_sample_access(CSOUND *csound, const TEXT *op) {
+  static const char *const getters[] = {"##array_get", "vaget"};
+  static const char *const setters[] = {"##array_set", "vaset"};
+  const char *name = op->oentry->opname;
+  const int32_t old = !strncmp(name, "va", 2); /* which have the audio last */
+  const int32_t get = is_named(name, getters, 2);
+  if (!get && !is_named(name, setters, 2))
+    return JIR_CALL;
+  const int32_t inputs = get ? 2 : 3;
+  if (op->inArgCount != inputs || op->outArgCount != get)
+    return JIR_CALL;
+  const ARG *audio = op->inArgs;
+  for (int32_t i = 1; old && i < inputs; i++)
+    audio = audio->next;
+  /* the array opcodes have the same names */
+  return (audio->type == ARG_LOCAL || audio->type == ARG_GLOBAL) &&
+                 audio->structPath == NULL && audio->argPtr != NULL &&
+                 ((const CS_VARIABLE *)audio->argPtr)->varType ==
+                     &CS_VAR_TYPE_A &&
+                 jit_is_builtin(csound, op->oentry)
+             ? get ? JIR_SAMPLE_GET : JIR_SAMPLE_SET
+             : JIR_CALL;
+}
+
 static const OPCODINFO *udo_of(const TEXT *op) {
   return op->oentry->useropinfo;
+}
+
+static int32_t names_global(const ARG *arg) {
+  for (; arg != NULL; arg = arg->next)
+    if (arg->type == ARG_GLOBAL)
+      return 1;
+  return 0;
 }
 
 static REACH reach_of(CSOUND *csound, const TEXT *op) {
@@ -162,16 +195,13 @@ static REACH reach_of(CSOUND *csound, const TEXT *op) {
       is_named(entry->opname, local_opcodes,
                sizeof(local_opcodes) / sizeof(local_opcodes[0])))
     return LOCAL;
+  JIR_OP sample = jit_sample_access(csound, op);
+  if (sample == JIR_SAMPLE_GET ||
+      (sample == JIR_SAMPLE_SET && !names_global(op->inArgs)))
+    return LOCAL;
   return is_named(entry->opname, output_opcodes,
                   sizeof(output_opcodes) / sizeof(output_opcodes[0]))
              ? OUTPUT : OTHER;
-}
-
-static int32_t names_global(const ARG *arg) {
-  for (; arg != NULL; arg = arg->next)
-    if (arg->type == ARG_GLOBAL)
-      return 1;
-  return 0;
 }
 
 static int32_t writes_global(const TEXT *op) {

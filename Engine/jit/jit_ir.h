@@ -55,6 +55,8 @@ typedef enum {
   JIR_ARRAY_GET_BLOCK,                 /* the same for audio in blocks, by the */
   JIR_ARRAY_SET_BLOCK,                 /* opcode's own pointers */
   JIR_ARRAY_LENGTH,                    /* dst = size of dimension fixed[0] */
+  JIR_SAMPLE_GET,                      /* dst = sample b of audio fixed[0] */
+  JIR_SAMPLE_SET,                      /* that sample = a */
   JIR_CHECK_POWER,                     /* if a and b are zero, call the opcode
                                           at offset arg, which fails */
   /* Audio in blocks. Between the loop marks only audio loads and stores, ADD,
@@ -248,6 +250,10 @@ JIT_COUNTS *jit_counts_add(CSOUND *csound, const INSTRTXT *instr,
 /* Add to a list with commas, unless it is there already. A list that is full
    ends in dots. */
 void jit_list_add(char *list, size_t size, const char *text);
+
+/* Whether this is one of the opcodes that read or write one sample of an audio
+   variable: JIR_SAMPLE_GET, JIR_SAMPLE_SET or, for any other, JIR_CALL. */
+JIR_OP jit_sample_access(CSOUND *csound, const TEXT *op);
 
 /* Whether this is one of Csound's own opcodes that the compiler knows by name.
    Plugins and hosts can add overloads with the same names. */

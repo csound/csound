@@ -654,6 +654,35 @@ static void put_array(CODE *out, int32_t i) {
   out->labels[jit_rare_label(out->ir, i) + 1] = out->size;
 }
 
+/* One sample of an audio variable. A negative index, or one that is not a
+   number, ends the note, and one outside the active samples gives a warning. */
+static void put_sample(CODE *out, int32_t i) {
+  const JIR_INSTR *in = &out->ir->code[i];
+  const JIR_VALUE *result = in->dst >= 0 ? &out->ir->values[in->dst] : NULL;
+  int32_t a = operand(out, in->a, SCRATCH_A, SCRATCH_X);
+  int32_t b = operand(out, in->b, SCRATCH_B, SCRATCH_X);
+  int32_t d = result != NULL && result->reg >= 0 ? result->reg : SCRATCH_A;
+  put_zero(out, SCRATCH_D);
+  put(out, x64_ucomisd(b, SCRATCH_D));
+  put_unusual(out, X64_B, i); /* also for NaN */
+  put(out, x64_cvttsd2si(SCRATCH_Y, b));
+  put(out, x64_load(1, SCRATCH_X, in_frame(offsetof(JIT_FRAME, endByte))));
+  put(out, x64_shr(SCRATCH_X, 3));
+  put(out, x64_alu(X64_CMP_R, 1, SCRATCH_Y, SCRATCH_X));
+  put_unusual(out, X64_AE, i);
+  put(out, x64_load(1, SCRATCH_X, in_frame(offsetof(JIT_FRAME, firstByte))));
+  put(out, x64_shr(SCRATCH_X, 3));
+  put(out, x64_alu(X64_CMP_R, 1, SCRATCH_Y, SCRATCH_X));
+  put_unusual(out, X64_B, i);
+  put_address(out, SCRATCH_X, &out->ir->values[in->fixed[0]]);
+  X64_MEM sample = x64_indexed(SCRATCH_X, SCRATCH_Y, 3, 0);
+  put(out, in->op == JIR_SAMPLE_GET ? x64_load_sd(d, sample)
+                                    : x64_store_sd(sample, a));
+  if (result != NULL && result->reg < 0)
+    put_local(out, result, d, 1);
+  out->labels[jit_rare_label(out->ir, i) + 1] = out->size;
+}
+
 /* Call the opcode of array op i, which finds its operands in memory and
    leaves its result there. */
 static void put_opcode(CODE *out, int32_t i, REGISTERS live) {
@@ -889,6 +918,9 @@ static void put_code(CODE *out, const int32_t *pointers) {
       while (ir->code[i].op != JIR_LOOP_END) i++;
     } else if (ir->code[i].op == JIR_CHECK_POWER) {
       put_power_check(out, i);
+    } else if (ir->code[i].op == JIR_SAMPLE_GET ||
+               ir->code[i].op == JIR_SAMPLE_SET) {
+      put_sample(out, i);
     } else if (jit_ir_can_fail(&ir->code[i])) {
       put_array(out, i);
     } else if (put_compare_and_branch(out, i)) {

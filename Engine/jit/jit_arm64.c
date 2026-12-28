@@ -490,6 +490,33 @@ static void put_array(CODE *out, int32_t i) {
   out->labels[jit_rare_label(out->ir, i) + 1] = out->count;
 }
 
+/* One sample of an audio variable. A negative index, or one that is not a
+   number, ends the note, and one outside the active samples gives a warning. */
+static void put_sample(CODE *out, int32_t i) {
+  const JIR_INSTR *in = &out->ir->code[i];
+  const JIR_VALUE *result = in->dst >= 0 ? &out->ir->values[in->dst] : NULL;
+  const int32_t frame = FRAME - out->shift;
+  int32_t a = operand(out, in->a, SCRATCH_A, SCRATCH_X);
+  int32_t b = operand(out, in->b, SCRATCH_B, SCRATCH_X);
+  int32_t d = result != NULL && result->reg >= 0 ? result->reg : SCRATCH_A;
+  put(out, A64_FCMP_ZERO(b));
+  put_unusual(out, A64_LT, i); /* also for NaN */
+  put(out, A64_FCVTZS_W_D(SCRATCH_Y, b));
+  put(out, A64_LDR_X(SCRATCH_X, frame, offsetof(JIT_FRAME, endByte)));
+  put(out, A64_CMP_X_LSR(SCRATCH_Y, SCRATCH_X, 3));
+  put_unusual(out, A64_HS, i);
+  put(out, A64_LDR_X(SCRATCH_X, frame, offsetof(JIT_FRAME, firstByte)));
+  put(out, A64_CMP_X_LSR(SCRATCH_Y, SCRATCH_X, 3));
+  put_unusual(out, A64_LO, i);
+  put_address(out, SCRATCH_X, &out->ir->values[in->fixed[0]]);
+  put(out, in->op == JIR_SAMPLE_GET
+               ? A64_LDR_D_LSL3(d, SCRATCH_X, SCRATCH_Y)
+               : A64_STR_D_LSL3(a, SCRATCH_X, SCRATCH_Y));
+  if (result != NULL && result->reg < 0)
+    put_local(out, result, d, 1);
+  out->labels[jit_rare_label(out->ir, i) + 1] = out->count;
+}
+
 /* Call the opcode of array op i, which finds its operands in memory and
    leaves its result there. */
 static void put_opcode(CODE *out, int32_t i, REGISTERS live) {
@@ -697,6 +724,9 @@ static void put_code(CODE *out, const int32_t *pointers) {
       while (ir->code[i].op != JIR_LOOP_END) i++;
     } else if (ir->code[i].op == JIR_CHECK_POWER) {
       put_power_check(out, i);
+    } else if (ir->code[i].op == JIR_SAMPLE_GET ||
+               ir->code[i].op == JIR_SAMPLE_SET) {
+      put_sample(out, i);
     } else if (jit_ir_can_fail(&ir->code[i])) {
       put_array(out, i);
     } else if (put_compare_and_branch(out, i)) {

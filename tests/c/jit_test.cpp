@@ -115,7 +115,8 @@ struct Program {
     Setup before = nullptr; // runs before the orchestra is compiled
 };
 
-// The samples, and at the end how many warnings of a zero divisor there were.
+// The samples, and at the end how many warnings there were of a zero divisor, or of
+// a sample outside a sample-accurate note.
 std::vector<uint64_t> render(const Program &program, int mode,
                              const Setup &setup = nullptr) {
     Engine cs = engine(mode, "-m4 " + program.options); // with warnings
@@ -138,17 +139,18 @@ std::vector<uint64_t> render(const Program &program, int mode,
         for (int i = 0; i < program.ksmps * program.channels; ++i)
             output.push_back(bits(spout[i]));
     }
-    const std::string log = messages(cs.get()), warning = "Division by zero";
+    const std::string log = messages(cs.get());
     output.push_back(0);
-    for (size_t at = 0; (at = log.find(warning, at)) != std::string::npos; ++at)
-        ++output.back();
+    for (const char *warning : {"Division by zero", "outside sample-accurate bounds"})
+        for (size_t at = 0; (at = log.find(warning, at)) != std::string::npos; ++at)
+            ++output.back();
     return output;
 }
 
 void expectSame(const std::vector<uint64_t> &expected,
                 const std::vector<uint64_t> &actual) {
     ASSERT_EQ(expected.size(), actual.size());
-    EXPECT_EQ(expected.back(), actual.back()) << "warnings of a zero divisor";
+    EXPECT_EQ(expected.back(), actual.back()) << "warnings";
     for (size_t i = 0; i < expected.size(); ++i)
         if (expected[i] != actual[i]) {
             double e, a;
@@ -405,7 +407,14 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
     const std::vector<std::string> audio = {"a2", "a3", "ain"};
     auto audioStatement = [&] {
         const std::string to = audio[pick(3)], x = audio[pick(3)], y = audio[pick(3)];
-        switch (pick(17)) {
+        switch (pick(19)) {
+        case 17: case 18: { // the index must be within the block
+            const std::string i = k[pick(6)], id = std::to_string(udo.tellp());
+            udo << " ki" << id << " = (abs(" << i << ") < 1 ? abs(" << i << ") : 0.3)*ksmps\n "
+                << to << "[ki" << id << "] = " << k[pick(6)] << " + " << x << "[ki" << id
+                << "]*0.5\n " << k[pick(4)] << " = " << y << "[ki" << id << "]\n";
+            break;
+        }
         case 14: case 15: case 16: {
             static const char *updates[] = {" += ", " -= ", " *= ", " /= "};
             udo << " " << to << updates[pick(4)]
@@ -1335,7 +1344,7 @@ TEST(Jit, CallsOpcodesWithStateGlobalsAndPfields) {
 
 // How often array opcodes ran themselves, and not as inline code.
 std::atomic<int> arrayOpcodes{0};
-SUBR arrayGet, arraySet, arrayLength;
+SUBR arrayGet, arraySet, arrayLength, sampleGet, sampleSet, oldGet, oldSet;
 template <SUBR *real> int32_t countedOpcode(CSOUND *cs, void *p) {
     ++arrayOpcodes;
     return (*real)(cs, p);
@@ -1349,6 +1358,14 @@ void countArrayOpcodes(CSOUND *cs, const char *name) {
             real = op->t.oentry->perf;
             op->t.oentry->perf = counting;
         };
+        // the opcodes for one sample of an audio variable have the same names
+        const bool sample = op->t.inArgs && op->t.inArgs->type == ARG_LOCAL &&
+            static_cast<CS_VARIABLE *>(op->t.inArgs->argPtr)->varType == &CS_VAR_TYPE_A;
+        if (opcode.rfind("vaget", 0) == 0) swap(oldGet, countedOpcode<&oldGet>);
+        if (opcode.rfind("vaset", 0) == 0) swap(oldSet, countedOpcode<&oldSet>);
+        if (sample && opcode.rfind("##array_get", 0) == 0) swap(sampleGet, countedOpcode<&sampleGet>);
+        if (sample && opcode.rfind("##array_set", 0) == 0) swap(sampleSet, countedOpcode<&sampleSet>);
+        if (sample) continue;
         if (opcode.rfind("##array_get.", 0) == 0) swap(arrayGet, countedOpcode<&arrayGet>);
         if (opcode.rfind("##array_set.", 0) == 0) swap(arraySet, countedOpcode<&arraySet>);
         if (opcode.rfind("lenarray", 0) == 0) swap(arrayLength, countedOpcode<&arrayLength>);
@@ -1621,6 +1638,98 @@ TEST(JitArrays, ErrorsAreThoseOfTheOpcode) {
     checkArrayError("a3 = av[kt]", "Array index 2 out of range (0,1) for dimension 1");
     checkArrayError("kv[1][0] = kx", "Array dimension 2 does not match for dimensions 1");
     checkArrayError("k1 = kv[1e30 * kx]", "out of range (0,2) for dimension 1");
+}
+
+// Single samples of audio variables, as a UDO and as an instrument. In a note that
+// starts or ends within the block, the opcode warns about the samples outside it.
+void checkSamples(const std::string &body, bool calls = false,
+                  const char *input = "ain:a, kx:k") {
+    for (int ksmps : {2, 7, 64})
+        for (bool accurate : {false, true})
+            for (bool instrument : {false, true}) {
+                Program program;
+                if (instrument) {
+                    program.udo = "gaBus init 0\ninstr 1\nain oscili 0.5, 330\n"
+                                  "kx line 0.1, 0.1, 0.9\naout init 0\n" + body +
+                                  "\nout aout\nendin\n";
+                    program.bare = true;
+                } else {
+                    program.udo = std::string("gaBus init 0\nopcode Test(") + input +
+                                  "):(a)\naout init 0\n" + body + "\nxout aout\nendop\n";
+                    program.body = "a1 oscili 0.5, 330\nk1 line 0.1, 0.1, 0.9\nout Test(a1, k1)";
+                }
+                program.ksmps = ksmps;
+                program.blocks = 1500 / ksmps;
+                program.options = accurate ? "--sample-accurate" : "";
+                program.score = "i1 0.0003 0.013\ni1 0.0071 0.00733\n";
+                SCOPED_TRACE(program.udo + "\nksmps " + std::to_string(ksmps));
+                checkArrays(program, accurate || calls ? ANY : 0, instrument ? "1" : "Test",
+                            ksmps != 2);
+                if (testing::Test::HasFailure()) return;
+            }
+}
+
+TEST(JitSamples, InALoop) {
+    checkSamples("ks init 0\nkn = 0\nwhile kn < ksmps do\n ks = ks*0.7 + ain[kn]*kx\n"
+                 " aout[kn] = ks - ain[ksmps - 1 - kn]*0.1\n kn += 1\nod");
+    checkSamples("ks init 0\nkn = 0\nwhile kn < ksmps do\n kv vaget kn, ain\n"
+                 " ks = ks*0.7 + kv*kx\n vaset ks, kn, aout\n kn += 1\nod");
+    // over the input, and with a call in the loop
+    checkSamples("kn = ksmps\nuntil kn == 0 do\n kn -= 1\n ain[kn] = ain[kn]*kx\nod\naout = ain");
+    checkSamples("kn = 0\nwhile kn < ksmps do\n kv limit ain[kn], -kx, kx\n aout[kn] = kv\n"
+                 " kn += 1\nod", true);
+}
+
+TEST(JitSamples, OddIndexes) {
+    // cut off, also just below the end, and -0 is 0
+    checkSamples("kz = 0\naout[0] = ain[1.9]\naout[1] = ain[0.99] * kx\n"
+                 "aout[kz * -1] = aout[0] + ain[ksmps - 1e-9]\nkn = kx\nkn = ain[kn] + 0.5\n"
+                 "aout[ksmps - 0.5] = kn\naout[kn] = 0.3");
+}
+
+TEST(JitSamples, BetweenAudioOperations) {
+    // these share a loop, which has to end where a sample is used
+    checkSamples("a2 = ain * kx\na3 = a2 + ain\nk1 = a3[1]\na3[0] = k1 * 0.5\na2 = a3 * k1 + a2\n"
+                 "a2[1] = a2[0] - k1\naout = a2 * 0.7 + a3");
+    checkSamples("aout = ain * 0.5 + ain[1]\na4 = ain * kx\nk1 = a4[0]\naout = aout + k1");
+}
+
+TEST(JitSamples, GlobalsAndTheCallersOwn) {
+    checkSamples("gaBus[0] = ain[1] * kx + gaBus[1] * 0.5\ngaBus[1] = kx\naout = gaBus + ain");
+    // both names are one variable
+    for (const char *call : {"a2 = Test(a1, a1, k1)", "a2 = Test(a1, gaBus, k1)"}) {
+        Program program{"gaBus init 0.1\nopcode Test(ain:a, aother:a, kx:k):(a)\naout init 0\n"
+                        "ain[0] = kx\naout[0] = aother[0]\naout[1] = aother[1] + ain[0]\n"
+                        "aother[1] = 0.3\naout = aout + ain\nxout aout\nendop\n",
+                        std::string("a1 oscili 0.5, 330\nk1 line 0.1, 0.1, 0.9\n") + call +
+                        "\nout a1 + a2"};
+        checkArrays(program);
+    }
+}
+
+TEST(JitSamples, MoreValuesThanThereAreRegisters) {
+    std::string start = "kn = 0\n", loop, end = "ks = 0\n";
+    for (int i = 0; i < 40; ++i) {
+        const std::string n = std::to_string(i), v = "ka" + n;
+        start += v + " init 0." + n + "\n";
+        loop += " " + v + " = " + v + "*0.9 + ain[kn]*0.0" + n + "\n";
+        end += "ks += " + v + "\n";
+    }
+    checkSamples(start + "while kn < ksmps do\n" + loop + " aout[kn] = ka3 - ka30\n kn += 1\nod\n" +
+                 end + "aout = aout + ks*0.01");
+}
+
+TEST(JitSamples, ErrorsAreThoseOfTheOpcode) {
+    for (const char *index : {"-kt", "-0.5", "kt + 100", "ksmps", "1e30", "-1e30", "log(kt - 100)",
+                              "2 ^ 32", "2 ^ 32 * 2"}) {
+        SCOPED_TRACE(index);
+        const std::string get = std::string("ki = ") + index + "\nk1 = ain[ki]\ngk1 = k1";
+        const std::string set = std::string("ki = ") + index + "\nain[ki] = 0.5";
+        checkArrayError(get, "Out of range in vasigget.k (");
+        checkArrayError(set, "Out of range in vasigset.k (");
+    }
+    checkArrayError("k1 vaget ksmps, ain", "Out of range in vaget.k (");
+    checkArrayError("vaset 0.5, -kt, ain", "Out of range in vaset.k (");
 }
 
 TEST(Jit, PowersOfZeroFailAsTheOpcodeDoes) {
@@ -2291,6 +2400,20 @@ TEST(Jit, PowersOfTwo) {
     const JIT_CODE &code = jitCode(cs.get(), "Test")->shapes[JIT_SAMPLE_LOOP];
     EXPECT_EQ(0, code.calls + code.arrays);
     EXPECT_EQ(runsNotesTogether, code.voices[0] != nullptr);
+}
+
+// Reading and writing samples of its own variables doesn't keep an instrument from
+// running a UDO for several notes together, but writing those of a global does.
+TEST(JitSamples, NextToNotesThatRunTogether) {
+    const std::string udo = "gaBus init 0\nopcode Test,a,ak\n setksmps 1\n ain,kx xin\n ks init 0\n"
+                            " ks = ks*0.9 + k(ain)*kx\n xout a(ks)\nendop\n";
+    for (bool global : {false, true}) {
+        const std::string to = global ? "gaBus" : "a2";
+        Program program{udo, "a1 oscili 0.5, 330 + p4\na2 init 0\nkn = 0\nwhile kn < ksmps do\n " + to +
+                             "[kn] = a1[kn]*0.5\n kn += 1\nod\nout Test(" + to + ", 0.3) + a1*0.1",
+                        "i1 0 0.1 0\ni1 0 0.1 20\ni1 0 0.1 50\n"};
+        checkVoices(program, !global);
+    }
 }
 
 TEST(JitVoices, AnyNumberOfNotes) {

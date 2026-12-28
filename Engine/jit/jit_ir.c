@@ -839,6 +839,38 @@ static int32_t lower_array(CSOUND *csound, JIR *ir, const TEXT *op,
   return 1;
 }
 
+/* The same for one sample of an audio variable. With blocks of one sample that
+   variable is a number here, so there these stay calls. */
+static int32_t lower_sample(CSOUND *csound, JIR *ir, const TEXT *op,
+                            int32_t stateOffset) {
+  const JIR_OP code = jit_sample_access(csound, op);
+  int32_t slot = stateOffset + (int32_t)sizeof(OPDS), known[3], count = 0;
+  if (code == JIR_CALL || ir->shape != JIT_ANY_BLOCK)
+    return 0;
+  /* a result, an index and the audio, or a number in place of the result */
+  for (int32_t out = 1; out >= 0; out--)
+    for (const ARG *arg = out ? op->outArgs : op->inArgs; arg != NULL;
+         arg = arg->next, slot += (int32_t)sizeof(cs_float *))
+      if ((known[count++] = argument_value(csound, ir, arg, 0, slot)) < 0)
+        return 0;
+  const int32_t set = code == JIR_SAMPLE_SET;
+  const int32_t old = op->oentry->opname[0] == 'v';
+  const int32_t audio = known[old ? 2 : !set];
+  const int32_t index = known[old ? 1 : 2], number = known[!old && set];
+  if (ir->values[audio].kind != JIR_AUDIO ||
+      ir->values[index].kind == JIR_AUDIO ||
+      ir->values[number].kind == JIR_AUDIO)
+    return 0;
+  /* These go to memory in the order of the body, so it doesn't matter if two
+     names stand for one variable. */
+  flush_audio(csound, ir);
+  emit(csound, ir, code, JIR_BLOCK, set ? -1 : number, set ? number : -1,
+       index, stateOffset);
+  ir->code[ir->codeCount - 1].fixed[0] = audio;
+  ir->arrays++;
+  return 1;
+}
+
 /* Keep in memory what an opcode can reach through its arguments. Returns 1 if
    there is audio among them. */
 static int32_t expose(CSOUND *csound, JIR *ir, const ARG *arg) {
@@ -1175,6 +1207,7 @@ int32_t jit_ir_build_part(CSOUND *csound, JIR *ir, INSTRTXT *instr,
       lower_init_only(csound, ir, &node->t);
     } else if (!outside && !lower_inline(csound, ir, &node->t, stateOffset) &&
                !lower_array(csound, ir, &node->t, stateOffset) &&
+               !lower_sample(csound, ir, &node->t, stateOffset) &&
                !lower_call(csound, ir, &node->t, stateOffset)) {
       return 0;
     }
@@ -1413,7 +1446,7 @@ void jit_ir_dump(CSOUND *csound, const JIR *ir) {
       "check_divisor", "and_not",
       "select", "load_input", "store_output", "call",
       "array_get", "array_set", "array_get_block", "array_set_block",
-      "array_length", "check_power",
+      "array_length", "sample_get", "sample_set", "check_power",
       "splat", "loop_begin", "loop_end", "load_audio", "store_audio",
       "clear_edges", "first_sample",
       "label", "may_jump", "jump", "jump_if", "jump_if_not",
@@ -1437,6 +1470,8 @@ void jit_ir_dump(CSOUND *csound, const JIR *ir) {
                         in->op <= JIR_ARRAY_LENGTH && j < 2; j++)
       if (in->fixed[j] >= 0)
         csound->Message(csound, " [%d]", (int)in->fixed[j]);
+    if (in->op == JIR_SAMPLE_GET || in->op == JIR_SAMPLE_SET)
+      dump_value(csound, ir, in->fixed[0]);
     csound->Message(csound, "\n");
   }
 }

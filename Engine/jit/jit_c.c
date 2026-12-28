@@ -173,6 +173,24 @@ static void put_array(TEXT_BUFFER *out, const JIR *ir, const JIR_INSTR *in) {
   put(out, "      } }\n");
 }
 
+static void put_sample(TEXT_BUFFER *out, const JIR *ir, const JIR_INSTR *in) {
+  const OPERAND index = operand(ir, in->b);
+  const OPERAND audio = address(ir, in->fixed[0]);
+  put(out, "    { char *op = l + %d;\n", (int)in->arg);
+  put(out, "      if (%s >= 0 && %s < (real)(last / sizeof(real)) &&\n",
+      index.text, index.text);
+  put(out, "          (uint64_t)%s >= first / sizeof(real))\n", index.text);
+  if (in->op == JIR_SAMPLE_GET)
+    put(out, "        %s = REAL(%s, (uint64_t)%s * sizeof(real));\n",
+        operand(ir, in->dst).text, audio.text, index.text);
+  else
+    put(out, "        REAL(%s, (uint64_t)%s * sizeof(real)) = %s;\n",
+        audio.text, index.text, operand(ir, in->a).text);
+  put(out, "      else {\n");
+  put_opcode(out, ir, in);
+  put(out, "      } }\n");
+}
+
 char *jit_c_emit(CSOUND *csound, const JIR *ir) {
   static const char *operators[] = {"", "+", "-", "*", "/", "", "", "",
                                     "", "", "", "", "", "", ">",
@@ -297,6 +315,10 @@ char *jit_c_emit(CSOUND *csound, const JIR *ir) {
     case JIR_ARRAY_SET_BLOCK:
     case JIR_ARRAY_LENGTH:
       put_array(&out, ir, in);
+      break;
+    case JIR_SAMPLE_GET:
+    case JIR_SAMPLE_SET:
+      put_sample(&out, ir, in);
       break;
     case JIR_SPLAT:
       put(&out, "    %s = %s;\n", dst.text, a.text);

@@ -749,6 +749,14 @@ if they write something that outlives the note, such as a global or an output.
 An audio element is a whole block, copied with its inactive samples as the opcode
 does. Writing a number to an audio element is still an opcode call.
 
+**Single samples of audio variables.** `ain[kn]` and `aout[kn] = k1` have opcodes of their
+own, and `vaget` and `vaset` do the same. As with arrays, there is inline code for the
+usual case, an index within the active samples of the block. The rest is left to the
+opcode. That fails for an index that is negative, even -0.5, or not a number, or past the
+block. In a note that starts or ends within the block, it warns about samples outside the
+note. With blocks of one sample an audio variable is a plain number to the compiler, so
+there these are still calls.
+
 ## Matching the interpreter
 
 The target is identical bits, not just close output. That is realistic because
@@ -809,7 +817,8 @@ tests therefore compare against the same build on the same machine.
 `load_audio`, `store_audio`, `splat`, `clear_edges` and `first_sample`.
 `may_jump` makes no code. It records where the call before it can jump, for
 the analysis. Arrays use `array_get`, `array_set`, `array_get_block`,
-`array_set_block` and `array_length`. Code for several notes adds `select`, `and_not` and
+`array_set_block` and `array_length`, and single samples `sample_get` and
+`sample_set`. Code for several notes adds `select`, `and_not` and
 `jump_if_none`. Values are `cs_float`, boolean or audio.
 There is no SSA form.
 
