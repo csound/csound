@@ -34,12 +34,11 @@
 void free_inactive_instances(CSOUND *csound);
 
 int32_t free_instances(CSOUND *csound, void *p) {
-#ifdef PARCS
-  // non-op in multithreaded 
+  // non-op in multithreaded & realtime
   if (csound->multiThreadedThreadInfo == NULL &&
       !csound->oparms->realtime)
-#endif  
        free_inactive_instances(csound);
+  else csound->Warning(csound, "cannot free all inactive instances in realtime + multithreaded mode\n");
   return OK;
 }
 
