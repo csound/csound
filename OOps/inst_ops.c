@@ -38,6 +38,7 @@ int32_t free_instances(CSOUND *csound, void *p) {
   if (!(csound->oparms->numThreads > 1 &&
         csound->oparms->realtime))   
        free_inactive_instances(csound);
+  else csound->Message(csound, "freeinactive: no-op at time %f\n", csound->kcounter/csound->ekr);
   return OK;
 }
 
