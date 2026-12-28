@@ -817,13 +817,37 @@ static void print_messages(CSOUND *csound, int32_t attr, const char *str)
     call_message_callback(csound, callback, attr, "%s", str);
 }
 
-/* Use a word CAS rather than a platform lock: on macOS csoundSpin* uses
-   os_unfair_lock. Realtime startup requires atomic support; producers never
-   wait for this word. */
-static int32_t message_string_trylock(CSOUND *csound)
+/* message_string_queue_lock counts the producers now in the queue. Startup and
+   shutdown, which replace the queue, need it to themselves and hold it as
+   MESSAGE_QUEUE_CLOSED. This is a word and not a platform lock: on macOS
+   csoundSpin* uses os_unfair_lock. Realtime startup requires atomic support. */
+#define MESSAGE_QUEUE_CLOSED (-1)
+
+/* These two keep the type they were released with, to preserve the CSOUND ABI.
+   The atomic operations need volatile long. */
+#define QUEUE_ITEMS(csound) \
+  (*(volatile long *)&(csound)->message_string_queue_items)
+#define QUEUE_WP(csound) \
+  (*(volatile long *)&(csound)->message_string_queue_wp)
+
+/* Never waits: another attempt is needed only when another producer has just
+   entered or left. */
+static int32_t message_string_enter(CSOUND *csound)
 {
-  long expected = 0, desired = 1;
-  return ATOMIC_CMP_XCH(&csound->message_string_queue_lock, desired, expected);
+  long producers, entered;
+  do {
+    producers = ATOMIC_GET(csound->message_string_queue_lock);
+    if (producers == MESSAGE_QUEUE_CLOSED)
+      return 0;
+    entered = producers + 1;
+  } while (ATOMIC_CMP_XCH(&csound->message_string_queue_lock, entered,
+                          producers));
+  return 1;
+}
+
+static void message_string_leave(CSOUND *csound)
+{
+  ATOMIC_DECR(csound->message_string_queue_lock);
 }
 
 static void message_string_unlock(CSOUND *csound)
@@ -831,52 +855,72 @@ static void message_string_unlock(CSOUND *csound)
   ATOMIC_SET(csound->message_string_queue_lock, 0);
 }
 
-/* Only the worker and startup/shutdown paths may wait. Sleeping lets a
-   preempted producer finish its copy even on a single-core system. */
+/* Only the startup and shutdown paths may wait. Sleeping lets a preempted
+   producer finish its copy even on a single-core system. */
 static void message_string_lock(CSOUND *csound)
 {
-  while (message_string_trylock(csound) != 0)
+  for (;;) {
+    long none = 0, closed = MESSAGE_QUEUE_CLOSED;
+    if (ATOMIC_CMP_XCH(&csound->message_string_queue_lock, closed, none) == 0)
+      return;
     csoundSleep(1);
+  }
 }
 
+/* Take a place in the queue, then a slot. The worker frees a slot before it
+   gives up the place, so the slot taken is always free. */
+static int32_t message_string_reserve(CSOUND *csound, long *slot)
+{
+  long items, wp, next;
+  do {
+    items = ATOMIC_GET(QUEUE_ITEMS(csound));
+    if (items >= MAX_MESSAGE_QUEUE)
+      return 0;
+    next = items + 1;
+  } while (ATOMIC_CMP_XCH(&QUEUE_ITEMS(csound), next, items));
+  do {
+    wp = ATOMIC_GET(QUEUE_WP(csound));
+    next = (wp + 1) % MAX_MESSAGE_QUEUE;
+  } while (ATOMIC_CMP_XCH(&QUEUE_WP(csound), next, wp));
+  *slot = wp;
+  return 1;
+}
+
+/* Producers may include the audio thread. They never wait for the worker or
+   for each other, and drop a message only when the queue is full or gone. */
 static void message_string_enqueue(CSOUND *csound, int32_t attr,
                                    const char *str) {
-  unsigned long wp;
   message_string_queue_t *queue;
-  if (message_string_trylock(csound) != 0) {
-    ATOMIC_INCR(csound->message_string_queue_dropped);
-    return;
+  int32_t queued = 0;
+  long wp;
+  /* Stop can free the queue while a caller holds the old callback, but not
+     while this producer is counted. */
+  if (message_string_enter(csound)) {
+    queue = csound->message_string_queue;
+    if (queue != NULL && message_string_reserve(csound, &wp)) {
+      queue->messages[wp].attr = attr;
+      strNcpy(queue->messages[wp].str, str, MAX_MESSAGE_STR);
+      ATOMIC_SET(queue->published[wp], 1);
+      queued = 1;
+    }
+    message_string_leave(csound);
   }
-  /* Stop can free the queue while a caller holds the old callback. Protect
-     the pointer lookup as well as the copy with the same one-attempt CAS. */
-  queue = csound->message_string_queue;
-  if (queue == NULL || !ATOMIC_GET(queue->accepting) ||
-      csound->message_string_queue_items == MAX_MESSAGE_QUEUE) {
-    message_string_unlock(csound);
+  if (!queued)
     ATOMIC_INCR(csound->message_string_queue_dropped);
-    return;
-  }
-  wp = csound->message_string_queue_wp;
-  queue->messages[wp].attr = attr;
-  strNcpy(queue->messages[wp].str, str, MAX_MESSAGE_STR);
-  csound->message_string_queue_wp = (wp + 1) % MAX_MESSAGE_QUEUE;
-  csound->message_string_queue_items++;
-  message_string_unlock(csound);
 }
 
+/* Only the worker dequeues, and the queue is not replaced while it runs. A
+   message still being copied holds back the ones after it, to keep the order. */
 static int32_t message_string_dequeue(CSOUND *csound, unsigned long *rp,
                                       message_string_t *message)
 {
-  /* Only the worker dequeues. Producers never wait for this bounded copy. */
-  message_string_lock(csound);
-  if (csound->message_string_queue_items == 0) {
-    message_string_unlock(csound);
+  message_string_queue_t *queue = csound->message_string_queue;
+  if (!ATOMIC_GET(queue->published[*rp]))
     return 0;
-  }
-  *message = csound->message_string_queue->messages[*rp];
+  *message = queue->messages[*rp];
+  ATOMIC_SET(queue->published[*rp], 0);
   *rp = (*rp + 1) % MAX_MESSAGE_QUEUE;
-  csound->message_string_queue_items--;
-  message_string_unlock(csound);
+  ATOMIC_DECR(QUEUE_ITEMS(csound));
   return 1;
 }
 
@@ -909,8 +953,8 @@ int32_t realtime_message_queue_start(CSOUND *csound)
     return CSOUND_ERROR;
   }
   csound->message_string_queue = queue;
-  ATOMIC_SET(queue->accepting, 1);
-  csound->message_string_queue_wp = csound->message_string_queue_items = 0;
+  ATOMIC_SET(QUEUE_WP(csound), 0);
+  ATOMIC_SET(QUEUE_ITEMS(csound), 0);
   ATOMIC_SET(csound->message_string_queue_dropped, 0);
   queue->saved_callback = csoundLoadMessageCallback(csound);
   queue->saved_string_callback = csoundLoadMessageStringCallback(csound);
@@ -937,14 +981,23 @@ void realtime_message_queue_stop(CSOUND *csound)
     message_string_unlock(csound);
     return;
   }
-  ATOMIC_SET(queue->accepting, 0);
   csound->message_string_queue = NULL;
+  long left = ATOMIC_GET(QUEUE_ITEMS(csound));
+  unsigned long rp = (unsigned long)
+    (ATOMIC_GET(QUEUE_WP(csound)) + MAX_MESSAGE_QUEUE - left) %
+    MAX_MESSAGE_QUEUE;
   message_string_unlock(csound);
   csoundStoreMessageCallback(csound, queue->saved_callback);
   csoundStoreMessageStringCallback(csound, queue->saved_string_callback);
+  /* Print what was logged after the worker's last drain, and report drops, on
+     the control thread after restoring host output. Producers must not wait
+     for output; the callback may log again or stop the queue. */
+  for (; left > 0; left--) {
+    csound->MessageS(csound, queue->messages[rp].attr, "%s",
+                     queue->messages[rp].str);
+    rp = (rp + 1) % MAX_MESSAGE_QUEUE;
+  }
   csound->Free(csound, queue);
-  /* Report on the control thread after restoring host output. Producers
-     must not wait for output; the callback may log again or stop the queue. */
   long dropped = ATOMIC_GET(csound->message_string_queue_dropped);
   if (dropped > 0 && (csound->oparms->msglevel & CS_WARNMSG))
     csound->MessageS(csound, CSOUNDMSG_WARNING,
@@ -1758,13 +1811,10 @@ uintptr_t event_insert_thread(void *p) {
       csoundSleep((int32_t) ((int32_t) wakeup > 0 ? wakeup : 1));
     stopping = !ATOMIC_GET(csound->event_insert_loop) &&
                !alloc_queue_has_pending(csound);
-    /* Close admission before the final drain. No more than one ring can
-       remain, and callbacks cannot extend shutdown by logging again.
-       Until cleanup joins us, late logs are dropped rather than running
-       the host output callback on a producer (possibly the audio thread). */
-    if (stopping && mess != NULL)
-      ATOMIC_SET(mess->accepting, 0);
-    /* A callback may log again. Bound each drain and call it without a lock. */
+    /* A callback may log again. Bound each drain, so that it cannot extend
+       shutdown. After the last one, late logs wait in the queue until cleanup
+       has joined us, rather than running the host output callback on a
+       producer (possibly the audio thread). */
     if (mess != NULL) {
       message_string_t message;
       uint32_t count = 0;

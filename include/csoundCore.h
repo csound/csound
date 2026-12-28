@@ -2162,8 +2162,8 @@ struct CSOUND_ {
 
   /* -------- Message output -------- */
   void *message_buffer;                                      /* buffered message storage */
-  volatile long message_string_queue_lock;                   /* bounded message publication lock */
-  volatile long message_string_queue_dropped;                /* messages dropped on full queue or contention */
+  volatile long message_string_queue_lock;                   /* producers in the queue, or -1: closed */
+  volatile long message_string_queue_dropped;                /* messages dropped on a full or missing queue */
   unsigned long message_string_queue_items;                  /* pending entries in the message string queue */
   unsigned long message_string_queue_wp;                     /* message string queue write pointer */
   message_string_queue_t *message_string_queue;              /* message string queue */
