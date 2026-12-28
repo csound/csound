@@ -18,7 +18,7 @@
   Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
 */
 
-#include "jit_ir.h"
+#include "jit_backend.h"
 #include "entry.h"
 #include "interlocks.h"
 
@@ -281,40 +281,37 @@ static int32_t shared_part(const PLACED_OP *ops, int32_t count) {
    the interpreter, and leaves the code empty if they do nothing. */
 static int32_t compile_part(CSOUND *csound, JIT_TEMPLATE *jit,
                             const PLACED_OP *ops, int32_t from, int32_t to,
-                            JIT_CODE *result, uint32_t **all, size_t *total) {
-  int32_t runs = 0;
-  size_t count = 0;
+                            JIT_CODE *result, JIT_BYTES *all) {
+  int32_t runs = 0, done;
+  JIT_BYTES code;
   JIR ir;
   for (int32_t i = from; i < to; i++)
     runs |= ops[i].reach != NOTHING;
   if (!runs)
     return 1;
-  uint32_t *code = NULL;
-  if (jit_ir_build_part(csound, &ir, jit->instr, JIT_ANY_BLOCK, from,
-                        to))
-    code = jit_arm64_emit(csound, &ir, &count);
-  if (code != NULL) {
-    *all = csound->ReAlloc(csound, *all, (*total + count) * sizeof(uint32_t));
-    memcpy(*all + *total, code, count * sizeof(uint32_t));
+  done = jit_ir_build_part(csound, &ir, jit->instr, JIT_ANY_BLOCK, from, to) &&
+         jit_emit(csound, &ir, &code);
+  if (done) {
+    all->bytes = csound->ReAlloc(csound, all->bytes, all->size + code.size);
+    memcpy(all->bytes + all->size, code.bytes, code.size);
+    csound->Free(csound, code.bytes);
     /* the place, counted from 1, until it is mapped */
-    result->fn = (JIT_FN)(uintptr_t)(*total + 1);
+    result->fn = (JIT_FN)(uintptr_t)(all->size + 1);
     result->calls = ir.calls;
     result->arrays = ir.arrays;
     result->bindings = ir.bindings;
     result->bindingCount = ir.bindingCount;
     ir.bindings = NULL;
-    *total += count;
+    all->size += code.size;
   }
-  csound->Free(csound, code);
   jit_ir_free(csound, &ir);
-  return code != NULL;
+  return done;
 }
 
 void jit_voices_plan(CSOUND *csound, JIT_TEMPLATE *jit) {
   int32_t count = 0, local = 1, last, from = 0, step = 0, joins = 0;
   int32_t known = jit->shapes[JIT_ANY_BLOCK].fn != NULL;
-  uint32_t *all = NULL;
-  size_t total = 0;
+  JIT_BYTES all = {NULL, 0, 0};
   PLACED_OP *ops = place_ops(csound, jit->instr, &count);
   if (ops == NULL)
     return;
@@ -359,30 +356,30 @@ void jit_voices_plan(CSOUND *csound, JIT_TEMPLATE *jit) {
       if (!can_join(&ops[i]))
         continue;
       done = compile_part(csound, jit, ops, from, i,
-                          &jit->steps[step].code, &all, &total);
+                          &jit->steps[step].code, &all);
       jit->steps[step++].call = ops[i].offset;
       from = i + 1;
     }
     done = done && compile_part(csound, jit, ops, from, count,
-                                &jit->steps[step].code, &all, &total);
+                                &jit->steps[step].code, &all);
     jit->steps[step++].call = -1;
     jit->stepCount = step;
-    if (done && total > 0)
-      jit->stepMemory = jit_code_alloc(all, total * sizeof(uint32_t),
-                                       &jit->stepMemorySize);
+    if (done && all.size > 0)
+      jit->stepMemory =
+          jit_code_alloc(all.bytes, all.size, &jit->stepMemorySize);
     for (int32_t i = 0; i < step; i++)
       if (jit->steps[i].code.fn != NULL)
         jit->steps[i].code.fn = (JIT_FN)(
-            (uint32_t *)jit->stepMemory +
+            (uint8_t *)jit->stepMemory +
             ((uintptr_t)jit->steps[i].code.fn - 1));
-    if (!done || (total > 0 && jit->stepMemory == NULL))
+    if (!done || (all.size > 0 && jit->stepMemory == NULL))
       jit_voices_free(csound, jit);
     else if (csoundGetDebug(csound) & DEBUG_OPTIMIZER)
       csound->Message(csound, "JIT notes run %d of %d opcodes, "
                       "with %d calls, together\n", (int)last, (int)count,
                       (int)joins);
   }
-  csound->Free(csound, all);
+  csound->Free(csound, all.bytes);
   csound->Free(csound, ops);
 }
 

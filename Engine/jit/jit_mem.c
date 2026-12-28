@@ -18,14 +18,14 @@
   Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
 */
 
-#include "jit_ir.h"
+#include "jit_backend.h"
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
 /* Fails under the hardened runtime without the allow-jit entitlement. */
-void *jit_code_alloc(const uint32_t *code, size_t length, size_t *mapped) {
+void *jit_code_alloc(const uint8_t *code, size_t length, size_t *mapped) {
   size_t page = (size_t)getpagesize();
   size_t size = (length + page - 1) / page * page;
   void *memory = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,

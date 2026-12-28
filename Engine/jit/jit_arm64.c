@@ -41,20 +41,8 @@ static const uint8_t fp_order[FP_REGS] = {
     23, 24, 25, 26, 27, 28, 8,  9,  10, 11, 12, 13, 14, 15};
 static const uint8_t general_order[GENERAL_REGS] = {5, 6,  7,  8,  9,
                                                     10, 11, 12, 13, 14};
-
-/* Labels after the IR's own: three exits, then one constant per value. */
-static int32_t error_exit(const CODE *out) { return out->ir->labelCount; }
-static int32_t resume_exit(const CODE *out) { return out->ir->labelCount + 1; }
-/* The same as error_exit, once the error is in the frame. */
-static int32_t failed_exit(const CODE *out) { return out->ir->labelCount + 2; }
-static int32_t constant_label(const CODE *out, int32_t value) {
-  return out->ir->labelCount + 3 + value;
-}
-/* Where op i goes in its rare case: to warn about its divisor, or to call the
-   array opcode it stands for. The next label is the way back. */
-static int32_t rare_label(const CODE *out, int32_t i) {
-  return constant_label(out, out->ir->valueCount) + 2 * i;
-}
+static const JIT_REGISTERS registers = {
+    fp_order, FP_REGS, SAVED_FP_REGS, general_order, GENERAL_REGS};
 
 /* Load the pointer that is offset bytes from lclbas. */
 static void put_slot(CODE *out, int32_t reg, int32_t offset) {
@@ -110,7 +98,7 @@ static void put_local(CODE *out, const JIR_VALUE *value, int32_t t,
 static void put_load(CODE *out, int32_t index, int32_t t) {
   const JIR_VALUE *value = &out->ir->values[index];
   if (value->kind == JIR_CONSTANT)
-    put_to(out, A64_LDR_D_LITERAL(t, 0), constant_label(out, index));
+    put_to(out, A64_LDR_D_LITERAL(t, 0), jit_constant_label(out->ir, index));
   else
     put_local(out, value, t, 0);
 }
@@ -144,121 +132,6 @@ static int32_t audio(CODE *out, int32_t pointer, int32_t index) {
     return pointer;
   put_argument(out, SCRATCH_X, index);
   return SCRATCH_X;
-}
-
-/* How much a register saves. Going through memory costs most for a value that
-   is written, since the next sample waits for it. */
-static int32_t weight(const JIR_VALUE *value) {
-  return value->uses + 2 * value->defs;
-}
-
-static int32_t take(const uint8_t *order, int32_t count, uint8_t *used) {
-  for (int32_t r = 0; r < count; r++)
-    if (!used[order[r]]) {
-      used[order[r]] = 1;
-      return order[r];
-    }
-  return -1;
-}
-
-/* Give registers to at most fpLimit and generalLimit values and pointers that
-   outlive a sample, best ones first, and to every temporary from its first op
-   to its last. Returns NULL, or the limit to lower for want of registers. */
-static int32_t *try_allocate(JIR *ir, int32_t *pointers, int32_t *fpLimit,
-                             int32_t *generalLimit) {
-  uint8_t used[2][32] = {{0}};
-  int32_t general = 0;
-  for (int32_t i = 0; i < ir->codeCount; i++) {
-    const JIR_INSTR *in = &ir->code[i];
-    pointers[i] = -1;
-    if ((in->op == JIR_LOAD_INPUT || in->op == JIR_STORE_OUTPUT) &&
-        in->rate == JIR_SAMPLE && general < *generalLimit) {
-      pointers[i] = take(general_order, GENERAL_REGS, used[1]);
-      general++;
-    }
-  }
-  for (int32_t i = 0; i < ir->valueCount; i++)
-    ir->values[i].reg = -1;
-  for (int32_t isBool = 0; isBool < 2; isBool++) {
-    int32_t left = isBool ? *generalLimit - general : *fpLimit;
-    for (; left > 0; left--) {
-      JIR_VALUE *best = NULL;
-      for (int32_t i = 0; i < ir->valueCount; i++) {
-        JIR_VALUE *value = &ir->values[i];
-        if (value->kind != JIR_TEMPORARY && value->first >= 0 &&
-            value->reg < 0 && !value->inMemory && value->isBool == isBool &&
-            (best == NULL || weight(value) > weight(best)))
-          best = value;
-      }
-      if (best == NULL)
-        break;
-      if (isBool)
-        best->reg = take(general_order, GENERAL_REGS, used[1]);
-      else if (ir->calls)
-        best->reg = take(fp_order + FP_REGS - SAVED_FP_REGS, SAVED_FP_REGS,
-                         used[0]);
-      else
-        best->reg = take(fp_order, FP_REGS, used[0]);
-    }
-  }
-  int32_t begin = 0;
-  for (int32_t at = 0; at < ir->codeCount; at++) {
-    const JIR_INSTR *in = &ir->code[at];
-    if (in->op == JIR_LOOP_BEGIN) {
-      /* Audio pointers get what general registers are free for this loop. */
-      begin = at;
-      for (int32_t i = at + 1; ir->code[i].op != JIR_LOOP_END; i++) {
-        if (ir->code[i].op != JIR_LOAD_AUDIO && ir->code[i].op != JIR_STORE_AUDIO)
-          continue;
-        int32_t j = at + 1;
-        while (pointers[j] < 0 || ir->code[j].arg != ir->code[i].arg)
-          if (++j >= i) break;
-        pointers[i] = j < i ? pointers[j]
-                            : take(general_order, GENERAL_REGS, used[1]);
-      }
-      continue;
-    }
-    if (in->op == JIR_LOOP_END) {
-      for (int32_t i = begin + 1; i < at; i++) {
-        const int32_t read[2] = {ir->code[i].a, ir->code[i].b};
-        if (pointers[i] >= 0) used[1][pointers[i]] = 0;
-        for (int32_t j = 0; j < 2; j++)
-          if (read[j] >= 0 && ir->values[read[j]].kind == JIR_TEMPORARY &&
-              ir->values[read[j]].last == at)
-            used[0][ir->values[read[j]].reg] = 0;
-      }
-      continue;
-    }
-    const int32_t operands[4] = {in->a, in->b, in->c, in->dst};
-    /* Inputs are read before the result is written, so a result can take the
-       register of an input that ends here. */
-    for (int32_t j = 0; j < 4; j++) {
-      const JIR_VALUE *value = operands[j] < 0 ? NULL : &ir->values[operands[j]];
-      if (value != NULL && value->kind == JIR_TEMPORARY && value->last == at &&
-          value->first != at)
-        used[value->isBool][value->reg] = 0;
-    }
-    JIR_VALUE *result = in->dst < 0 ? NULL : &ir->values[in->dst];
-    if (result == NULL || result->kind != JIR_TEMPORARY || result->first != at)
-      continue;
-    result->reg = result->isBool ? take(general_order, GENERAL_REGS, used[1])
-                                 : take(fp_order, FP_REGS, used[0]);
-    if (result->reg < 0)
-      return result->isBool ? generalLimit : fpLimit;
-    if (result->last == at) /* nothing reads it */
-      used[result->isBool][result->reg] = 0;
-  }
-  return NULL;
-}
-
-static int32_t allocate(JIR *ir, int32_t *pointers) {
-  int32_t fpLimit = ir->calls ? SAVED_FP_REGS : FP_REGS;
-  int32_t generalLimit = ir->calls ? 0 : GENERAL_REGS;
-  int32_t *over;
-  while ((over = try_allocate(ir, pointers, &fpLimit, &generalLimit)) != NULL)
-    if (--*over < 0)
-      return jit_ir_reject(ir, "an expression needs too many registers");
-  return 1;
 }
 
 static int32_t condition(JIR_OP op) { /* false when either side is NaN,
@@ -321,16 +194,16 @@ static void put_call(CODE *out, int32_t offset) {
   put(out, A64_MOV_X(0, ENGINE));
   put(out, A64_MOV_X(1, OPCODE));
   put(out, A64_BLR(SCRATCH_X));
-  put_to(out, A64_CBNZ_W(0, 0), error_exit(out));
+  put_to(out, A64_CBNZ_W(0, 0), jit_error_exit(out->ir));
   if (out->ir->instr->opcode_info != NULL) { /* a UDO's instance can go */
     put(out, A64_LDR_X(SCRATCH_X, UDO, offsetof(UOPCODE, ip)));
-    put_to(out, A64_CBZ_X(SCRATCH_X, 0), resume_exit(out));
+    put_to(out, A64_CBZ_X(SCRATCH_X, 0), jit_resume_exit(out->ir));
   }
   put(out, A64_LDR_X(SCRATCH_X, INSTANCE, offsetof(INSDS, pds)));
   put(out, A64_CMP_X(SCRATCH_X, OPCODE));
-  put_to(out, A64_B_COND(A64_NE, 0), resume_exit(out));
+  put_to(out, A64_B_COND(A64_NE, 0), jit_resume_exit(out->ir));
   put(out, A64_LDRB_W(SCRATCH_X, INSTANCE, offsetof(INSDS, actflg)));
-  put_to(out, A64_CBZ_W(SCRATCH_X, 0), resume_exit(out));
+  put_to(out, A64_CBZ_W(SCRATCH_X, 0), jit_resume_exit(out->ir));
 }
 
 /* The samples of an audio loop, two at a time or one. */
@@ -477,13 +350,9 @@ static void put_maths(CODE *out, int32_t number, int32_t d, int32_t a,
   put(out, A64_FMOV(d, SCRATCH_D));
 }
 
-static int32_t is_array_op(const JIR_INSTR *in) {
-  return in->op >= JIR_ARRAY_GET && in->op <= JIR_ARRAY_LENGTH;
-}
-
 /* Leave for the opcode if the last comparison came out like this. */
 static void put_unusual(CODE *out, int32_t cond, int32_t i) {
-  put_to(out, A64_B_COND(cond, 0), rare_label(out, i));
+  put_to(out, A64_B_COND(cond, 0), jit_rare_label(out->ir, i));
 }
 
 /* Compare an index with the size in SCRATCH_X, and leave it in reg. The value
@@ -556,7 +425,7 @@ static void put_array(CODE *out, int32_t i) {
     put_unusual(out, A64_NE, i);
     if (!jit_ir_array_reads(in->op)) {
       put(out, A64_LDR_X(SCRATCH_X, array, offsetof(ARRAYDAT, storage)));
-      put_to(out, A64_CBNZ_X(SCRATCH_X, 0), rare_label(out, i));
+      put_to(out, A64_CBNZ_X(SCRATCH_X, 0), jit_rare_label(out->ir, i));
     }
     put(out, A64_LDR_X(SCRATCH_X, array, offsetof(ARRAYDAT, sizes)));
     put(out, A64_LDR_W(SCRATCH_X, SCRATCH_X, 0));
@@ -579,7 +448,7 @@ static void put_array(CODE *out, int32_t i) {
       put_unusual(out, A64_LO, i);
       put_slot(out, array, slot);
       put(out, A64_LDR_X(SCRATCH_X, array, offsetof(ARRAYDAT, data)));
-      put_to(out, A64_CBZ_X(SCRATCH_X, 0), rare_label(out, i));
+      put_to(out, A64_CBZ_X(SCRATCH_X, 0), jit_rare_label(out->ir, i));
       put(out, A64_ADD_X(SCRATCH_X, SCRATCH_X, SCRATCH_Y));
       put(out, A64_LDR_X(SCRATCH_Y, frame, offsetof(JIT_FRAME, blockBytes)));
       put(out, A64_SUB_X(SCRATCH_X, SCRATCH_X, SCRATCH_Y));
@@ -594,7 +463,7 @@ static void put_array(CODE *out, int32_t i) {
       put(out, A64_CMP_X_LSR(SCRATCH_Y, SCRATCH_X, 3));
       put_unusual(out, A64_HS, i);
       put(out, A64_LDR_X(SCRATCH_X, array, offsetof(ARRAYDAT, data)));
-      put_to(out, A64_CBZ_X(SCRATCH_X, 0), rare_label(out, i));
+      put_to(out, A64_CBZ_X(SCRATCH_X, 0), jit_rare_label(out->ir, i));
       put(out, in->op == JIR_ARRAY_GET
                    ? A64_LDR_D_LSL3(d, SCRATCH_X, SCRATCH_Y)
                    : A64_STR_D_LSL3(a, SCRATCH_X, SCRATCH_Y));
@@ -602,7 +471,7 @@ static void put_array(CODE *out, int32_t i) {
   }
   if (result != NULL && result->reg < 0)
     put_local(out, result, d, 1);
-  out->labels[rare_label(out, i) + 1] = out->count;
+  out->labels[jit_rare_label(out->ir, i) + 1] = out->count;
 }
 
 /* Call the opcode of array op i, which finds its operands in memory and
@@ -636,7 +505,7 @@ static void put_array_opcode(CODE *out, int32_t i, REGISTERS live) {
   if (size > 0)
     put(out, A64_ADD_IMM(STACK, STACK, size));
   put(out, A64_STR_W(SCRATCH_X, frame, offsetof(JIT_FRAME, error)));
-  put_to(out, A64_CBNZ_W(SCRATCH_X, 0), failed_exit(out));
+  put_to(out, A64_CBNZ_W(SCRATCH_X, 0), jit_failed_exit(out->ir));
   if (in->dst >= 0 && out->ir->values[in->dst].reg >= 0)
     put_load(out, in->dst, out->ir->values[in->dst].reg);
 }
@@ -645,17 +514,17 @@ static void put_array_opcode(CODE *out, int32_t i, REGISTERS live) {
 static void put_rare_cases(CODE *out, const int32_t *pointers) {
   for (int32_t i = 0; i < out->ir->codeCount; i++) {
     const JIR_INSTR *in = &out->ir->code[i];
-    if (in->op != JIR_CHECK_DIVISOR && !is_array_op(in))
+    if (in->op != JIR_CHECK_DIVISOR && !jit_ir_is_array_op(in))
       continue;
     REGISTERS live = live_registers(out, i, pointers);
-    out->labels[rare_label(out, i)] = out->count;
-    if (is_array_op(in)) {
+    out->labels[jit_rare_label(out->ir, i)] = out->count;
+    if (jit_ir_is_array_op(in)) {
       put_array_opcode(out, i, live);
     } else {
       put(out, A64_MOVZ(SCRATCH_X, 1, 0));
       put_warning(out, live, 0, FRAME - out->shift);
     }
-    put_to(out, A64_B(0), rare_label(out, i) + 1);
+    put_to(out, A64_B(0), jit_rare_label(out->ir, i) + 1);
   }
 }
 
@@ -700,8 +569,8 @@ static void put_operation(CODE *out, int32_t i, const int32_t *pointers) {
     break;
   case JIR_CHECK_DIVISOR:
     put(out, A64_FCMP_ZERO(a));
-    put_to(out, A64_B_COND(A64_EQ, 0), rare_label(out, i));
-    out->labels[rare_label(out, i) + 1] = out->count;
+    put_to(out, A64_B_COND(A64_EQ, 0), jit_rare_label(out->ir, i));
+    out->labels[jit_rare_label(out->ir, i) + 1] = out->count;
     break;
   case JIR_LOAD_INPUT: {
     int32_t from = audio(out, pointers[i], in->arg);
@@ -803,7 +672,7 @@ static void put_code(CODE *out, const int32_t *pointers) {
     if (ir->code[i].op == JIR_LOOP_BEGIN) {
       put_audio_loop(out, i, pointers);
       while (ir->code[i].op != JIR_LOOP_END) i++;
-    } else if (is_array_op(&ir->code[i])) {
+    } else if (jit_ir_is_array_op(&ir->code[i])) {
       put_array(out, i);
     } else if (put_compare_and_branch(out, i)) {
       i++;
@@ -829,12 +698,12 @@ static void put_code(CODE *out, const int32_t *pointers) {
     int32_t frame = FRAME - out->shift;
     put(out, A64_MOVZ(SCRATCH_Z, JIT_DONE, 0));
     put(out, A64_B(5));
-    out->labels[error_exit(out)] = out->count;
+    out->labels[jit_error_exit(out->ir)] = out->count;
     put(out, A64_STR_W(0, frame, offsetof(JIT_FRAME, error)));
-    out->labels[failed_exit(out)] = out->count;
+    out->labels[jit_failed_exit(out->ir)] = out->count;
     put(out, A64_MOVZ(SCRATCH_Z, JIT_ERROR, 0));
     put(out, A64_B(2));
-    out->labels[resume_exit(out)] = out->count;
+    out->labels[jit_resume_exit(out->ir)] = out->count;
     put(out, A64_MOVZ(SCRATCH_Z, JIT_RESUME, 0));
     put(out, A64_STR_X(sample, frame, offsetof(JIT_FRAME, sample)));
   }
@@ -855,24 +724,24 @@ static void put_code(CODE *out, const int32_t *pointers) {
       continue;
     uint32_t words[2];
     memcpy(words, &ir->values[i].number, sizeof(words));
-    out->labels[constant_label(out, i)] = out->count;
+    out->labels[jit_constant_label(out->ir, i)] = out->count;
     put(out, words[0]);
     put(out, words[1]);
   }
 }
 
-uint32_t *jit_arm64_emit(CSOUND *csound, JIR *ir, size_t *count) {
+int32_t jit_emit(CSOUND *csound, JIR *ir, JIT_BYTES *code) {
   if (sizeof(cs_float) != 8) {
     jit_ir_reject(ir, "this build uses single precision");
-    return NULL;
+    return 0;
   }
   CODE out = {.csound = csound, .ir = ir, .shift = ir->calls ? 0 : LEAF_SHIFT};
   int32_t *pointers =
       csound->Calloc(csound, ((size_t)ir->codeCount + 1) * sizeof(int32_t));
   out.labels = csound->Calloc(
-      csound, (size_t)rare_label(&out, ir->codeCount) * sizeof(size_t));
-  if (allocate(ir, pointers))
+      csound, (size_t)jit_rare_label(ir, ir->codeCount) * sizeof(size_t));
+  if (jit_allocate(ir, &registers, pointers))
     put_code(&out, pointers);
   csound->Free(csound, pointers);
-  return finish_code(&out, count);
+  return finish_code(&out, code);
 }

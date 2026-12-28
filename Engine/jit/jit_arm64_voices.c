@@ -515,13 +515,13 @@ static void put_code(VOICES *v) {
   }
 }
 
-uint32_t *jit_arm64_emit_voices(CSOUND *csound, JIR *ir, int32_t voices,
-                                size_t *count) {
+int32_t jit_emit_voices(CSOUND *csound, JIR *ir, int32_t voices,
+                        JIT_BYTES *code) {
   VOICES v = {.code = {.csound = csound, .ir = ir}, .pairs = voices / 2};
   size_t values = (size_t)ir->valueCount + 1;
   if (sizeof(cs_float) != 8) {
     jit_ir_reject(ir, "this build uses single precision");
-    return NULL;
+    return 0;
   }
   v.places = csound->Calloc(csound, values * sizeof(PLACE));
   v.pointers =
@@ -532,5 +532,5 @@ uint32_t *jit_arm64_emit_voices(CSOUND *csound, JIR *ir, int32_t voices,
     put_code(&v);
   csound->Free(csound, v.places);
   csound->Free(csound, v.pointers);
-  return finish_code(&v.code, count);
+  return finish_code(&v.code, code);
 }

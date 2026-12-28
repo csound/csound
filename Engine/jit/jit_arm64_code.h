@@ -21,7 +21,7 @@
 #ifndef JIT_ARM64_CODE_H
 #define JIT_ARM64_CODE_H
 
-#include "jit_ir.h"
+#include "jit_backend.h"
 #include "jit_arm64_encode.h"
 #include <stddef.h>
 
@@ -162,9 +162,9 @@ static inline void put_warning(CODE *out, REGISTERS live, int32_t wide,
     put(out, A64_ADD_IMM(31, 31, size));
 }
 
-/* Fill in the distances. Returns the code, or NULL if there is a reason not to
-   use it, and frees the rest. */
-static inline uint32_t *finish_code(CODE *out, size_t *count) {
+/* Fill in the distances and free all but the code. Returns 0, without code, if
+   there is a reason not to use it. */
+static inline int32_t finish_code(CODE *out, JIT_BYTES *code) {
   CSOUND *csound = out->csound;
   for (size_t i = 0; i < out->fixupCount; i++) {
     uint32_t *branch = &out->code[out->fixups[i].at];
@@ -178,10 +178,11 @@ static inline uint32_t *finish_code(CODE *out, size_t *count) {
   csound->Free(csound, out->fixups);
   if (out->ir->reason[0] != '\0') {
     csound->Free(csound, out->code);
-    return NULL;
+    return 0;
   }
-  *count = out->count;
-  return out->code;
+  *code = (JIT_BYTES){(uint8_t *)out->code, out->count * sizeof(uint32_t),
+                      (int32_t)out->count};
+  return 1;
 }
 
 #endif

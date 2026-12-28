@@ -180,6 +180,9 @@ void jit_warn_zero_divisor(CSOUND *csound, int64_t voices);
 static inline int32_t jit_ir_array_reads(JIR_OP op) {
   return op == JIR_ARRAY_GET || op == JIR_ARRAY_GET_BLOCK;
 }
+static inline int32_t jit_ir_is_array_op(const JIR_INSTR *in) {
+  return in->op >= JIR_ARRAY_GET && in->op <= JIR_ARRAY_LENGTH;
+}
 static inline int32_t jit_ir_array_slot(JIR_OP op) {
   return (int32_t)(jit_ir_array_reads(op) ? offsetof(ARRAY_GET, arrayDat)
                    : op == JIR_ARRAY_LENGTH ? offsetof(TABQUERY1, tab)
@@ -197,12 +200,6 @@ static inline int32_t jit_ir_outlasts(const JIR_VALUE *value, int32_t i) {
 }
 
 char *jit_c_emit(CSOUND *csound, const JIR *ir);
-
-/* Returns instructions to be freed by the caller, or NULL with a reason. */
-uint32_t *jit_arm64_emit(CSOUND *csound, JIR *ir, size_t *count);
-/* The same for masked IR and this many voices, as a JIT_VOICES_FN. */
-uint32_t *jit_arm64_emit_voices(CSOUND *csound, JIR *ir, int32_t voices,
-                                size_t *count);
 
 /* Steps for running voices of this instrument together, in jit->steps, or
    for a UDO whether they could run it in any order, in jit->local. */
@@ -225,8 +222,5 @@ void jit_list_add(char *list, size_t size, const char *text);
 /* Whether this is one of Csound's own opcodes that the compiler knows by name.
    Plugins and hosts can add overloads with the same names. */
 int32_t jit_is_builtin(CSOUND *csound, const OENTRY *entry);
-
-void *jit_code_alloc(const uint32_t *code, size_t length, size_t *mapped);
-void jit_code_free(void *code, size_t mapped);
 
 #endif

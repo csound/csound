@@ -1592,6 +1592,7 @@ if(USE_JIT)
         Engine/jit/jit_c.c
         Engine/jit/jit_ir.c
         Engine/jit/jit_mem.c
+        Engine/jit/jit_registers.c
         Engine/jit/jit.c
         Engine/jit/jit_voices.c
         Engine/jit/jit_counts.c)

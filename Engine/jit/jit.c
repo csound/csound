@@ -18,7 +18,7 @@
   Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
 */
 
-#include "jit_ir.h"
+#include "jit_backend.h"
 
 static JIT_STATE *jit_state(CSOUND *csound) {
   return csoundQueryGlobalVariable(csound, "__jit");
@@ -53,27 +53,19 @@ static void free_template(CSOUND *csound, JIT_TEMPLATE *jit) {
   csound->Free(csound, jit);
 }
 
-/* Code on its way to one mapping. */
-typedef struct {
-  uint32_t *code;
-  size_t count;
-} GATHERED;
-
-/* Add code and free it. Returns its place, counted from 1 so that it is not
-   NULL as a function pointer. */
-static uintptr_t gather(CSOUND *csound, GATHERED *all, uint32_t *code,
-                        size_t count) {
-  size_t at = all->count;
-  all->count += count;
-  all->code =
-      csound->ReAlloc(csound, all->code, all->count * sizeof(uint32_t));
-  memcpy(all->code + at, code, count * sizeof(uint32_t));
-  csound->Free(csound, code);
+/* Add code to all and free it. Returns its place, counted from 1 so that it is
+   not NULL as a function pointer. */
+static uintptr_t gather(CSOUND *csound, JIT_BYTES *all, JIT_BYTES *code) {
+  size_t at = all->size;
+  all->size += code->size;
+  all->bytes = csound->ReAlloc(csound, all->bytes, all->size);
+  memcpy(all->bytes + at, code->bytes, code->size);
+  csound->Free(csound, code->bytes);
   return (uintptr_t)at + 1;
 }
 
-static uint32_t *mapped(const JIT_TEMPLATE *jit, uintptr_t place) {
-  return (uint32_t *)jit->code + (place - 1);
+static uint8_t *mapped(const JIT_TEMPLATE *jit, uintptr_t place) {
+  return (uint8_t *)jit->code + (place - 1);
 }
 
 void jit_compile(CSOUND *csound, INSTRTXT *instr) {
@@ -85,7 +77,7 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
   int32_t dump = csoundGetDebug(csound) & DEBUG_OPTIMIZER;
   int32_t oneSample = jit_ir_sets_one_sample(instr);
   JIT_TEMPLATE *jit = csound->Calloc(csound, sizeof(JIT_TEMPLATE));
-  GATHERED all = {NULL, 0};
+  JIT_BYTES all = {NULL, 0, 0};
   char reason[sizeof(((JIR *)NULL)->reason)] = "", name[128];
   JIT_COUNTS *counts = NULL;
   if (dump) {
@@ -98,16 +90,13 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
 
   /* The shapes share one piece of memory, which is mapped in whole pages. */
   for (int32_t shape = 0; shape < JIT_SHAPES; shape++) {
-    size_t count = 0;
-    uint32_t *code = NULL;
+    JIT_BYTES code;
     JIR ir;
     if (shape == (oneSample ? JIT_ANY_BLOCK : JIT_SAMPLE_LOOP))
       continue;
-    if (jit_ir_build(csound, &ir, instr, shape))
-      code = jit_arm64_emit(csound, &ir, &count);
-    if (code != NULL) {
-      jit->shapes[shape].fn =
-          (JIT_FN)gather(csound, &all, code, count);
+    if (jit_ir_build(csound, &ir, instr, shape) &&
+        jit_emit(csound, &ir, &code)) {
+      jit->shapes[shape].fn = (JIT_FN)gather(csound, &all, &code);
       jit->shapes[shape].loop = shape == JIT_SAMPLE_LOOP;
       jit->shapes[shape].calls = ir.calls;
       jit->shapes[shape].arrays = ir.arrays;
@@ -117,18 +106,18 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
       if (dump) {
         csound->Message(csound, "JIT %s compiled for %s: "
                         "%d instructions, %d opcode calls\n",
-                        name, names[shape], (int)count, (int)ir.calls);
+                        name, names[shape], (int)code.instructions,
+                        (int)ir.calls);
         jit_ir_dump(csound, &ir);
       }
       if (shape == JIT_SAMPLE_LOOP && instr->opcode_info != NULL) {
         int32_t most = 0; /* long code can be left out for the most voices */
         if (jit_ir_mask(csound, &ir))
           for (int32_t i = 0; i < JIT_VOICE_SIZES; i++) {
-            code = jit_arm64_emit_voices(csound, &ir, 2 << i, &count);
-            if (code == NULL)
+            if (!jit_emit_voices(csound, &ir, 2 << i, &code))
               break;
             jit->shapes[shape].voices[i] =
-                (JIT_VOICES_FN)gather(csound, &all, code, count);
+                (JIT_VOICES_FN)gather(csound, &all, &code);
             most = 2 << i;
           }
         if (dump && most > 0) {
@@ -152,14 +141,13 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
     }
     jit_ir_free(csound, &ir);
   }
-  if (all.count > 0) {
+  if (all.size > 0) {
     if (state->mode != JIT_NO_MEMORY)
-      jit->code = jit_code_alloc(all.code, all.count * sizeof(uint32_t),
-                                 &jit->codeSize);
+      jit->code = jit_code_alloc(all.bytes, all.size, &jit->codeSize);
     if (jit->code == NULL)
       snprintf(reason, sizeof(reason), "executable memory is not available");
   }
-  csound->Free(csound, all.code);
+  csound->Free(csound, all.bytes);
   if (jit->code == NULL) {
     if (dump)
       csound->Message(csound, "JIT %s interpreted: %s\n", name, reason);
