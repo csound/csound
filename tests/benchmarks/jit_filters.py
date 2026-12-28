@@ -188,6 +188,44 @@ opcode BiquadLoop, a, akkkkk
   aout[kn] = kout
 """
 
+# comb, a delay line with feedback, kept in an array. The loop is as a user wrote it.
+DELAY = """
+opcode Delay(aIn:a, kFb:k, iTime:i):a
+ setksmps 1
+ kDel[] init int(sr*iTime)
+ ilen = lenarray(kDel)
+ kp init 0
+ kin downsamp aIn
+ kout = kDel[kp]
+ kDel[kp] = kin + kout*kFb
+ kp = kp + 1
+ if kp >= ilen then
+  kp = 0
+ endif
+ xout(a(kout))
+endop
+"""
+
+DELAY_LOOP = """
+opcode MyDelay(aIn:a, kFb:k, iTime:i):a
+  kDel[] init int(sr*iTime)
+  ilen = lenarray(kDel)
+  kp init 0
+  aOut init 0
+  kn = 0
+  while kn < ksmps do
+    aOut[kn] = kDel[kp]
+    kDel[kp] = aIn[kn] + aOut[kn]*kFb
+    kp = kp + 1
+    if kp >= ilen then
+      kp = 0
+    endif
+    kn = kn + 1
+  od
+  xout(aOut)
+endop
+"""
+
 # name: (the opcode's line, that of the UDO, the UDO, the UDO to compare with the
 # opcode, that of the UDO with a loop, that UDO)
 FILTERS = {
@@ -200,6 +238,10 @@ FILTERS = {
     "biquad": ("a2 biquad a1, kb0, kb1, kb0, 1, ka1, ka2",
                "a2 Biquad a1, kb0, kb1, kb0, ka1, ka2", BIQUAD, BIQUAD,
                "a2 BiquadLoop a1, kb0, kb1, kb0, ka1, ka2", BIQUAD_LOOP),
+    # a feedback of 0.5, which comb takes as a reverberation time
+    "comb": ("a2 comb a1, -6.9078*0.1/log(0.5), 0.1",
+             "a2 Delay a1, 0.5, 0.1", DELAY, DELAY,
+             "a2 MyDelay a1, 0.5, 0.1", DELAY_LOOP),
 }
 
 

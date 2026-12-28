@@ -32,8 +32,8 @@ table wraps per sample. Do not use emulated x86 timings to justify an AVX2 path.
 
 ## Filters with the JIT
 
-`jit_filters.py` times two filters in C against the same filters as UDOs, with and
-without `--enable-jit`. It first checks that compiled and interpreted output are equal.
+`jit_filters.py` times three filters and a delay line in C against the same code as UDOs,
+with and without `--enable-jit`. It first checks that compiled and interpreted output are equal.
 It needs a build with `USE_JIT`. Give it several programs to compare builds:
 
 ```sh

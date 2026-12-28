@@ -155,17 +155,18 @@ For one note the UDO is up to 1.5 times slower than the opcode. For eight it is 
 three times faster, since the opcode can't share its work between notes. All of them give
 the same samples.
 
-### Three filters to run again
+### Three filters and a delay to run again
 
-[`jit_filters.py`](../tests/benchmarks/jit_filters.py) times three opcodes in C against
-the same filters as UDOs. The first is the filter above, with `tan` inside. `mvclpf1` is a
+[`jit_filters.py`](../tests/benchmarks/jit_filters.py) times four opcodes in C against
+the same code as UDOs. The first is the filter above, with `tan` inside. `mvclpf1` is a
 Moog ladder, with a cutoff at audio rate. That takes a `log2`, a `floor` and a power of two
 for every sample. `biquad` is five multiplications and four additions, with coefficients
-that change in every block. The UDOs come within 1e-15 of the opcodes. The figures are ns
-per voice-sample for the filter alone, at `ksmps` 64, on a busy M3 Pro and on the N100
+that change in every block. `comb` is a delay line with feedback, which the UDOs keep in a
+k-rate array of 4,800 values. The UDOs come within 1e-15 of the opcodes. The figures are ns
+per voice-sample for that code alone, at `ksmps` 64, on a busy M3 Pro and on the N100
 described below.
 
-Each filter is there twice: with `setksmps 1`, and with a loop such as
+Each is there twice: with `setksmps 1`, and with a loop such as
 `while kn < ksmps do ... aout[kn] = kout ... od`, which computes what only changes
 with the block before the loop.
 
@@ -177,9 +178,12 @@ with the block before the loop.
 | | | 8 | 16.3 | 192.4 | 20.4 | 234.8 | 25.5 |
 | | `biquad` | 1 | 1.8 | 47.5 | 3.8 | 68.0 | 4.2 |
 | | | 8 | 1.9 | 47.9 | 1.7 | 73.2 | 4.3 |
+| | `comb` | 1 | under 1 | 50.6 | 2.3 | 83.7 | 3.3 |
+| | | 8 | under 1 | 51.7 | 3.2 | 83.8 | 4.3 |
 | N100 | `zdf2pole` | 1 | 15.1 | 92.1 | 11.1 | 78.6 | 14.5 |
 | | `mvclpf1` | 1 | 35.3 | 237.1 | 38.4 | 246.3 | 44.3 |
 | | `biquad` | 1 | 4.1 | 73.5 | 4.1 | 71.6 | 6.1 |
+| | `comb` | 1 | 0.9 | 85.5 | 5.8 | 92.5 | 7.5 |
 
 A loop costs somewhat more, since it counts in floating point and checks the index of every
 sample. Notes with a loop also don't run together. While each `ain[kn]` and `aout[kn]` was an
