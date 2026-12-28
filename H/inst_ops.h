@@ -134,4 +134,5 @@ int32_t splice_instance(CSOUND *csound, SPLICE_INSTR *p);
 int32_t isactive(CSOUND *csound, INSTRACT *p);
 int32_t isreleasing(CSOUND *csound, INSTRACT *p);
 int32_t release_bool(CSOUND *csound, REL *p);
+int32_t free_instances(CSOUND *csound, void *p);
 #endif

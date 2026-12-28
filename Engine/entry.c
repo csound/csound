@@ -1760,7 +1760,8 @@ const OENTRY opcodlst_1[] = {
   { "schedule.k", S(LINEVENT2),0,      ":Instr;",  "kkz",  NULL, instance_opcode_, NULL   },
   { "schedule.S", S(LINEVENT2),0,   ":Instr;",  "Siim",  instance_opcode_S, NULL, NULL},
   { "schedule.kS", S(LINEVENT2),0,   ":Instr;",  "SSz",  NULL, instance_opcode_S, NULL },
-  /* START DEPRECATED */
+  { "freeinactive", S(KILLOP), 0, "", "", free_instances, NULL, NULL},
+   /* START DEPRECATED */
   { "nstance", S(LINEVENT2),0,      "k",  ":InstrDef;kz",  NULL, instance_opcode_Instr, NULL   },
   { "nstance", S(LINEVENT2),0,      "k",  "kkz",  NULL, instance_opcode_, NULL   },
   { "nstance.instr", S(LINEVENT2),0,   "i",  ":InstrDef;iim",  instance_opcode_Instr, NULL, NULL  },

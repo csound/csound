@@ -30,6 +30,14 @@
 #include "csound_standard_types.h"
 #include <inttypes.h>
 
+
+void free_inactive_instances(CSOUND *csound);
+
+int32_t free_instances(CSOUND *csound, void *p) {
+  free_inactive_instances(csound);
+  return OK;
+}
+
 int32_t kill_instance(CSOUND *csound, KILLOP *p) {
   INSDS *insds;
   // pick up instance from var memory
