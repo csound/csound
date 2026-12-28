@@ -34,7 +34,12 @@
 void free_inactive_instances(CSOUND *csound);
 
 int32_t free_instances(CSOUND *csound, void *p) {
-  free_inactive_instances(csound);
+#ifdef PARCS
+  // non-op in multithreaded 
+  if (csound->multiThreadedThreadInfo == NULL &&
+      !csound->oparms->realtime)
+#endif  
+       free_inactive_instances(csound);
   return OK;
 }
 
