@@ -114,6 +114,8 @@ enum { A64_EQ = 0, A64_NE = 1, A64_HS = 2, A64_LO = 3, A64_MI = 4, A64_VC = 7,
   (A64_3(base, 0, n, t) | (uint32_t)(t2) << 10 | (uint32_t)((off) / 8) << 15)
 #define A64_STP_D(t, t2, n, off) A64_PAIR(0x6D000000u, t, t2, n, off)
 #define A64_LDP_D(t, t2, n, off) A64_PAIR(0x6D400000u, t, t2, n, off)
+#define A64_STP_Q(t, t2, n, off) A64_PAIR(0xAD000000u, t, t2, n, (off) / 2)
+#define A64_LDP_Q(t, t2, n, off) A64_PAIR(0xAD400000u, t, t2, n, (off) / 2)
 #define A64_STP_X(t, t2, n, off) A64_PAIR(0xA9000000u, t, t2, n, off)
 #define A64_LDP_X(t, t2, n, off) A64_PAIR(0xA9400000u, t, t2, n, off)
 

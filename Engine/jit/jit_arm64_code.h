@@ -132,30 +132,56 @@ static inline int32_t registers_size(REGISTERS set, int32_t wide) {
   return (size + 15) & ~15;
 }
 
+/* Save or restore a set of registers at an offset, in pairs as far as those reach.
+   Returns the offset after them. */
+static inline int32_t put_each(CODE *out, uint32_t set, int32_t vectors,
+                               int32_t wide, int32_t at, int32_t restore) {
+  enum { STACK_POINTER = 31 };
+  const int32_t size = wide ? 16 : 8, reach = 63 * size;
+  for (int32_t r = 0; r < 32; r++) {
+    int32_t next = r + 1;
+    if (!(set >> r & 1))
+      continue;
+    while (next < 32 && !(set >> next & 1)) next++;
+    if (next < 32 && at <= reach) {
+      if (wide)
+        put(out, restore ? A64_LDP_Q(r, next, STACK_POINTER, at)
+                         : A64_STP_Q(r, next, STACK_POINTER, at));
+      else if (vectors)
+        put(out, restore ? A64_LDP_D(r, next, STACK_POINTER, at)
+                         : A64_STP_D(r, next, STACK_POINTER, at));
+      else
+        put(out, restore ? A64_LDP_X(r, next, STACK_POINTER, at)
+                         : A64_STP_X(r, next, STACK_POINTER, at));
+      at += 2 * size;
+      r = next;
+      continue;
+    }
+    if (wide)
+      put(out, restore ? A64_LDR_Q(r, STACK_POINTER, at)
+                       : A64_STR_Q(r, STACK_POINTER, at));
+    else if (vectors)
+      put(out, restore ? A64_LDR_D(r, STACK_POINTER, at)
+                       : A64_STR_D(r, STACK_POINTER, at));
+    else
+      put(out, restore ? A64_LDR_X(r, STACK_POINTER, at)
+                       : A64_STR_X(r, STACK_POINTER, at));
+    at += size;
+  }
+  return at;
+}
+
 /* Save registers above room bytes of new stack, or restore them, which leaves
    the stack for the caller to free. */
 static inline void put_registers(CODE *out, REGISTERS set, int32_t wide,
                                  int32_t room, int32_t restore) {
   enum { STACK_POINTER = 31 };
-  int32_t at = room, size = room + registers_size(set, wide);
+  int32_t size = room + registers_size(set, wide);
   if (!restore && size > 0)
     put(out, A64_SUB_IMM(STACK_POINTER, STACK_POINTER, size));
-  for (int32_t r = 0; r < 32; r++) /* first, as these need alignment */
-    if (set.v >> r & 1) {
-      if (wide)
-        put(out, restore ? A64_LDR_Q(r, STACK_POINTER, at)
-                         : A64_STR_Q(r, STACK_POINTER, at));
-      else
-        put(out, restore ? A64_LDR_D(r, STACK_POINTER, at)
-                         : A64_STR_D(r, STACK_POINTER, at));
-      at += wide ? 16 : 8;
-    }
-  for (int32_t r = 0; r < 32; r++)
-    if (set.x >> r & 1) {
-      put(out, restore ? A64_LDR_X(r, STACK_POINTER, at)
-                       : A64_STR_X(r, STACK_POINTER, at));
-      at += 8;
-    }
+  /* vectors first, as these need alignment */
+  int32_t at = put_each(out, set.v, 1, wide, room, restore);
+  put_each(out, set.x, 0, 0, at, restore);
 }
 
 static inline void put_pointer(CODE *out, int32_t reg, uintptr_t pointer) {

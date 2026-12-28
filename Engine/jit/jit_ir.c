@@ -897,6 +897,36 @@ static int32_t lower_outputs(CSOUND *csound, JIR *ir, const OPCODINFO *info,
   return 1;
 }
 
+int32_t jit_ir_is_dead(const JIR *ir, int32_t value, int32_t i) {
+  enum { FAR = 400 }; /* it is only worth a short look */
+  int32_t joined = 0; /* where all paths from op i have met again */
+  if (ir->shape != JIT_SAMPLE_LOOP || ir->values[value].kind != JIR_MEMORY ||
+      (i >= 0 && jit_ir_can_fail(&ir->code[i])))
+    return 0;
+  for (int32_t at = i + 1; at < ir->codeCount && at <= i + FAR; at++) {
+    const JIR_INSTR *in = &ir->code[at];
+    if (in->a == value || in->b == value || in->c == value ||
+        (in->op == JIR_SELECT && in->dst == value))
+      return 0;
+    /* these can end the loop, or read any variable */
+    if (in->op == JIR_CALL || jit_ir_can_fail(in))
+      return 0;
+    if (in->dst == value)
+      return at >= joined && !jit_ir_hoisted(ir, in);
+    if (in->op > JIR_LABEL) {
+      int32_t to = at + 1;
+      while (to < ir->codeCount && to <= i + FAR &&
+             (ir->code[to].op != JIR_LABEL || ir->code[to].arg != in->arg))
+        to++;
+      if (to >= ir->codeCount || to > i + FAR) /* or it goes back */
+        return 0;
+      if (to > joined)
+        joined = to;
+    }
+  }
+  return 0;
+}
+
 static void find_ranges(JIR *ir) {
   int32_t begin = 0;
   for (int32_t i = 0; i < ir->codeCount; i++) {

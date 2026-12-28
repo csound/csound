@@ -79,6 +79,9 @@ static int32_t try_allocate(VOICES *v, int32_t limit) {
     ir->values[i].reg = -1;
     v->places[i].reg[0] = -1;
   }
+  int32_t functions = 0;
+  for (int32_t i = 0; i < ir->codeCount; i++)
+    functions += ir->code[i].op == JIR_FUNCTION;
   while (limit > 0) {
     int32_t best = -1, most = 0;
     for (int32_t i = 0; i < ir->valueCount; i++) {
@@ -87,6 +90,7 @@ static int32_t try_allocate(VOICES *v, int32_t limit) {
       int32_t weight = value->uses + 2 * value->defs;
       if (value->kind != JIR_TEMPORARY && value->first >= 0 &&
           v->places[i].reg[0] < 0 && weight > most &&
+          !jit_ir_is_rare(value, functions) &&
           (value->kind == JIR_CONSTANT ? 1 : v->pairs) <= limit) {
         best = i;
         most = weight;
@@ -289,9 +293,9 @@ static void put_scatter(VOICES *v, int32_t voice) {
   }
 }
 
-/* The registers that must outlast a function that op i calls. Calls preserve
-   only half of any vector register. */
-static REGISTERS live_registers(const VOICES *v, int32_t i) {
+/* The registers that must outlast a function that op i calls for pair p. Calls
+   preserve only half of any vector register. */
+static REGISTERS live_registers(const VOICES *v, int32_t i, int32_t p) {
   const JIR *ir = v->code.ir;
   REGISTERS live = {1u << FRAMES | 1u << SAMPLE | 1u << STOP |
                     1u << LINK_REGISTER, 0};
@@ -303,8 +307,11 @@ static REGISTERS live_registers(const VOICES *v, int32_t i) {
       if (value->reg >= 0 && jit_ir_outlasts(value, i))
         live.v |= 1u << value->reg;
     } else {
-      for (int32_t p = 0; v->places[j].reg[0] >= 0 && p < v->pairs; p++)
-        live.v |= 1u << v->places[j].reg[p];
+      /* the pairs before this one are done with the sample, and the ones after
+         it have yet to begin */
+      for (int32_t q = 0; v->places[j].reg[0] >= 0 && q < v->pairs; q++)
+        if (q < p || !jit_ir_is_dead(ir, j, q == p ? i : -1))
+          live.v |= 1u << v->places[j].reg[q];
     }
   }
   return live;
@@ -323,7 +330,7 @@ static void put_maths(VOICES *v, int32_t i, int32_t p, int32_t d, int32_t a,
   enum { VALUES = 0, MASK = 16, SECOND = 32, ROOM = 48 };
   CODE *out = &v->code;
   const JIR_INSTR *in = &out->ir->code[i];
-  const REGISTERS live = live_registers(v, i);
+  const REGISTERS live = live_registers(v, i, p);
   size_t nobody = 0;
   if (mask >= 0) {
     put_any(out, mask);
@@ -366,7 +373,7 @@ static void put_warnings(VOICES *v) {
         continue;
       out->labels[warning_label(v, i, p)] = out->count;
       put(out, A64_NEG_X(SCRATCH_X, SCRATCH_X));
-      put_warning(out, live_registers(v, i), 1, FRAMES);
+      put_warning(out, live_registers(v, i, p), 1, FRAMES);
       put_to(out, A64_B(0), warning_label(v, i, p) + 1);
     }
 }

@@ -211,6 +211,18 @@ static inline int32_t jit_ir_outlasts(const JIR_VALUE *value, int32_t i) {
   return value->kind != JIR_TEMPORARY || (value->first < i && value->last > i);
 }
 
+/* Whether what a variable holds after op i of a sample loop, or at its start if
+   i is -1, is certain to be replaced before anything reads it. */
+int32_t jit_ir_is_dead(const JIR *ir, int32_t value, int32_t i);
+
+/* Whether a constant is best loaded where it is used. In a register, it has to
+   be loaded again after every C function that the code calls. */
+static inline int32_t jit_ir_is_rare(const JIR_VALUE *value,
+                                     int32_t functions) {
+  return value->kind == JIR_CONSTANT && functions > 0 &&
+         value->uses <= functions;
+}
+
 char *jit_c_emit(CSOUND *csound, const JIR *ir);
 
 /* Steps for running voices of this instrument together, in jit->steps, or

@@ -566,6 +566,8 @@ TEST(Jit, InstructionsMatchTheSystemAssembler) {
         {"str x26, [x25, #24]", A64_STR_X(26, 25, 24)},
         {"ldrb w16, [x25, #4095]", A64_LDRB_W(16, 25, 4095)},
         {"ldr d17, .+16", A64_LDR_D_LITERAL(17, 4)},
+        {"stp q3, q4, [sp, #32]", A64_STP_Q(3, 4, 31, 32)},
+        {"ldp q30, q31, [sp, #992]", A64_LDP_Q(30, 31, 31, 992)},
         {"stp x29, x30, [sp]", A64_STP_X(29, 30, 31, 0)},
         {"ldp x27, x28, [sp, #80]", A64_LDP_X(27, 28, 31, 80)},
         {"stp d14, d15, [sp, #144]", A64_STP_D(14, 15, 31, 144)},
@@ -616,12 +618,64 @@ void checkLoopBranch(const JIT_TEMPLATE *jit, const void *function) {
 void checkLoopBranch(const JIT_TEMPLATE *, const void *) {}
 #endif
 
+// Around a call to a C function, only what is still needed is saved.
+TEST(Jit, VariablesReplacedAfterACFunction) {
+    // These are used so often that they get the registers that calls preserve.
+    // No +=, which is an opcode call: then nothing is saved here.
+    std::string start = "opcode Test,a,a\n setksmps 1\n ax xin\n kx = k(ax)\n"
+                        " kold init 0.25\n ksum init 0\n kn init 0\n kn = kn + 1\n";
+    std::string more;
+    for (int i = 0; i < 10; ++i) {
+        const std::string k = "kf" + std::to_string(i);
+        start += " " + k + " init 0\n " + k + " = " + k + "*0.5 - " + k + "*" + k +
+                 "*0.01 + kx*0.1\n " + k + " = " + k + "*0.9 + " + k + "*" + k +
+                 "*0.02\n";
+        more += " ksum = ksum + " + k + "\n";
+    }
+    const char *bodies[] = {
+        // replaced on every path, on one path only, and in a branch not taken
+        "ky = kold + ksum\n ks = sin(kx)\n kold = ks\n",
+        "ks = sin(kx)\n if kn % 3 == 0 then\n kold = ks\n endif\n ky = kold\n",
+        "ks = sin(kx)\n if kn % 3 == 0 then\n kold = ks\n else\n kold = ks*2\n"
+        " endif\n ky = kold\n",
+        "if kn % 3 == 0 then\n ks = sin(kx)\n else\n kold = cos(kx)\n ks = kx\n"
+        " endif\n ky = kold + ks\n",
+        // read in the next sample, before and after it is replaced
+        "ky = kold\n if kn % 5 == 0 then\n kold = exp(kx)\n endif\n ks = tanh(ky)\n",
+        "ks = 0\n ki = 0\n while ki < 3 do\n ks = sin(ks + kold)\n kold = ki\n"
+        " ki = ki + 1\n od\n ky = ks + kold\n",
+        "ks = 0\n ki = 0\n kt = kx\n while ki < 3 do\n ks = ks + kt\n kv = kt * 0.5\n"
+        " kw = sin(ks)\n kt = kw + kv\n ks = ks + kold * 0.1\n kold = kw\n ki = ki + 1\n"
+        " od\n ky = ks\n",
+        "kt = kx\n ki = 0\n ky = 0\n loop:\n ky = ky + kt\n ks = sin(kt + ki)\n"
+        " ks = ks + log(3 + ki) + cosh(ki) + (ki + 2) ^ 1.5\n ki = ki + 1\n"
+        " if ki < 3 kgoto loop\n kt = ks\n ky = ky + kt\n",
+        "ks = sin(kx) + cos(kold)\n kold = exp(ks) * tanh(kold)\n ky = kold / 9\n",
+        // the last value is seen after a failure
+        "ks = sin(kx)\n kold = ks\n ky = (kn == 1000 ? 0 : 1) ^ (kn == 1000 ? 0 : ks)\n",
+    };
+    for (const char *body : bodies) {
+        SCOPED_TRACE(body);
+        for (const char *score : {"i1 0 0.1 0\n",
+                 "i1 0 0.1 0\ni1 0 0.1 10\ni1 0 0.07 20\ni1 0 0.1 30\ni1 0 0.1 40\n"
+                 "i1 0 0.1 50\ni1 0 0.1 60\ni1 0 0.1 70\ni1 0 0.1 80\n"}) {
+            Program program{start + " " + body +
+                                " ksum = ksum * 0.5 + ky * 0.1 + ks\n" + more +
+                                " xout a(ky * 0.1 + ksum * 0.01)\nendop\n",
+                            "a1 oscili 0.5, 330 + p4\nout Test(a1)", score};
+            const auto expected = render(program, JIT_OFF);
+            EXPECT_TRUE(notSilent(expected));
+            expectSame(expected, render(program, JIT_ON));
+        }
+    }
+}
+
 TEST(Jit, CodeTooLongForItsBranches) {
     struct { int count; bool loop; int sizes; } cases[] = {
 #ifdef __aarch64__
-        {50, true, 3}, {900, true, 2}, {8200, false, 0}};
+        {50, true, 3}, {2000, true, 2}, {14000, false, 0}};
 #else
-        {50, true, 0}, {900, true, 0}, {8200, true, 0}};
+        {50, true, 0}, {2000, true, 0}, {14000, true, 0}};
 #endif
     for (const auto &c : cases) {
         SCOPED_TRACE(c.count);
@@ -648,9 +702,9 @@ TEST(Jit, CodeTooLongForItsBranches) {
         expectSame(expected, actual);
     }
 #ifdef __aarch64__
-    EXPECT_EQ("the code is too long", reason(longUdo(8200), "sample loop"));
+    EXPECT_EQ("the code is too long", reason(longUdo(14000), "sample loop"));
     Engine cs = engine(JIT_ON, "--verbose=0x200");
-    ASSERT_EQ(0, csoundCompileOrc(cs.get(), longUdo(900).c_str(), 0));
+    ASSERT_EQ(0, csoundCompileOrc(cs.get(), longUdo(2000).c_str(), 0));
     const std::string log = messages(cs.get());
     EXPECT_NE(std::string::npos, log.find("JIT Test for up to 4 voices")) << log.substr(0, 500);
     EXPECT_EQ(std::string::npos, log.find("JIT Test runs one voice at a time"));

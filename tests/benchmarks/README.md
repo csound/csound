@@ -30,6 +30,16 @@ Record the compiler, CPU, precision and flags. Useful cases include block sizes
 positive and negative frequencies. Large frequencies also exercise multiple
 table wraps per sample. Do not use emulated x86 timings to justify an AVX2 path.
 
+## Filters with the JIT
+
+`jit_filters.py` times two filters in C against the same filters as UDOs, with and
+without `--enable-jit`. It first checks that compiled and interpreted output are equal.
+It needs a build with `USE_JIT`. Give it several programs to compare builds:
+
+```sh
+python3 tests/benchmarks/jit_filters.py build/csound [other/csound] --notes 1 8
+```
+
 ## Range for-in loops
 
 [`range_loop/`](range_loop/README.md) compares a for-in loop over a literal

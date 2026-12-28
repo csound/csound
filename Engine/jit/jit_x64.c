@@ -446,7 +446,8 @@ static REGISTERS live_registers(const CODE *out, int32_t i,
       live.general |= 1u << pointers[j];
   for (int32_t j = 0; j < ir->valueCount; j++) {
     const JIR_VALUE *value = &ir->values[j];
-    if (value->reg < 0 || !jit_ir_outlasts(value, i))
+    if (value->reg < 0 || !jit_ir_outlasts(value, i) ||
+        jit_ir_is_dead(ir, j, i))
       continue;
     if (value->isBool)
       live.general |= 1u << value->reg;

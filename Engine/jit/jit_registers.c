@@ -42,9 +42,10 @@ static int32_t *try_allocate(JIR *ir, const JIT_REGISTERS *set,
                              int32_t *pointers, int32_t *fpLimit,
                              int32_t *generalLimit) {
   uint8_t used[2][32] = {{0}};
-  int32_t general = 0;
+  int32_t general = 0, functions = 0;
   for (int32_t i = 0; i < ir->codeCount; i++) {
     const JIR_INSTR *in = &ir->code[i];
+    functions += in->op == JIR_FUNCTION;
     pointers[i] = -1;
     if ((in->op == JIR_LOAD_INPUT || in->op == JIR_STORE_OUTPUT) &&
         in->rate == JIR_SAMPLE && general < *generalLimit) {
@@ -62,6 +63,7 @@ static int32_t *try_allocate(JIR *ir, const JIT_REGISTERS *set,
         JIR_VALUE *value = &ir->values[i];
         if (value->kind != JIR_TEMPORARY && value->first >= 0 &&
             value->reg < 0 && !value->inMemory && value->isBool == isBool &&
+            !jit_ir_is_rare(value, functions) &&
             (best == NULL || weight(value) > weight(best)))
           best = value;
       }
@@ -69,11 +71,14 @@ static int32_t *try_allocate(JIR *ir, const JIT_REGISTERS *set,
         break;
       if (isBool)
         best->reg = take(set->general, set->generalCount, used[1]);
-      else if (ir->calls)
-        best->reg = take(set->fp + set->fpCount - set->fpSaved, set->fpSaved,
-                         used[0]);
-      else
-        best->reg = take(set->fp, set->fpCount, used[0]);
+      else {
+        /* a call to a C function has to save the other ones */
+        if (ir->calls || functions)
+          best->reg = take(set->fp + set->fpCount - set->fpSaved, set->fpSaved,
+                           used[0]);
+        if (best->reg < 0 && !ir->calls)
+          best->reg = take(set->fp, set->fpCount, used[0]);
+      }
     }
   }
   int32_t begin = 0;

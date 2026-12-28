@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Time filters written as UDOs with and without --enable-jit.
+
+    python3 jit_filters.py CSOUND [CSOUND ...] [--notes 1 8] [--runs 5]
+
+Each UDO is a port of an opcode in C, which is timed too. Figures are ns of CPU
+time per voice-sample for the filter alone: the fastest run, less the fastest
+without the filter. The interpreter is the one of the first program. Before
+that, compiled and interpreted output must be equal, and the largest difference
+from the opcode is shown.
+"""
+import argparse
+import array
+import os
+import resource
+import subprocess
+import sys
+import tempfile
+
+SR = 48000
+KSMPS = 64
+
+# The low-pass of zdf2pole. tan() is only needed when the cutoff changes.
+ZDF = """
+opcode Zdf2pole, a, akk
+ ain, kcf, kq xin
+ setksmps 1
+ kz1 init 0
+ kz2 init 0
+ klast init -1
+ kg init 0
+ if kcf != klast then
+  klast = kcf
+  kg = (2*sr)*tan(2*$M_PI*kcf*(0.5/sr))*(0.5/sr)
+ endif
+ kR = 1/(2*kq)
+ kin downsamp ain
+ khp = (kin - (2*kR + kg)*kz1 - kz2) / (1 + (2*kR*kg) + kg*kg)
+ kbp = kg*khp + kz1
+ klp = kg*kbp + kz2
+ kz1 = kg*khp + kbp
+ kz2 = kg*kbp + klp
+ aout = klp
+ xout aout
+endop
+"""
+
+# mvclpf1, a Moog ladder, with a cutoff at audio rate. That takes log2(), floor()
+# and a power of two for every sample. The opcode also adds 1e-6 to the first
+# stage once in each block, which %s is for.
+MVC = """
+opcode Mvclpf1, a, aak
+ ain, acf, kres xin
+ setksmps 1
+ kc1 init 0
+ kc2 init 0
+ kc3 init 0
+ kc4 init 0
+ kc5 init 0
+ kin downsamp ain
+ kcf downsamp acf
+ kratio = kcf / 261.62556416
+ if kratio <= 0 then
+  kw = 0
+ elseif kcf >= sr then
+  kw = 2
+ else
+  kt = log2(kratio) + 10.82
+  kwhole = floor(kt)
+  kt = kt - kwhole
+  kw = 2^kwhole * (1 + kt*(0.6930 + kt*(0.2416 + kt*(0.0517 + kt*0.0137)))) / sr
+ endif
+ if kw < 0.8 then
+  kw = kw * (1 - 0.4*kw - 0.125*kw*kw)
+ else
+  kw = kw * 0.6
+  if kw > 0.92 then
+   kw = 0.92
+  endif
+ endif
+ %s
+ kx = kin - 4.2*kres*kc5 + 1e-10
+ kc1 = kc1 + kw*(kx - kc1/(1 + abs(kc1)))
+ kx = kc1/(1 + abs(kc1))
+ kc2 = kc2 + kw*(kx - kc2)
+ kc3 = kc3 + kw*(kc2 - kc3)
+ kc4 = kc4 + kw*(kc3 - kc4)
+ aout = kc4
+ kc5 = kc5 + 0.5*(kc4 - kc5)
+ xout aout
+endop
+"""
+
+# name: (UDO, UDO to compare with the opcode, the line with it, the opcode's)
+FILTERS = {
+    "zdf2pole": (ZDF, ZDF, "a2 Zdf2pole a1, kcf, 4", "a2 zdf2pole a1, kcf, 4"),
+    "mvclpf1": (MVC % "", MVC % "kc1 = kc1 + 1e-6",
+                "a2 Mvclpf1 a1, acf, 0.5", "a2 mvclpf1 a1, acf, 0.5"),
+}
+
+
+def csd(udo, call, notes, seconds, ksmps):
+    score = "".join(f"i1 0 {seconds} {1 + i * .13}\n" for i in range(notes))
+    return f"""<CsoundSynthesizer>
+<CsInstruments>
+sr={SR}
+ksmps={ksmps}
+nchnls=1
+0dbfs=1
+{udo}
+instr 1
+ a1 oscili 0.05, 110*p4
+ klfo oscili 1, 0.3*p4
+ alfo oscili 1, 3*p4
+ kcf = 1500 + 1000*klfo
+ acf = 1500 + 1000*alfo
+ a2 = a1
+ {call}
+ out a2
+endin
+</CsInstruments>
+<CsScore>
+{score}e
+</CsScore>
+</CsoundSynthesizer>
+"""
+
+
+def run(program, text, options):
+    """Seconds of CPU time."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "filter.csd")
+        with open(path, "w") as f:
+            f.write(text)
+        env = dict(os.environ, OPCODE7DIR64=os.path.dirname(program))
+        before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime
+        done = subprocess.run([program, "-d", *options, path], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if done.returncode != 0:
+            sys.exit(done.stdout.decode(errors="replace"))
+        return resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime - before
+
+
+def audio(program, text, jit):
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "out.raw")
+        run(program, text, ["-h", "--format=double", "-o", path] + jit)
+        samples = array.array("d")
+        with open(path, "rb") as f:
+            samples.frombytes(f.read())
+        return samples
+
+
+JIT = ["--enable-jit"]
+
+
+def check(programs, name):
+    udo, exact, call, opcode = FILTERS[name]
+    text = csd(udo, call, 8, 2, KSMPS)
+    interpreted = audio(programs[0], text, [])
+    for program in programs:
+        if audio(program, text, JIT) != interpreted:
+            sys.exit(f"{name}: compiled output differs with {program}")
+    # with blocks of one sample, the opcode's work for each block is the same
+    port = audio(programs[0], csd(exact, call, 1, 1, 1), JIT)
+    c = audio(programs[0], csd("", opcode, 1, 1, 1), [])
+    worst = max(abs(a - b) for a, b in zip(port, c))
+    print(f"{name}: compiled and interpreted are equal, and at most {worst:.1g} "
+          f"from the opcode, with a peak of {max(map(abs, c)):.2g}")
+
+
+def measure(programs, notes, seconds, runs):
+    first = programs[0]
+    modes = [(first, [])] + [(program, JIT) for program in programs]
+    lines = {"none": ("", "")}
+    for name, (udo, _, call, opcode) in FILTERS.items():
+        lines[name + " in C"] = ("", opcode)
+        lines[name + " UDO"] = (udo, call)
+    # turns, so that a busy machine slows all of them
+    best = {}
+    for _ in range(runs):
+        for line, (udo, call) in lines.items():
+            text = csd(udo, call, notes, seconds, KSMPS)
+            for mode, (program, jit) in enumerate(modes):
+                taken = run(program, text, ["-n", *jit])
+                key = line, mode
+                best[key] = min(best.get(key, taken), taken)
+    scale = 1e9 / (seconds * SR * notes)
+    for line in list(lines)[1:]:
+        figures = [(best[line, mode] - best["none", mode]) * scale
+                   for mode in range(len(modes))]
+        print(f"{notes:5d}  {line:14s}" + "".join(f"{x:13.1f}" for x in figures),
+              flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("programs", nargs="+", metavar="CSOUND")
+    parser.add_argument("--notes", type=int, nargs="+", default=[1, 8])
+    parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--seconds", type=int, default=160,
+                        help="length of the score for one note")
+    args = parser.parse_args()
+    programs = [os.path.abspath(program) for program in args.programs]
+    for name in FILTERS:
+        check(programs, name)
+    print("notes  filter          interpreter"
+          + "".join(f"        jit {i + 1}" for i in range(len(programs))))
+    for notes in args.notes:
+        measure(programs, notes, max(args.seconds // notes, 1), args.runs)
+
+
+if __name__ == "__main__":
+    main()

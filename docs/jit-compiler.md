@@ -155,6 +155,29 @@ For one note the UDO is up to 1.5 times slower than the opcode. For eight it is 
 three times faster, since the opcode can't share its work between notes. All of them give
 the same samples.
 
+### Two filters to run again
+
+[`jit_filters.py`](../tests/benchmarks/jit_filters.py) times two opcodes in C against
+the same filters as UDOs. One is the filter above, with `tan` inside. The other is
+`mvclpf1`, a Moog ladder, with a cutoff at audio rate. That takes a `log2`, a `floor`
+and a power of two for every sample. The UDOs come within 1e-16 of the opcodes. The
+figures are ns per voice-sample for the filter alone, at `ksmps` 64, on a busy M3 Pro and on
+the N100 described below.
+
+| Machine | Filter | Notes | In C | UDO, interpreter | UDO, compiled |
+| --- | --- | ---: | ---: | ---: | ---: |
+| M3 Pro | `zdf2pole` | 1 | 9.3 | 80.5 | 8.8 |
+| | | 8 | 9.3 | 78.9 | 2.8 |
+| | `mvclpf1` | 1 | 16.0 | 207.2 | 21.0 |
+| | | 2 | 16.2 | 197.5 | 20.4 |
+| | | 8 | 16.0 | 190.0 | 33.7 |
+| N100 | `zdf2pole` | 1 | 13.7 | 147.2 | 12.1 |
+| | `mvclpf1` | 1 | 35.7 | 225.3 | 50.7 |
+
+Running notes together doesn't pay for `mvclpf1`. C functions still run for one note after
+the other, and a sample of one pair of notes is then so long that the processor can't
+start on the next pair meanwhile. For 8 notes, one at a time would be faster.
+
 ### x86-64 Linux
 
 An Intel N100 with Ubuntu 24.04 and GCC 13.3, one note, in CPU time. The figures are ns
@@ -662,7 +685,15 @@ exponent is a constant other than zero. With the test, notes run one by one. Tha
 includes `x ^ -1.5`, since code at init works out what the minus gives.
 
 A call can overwrite registers, so the code around it saves the ones that still
-hold something that is needed.
+hold something that is needed. To keep that short:
+
+- Variables get the registers that calls preserve first, for one note on arm64.
+- A constant only gets a register if it is used more often than the code calls C
+  functions. Otherwise each use loads it.
+- A variable is not saved if it is certain to be written before it is read again. This looks
+  ahead at most 400 operations, and counts a jump back, the end of the sample, or
+  an operation that can fail as a read.
+- On arm64, registers are saved in pairs.
 
 ## Reading and writing arrays
 
@@ -775,7 +806,7 @@ except for rounding. That needs SSE4.1, which came in 2008. Without it, code tha
 is left to the interpreter.
 
 **Long code.** On arm64 a conditional branch reaches 1 MB. If any branch would have to go
-further, that piece of code is dropped, and the rest are kept. About 800 calls to
+further, that piece of code is dropped, and the rest are kept. About 1,500 calls to
 `sin` in one UDO are enough to lose the code for 8 notes. Branches on x86-64 reach 2 GB.
 
 **The loop for the filter.** This leaves out the `interp` checks for the first
