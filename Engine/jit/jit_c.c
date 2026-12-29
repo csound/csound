@@ -19,6 +19,8 @@
   Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
 */
 
+#ifdef USE_JIT /* not in the Intel half of a universal macOS build */
+
 #include "jit_ir.h"
 #include <stdarg.h>
 #include <stddef.h>
@@ -447,3 +449,5 @@ char *jit_c_emit(CSOUND *csound, const JIR *ir) {
   put(&out, "  return status;\n}\n");
   return out.data;
 }
+
+#endif

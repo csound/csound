@@ -18,6 +18,8 @@
   Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
 */
 
+#ifdef USE_JIT /* not in the Intel half of a universal macOS build */
+
 #include "jit_ir.h"
 #include "csound_standard_types.h"
 #include "entry.h"
@@ -2233,3 +2235,5 @@ void jit_ir_dump(CSOUND *csound, const JIR *ir) {
     csound->Message(csound, "\n");
   }
 }
+
+#endif

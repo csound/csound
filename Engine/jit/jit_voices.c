@@ -18,6 +18,8 @@
   Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
 */
 
+#ifdef USE_JIT /* not in the Intel half of a universal macOS build */
+
 #include "jit_backend.h"
 #include "entry.h"
 #include "interlocks.h"
@@ -594,3 +596,5 @@ void jit_voices_run(CSOUND *csound, INSDS **voices, int32_t count,
     }
   }
 }
+
+#endif

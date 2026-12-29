@@ -18,6 +18,8 @@
   Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
 */
 
+#ifdef USE_JIT /* not in the Intel half of a universal macOS build */
+
 #include "jit_backend.h"
 
 static JIT_STATE *jit_state(CSOUND *csound) {
@@ -662,3 +664,5 @@ char *jit_c_source_inlined(CSOUND *csound, INSTRTXT *instr, int32_t shape) {
   jit_ir_free(csound, &ir);
   return source;
 }
+
+#endif

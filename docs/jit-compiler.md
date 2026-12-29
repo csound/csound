@@ -1119,13 +1119,19 @@ code is written. `allow-unsigned-executable-memory` and
 When another app loads the library, that app's entitlements count, not Csound's. For the
 `csound` command, CMake writes `csound.entitlements` in the build directory, with
 `allow-jit` only if `USE_JIT` is on, and the installer is signed with that file.
-The installer is built for arm64 and x86-64 at once, which `USE_JIT` does not support yet.
+
+**Universal macOS builds,** such as the installer, have an arm64 and an Intel half. CMake
+defines `USE_JIT` for the arm64 half only. The Intel half has no JIT code: it takes
+`--enable-jit` as an unknown option, warns, and interprets. An Intel-only build refuses
+`USE_JIT`. macOS 27 no longer runs on Intel Macs, so a backend for them isn't planned. The
+installer test runs a UDO in the arm64 half, and in the Intel half if the Mac can run it.
 
 ## Turning it on
 
 - `USE_JIT`, a CMake option, off by default. It needs double precision, and arm64
-  macOS, or x86-64 Linux or Windows. On Windows it needs Visual Studio. MinGW, 32-bit
-  Windows and Windows on ARM are not supported. CMake picks the backend.
+  macOS (alone or in a universal build), or x86-64 Linux or Windows. On Windows it needs
+  Visual Studio. MinGW, 32-bit Windows and Windows on ARM are not supported. CMake picks
+  the backend.
 - `--enable-jit`, a command-line option, off by default.
 - `--enable-jit-udo-inline`, a command-line option, off by default. It turns the JIT on,
   and compiles UDOs into the code that calls them.
@@ -1211,8 +1217,6 @@ if the speed target is missed after checking the generated loop against clang's.
 
 - `-ffast-math` lets the interpreter's rounding vary between builds. Do we want
   exact matching as a lasting promise, or only as a test for now?
-- How should the macOS installer, which has arm64 and x86-64 in one library, be built
-  with the JIT?
 
 ## Engine bugs found along the way
 

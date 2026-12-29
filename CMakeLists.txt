@@ -1583,10 +1583,18 @@ if(USE_JIT)
     if(NOT USE_DOUBLE)
         message(FATAL_ERROR "USE_JIT needs double precision")
     endif()
-    if(APPLE AND NOT IOS AND
-       "${CMAKE_OSX_ARCHITECTURES}" MATCHES "^(arm64)?$" AND
-       CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
+    set(JIT_DEFINITION -DUSE_JIT)
+    if(CMAKE_OSX_ARCHITECTURES)
+        set(jit_osx_archs ${CMAKE_OSX_ARCHITECTURES})
+    else()
+        set(jit_osx_archs ${CMAKE_SYSTEM_PROCESSOR})
+    endif()
+    if(APPLE AND NOT IOS AND "arm64" IN_LIST jit_osx_archs)
         set(JIT_BACKEND arm64)
+        if(NOT jit_osx_archs STREQUAL "arm64")
+            # The other half of a universal build interprets.
+            set(JIT_DEFINITION "SHELL:-Xarch_arm64 -DUSE_JIT")
+        endif()
         set(jit_backend_SRCS
             Engine/jit/jit_arm64.c
             Engine/jit/jit_arm64_voices.c)
@@ -1618,7 +1626,7 @@ if(USE_JIT)
         Engine/jit/jit_counts.c)
     list(APPEND libcsound_SRCS ${jit_SRCS})
     list(APPEND libcsound_static_SRCS ${jit_SRCS})
-    list(APPEND libcsound_CFLAGS -DUSE_JIT)
+    list(APPEND libcsound_CFLAGS ${JIT_DEFINITION})
 endif()
 
 # What the csound command is signed with. The hardened runtime stops the JIT

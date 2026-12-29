@@ -1,5 +1,6 @@
 // Compiled code against the interpreter, bit for bit. See
 // docs/jit-compiler.md.
+#ifdef USE_JIT // not in the Intel half of a universal macOS build
 #define __BUILDING_LIBCSOUND
 #define NOMINMAX // for windows.h
 #include "csoundCore.h"
@@ -4321,3 +4322,4 @@ TEST_P(JitVoicesRandom, SameSamples) {
 INSTANTIATE_TEST_SUITE_P(Seeds, JitVoicesRandom, testing::Range(1, 9));
 
 } // namespace
+#endif

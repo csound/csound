@@ -18,6 +18,8 @@
   Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
 */
 
+#ifdef USE_JIT /* not in the Intel half of a universal macOS build */
+
 #include "jit_backend.h"
 
 /* How much a register saves. Going through memory costs most for a value that
@@ -264,3 +266,5 @@ uint32_t jit_live_vectors(const JIR *ir, const JIT_PLACE *places,
   }
   return live;
 }
+
+#endif

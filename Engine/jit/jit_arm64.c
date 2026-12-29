@@ -18,6 +18,8 @@
   Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
 */
 
+#ifdef USE_JIT /* not in the Intel half of a universal macOS build */
+
 #include "jit_arm64_code.h"
 #include <stddef.h>
 
@@ -911,3 +913,5 @@ int32_t jit_emit(CSOUND *csound, JIR *ir, JIT_BYTES *code) {
   csound->Free(csound, pointers);
   return finish_code(&out, code);
 }
+
+#endif

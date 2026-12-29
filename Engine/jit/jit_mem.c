@@ -18,6 +18,8 @@
   Foundation, Inc., 31 Milk Street, #960789, Boston, MA, 02196, USA
 */
 
+#ifdef USE_JIT /* not in the Intel half of a universal macOS build */
+
 #include "jit_backend.h"
 #ifdef _WIN32
 #include <windows.h>
@@ -172,4 +174,6 @@ void jit_code_free(void *code, size_t mapped) {
   if (code != NULL)
     munmap(code, mapped);
 }
+#endif
+
 #endif
