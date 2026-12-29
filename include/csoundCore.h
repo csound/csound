@@ -2266,7 +2266,7 @@ struct CSOUND_ {
   const OENTRY *builtin_variadic_out;                        /* original out.a registration */
   long parcs_jump;                                           /* fatal exit waiting for the PARCS barrier */
   int32_t parcs_perf_error;                                  /* note turnoff pending after a partition */
-  int32_t parcs_instance_lock;                               /* instance lifecycle lock in non-realtime PARCS */
+  int32_t parcs_instance_lock;                               /* instance and event locks in non-realtime PARCS */
 #ifdef CSOUND_SPLIT_ENGINE_CLOCK
   ENGINE_CLOCK_WORDS kcounter_words, global_kcounter_words, icurTimeSamples_words;
 #endif

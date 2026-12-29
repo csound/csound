@@ -418,11 +418,13 @@ int32_t sndinset_S(CSOUND *csound, DISKIN2 *p){
 }
 
 int32_t soundin(CSOUND *csound, DISKIN2 *p){
-    cs_float tmp = *p->kTranspose;
+    /* This argument is the skip time, which can be a constant that other
+       threads read. So point elsewhere, and do not write to it. */
+    cs_float *skip = p->kTranspose, one = FL(1.0);
     int32_t ret;
-    *p->kTranspose = 1.;
+    p->kTranspose = &one;
     ret = diskin2_perf(csound, p);
-    *p->kTranspose = tmp;
+    p->kTranspose = skip;
     return ret;
 }
 
@@ -3388,7 +3390,7 @@ int32_t soundout_deinit(CSOUND *csound, void *pp)
     char    *opname = GetOpcodeName(pp);
     SNDCOM  *q;
 
-    if (strcmp(opname, "soundouts") == 0)
+    if (strcmp(opname, "soundouts") == 0 || strcmp(opname, "soundouts.i") == 0)
       q = &(((SNDOUTS*) pp)->c);
     else
       q = &(((SNDOUT*) pp)->c);
@@ -3466,6 +3468,9 @@ static int32_t sndo1set_(CSOUND *csound, void *pp, int32_t stringname)
                                opname, CS_FLOAT2LONG(*iformat));
     }
     sfinfo.format = TYPE2SF(filetyp) | FORMAT2SF(format);
+    q->fd = csound->FileOpen(csound, &(q->sf), CSFILE_SND_W, sfname, &sfinfo,
+                             "SFDIR",
+                             csoundSndfileType2CsfileType(sfinfo.format), 0);
     if (q->fd == NULL) {
       return csound->InitError(csound, Str("%s cannot open %s\n"), opname, sfname);
     }
