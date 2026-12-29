@@ -3,6 +3,6 @@
 <plist version="1.0">
 <dict>
 	<key>com.apple.security.cs.disable-library-validation</key>
-	<true/>
+	<true/>@CSOUND_JIT_ENTITLEMENT@
 </dict>
 </plist>

@@ -1621,6 +1621,17 @@ if(USE_JIT)
     list(APPEND libcsound_CFLAGS -DUSE_JIT)
 endif()
 
+# What the csound command is signed with. The hardened runtime stops the JIT
+# unless allow-jit is there. Builds without the JIT don't ask for it.
+if(APPLE AND NOT IOS)
+    set(CSOUND_JIT_ENTITLEMENT "")
+    if(USE_JIT)
+        set(CSOUND_JIT_ENTITLEMENT
+            "\n\t<key>com.apple.security.cs.allow-jit</key>\n\t<true/>")
+    endif()
+    configure_file(platform/osx/csound.entitlements.in csound.entitlements @ONLY)
+endif()
+
 # The private audio multiply/add kernel must round twice, never contract to FMA.
 # Scope these flags to the kernel, leaving the other arithmetic opcodes alone.
 # Non-CMake builds use its volatile fallback instead.
