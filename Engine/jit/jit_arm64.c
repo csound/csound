@@ -28,7 +28,7 @@
    registers that calls preserve: x19 to x28, and d8 to d15 for values. */
 enum { FRAME = 19, LOCALS, ARGS, SAMPLE, STOP, ENGINE, INSTANCE, OPCODE, UDO,
        SPIN_STEP,
-       FRAME_POINTER = 29, LINK_REGISTER = 30, STACK = 31,
+       LINK_REGISTER = 30, STACK = 31,
        SCRATCH_X = 16, SCRATCH_Y = 17, SCRATCH_Z = 15,
        SCRATCH_A = 29, SCRATCH_B = 30, SCRATCH_D = 31 };
 /* Code without calls uses the same names less this, so x0 to x4. */
@@ -184,34 +184,6 @@ _Static_assert(offsetof(INSDS, pds) < 32768 && offsetof(INSDS, spin) < 32768 &&
                offsetof(INSDS, kcounter) < 32768 &&
                offsetof(INSDS, actflg) < 4096 && offsetof(UOPCODE, ip) < 32768,
                "instance fields are out of reach");
-
-enum { SAVED_X = 19, SAVED_X_COUNT = 10,
-       STACK_CALLS = 16 + SAVED_X_COUNT * 8, STACK_FP = SAVED_FP_REGS * 8 };
-
-static void put_saves(CODE *out, int32_t fp, int32_t restore) {
-  int32_t base = out->ir->calls ? STACK_CALLS : 0;
-  int32_t size = base + (fp ? STACK_FP : 0);
-  if (size == 0)
-    return;
-  if (!restore)
-    put(out, A64_SUB_IMM(STACK, STACK, size));
-  if (out->ir->calls) {
-    put(out, restore ? A64_LDP_X(FRAME_POINTER, LINK_REGISTER, STACK, 0)
-                     : A64_STP_X(FRAME_POINTER, LINK_REGISTER, STACK, 0));
-    if (!restore)
-      put(out, A64_ADD_IMM(FRAME_POINTER, STACK, 0));
-    for (int32_t r = 0; r < SAVED_X_COUNT; r += 2) {
-      int32_t x = SAVED_X + r, off = 16 + r * 8;
-      put(out, restore ? A64_LDP_X(x, x + 1, STACK, off)
-                       : A64_STP_X(x, x + 1, STACK, off));
-    }
-  }
-  for (int32_t r = 0; fp && r < SAVED_FP_REGS; r += 2)
-    put(out, restore ? A64_LDP_D(8 + r, 9 + r, STACK, base + r * 8)
-                     : A64_STP_D(8 + r, 9 + r, STACK, base + r * 8));
-  if (restore)
-    put(out, A64_ADD_IMM(STACK, STACK, size));
-}
 
 /* The same as put_call for an opcode of an inlined body. */
 static void put_inner_call(CODE *out, const JIR_INSTR *in) {
@@ -401,7 +373,8 @@ static REGISTERS live_registers(const CODE *out, int32_t i,
   if (!ir->calls) { /* otherwise these are in registers that calls preserve */
     for (int32_t r = FRAME; r <= STOP; r++)
       live.x |= 1u << (r - out->shift);
-    live.x |= 1u << LINK_REGISTER;
+    if (!FRAMED)
+      live.x |= 1u << LINK_REGISTER;
   }
   for (int32_t j = 0; ir->shape == JIT_SAMPLE_LOOP && j < ir->codeCount; j++)
     if (pointers[j] >= 0)
@@ -789,7 +762,8 @@ static void put_frame_load(CODE *out, int32_t reg, size_t offset) {
   put(out, A64_LDR_X(reg - out->shift, FRAME - out->shift, offset));
 }
 
-static void put_code(CODE *out, const int32_t *pointers) {
+/* Returns where the instructions end. */
+static size_t put_code(CODE *out, const int32_t *pointers) {
   const JIR *ir = out->ir;
   int32_t sample = SAMPLE - out->shift, fp = 0;
   int32_t repeats = ir->shape == JIT_SAMPLE_LOOP;
@@ -798,7 +772,7 @@ static void put_code(CODE *out, const int32_t *pointers) {
     if (!ir->values[i].isBool && ir->values[i].reg >= 8 &&
         ir->values[i].reg <= 15)
       fp = 1;
-  put_saves(out, fp, 0);
+  put_saves(out, ir->calls, fp, 0);
   if (ir->calls) {
     put(out, A64_MOV_X(FRAME, 0));
     put_frame_load(out, ENGINE, offsetof(JIT_FRAME, csound));
@@ -881,10 +855,11 @@ static void put_code(CODE *out, const int32_t *pointers) {
       put_local(out, value, value->reg, 1);
   }
   put(out, exits ? A64_MOV_X(0, SCRATCH_Z) : A64_MOVZ(0, JIT_DONE, 0));
-  put_saves(out, fp, 1);
+  put_saves(out, ir->calls, fp, 1);
   put(out, A64_RET);
   put_rare_cases(out, pointers);
 
+  const size_t end = out->count;
   if (out->count & 1)
     put(out, 0);
   for (int32_t i = 0; i < ir->valueCount; i++) {
@@ -896,6 +871,7 @@ static void put_code(CODE *out, const int32_t *pointers) {
     put(out, words[0]);
     put(out, words[1]);
   }
+  return end;
 }
 
 int32_t jit_emit(CSOUND *csound, JIR *ir, JIT_BYTES *code) {
@@ -908,10 +884,11 @@ int32_t jit_emit(CSOUND *csound, JIR *ir, JIT_BYTES *code) {
       csound->Calloc(csound, ((size_t)ir->codeCount + 1) * sizeof(int32_t));
   out.labels = csound->Calloc(
       csound, (size_t)jit_rare_label(ir, ir->codeCount) * sizeof(size_t));
+  size_t end = 0;
   if (jit_allocate(ir, &registers, pointers))
-    put_code(&out, pointers);
+    end = put_code(&out, pointers);
   csound->Free(csound, pointers);
-  return finish_code(&out, code);
+  return finish_code(&out, end, code);
 }
 
 #endif

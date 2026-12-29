@@ -25,6 +25,15 @@
 #include "jit_arm64_encode.h"
 #include <stddef.h>
 
+/* Whether every function has a frame with the caller's x29 and x30. Windows
+   needs that to undo the calls when an error jumps out of one: x29 then tells
+   where the frame is, wherever the stack pointer has gone. */
+#ifdef _WIN32
+enum { FRAMED = 1 };
+#else
+enum { FRAMED = 0 };
+#endif
+
 typedef struct {
   size_t at;
   int32_t label;
@@ -39,6 +48,8 @@ typedef struct {
   size_t *labels;
   FIXUP *fixups;
   size_t fixupCount, fixupSpace;
+  int32_t savedX, savedFp; /* what put_saves saved */
+  size_t epilogue;
 } CODE;
 
 static inline void put(CODE *out, uint32_t instruction) {
@@ -184,6 +195,48 @@ static inline void put_registers(CODE *out, REGISTERS set, int32_t wide,
   put_each(out, set.x, 0, 0, at, restore);
 }
 
+enum { SAVED_X_COUNT = 10, SAVED_FP_COUNT = 8 };
+
+/* On entry, make a stack frame and save what calls preserve: x19 to x28 if x,
+   along with x29 and x30, and d8 to d15 if fp. On the way out, restore that.
+   put_unwind describes these instructions one by one. */
+static inline void put_saves(CODE *out, int32_t x, int32_t fp,
+                             int32_t restore) {
+  enum { FIRST_X = 19, FIRST_FP = 8, FRAME_POINTER = 29, LINK_REGISTER = 30,
+         STACK_POINTER = 31 };
+  const int32_t link = x || FRAMED;
+  const int32_t above = (link ? 16 : 0) + (x ? SAVED_X_COUNT * 8 : 0);
+  const int32_t size = above + (fp ? SAVED_FP_COUNT * 8 : 0);
+  if (size == 0)
+    return;
+  if (!restore) {
+    out->savedX = x;
+    out->savedFp = fp;
+    put(out, A64_SUB_IMM(STACK_POINTER, STACK_POINTER, size));
+    if (link)
+      put(out, A64_STP_X(FRAME_POINTER, LINK_REGISTER, STACK_POINTER, 0));
+    for (int32_t r = 0; x && r < SAVED_X_COUNT; r += 2)
+      put(out, A64_STP_X(FIRST_X + r, FIRST_X + r + 1, STACK_POINTER,
+                         16 + r * 8));
+    for (int32_t r = 0; fp && r < SAVED_FP_COUNT; r += 2)
+      put(out, A64_STP_D(FIRST_FP + r, FIRST_FP + r + 1, STACK_POINTER,
+                         above + r * 8));
+    if (link)
+      put(out, A64_ADD_IMM(FRAME_POINTER, STACK_POINTER, 0));
+    return;
+  }
+  out->epilogue = out->count;
+  for (int32_t r = SAVED_FP_COUNT - 2; fp && r >= 0; r -= 2)
+    put(out, A64_LDP_D(FIRST_FP + r, FIRST_FP + r + 1, STACK_POINTER,
+                       above + r * 8));
+  for (int32_t r = SAVED_X_COUNT - 2; x && r >= 0; r -= 2)
+    put(out, A64_LDP_X(FIRST_X + r, FIRST_X + r + 1, STACK_POINTER,
+                       16 + r * 8));
+  if (link)
+    put(out, A64_LDP_X(FRAME_POINTER, LINK_REGISTER, STACK_POINTER, 0));
+  put(out, A64_ADD_IMM(STACK_POINTER, STACK_POINTER, size));
+}
+
 static inline void put_pointer(CODE *out, int32_t reg, uintptr_t pointer) {
   put(out, A64_MOVZ(reg, pointer & 0xFFFF, 0));
   for (int32_t shift = 16; shift < 64; shift += 16)
@@ -214,10 +267,52 @@ static inline void put_warning(CODE *out, REGISTERS live, int32_t wide,
     put(out, A64_ADD_IMM(31, 31, size));
 }
 
-/* Fill in the distances and free all but the code. Returns 0, without code, if
-   there is a reason not to use it. */
-static inline int32_t finish_code(CODE *out, JIT_BYTES *code) {
+/* Add the function's .xdata record after its constants. It has a code for each
+   instruction of put_saves, from the last of the prologue to its first. After
+   the first code, they are those of the epilogue too, in its order. */
+static inline void put_unwind(CODE *out, size_t end, JIT_BYTES *code) {
+  enum { ALLOC_S = 0, SAVE_FPLR = 0x40, SAVE_REGP = 0xC8, SAVE_FREGP = 0xD8,
+         SET_FP = 0xE1, NOP = 0xE3, END = 0xE4, WORDS = 6 };
+  uint8_t codes[WORDS * 4];
+  uint32_t words[WORDS];
+  int32_t count = 0;
+  const int32_t above = 16 + (out->savedX ? SAVED_X_COUNT * 8 : 0);
+  const int32_t size = above + (out->savedFp ? SAVED_FP_COUNT * 8 : 0);
+  JIT_FUNCTION_ENTRY *entry = out->csound->Malloc(out->csound, sizeof(*entry));
+  *entry = (JIT_FUNCTION_ENTRY){0, (uint32_t)(end * 4),
+                                (uint32_t)(out->count * 4)};
+  codes[count++] = SET_FP;
+  for (int32_t r = SAVED_FP_COUNT - 2; out->savedFp && r >= 0; r -= 2) {
+    codes[count++] = (uint8_t)(SAVE_FREGP | r >> 2);
+    codes[count++] = (uint8_t)((r & 3) << 6 | (above / 8 + r));
+  }
+  for (int32_t r = SAVED_X_COUNT - 2; out->savedX && r >= 0; r -= 2) {
+    codes[count++] = (uint8_t)(SAVE_REGP | r >> 2);
+    codes[count++] = (uint8_t)((r & 3) << 6 | (2 + r));
+  }
+  codes[count++] = SAVE_FPLR;
+  codes[count++] = (uint8_t)(ALLOC_S | size / 16);
+  codes[count++] = END;
+  while (count % 4 != 0)
+    codes[count++] = NOP;
+  memcpy(words, codes, (size_t)count);
+  /* the length, one epilogue, and how many words of codes there are */
+  put(out, (uint32_t)end | 1u << 22 | (uint32_t)(count / 4) << 27);
+  put(out, (uint32_t)out->epilogue | 1u << 22); /* from the second code on */
+  for (int32_t i = 0; i < count / 4; i++)
+    put(out, words[i]);
+  if (out->count & 1)
+    put(out, 0);
+  code->functions = entry;
+  code->functionCount = 1;
+}
+
+/* Fill in the distances and free all but the code, whose instructions end at
+   end. Returns 0, without code, if there is a reason not to use it. */
+static inline int32_t finish_code(CODE *out, size_t end, JIT_BYTES *code) {
   CSOUND *csound = out->csound;
+  if (FRAMED && end >= 1 << 18) /* the longest that put_unwind can tell */
+    jit_ir_reject(out->ir, "the code is too long");
   for (size_t i = 0; i < out->fixupCount; i++) {
     uint32_t *branch = &out->code[out->fixups[i].at];
     int64_t distance = (int64_t)out->labels[out->fixups[i].label] -
@@ -232,8 +327,11 @@ static inline int32_t finish_code(CODE *out, JIT_BYTES *code) {
     csound->Free(csound, out->code);
     return 0;
   }
-  *code = (JIT_BYTES){(uint8_t *)out->code, out->count * sizeof(uint32_t),
-                      (int32_t)out->count};
+  *code = (JIT_BYTES){.instructions = (int32_t)out->count};
+  if (FRAMED)
+    put_unwind(out, end, code);
+  code->bytes = (uint8_t *)out->code;
+  code->size = out->count * sizeof(uint32_t);
   return 1;
 }
 

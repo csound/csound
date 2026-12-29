@@ -4,8 +4,8 @@ Status: steps 1 to 5 below are implemented, experimental and off by default.
 Written 26 December 2026 against `b1896aea6`.
 
 Csound turns UDOs and instruments into machine code itself, without LLVM, clang or
-any other compiler at run time. It covers any block size, on macOS and Linux with arm64,
-and on Linux and Windows with x86-64. Everything else keeps running in the interpreter.
+any other compiler at run time. It covers any block size, on macOS with arm64, and on
+Linux and Windows with arm64 or x86-64. Everything else keeps running in the interpreter.
 
 Step 1, the spike, asked whether a small in-tree code generator can get most of
 the speed of compiled C while matching the interpreter exactly. It can. Step 2
@@ -227,6 +227,19 @@ On Linux, running notes of `mvclpf1` together makes each one slower: 37 ns with 
 41 with four. It calls `log2` for every sample, for one note after the other. Other arm64
 processors have not been measured.
 
+### arm64 Windows
+
+The figures are for one note, in ns per voice-sample at `ksmps` 64, from
+`tests/benchmarks/jit_filters.py`, on a machine of GitHub's (`windows-11-arm`, a Cobalt 100)
+with Visual Studio 2026. Each range is from two runs, on what may be a shared machine.
+
+| UDO with `setksmps 1` | Interpreter | Compiled |
+| --- | ---: | ---: |
+| `zdf2pole` | 230 to 258 | 8 |
+| `biquad` | 140 to 155 | 4 to 8 |
+| `comb` | 132 to 159 | 4 to 6 |
+| `mvclpf1` | 527 to 584 | 26 to 29 |
+
 ### x86-64 Linux
 
 An Intel N100 with Ubuntu 24.04 and GCC 13.3, one note, in CPU time. The figures are ns
@@ -380,6 +393,10 @@ their callers. None differed. 619 have audio that isn't silent, 18 vary by thems
 past the time limit. 384 tests of random programs with new seeds also matched, in builds from both GCC
 and Clang.
 
+On arm64 Windows, 2,573 files were compared in the same way, and none differed. 615 have audio
+that isn't silent, 19 vary by themselves, and 8 ran past the time limit. The tests of random
+programs passed with 96 new seeds each too.
+
 On x86-64 Windows, 2,575 files gave the same samples and exit codes with the option off, on, and
 with UDOs compiled into their callers. Of these, 619 have audio that isn't silent.
 Another 18 vary by themselves, and 10 ran past the time limit.
@@ -399,7 +416,7 @@ small. They are not requirements of the design.
 | Notes run one by one through code that uses arrays | Together, like the rest |
 | UDOs that take arrays or strings stay calls in the code that uses them, with `--enable-jit-udo-inline` | Inlined |
 | On x86-64, up to 4 notes run together, two in each register | Four in each, where the processor has AVX2 |
-| arm64 macOS and Linux, x86-64 Linux and Windows | Other platforms through new backends |
+| arm64 macOS, and arm64 and x86-64 Linux and Windows | Other platforms through new backends |
 
 The planned order is:
 
@@ -1071,7 +1088,7 @@ stored around its use. Windows does the same, since keeping them wasn't faster. 
 needs only SSE2, which every x86-64 processor has, except for rounding. That needs SSE4.1,
 which came in 2008. Without it, code that rounds is left to the interpreter.
 
-**Calls on Windows.** The instructions are the same as on Linux, but not the rules for calls.
+**Calls on x86-64 Windows.** The instructions are the same as on Linux, but not the rules for calls.
 Tables at the top of `jit_x64_code.h` have the differences:
 
 - Arguments are in other registers, and a caller leaves 32 bytes of stack for the function
@@ -1082,7 +1099,7 @@ Tables at the top of `jit_x64_code.h` have the differences:
 - The stack pointer stays where the start of the function puts it. Room for the
   registers that are saved around a call is part of that. This is for errors, as follows.
 
-So code that is added to the backend has to follow these rules:
+So code that is added to the x86-64 backend has to follow these rules:
 
 - Don't push, pop or move the stack pointer. Only `put_saves` does, at the start and end. To
   save registers around a call, use `put_registers`, which does what each system allows. In
@@ -1093,9 +1110,18 @@ So code that is added to the backend has to follow these rules:
 - Don't call anything `small`, `near`, `far`, `min` or `max`. Windows headers define macros
   with these names.
 
+**Calls on arm64 Windows.** The rules for calls are those of Linux, and `x18` belongs to the
+system there too. There is one difference. Windows has to undo any function that calls
+another, so every function gets a stack frame with the caller's `x29` and `x30`, where on
+other systems only code with opcode calls does. `x29` then stays at the frame, so the stack
+pointer can move after that. `put_unwind` describes `put_saves` instruction by instruction, so
+the two have to change together. Code for several notes also touches its stack once, before it
+calls anything, for the reason above.
+
 **Errors on Windows.** `csoundLongJmp` can leave an opcode through the compiled code that
 called it. On 64-bit Windows, `longjmp` undoes each function on the way, and has to
-know how each one uses the stack. So the code of a function ends with its `UNWIND_INFO`, and
+know how each one uses the stack. So the code of a function ends with its `UNWIND_INFO`, or
+on arm64 its `.xdata` record, and
 `jit_mem.c` registers a table of the functions with `RtlAddFunctionTable`. Before it
 frees the memory, it takes the table out again. **Without the table, most jumps still work.**
 Whether they do depends on what happens to be on the stack, and if one doesn't, the process
@@ -1165,9 +1191,8 @@ installer test runs a UDO in the arm64 half, and in the Intel half if the Mac ca
 ## Turning it on
 
 - `USE_JIT`, a CMake option, off by default. It needs double precision, and arm64
-  macOS (alone or in a universal build), arm64 Linux, or x86-64 Linux or Windows. On Windows it needs
-  Visual Studio. MinGW, 32-bit Windows and Windows on ARM are not supported. CMake picks
-  the backend.
+  macOS (alone or in a universal build), or arm64 or x86-64 with Linux or Windows. On Windows
+  it needs Visual Studio. MinGW and 32-bit Windows are not supported. CMake picks the backend.
 - `--enable-jit`, a command-line option, off by default.
 - `--enable-jit-udo-inline`, a command-line option, off by default. It turns the JIT on,
   and compiles UDOs into the code that calls them.
@@ -1225,7 +1250,7 @@ many. That is the most that running together could gain. Notes are not counted w
     each instance has counted. In the bodies, two test opcodes report what they can see of the
     engine, and end the body in each way there is. To find gaps, 77 bugs were planted in
     the code above one at a time.
-13. **Calls on x86-64:** a caller with known values in every register that calls preserve, and
+13. **Calls:** a caller with known values in every register that calls preserve, and
     an opcode that overwrites everything else, including the stack that Windows sets aside
     for it. The calls are in a UDO, and in one compiled into its caller. On Windows, the
     unwind data too. Of 16 bugs planted in the Windows code, the tests catch all. The same is
@@ -1233,6 +1258,10 @@ many. That is the most that running together could gain. Notes are not counted w
     parts of the instrument around that call. Of 40 bugs planted in the code for several
     notes, the tests catch 33. The others can't change the output, since they repeat work or
     are in the handling of true values that such code never writes back.
+    Of 11 bugs planted in the arm64 Windows code, the tests catch 9. One of the others is where
+    the record says that a function starts to return, which only matters if it is interrupted
+    there. The other is not touching the stack in order, which only matters if none of the
+    code before went as deep.
 14. **Existing suites:** run them with the option on and off, and compare the
    samples that every test file renders.
 

@@ -50,7 +50,7 @@ void *jit_code_alloc(const JIT_BYTES *code, size_t *mapped) {
   const size_t page = info.dwPageSize;
   const size_t offset = (code->size + 15) & ~(size_t)15;
   const size_t table =
-      (size_t)code->functionCount * sizeof(JIT_FUNCTION_ENTRY);
+      (size_t)code->functionCount * sizeof(RUNTIME_FUNCTION);
   const uint32_t place = code->functionCount > 0 ? (uint32_t)offset : 0;
   const size_t size =
       (offset + table + sizeof(place) + page - 1) / page * page;
@@ -60,8 +60,14 @@ void *jit_code_alloc(const JIT_BYTES *code, size_t *mapped) {
   if (memory == NULL)
     return NULL;
   memcpy(memory, code->bytes, code->size);
-  if (table > 0)
-    memcpy(memory + offset, code->functions, table);
+  RUNTIME_FUNCTION *entries = (RUNTIME_FUNCTION *)(memory + offset);
+  for (int32_t i = 0; i < code->functionCount; i++) {
+    entries[i].BeginAddress = code->functions[i].begin;
+#ifndef _M_ARM64 /* where the record tells the length */
+    entries[i].EndAddress = code->functions[i].end;
+#endif
+    entries[i].UnwindData = code->functions[i].unwind;
+  }
   memcpy(memory + size - sizeof(place), &place, sizeof(place));
   /* never writable and executable at once */
   if (!VirtualProtect(memory, size, PAGE_EXECUTE_READ, &before) ||

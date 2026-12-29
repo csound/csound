@@ -27,6 +27,8 @@
 #include "ugens6.h"
 #if defined(__x86_64__) || defined(_M_X64)
 #include <xmmintrin.h>
+#elif defined(_M_ARM64)
+#include <intrin.h>
 #endif
 #include <math.h>
 #include <stdarg.h>
@@ -773,6 +775,10 @@ static void before_failure(CSOUND *csound, JIR *ir) {
   }
 }
 
+#if defined(_M_ARM64)
+enum { FPCR = 0x5A20 }; /* S3_3_C4_C4_0, as MSVC's intrinsics number it */
+#endif
+
 /* Set whether arithmetic on this thread takes denormals for 0, in operands and
    results. Returns the setting before, to give to restore_denormals. */
 static uint64_t ignore_denormals(void) {
@@ -780,6 +786,10 @@ static uint64_t ignore_denormals(void) {
   uint64_t before;
   __asm__ volatile("mrs %0, fpcr" : "=r"(before));
   __asm__ volatile("msr fpcr, %0" : : "r"(before | (uint64_t)1 << 24));
+  return before;
+#elif defined(_M_ARM64)
+  const uint64_t before = (uint64_t)_ReadStatusReg(FPCR);
+  _WriteStatusReg(FPCR, (__int64)(before | (uint64_t)1 << 24));
   return before;
 #else
   const uint32_t before = _mm_getcsr();
@@ -791,6 +801,8 @@ static uint64_t ignore_denormals(void) {
 static void restore_denormals(uint64_t before) {
 #if defined(__aarch64__)
   __asm__ volatile("msr fpcr, %0" : : "r"(before));
+#elif defined(_M_ARM64)
+  _WriteStatusReg(FPCR, (__int64)before);
 #else
   _mm_setcsr((uint32_t)before);
 #endif

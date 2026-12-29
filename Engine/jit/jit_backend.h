@@ -35,8 +35,8 @@ typedef struct {
 } JIT_BYTES;
 
 /* Where a function begins and ends in the code, and what Windows needs to undo
-   its use of the stack: its UNWIND_INFO, also in the code. Same layout as
-   RUNTIME_FUNCTION. */
+   its use of the stack, which is also in the code: UNWIND_INFO on x86-64, and
+   an .xdata record on arm64. */
 typedef struct jit_function {
   uint32_t begin, end, unwind;
 } JIT_FUNCTION_ENTRY;

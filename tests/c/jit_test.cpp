@@ -24,8 +24,13 @@ extern "C" {
 #include <sstream>
 #include <string>
 #include <vector>
-#ifndef __aarch64__
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define ON_ARM64
+#endif
+#ifndef ON_ARM64
 #include <xmmintrin.h>
+#elif defined(_MSC_VER)
+#include <intrin.h>
 #endif
 #ifndef _WIN32
 #include <dlfcn.h>
@@ -34,7 +39,7 @@ extern "C" {
 
 namespace {
 // How many notes the code runs together at most.
-#ifdef __aarch64__
+#ifdef ON_ARM64
 const int mostTogether = 8;
 #else
 const int mostTogether = 4;
@@ -518,7 +523,7 @@ std::string randomUdo(unsigned seed, bool calls, Style style = CLASSIC,
 const char *randomBody = "a1 oscili 0.7, 523\nk1 line -1, 0.1, 1\n"
                          "a1, k2 Test a1, k1\nouts a1, a(k2)";
 
-#ifdef __aarch64__
+#ifdef ON_ARM64
 TEST(Jit, InstructionsMatchTheSystemAssembler) {
     if (!haveSystemCompiler()) GTEST_SKIP() << "no system compiler";
     const std::pair<const char *, uint32_t> cases[] = {
@@ -654,7 +659,7 @@ std::string longUdo(int count) {
     return udo + " xout a(kx)\nendop\n";
 }
 
-#ifdef __aarch64__
+#ifdef ON_ARM64
 // The loop has the only B.LO, which must lead back into the same function.
 // Read the code without running it, since a wrong branch can lead anywhere.
 void checkLoopBranch(const JIT_TEMPLATE *jit, const void *function) {
@@ -730,8 +735,8 @@ TEST(Jit, VariablesReplacedAfterACFunction) {
 
 TEST(Jit, CodeTooLongForItsBranches) {
     struct { int count; bool loop; int sizes; } cases[] = {
-#ifdef __aarch64__
-        {50, true, 3}, {2000, true, 2}, {14000, false, 0}};
+#ifdef ON_ARM64
+        {50, true, 3}, {2000, true, 2}, {16000, false, 0}};
 #else
         {50, true, 2}, {2000, true, 2}, {14000, true, 2}};
 #endif
@@ -759,8 +764,8 @@ TEST(Jit, CodeTooLongForItsBranches) {
         });
         expectSame(expected, actual);
     }
-#ifdef __aarch64__
-    EXPECT_EQ("the code is too long", reason(longUdo(14000), "sample loop"));
+#ifdef ON_ARM64
+    EXPECT_EQ("the code is too long", reason(longUdo(16000), "sample loop"));
     Engine cs = engine(JIT_ON, "--verbose=0x200");
     ASSERT_EQ(0, csoundCompileOrc(cs.get(), longUdo(2000).c_str(), 0));
     const std::string log = messages(cs.get());
@@ -1188,14 +1193,20 @@ public:
     ~Denormals() { set(before); }
 
 private:
-#ifdef __aarch64__
+#ifdef ON_ARM64
     static constexpr uint64_t mask = 1u << 24;
+#ifdef _MSC_VER
+    static constexpr int fpcr = 0x5a20; // S3_3_C4_C4_0
+    static uint64_t get() { return static_cast<uint64_t>(_ReadStatusReg(fpcr)); }
+    static void set(uint64_t value) { _WriteStatusReg(fpcr, static_cast<__int64>(value)); }
+#else
     static uint64_t get() {
         uint64_t value;
         __asm__ volatile("mrs %0, fpcr" : "=r"(value));
         return value;
     }
     static void set(uint64_t value) { __asm__ volatile("msr fpcr, %0" : : "r"(value)); }
+#endif
 #else
     static constexpr uint64_t mask = 0x8040;
     static uint64_t get() { return _mm_getcsr(); }
@@ -1631,7 +1642,7 @@ TEST(JitArrays, OddIndexes) {
     // opcode fails. So are numbers that do not fit.
     for (const char *index : {"log(kz - 1)", "kz + 1e10", "kz - 1e10"}) {
         SCOPED_TRACE(index);
-#ifdef __aarch64__
+#ifdef ON_ARM64
         const bool fails = index[0] != 'l';
 #else
         const bool fails = true;

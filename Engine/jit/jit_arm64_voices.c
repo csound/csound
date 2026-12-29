@@ -31,7 +31,7 @@ enum { FRAMES = 0, SAMPLE = 1, STOP = 2, FIRST_POINTER = 3, POINTERS = 13,
        SCRATCH_X = 16, SCRATCH_Y = 17, LINK_REGISTER = 30,
        SCRATCH_A = 29, SCRATCH_B = 30, SCRATCH_D = 31, STACK = 31 };
 
-enum { VECTORS = 29, SAVED_VECTORS = 8, MAX_STACK = 4080 };
+enum { VECTORS = 29, MAX_STACK = 4080 };
 static const uint8_t vector_order[VECTORS] = {
     0,  1,  2,  3,  4,  5,  6,  7,  16, 17, 18, 19, 20, 21, 22,
     23, 24, 25, 26, 27, 28, 8,  9,  10, 11, 12, 13, 14, 15};
@@ -223,8 +223,9 @@ static void put_scatter(VOICES *v, int32_t voice) {
    preserve only half of any vector register. */
 static REGISTERS live_registers(const VOICES *v, int32_t i, int32_t p) {
   const JIR *ir = v->code.ir;
-  REGISTERS live = {1u << FRAMES | 1u << SAMPLE | 1u << STOP |
-                    1u << LINK_REGISTER, 0};
+  REGISTERS live = {1u << FRAMES | 1u << SAMPLE | 1u << STOP, 0};
+  if (!FRAMED)
+    live.x |= 1u << LINK_REGISTER;
   for (int32_t j = 0; j < v->pointerCount && j < POINTERS; j++)
     live.x |= 1u << (FIRST_POINTER + j);
   live.v = jit_live_vectors(ir, v->places, v->pairs, i, p);
@@ -388,17 +389,8 @@ static void put_operation(VOICES *v, int32_t i, int32_t p) {
     put(out, A64_STR_Q(d, STACK, v->places[in->dst].stack + p * 16));
 }
 
-static void put_saved_vectors(CODE *out, int32_t restore) {
-  if (!restore)
-    put(out, A64_SUB_IMM(STACK, STACK, SAVED_VECTORS * 8));
-  for (int32_t r = 0; r < SAVED_VECTORS; r += 2)
-    put(out, restore ? A64_LDP_D(8 + r, 9 + r, STACK, r * 8)
-                     : A64_STP_D(8 + r, 9 + r, STACK, r * 8));
-  if (restore)
-    put(out, A64_ADD_IMM(STACK, STACK, SAVED_VECTORS * 8));
-}
-
-static void put_code(VOICES *v) {
+/* Returns where the instructions end. */
+static size_t put_code(VOICES *v) {
   CODE *out = &v->code;
   const JIR *ir = out->ir;
   int32_t saves = 0;
@@ -407,10 +399,13 @@ static void put_code(VOICES *v) {
     for (int32_t p = 0; v->places[i].reg[0] >= 0 && p < v->pairs; p++)
       saves |= v->places[i].reg[p] >= 8 && v->places[i].reg[p] <= 15;
   }
-  if (saves)
-    put_saved_vectors(out, 0);
-  if (v->stackSize > 0)
+  put_saves(out, 0, saves, 0);
+  if (v->stackSize > 0) {
     put(out, A64_SUB_IMM(STACK, STACK, v->stackSize));
+    /* Windows maps the stack page by page, as they are touched in turn */
+    if (FRAMED)
+      put(out, A64_LDR_X(SCRATCH_X, STACK, 0));
+  }
   put(out, A64_LDR_X(SAMPLE, FRAMES, offsetof(JIT_FRAME, sample)));
   put(out, A64_LDR_X(STOP, FRAMES, offsetof(JIT_FRAME, end)));
   for (int32_t voice = 0; voice < 2 * v->pairs; voice++)
@@ -433,11 +428,11 @@ static void put_code(VOICES *v) {
     put_scatter(v, voice);
   if (v->stackSize > 0)
     put(out, A64_ADD_IMM(STACK, STACK, v->stackSize));
-  if (saves)
-    put_saved_vectors(out, 1);
+  put_saves(out, 0, saves, 1);
   put(out, A64_RET);
   put_warnings(v);
 
+  const size_t end = out->count;
   if (out->count & 1)
     put(out, 0);
   for (int32_t i = 0; i < ir->valueCount; i++) {
@@ -449,6 +444,7 @@ static void put_code(VOICES *v) {
     for (int32_t j = 0; j < 4; j++)
       put(out, words[j & 1]);
   }
+  return end;
 }
 
 int32_t jit_emit_voices(CSOUND *csound, JIR *ir, int32_t voices,
@@ -464,11 +460,12 @@ int32_t jit_emit_voices(CSOUND *csound, JIR *ir, int32_t voices,
       csound->Calloc(csound, ((size_t)ir->codeCount + 1) * sizeof(int32_t));
   v.code.labels = csound->Calloc(
       csound, (size_t)warning_label(&v, 0, v.pairs) * sizeof(size_t));
+  size_t end = 0;
   if (allocate(&v))
-    put_code(&v);
+    end = put_code(&v);
   csound->Free(csound, v.places);
   csound->Free(csound, v.pointers);
-  return finish_code(&v.code, code);
+  return finish_code(&v.code, end, code);
 }
 
 #endif
