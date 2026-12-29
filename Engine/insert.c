@@ -2091,20 +2091,14 @@ void maxalloc_turnoff(CSOUND *csound, int32_t insno) {
 
   //turnoff mode: 0 do not turn off, 1 turnoff oldest, 2 turnoff newest
   if (tp->turnoff_mode > 0) {
-    INSDS *ip, *ip2, *nip;
-    ip = &(csound->actanchor);
-    ip2 = NULL;
-    while ((ip = ip->nxtact) != NULL) {
+    INSDS *ip, *ip2 = NULL, *nip;
+    for (ip = csound->actanchor.nxtact; ip != NULL; ip = nip) {
+      nip = ip->nxtact;
       if ((int32_t) ip->insno != insno)
         continue;
-      do {
-        nip = ip->nxtact;
-        ip2 = ip;
-        if (tp->turnoff_mode == 1) //turnoff oldest
-          break;
-        ip = nip;
-      } while (ip != NULL && (int32_t) ip->insno == insno);
-      break;
+      ip2 = ip;
+      if (tp->turnoff_mode == 1) /* turnoff oldest */
+        break;
     }
     if (ip2 != NULL) {
       xturnoff_now(csound, ip2);
@@ -2117,25 +2111,28 @@ void maxalloc_turnoff(CSOUND *csound, int32_t insno) {
 }
 
 
-/* Find a held instance matching insno, p1, and optionally instr.
-   Scans full actanchor chain. Returns first match or NULL. */
+/* Find the first active indefinite instance on the active chain with
+   matching insno and p1. When tp is non-NULL (tie), only instances of that
+   exact INSTRTXT are eligible so pre-redefinition instances from
+   dead_instr_pool are not reinitialized with a different layout.
+   The active chain is not ordered by insno (play appends, splice reorders),
+   so scan to the end of actanchor. */
 INSDS *find_held_instance(CSOUND *csound, int32_t insno, cs_float p1,
                           const INSTRTXT *tp)
 {
   INSDS *ip;
-
   for (ip = csound->actanchor.nxtact; ip != NULL; ip = ip->nxtact) {
     if (ip->insno == insno && ip->actflg && ip->offtim < FL(0.0)
-        && ip->p1.value == p1 && (tp == NULL || ip->instr == tp)) {
+        && ip->p1.value == p1 && (tp == NULL || ip->instr == tp))
       return ip;
-    }
   }
   return NULL;
 }
 
 /* insert new event with different instance orderings
-   order = 0 - standard order
+   order = 0 - standard order (insno, p1 ascending)
    order = 1 - add to the end of chain
+   order = 2 - add to the start of chain
 */
 int32_t insert_new(CSOUND *csound, int32_t insno,
                    EVTBLK *newevtp, int32_t order)
@@ -2259,24 +2256,24 @@ int32_t insert_new(CSOUND *csound, int32_t insno,
     } else {
       csound->dag_changed++;      /* Need to remake DAG */
     }
-    if(order == 1) { // MODE 1 = add to end
+    if (order == 1) { // MODE 1 = add to end
       INSDS *prvp, *nxtp;
       nxtp = &(csound->actanchor);
-      // splice at end of chain
-      while ((prvp = nxtp) &&
-             (nxtp = prvp->nxtact) != NULL)
+      /* splice at end of chain */
+      while ((prvp = nxtp) && (nxtp = prvp->nxtact) != NULL)
         ;
       ip->nxtact = nxtp;
       ip->prvact = prvp;
-      if (prvp) prvp->nxtact = ip;
+      prvp->nxtact = ip;
     }
-    else if(order == 2) { // MODE 2 = add to start
+    else if (order == 2) { // MODE 2 = add to start
       INSDS *nxtp;
       nxtp = &(csound->actanchor);
-      // splice at the top of chain
-      ip->nxtact = nxtp->nxtact;
+      /* splice at the start of chain */
       ip->prvact = nxtp;
-      if (nxtp->nxtact) nxtp->nxtact->prvact = ip;
+      ip->nxtact = nxtp->nxtact;
+      if (ip->nxtact != NULL)
+        ip->nxtact->prvact = ip;
       nxtp->nxtact = ip;
     }
     else {  // default order
@@ -3306,25 +3303,22 @@ void xturnoff_now(CSOUND *csound, INSDS *ip)
 }
 
 void xturnoff_instance(CSOUND *csound, cs_float instr, int32_t insno, INSDS *ip,
-                  int32_t mode, int32_t allow_release) {
+                       int32_t mode, int32_t allow_release) {
   INSDS *ip2 = NULL, *nip;
-  do {
-    if (ip == NULL || (int32_t) ip->insno != insno)
-      break;
-    /* This loop does not terminate in mode=0 */
+  /* Start from ip as before, but scan to the end of actanchor since
+     matching insno nodes need not be contiguous. */
+  for (; ip != NULL; ip = nip) {
     nip = ip->nxtact;
-    if (((mode & 8) && ip->offtim >= 0.0) ||
+    if ((int32_t) ip->insno != insno ||
+        ((mode & 8) && ip->offtim >= 0.0) ||
         ((mode & 4) && ip->p1.value != instr) ||
-        (allow_release && ip->relesing)) {
-      ip = nip;
+        (allow_release && ip->relesing))
       continue;
-    }
     if (!(mode & 3)) {
       if (allow_release) {
         xturnoff(csound, ip);
       }
       else {
-        nip = ip->nxtact;
         xturnoff_now(csound, ip);
       }
     }
@@ -3333,8 +3327,7 @@ void xturnoff_instance(CSOUND *csound, cs_float instr, int32_t insno, INSDS *ip,
       if ((mode & 3) == 1)
         break;
     }
-    ip = nip;
-  } while (ip != NULL);
+  }
 
   if (ip2 != NULL) {
     if (allow_release) {

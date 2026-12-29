@@ -103,8 +103,7 @@ extern "C" {
   INSDS *instance(CSOUND *, int32_t);
   INSDS *allocate_or_take_instance(CSOUND *, INSTRTXT *, int32_t);
   void recycle_inactive_instance(CSOUND *, INSDS *);
-  INSDS *find_held_instance(CSOUND *csound, int32_t insno, cs_float p1, const INSTRTXT *tp);
-  int32_t insert_new(CSOUND *csound, int32_t insno, EVTBLK *newevtp, int32_t order);
+  INSDS *find_held_instance(CSOUND *, int32_t, cs_float, const INSTRTXT *);
   int32_t instance_has_async_refs(const INSDS *);
   int32_t instance_is_reclaimable(const CSOUND *, const INSDS *);
   typedef enum {
@@ -169,6 +168,7 @@ extern "C" {
   void diskin2_async_shutdown(CSOUND *csound);
   int32_t insert_midi_event(CSOUND *, int32_t,  MCHNBLK*, MEVENT*);
   int32_t insert_event(CSOUND *, int32_t,  EVTBLK*);
+  int32_t insert_new(CSOUND *, int32_t, EVTBLK *, int32_t);
   void free_inactive_instances(CSOUND*);
   void beat_expire(CSOUND *, cs_double);
   void time_expire(CSOUND *, cs_double);

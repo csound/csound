@@ -181,9 +181,8 @@ static int32_t turnoff_waits(CSOUND *csound, const EVTBLK *evt,
     return 0;
   }
   /* a reinit clears actflg as it queues the pass, which restores it */
-  for (ip = csound->engineState.instrtxtp[insno]->instance; ip != NULL;
-       ip = ip->nxtinstance)
-    if (ip->p1.value == p1 && ip->offtim < 0.0) {
+  for (ip = csound->actanchor.nxtact; ip != NULL; ip = ip->nxtact)
+    if (ip->insno == insno && ip->p1.value == p1 && ip->offtim < 0.0) {
       if (ATOMIC_GET(ip->init_running) > 0)
         in_init = 1;
       else if (ATOMIC_GET8(ip->actflg))
@@ -1125,27 +1124,17 @@ static void section_amps(CSOUND *csound, int32_t enable_msgs)
 static void indef_off(CSOUND *csound, int32_t insno, cs_float p1)
 {
   INSDS *ip;
-  int32_t found = 0;
 
-  for (ip = csound->actanchor.nxtact; ip != NULL; ip = ip->nxtact) {
-    if (ip->insno == insno          /* if find the insno */
-        && ip->actflg               /*      active       */
-        && ip->offtim < 0.0         /*  but indef, VL: currently this condition
-                                        cannot be removed, as it breaks turning
-                                        off extratime instances */
-        && ip->p1.value == p1) {
-      if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
-        csound->Message(csound, "turning off inf copy of instr %d\n",
-                        insno);
-      xturnoff(csound, ip);
-      found = 1;
-    }
+  /* offtim < 0.0 cannot be removed: it breaks turning off extratime instances */
+  if (LIKELY((ip = find_held_instance(csound, insno, p1, NULL)) != NULL)) {
+    if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
+      csound->Message(csound, "turning off inf copy of instr %d\n", insno);
+    xturnoff(csound, ip);
+    return;
   }
-  if (!found) {
-    csound->Message(csound,
-                    Str("could not find playing instr %f\n"),
-                    p1);
-  }
+  csound->Message(csound,
+                  Str("could not find playing instr %f\n"),
+                  p1);
 }
 
 

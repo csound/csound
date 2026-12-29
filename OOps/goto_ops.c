@@ -245,29 +245,20 @@ int32_t turnoff2(CSOUND *csound, TURNOFF2 *p, int32_t isStringArg)
     else csoundInitError(csound,
                          Str("turnoff2: invalid mode parameter\n"));
   }
-  ip = &(csound->actanchor);
   ip2 = NULL;
-  /*     if ((mode & 4) && !ip->p1){ */
-  /*       return csoundPerfError(csound, &(p->h), */
-  /*                              Str("turnoff2: invalid instrument number")); */
-  /*     }   */
-  while ((ip = ip->nxtact) != NULL && (int32_t) ip->insno != insno);
-  if (ip == NULL)
-    return OK;
-  do {                        /* This loop does not terminate in mode=0 */
+  /* Scan the whole active chain: matching insno nodes need not be contiguous */
+  for (ip = csound->actanchor.nxtact; ip != NULL; ip = nip) {
     nip = ip->nxtact;
-    if (((mode & 8) && ip->offtim >= 0.0) ||
+    if ((int32_t) ip->insno != insno ||
+        ((mode & 8) && ip->offtim >= 0.0) ||
         ((mode & 4) && ip->p1.value != p1) ||
-        (allow_release && ip->relesing)) {
-      ip = nip;
+        (allow_release && ip->relesing))
       continue;
-    }
     if (!(mode & 3)) {
       if (allow_release) {
         xturnoff(csound, ip);
       }
       else {
-        nip = ip->nxtact;
         xturnoff_now(csound, ip);
       }
     }
@@ -276,8 +267,7 @@ int32_t turnoff2(CSOUND *csound, TURNOFF2 *p, int32_t isStringArg)
       if ((mode & 3) == 1)
         break;
     }
-    ip = nip;
-  } while (ip != NULL && (int32_t) ip->insno == insno);
+  }
   if (ip2 != NULL) {
     if (allow_release) {
       xturnoff(csound, ip2);
