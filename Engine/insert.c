@@ -2094,9 +2094,9 @@ void maxalloc_turnoff(CSOUND *csound, int32_t insno) {
     INSDS *ip, *ip2, *nip;
     ip = &(csound->actanchor);
     ip2 = NULL;
-    while ((ip = ip->nxtact) != NULL && (int32_t) ip->insno != insno);
-
-    if (ip != NULL) {
+    while ((ip = ip->nxtact) != NULL) {
+      if ((int32_t) ip->insno != insno)
+        continue;
       do {
         nip = ip->nxtact;
         ip2 = ip;
@@ -2104,6 +2104,7 @@ void maxalloc_turnoff(CSOUND *csound, int32_t insno) {
           break;
         ip = nip;
       } while (ip != NULL && (int32_t) ip->insno == insno);
+      break;
     }
     if (ip2 != NULL) {
       xturnoff_now(csound, ip2);
@@ -2116,11 +2117,27 @@ void maxalloc_turnoff(CSOUND *csound, int32_t insno) {
 }
 
 
+/* Find a held instance matching insno, p1, and optionally instr.
+   Scans full actanchor chain. Returns first match or NULL. */
+INSDS *find_held_instance(CSOUND *csound, int32_t insno, cs_float p1,
+                          const INSTRTXT *tp)
+{
+  INSDS *ip;
+
+  for (ip = csound->actanchor.nxtact; ip != NULL; ip = ip->nxtact) {
+    if (ip->insno == insno && ip->actflg && ip->offtim < FL(0.0)
+        && ip->p1.value == p1 && (tp == NULL || ip->instr == tp)) {
+      return ip;
+    }
+  }
+  return NULL;
+}
+
 /* insert new event with different instance orderings
    order = 0 - standard order
    order = 1 - add to the end of chain
 */
-static int32_t insert_new(CSOUND *csound, int32_t insno,
+int32_t insert_new(CSOUND *csound, int32_t insno,
                    EVTBLK *newevtp, int32_t order)
 {
   INSTRTXT  *tp;
@@ -2170,15 +2187,12 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
     }
   }
   /* if find this insno, active, with indef (tie) & matching p1
-     and tie was not suppressed */
-  for (ip = tp->instance; ip != NULL; ip = ip->nxtinstance) {
-    if (ip->actflg && ip->offtim < 0.0
-        && ip->p1.value == newevtp->p[1]) {
-      csound->tieflag++;
-      ip->tieflag = 1;
-      tie = 1;
-      break;
-    }
+      and tie was not suppressed */
+  ip = find_held_instance(csound, insno, newevtp->p[1], tp);
+  if (ip != NULL) {
+    csound->tieflag++;
+    ip->tieflag = 1;
+    tie = 1;
   }
   if (tie) {
     ATOMIC_SET(ip->init_done, 0);
@@ -2254,16 +2268,16 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
         ;
       ip->nxtact = nxtp;
       ip->prvact = prvp;
-      prvp->nxtact = ip;
+      if (prvp) prvp->nxtact = ip;
     }
-    if(order == 2) { // MODE 2 = add to start
+    else if(order == 2) { // MODE 2 = add to start
       INSDS *nxtp;
       nxtp = &(csound->actanchor);
-      // splice at the top of chaing
+      // splice at the top of chain
       ip->nxtact = nxtp->nxtact;
-      nxtp->nxtact->prvact = ip;
-      if (nxtp->nxtact) nxtp->nxtact->prvact = ip;
       ip->prvact = nxtp;
+      if (nxtp->nxtact) nxtp->nxtact->prvact = ip;
+      nxtp->nxtact = ip;
     }
     else {  // default order
       INSDS *prvp, *nxtp;
@@ -3295,6 +3309,8 @@ void xturnoff_instance(CSOUND *csound, cs_float instr, int32_t insno, INSDS *ip,
                   int32_t mode, int32_t allow_release) {
   INSDS *ip2 = NULL, *nip;
   do {
+    if (ip == NULL || (int32_t) ip->insno != insno)
+      break;
     /* This loop does not terminate in mode=0 */
     nip = ip->nxtact;
     if (((mode & 8) && ip->offtim >= 0.0) ||
@@ -3318,7 +3334,7 @@ void xturnoff_instance(CSOUND *csound, cs_float instr, int32_t insno, INSDS *ip,
         break;
     }
     ip = nip;
-  } while (ip != NULL && (int32_t) ip->insno == insno);
+  } while (ip != NULL);
 
   if (ip2 != NULL) {
     if (allow_release) {

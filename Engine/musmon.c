@@ -1125,26 +1125,27 @@ static void section_amps(CSOUND *csound, int32_t enable_msgs)
 static void indef_off(CSOUND *csound, int32_t insno, cs_float p1)
 {
   INSDS *ip;
+  int32_t found = 0;
 
-  if (LIKELY((ip = (csound->engineState.instrtxtp[insno])->instance) != NULL)) {
-    do {
-      if (ip->insno == insno          /* if find the insno */
-          && ip->actflg               /*      active       */
-          && ip->offtim < 0.0         /*  but indef, VL: currently this condition
-                                          cannot be removed, as it breaks turning
-                                          off extratime instances */
-          && ip->p1.value == p1) {
-        if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
-          csound->Message(csound, "turning off inf copy of instr %d\n",
-                          insno);
-        xturnoff(csound, ip);
-        return;                       /*      turn it off  */
-      }
-    } while ((ip = ip->nxtinstance) != NULL);
+  for (ip = csound->actanchor.nxtact; ip != NULL; ip = ip->nxtact) {
+    if (ip->insno == insno          /* if find the insno */
+        && ip->actflg               /*      active       */
+        && ip->offtim < 0.0         /*  but indef, VL: currently this condition
+                                        cannot be removed, as it breaks turning
+                                        off extratime instances */
+        && ip->p1.value == p1) {
+      if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
+        csound->Message(csound, "turning off inf copy of instr %d\n",
+                        insno);
+      xturnoff(csound, ip);
+      found = 1;
+    }
   }
-  csound->Message(csound,
-                  Str("could not find playing instr %f\n"),
-                  p1);
+  if (!found) {
+    csound->Message(csound,
+                    Str("could not find playing instr %f\n"),
+                    p1);
+  }
 }
 
 

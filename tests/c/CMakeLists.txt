@@ -643,14 +643,24 @@ if(BUILD_TESTS)
         gtest_discover_tests(plugin_index_tests)
     endif()
 
+    add_executable(active_lookup_test active_lookup_test.cpp)
+    target_compile_options(active_lookup_test PRIVATE ${unittests_CFLAGS})
+    target_compile_features(active_lookup_test PRIVATE cxx_std_17)
+    target_link_libraries(active_lookup_test PRIVATE
+        GTest::gtest_main ${CSOUNDLIB_STATIC})
+    add_dependencies(unittests active_lookup_test)
+    add_test(NAME active_lookup_test
+             COMMAND $<TARGET_FILE:active_lookup_test>)
+
     add_executable(json_udt_tests json_udt_test.cpp)
     target_compile_options(json_udt_tests PRIVATE ${unittests_CFLAGS})
     target_compile_features(json_udt_tests PRIVATE cxx_std_17)
     target_link_libraries(json_udt_tests PRIVATE
         GTest::gtest_main ${CSOUNDLIB_STATIC})
     add_dependencies(unittests json_udt_tests)
-    gtest_discover_tests(json_udt_tests
-        PROPERTIES LABELS "json-udt")
+    add_test(NAME json_udt_tests
+             COMMAND $<TARGET_FILE:json_udt_tests>
+             PROPERTIES LABELS "json-udt")
 
     set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/server_test_locks.cmake")
