@@ -3861,7 +3861,8 @@ TEST(JitVoices, AnyBlockSize) {
 TEST(JitVoices, NotesComeAndGo) {
     checkVoices({svf, voiceBody, notes(12, 0.0031, 0.0177)});
     checkVoices({svf, voiceBody, notes(12, 0.0031, 0.0177), "--sample-accurate"});
-    checkVoices({svf, voiceBody, "i1 0 0.03 1 0.1\ni1 0.001 0.03 2 0.2\ni2 0.002 0.03 3 0.3\n"
+    const std::string other = std::string("instr 2\n") + voiceBody + "\nendin\n";
+    checkVoices({svf + other, voiceBody, "i1 0 0.03 1 0.1\ni1 0.001 0.03 2 0.2\ni2 0.002 0.03 3 0.3\n"
                                  "i1 0.003 0.03 4 0.4\ni1 0.004 0.03 5 0.5\n"});
 }
 

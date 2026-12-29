@@ -605,6 +605,7 @@ TEST(JitX64, CallsKeepRegistersAndCanBeUndone) {
                 caller = used;
                 const auto actual = perform(udo, true, strstr(call, "Inner") != nullptr, trash);
                 ASSERT_EQ(160u, expected.size());
+                ASSERT_EQ(expected.size(), actual.size());
                 EXPECT_EQ(0, memcmp(expected.data(), actual.data(), expected.size() * sizeof(cs_double)));
                 EXPECT_GT(calls, 0);
                 EXPECT_GT(walks, 0);
@@ -648,6 +649,7 @@ TEST(JitX64, NotesTogetherKeepRegistersAndCanBeUndone) {
             std::fill(std::begin(callsOf), std::end(callsOf), 0);
             const auto actual = perform(udo, true, false, trash, notes);
             ASSERT_EQ(160u, expected.size());
+            ASSERT_EQ(expected.size(), actual.size());
             EXPECT_EQ(0, memcmp(expected.data(), actual.data(), expected.size() * sizeof(cs_double)));
             const int size = std::min(notes, 4);
             for (int i = 0; i < JIT_VOICE_SIZES; ++i)

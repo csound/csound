@@ -274,16 +274,16 @@ def main():
     pieces = {"nothing": ("", "")} | PIECES
     for _ in range(args.runs):
         for notes in args.notes:
+            seconds = max(args.seconds // notes, 1)
             for name, texts in pieces.items():
                 call = CALL if name != "nothing" else ""
                 for mode, which, options in modes:
-                    text = csd(texts[which], call, notes,
-                               args.seconds // notes, KSMPS)
+                    text = csd(texts[which], call, notes, seconds, KSMPS)
                     time = run(args.csound, text, ["-n", *options])
                     key = notes, name, mode
                     best[key] = min(best.get(key, time), time)
     for notes in args.notes:
-        samples = args.seconds // notes * notes * SR
+        samples = max(args.seconds // notes, 1) * notes * SR
         print(f"\n{notes} note{'s' if notes > 1 else ''}")
         print(" " * 24 + "".join(f"{mode:>14}" for mode, _, _ in modes))
         for name in PIECES:

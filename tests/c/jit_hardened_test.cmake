@@ -54,3 +54,7 @@ string(FIND "${log}" "${expected}" found)
 if(found EQUAL -1)
     message(FATAL_ERROR "No '${expected}' in: ${log}")
 endif()
+# It says "compiled" before it asks for executable memory.
+if(ALLOWED AND log MATCHES "JIT filt interpreted")
+    message(FATAL_ERROR "Interpreted, but it should be compiled: ${log}")
+endif()

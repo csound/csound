@@ -134,7 +134,9 @@ def check_jit(csound, env, work):
             continue
         result = run(command + [str(csound), str(score)], env=env, cwd=work,
                      timeout=60)
-        if expected not in result.stdout:
+        # It says "compiled" before it asks for executable memory.
+        if (expected not in result.stdout or
+                "JIT filt interpreted" in result.stdout):
             sys.exit("Expected {} from {}:\n{}".format(
                 expected, arch, result.stdout))
         print("JIT checked on {}".format(arch))
