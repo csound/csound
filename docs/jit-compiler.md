@@ -971,6 +971,12 @@ operations in the same order.
 - **The sign of zero.** GCC compiles the `floor` and `ceil` opcodes to code that gives
   0 for -0, where the C library and the processor's own instructions give -0. The
   compiler tries the opcode to see what this build does, and adds 0 if it has to.
+- **Denormals.** With `-ffast-math`, a Linux program can take them for 0. The `modf` of
+  glibc 2.42 and later then gives 0 for the fraction of 1e-310, and older ones give
+  1e-310. The compiler tries `frac` too, and multiplies by 1 if it has to. Each thread
+  has its own setting for this, so the trial turns it on. The multiplication then follows
+  the thread that plays.
+  Where an app on macOS turns denormals off, `x ^ y` can still differ in this way.
 - **Inputs are copied for every sample.** A UDO that changes its own k-rate
   input sees the caller's value again on the next sample.
 - **In-place calls.** `a1 Filter a1` shares one buffer. Read the inputs at a

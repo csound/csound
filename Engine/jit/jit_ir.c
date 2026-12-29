@@ -25,6 +25,9 @@
 #include "entry.h"
 #include "interlocks.h"
 #include "ugens6.h"
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 #include <math.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -746,19 +749,63 @@ static void before_failure(CSOUND *csound, JIR *ir) {
   }
 }
 
-/* Compilers have their own code for floor and ceil, which with -ffast-math can
-   give 0 in place of -0. Whether the interpreter's opcodes were built so. */
-static int32_t loses_sign_of_zero(CSOUND *csound, JIR_OP op) {
-  cs_float in = op == JIR_CEIL ? -FL(0.5) : (cs_float)copysign(0.0, -1.0);
-  cs_float out = FL(1.0);
+/* Set whether arithmetic on this thread takes denormals for 0, in operands and
+   results. Returns the setting before, to give to restore_denormals. */
+static uint64_t ignore_denormals(void) {
+#if defined(__aarch64__)
+  uint64_t before;
+  __asm__ volatile("mrs %0, fpcr" : "=r"(before));
+  __asm__ volatile("msr fpcr, %0" : : "r"(before | (uint64_t)1 << 24));
+  return before;
+#else
+  const uint32_t before = _mm_getcsr();
+  _mm_setcsr(before | 0x8040);
+  return before;
+#endif
+}
+
+static void restore_denormals(uint64_t before) {
+#if defined(__aarch64__)
+  __asm__ volatile("msr fpcr, %0" : : "r"(before));
+#else
+  _mm_setcsr((uint32_t)before);
+#endif
+}
+
+/* What floor, ceil and frac do with -0 and denormals depends on the compiler and
+   the C library. This tries the interpreter's opcode, and returns 1 if the result
+   needs one more op, by a constant, to match:
+   - With -ffast-math, floor and ceil can give 0 in place of -0, as -0 + 0 does.
+   - Where arithmetic takes denormals for 0, so does the modf of glibc since 2.42,
+     but it keeps the sign, as multiplying by 1 does. Each thread has its own
+     setting for that, and this one need not be the one that plays the notes. */
+static int32_t needs_another(CSOUND *csound, JIR_OP op, JIR_OP *next,
+                             cs_float *by) {
+  cs_float in = (cs_float)copysign(0.0, -1.0), out = FL(1.0);
   EVAL eval = {.r = &out, .a = &in};
-  if (op == JIR_FLOOR)
+  *next = JIR_ADD;
+  *by = FL(0.0);
+  switch (op) {
+  case JIR_FLOOR:
     int1_floor(csound, &eval);
-  else if (op == JIR_CEIL)
+    return !signbit(out);
+  case JIR_CEIL:
+    in = -FL(0.5);
     int1_ceil(csound, &eval);
-  else
+    return !signbit(out);
+  case JIR_FRACTION: {
+    const cs_float zero = FL(0.0);
+    in = FL(1e-310);
+    const uint64_t before = ignore_denormals();
+    frac1(csound, &eval);
+    restore_denormals(before);
+    *next = JIR_MUL;
+    *by = FL(1.0);
+    return memcmp(&out, &zero, sizeof(out)) == 0; /* == could be true for 1e-310 */
+  }
+  default:
     return 0;
-  return !signbit(out);
+  }
 }
 
 /* A power is just that if it is not divided by a third argument. */
@@ -791,6 +838,8 @@ static void count_failing(JIR *ir) {
 static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
                             int32_t stateOffset) {
   const ARG *a = op->inArgs, *b = a != NULL ? a->next : NULL;
+  JIR_OP next;
+  cs_float by;
   size_t i;
   for (i = 0; i < sizeof(kernels) / sizeof(kernels[0]); i++)
     if (kernels[i].perf == op->oentry->perf)
@@ -873,10 +922,10 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
                     (kernel == KERNEL_BINARY &&
                      (op->oentry->flags & AOP_PRESERVE_INACTIVE));
     add_audio(csound, ir, (JIR_AUDIO_OP){code, dst, x, y, !keeps});
-    if (loses_sign_of_zero(csound, code)) { /* -0 + 0 is 0 */
+    if (needs_another(csound, code, &next, &by)) {
       ir->values[dst].names += 2; /* as if the body did this */
       add_audio(csound, ir, (JIR_AUDIO_OP){
-          JIR_ADD, dst, dst, constant_value(csound, ir, FL(0.0)), 1});
+          next, dst, dst, constant_value(csound, ir, by), 1});
     }
   } else if (first) {
     flush_audio(csound, ir);
@@ -907,9 +956,9 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
     } else {
       emit(csound, ir, code, kernels[i].rate, dst, x, y, -1);
     }
-    if (loses_sign_of_zero(csound, code))
-      emit(csound, ir, JIR_ADD, kernels[i].rate, dst, dst,
-           constant_value(csound, ir, FL(0.0)), -1);
+    if (needs_another(csound, code, &next, &by))
+      emit(csound, ir, next, kernels[i].rate, dst, dst,
+           constant_value(csound, ir, by), -1);
   }
   return 1;
 }

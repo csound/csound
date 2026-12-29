@@ -24,6 +24,9 @@ extern "C" {
 #include <sstream>
 #include <string>
 #include <vector>
+#ifndef __aarch64__
+#include <xmmintrin.h>
+#endif
 #ifndef _WIN32
 #include <dlfcn.h>
 #include <unistd.h>
@@ -1173,6 +1176,61 @@ TEST(Jit, RoundingRemaindersAnglesAndPowers) {
             EXPECT_EQ(mayFail ? 2 : 0, code.arrays) << f;
             EXPECT_EQ(!mayFail, code.voices[0] != nullptr) << f;
         }
+}
+
+// Whether arithmetic takes denormals for 0 is a setting of each thread. The one that
+// compiles can differ from the one that plays.
+class Denormals {
+public:
+    explicit Denormals(bool ignored) : before(get()) {
+        set(ignored ? before | mask : before & ~mask);
+    }
+    ~Denormals() { set(before); }
+
+private:
+#ifdef __aarch64__
+    static constexpr uint64_t mask = 1u << 24;
+    static uint64_t get() {
+        uint64_t value;
+        __asm__ volatile("mrs %0, fpcr" : "=r"(value));
+        return value;
+    }
+    static void set(uint64_t value) { __asm__ volatile("msr fpcr, %0" : : "r"(value)); }
+#else
+    static constexpr uint64_t mask = 0x8040;
+    static uint64_t get() { return _mm_getcsr(); }
+    static void set(uint64_t value) { _mm_setcsr(static_cast<unsigned int>(value)); }
+#endif
+    uint64_t before;
+};
+
+TEST(Jit, FractionsWhereDenormalsAreIgnored) {
+    const char *orc = "ksmps = 1\nopcode Test,k,k\n setksmps 1\n kx xin\n k1 = frac(kx)\n"
+                      " xout k1\nendop\ninstr 1\n kx chnget \"in\"\n k1 Test kx\n"
+                      " chnset k1, \"out\"\nendin\n";
+    for (bool compiling : {false, true}) for (bool playing : {false, true}) {
+        SCOPED_TRACE(std::to_string(compiling) + ", " + std::to_string(playing));
+        std::vector<uint64_t> results[2];
+        for (int mode : {JIT_OFF, JIT_ON}) {
+            Engine cs = engine(mode);
+            {
+                Denormals setting(compiling);
+                ASSERT_EQ(0, csoundCompileOrc(cs.get(), orc, 0));
+                csoundEventString(cs.get(), "i1 0 1\n", 0);
+                ASSERT_EQ(0, csoundStart(cs.get()));
+            }
+            if (mode == JIT_ON) countBlocks(jitCode(cs.get(), "Test"));
+            Denormals setting(playing);
+            for (cs_double x : oddNumbers()) {
+                csoundSetControlChannel(cs.get(), "in", x);
+                ASSERT_EQ(0, csoundPerformKsmps(cs.get()));
+                results[mode == JIT_ON].push_back(
+                    bits(csoundGetControlChannel(cs.get(), "out", nullptr)));
+            }
+        }
+        EXPECT_GT(jitBlocks, 0);
+        EXPECT_EQ(results[0], results[1]);
+    }
 }
 
 // In blocks, rounding shares the loop of the arithmetic around it.
