@@ -296,8 +296,8 @@ TEST(JitX64, CodeRunsAndCannotBeWritten) {
         ASSERT_NE(nullptr, memory.code);
         EXPECT_GE(memory.size, code.size());
         EXPECT_EQ(0, memcmp(memory.code, code.data(), code.size()));
-        const auto sum = reinterpret_cast<double (*)(const double *, int64_t)>(memory.code);
-        const double values[] = {1, 4, 9, 2.25, 0};
+        const auto sum = reinterpret_cast<cs_double (*)(const cs_double *, int64_t)>(memory.code);
+        const cs_double values[] = {1, 4, 9, 2.25, 0};
         EXPECT_EQ(7.5, sum(values, 5));
         EXPECT_EQ(1, sum(values, 1));
         EXPECT_EQ(0, sum(values, 0));
@@ -327,15 +327,15 @@ TEST(JitX64, CodeRunsAndCannotBeWritten) {
 
 // What the comments in jit_x64_encode.h say of ucomisd and cvttsd2si.
 TEST(JitX64, ComparisonsAndConversions) {
-    const double nan = std::numeric_limits<double>::quiet_NaN();
-    const double values[] = {-1, 0, 1, nan};
-    const struct { int cond; bool (*holds)(double, double); } conditions[] = {
-        {X64_A, [](double a, double b) { return a > b; }},
-        {X64_AE, [](double a, double b) { return a >= b; }},
-        {X64_P, [](double a, double b) { return std::isnan(a) || std::isnan(b); }},
-        {X64_E, [](double a, double b) { return !(a < b || a > b); }},
-        {X64_B, [](double a, double b) { return !(a >= b); }},
-        {X64_BE, [](double a, double b) { return !(a > b); }}};
+    const cs_double nan = std::numeric_limits<cs_double>::quiet_NaN();
+    const cs_double values[] = {-1, 0, 1, nan};
+    const struct { int cond; bool (*holds)(cs_double, cs_double); } conditions[] = {
+        {X64_A, [](cs_double a, cs_double b) { return a > b; }},
+        {X64_AE, [](cs_double a, cs_double b) { return a >= b; }},
+        {X64_P, [](cs_double a, cs_double b) { return std::isnan(a) || std::isnan(b); }},
+        {X64_E, [](cs_double a, cs_double b) { return !(a < b || a > b); }},
+        {X64_B, [](cs_double a, cs_double b) { return !(a >= b); }},
+        {X64_BE, [](cs_double a, cs_double b) { return !(a > b); }}};
     for (const auto &c : conditions)
         for (int opposite = 0; opposite < 2; ++opposite) {
             std::vector<uint8_t> code;
@@ -345,9 +345,9 @@ TEST(JitX64, ComparisonsAndConversions) {
             put(code, x64_ret());
             Memory memory(code);
             ASSERT_NE(nullptr, memory.code);
-            const auto test = reinterpret_cast<int (*)(double, double)>(memory.code);
-            for (double a : values)
-                for (double b : values)
+            const auto test = reinterpret_cast<int (*)(cs_double, cs_double)>(memory.code);
+            for (cs_double a : values)
+                for (cs_double b : values)
                     EXPECT_EQ(c.holds(a, b) != (opposite == 1), test(a, b) == 1)
                         << c.cond << " " << opposite << " " << a << " " << b;
         }
@@ -356,10 +356,10 @@ TEST(JitX64, ComparisonsAndConversions) {
     put(code, x64_ret());
     Memory memory(code);
     ASSERT_NE(nullptr, memory.code);
-    const auto convert = reinterpret_cast<int (*)(double)>(memory.code);
+    const auto convert = reinterpret_cast<int (*)(cs_double)>(memory.code);
     EXPECT_EQ(2, convert(2.9));
     EXPECT_EQ(-2, convert(-2.9));
-    for (double value : {nan, 1e10, -1e10, 2147483648.0})
+    for (cs_double value : {nan, 1e10, -1e10, 2147483648.0})
         EXPECT_EQ(std::numeric_limits<int>::min(), convert(value)) << value;
 }
 
@@ -503,7 +503,7 @@ void walk() {
 #endif
 }
 
-std::vector<double> perform(const std::string &orchestra, bool jit, bool inlined, const Memory &trash,
+std::vector<cs_double> perform(const std::string &orchestra, bool jit, bool inlined, const Memory &trash,
                             int notes = 1) {
     std::unique_ptr<CSOUND, decltype(&csoundDestroy)> cs(
         csoundCreate(nullptr, nullptr), csoundDestroy);
@@ -558,7 +558,7 @@ std::vector<double> perform(const std::string &orchestra, bool jit, bool inlined
     for (int i = 0; i < notes; ++i)
         csoundEventString(cs.get(), ("i1 0 1 " + std::to_string(i)).c_str(), 0);
     EXPECT_EQ(0, csoundStart(cs.get()));
-    std::vector<double> output;
+    std::vector<cs_double> output;
     for (int block = 0; block < 10 && csoundPerformKsmps(cs.get()) == 0; ++block)
         output.insert(output.end(), csoundGetSpout(cs.get()), csoundGetSpout(cs.get()) + 16);
 #ifdef _WIN32
@@ -605,7 +605,7 @@ TEST(JitX64, CallsKeepRegistersAndCanBeUndone) {
                 caller = used;
                 const auto actual = perform(udo, true, strstr(call, "Inner") != nullptr, trash);
                 ASSERT_EQ(160u, expected.size());
-                EXPECT_EQ(0, memcmp(expected.data(), actual.data(), expected.size() * sizeof(double)));
+                EXPECT_EQ(0, memcmp(expected.data(), actual.data(), expected.size() * sizeof(cs_double)));
                 EXPECT_GT(calls, 0);
                 EXPECT_GT(walks, 0);
                 fewest = std::min(fewest, savedFp);
@@ -648,7 +648,7 @@ TEST(JitX64, NotesTogetherKeepRegistersAndCanBeUndone) {
             std::fill(std::begin(callsOf), std::end(callsOf), 0);
             const auto actual = perform(udo, true, false, trash, notes);
             ASSERT_EQ(160u, expected.size());
-            EXPECT_EQ(0, memcmp(expected.data(), actual.data(), expected.size() * sizeof(double)));
+            EXPECT_EQ(0, memcmp(expected.data(), actual.data(), expected.size() * sizeof(cs_double)));
             const int size = std::min(notes, 4);
             for (int i = 0; i < JIT_VOICE_SIZES; ++i)
                 EXPECT_EQ(2 << i == size ? 10 * notes / size : 0, callsOf[VOICES + i]);

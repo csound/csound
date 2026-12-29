@@ -726,7 +726,7 @@ static void lower_power_of_two(CSOUND *csound, JIR *ir, int32_t dst, int32_t x,
 static int32_t exact_reciprocal(CSOUND *csound, JIR *ir, int32_t y) {
   int exponent;
   if (ir->values[y].kind != JIR_CONSTANT ||
-      fabs(frexp((double)ir->values[y].number, &exponent)) != 0.5 ||
+      fabs(frexp((cs_double)ir->values[y].number, &exponent)) != 0.5 ||
       abs(exponent) > 100)
     return -1;
   return constant_value(csound, ir, FL(1.0) / ir->values[y].number);
@@ -2187,7 +2187,7 @@ static void dump_value(CSOUND *csound, const JIR *ir, int32_t index) {
   if (index < 0) return;
   const JIR_VALUE *value = &ir->values[index];
   if (value->kind == JIR_CONSTANT)
-    csound->Message(csound, " %.17g", (double)value->number);
+    csound->Message(csound, " %.17g", (cs_double)value->number);
   else
     csound->Message(csound, " v%d%s%s%s", (int)index,
                     value->name ? ":" : "", value->name ? value->name : "",

@@ -11,6 +11,7 @@ extern "C" {
 #include "aops.h"
 #include "../../Engine/jit/jit_arm64_encode.h"
 }
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -106,7 +107,7 @@ void countBlocks(JIT_TEMPLATE *jit) {
     jitBlocks = resumed = failed = 0;
 }
 
-uint64_t bits(double value) {
+uint64_t bits(cs_double value) {
     if (value != value) return 0x7FF8000000000000u; // NaNs compare equal
     uint64_t result;
     memcpy(&result, &value, sizeof(result));
@@ -176,7 +177,7 @@ void expectSame(const std::vector<uint64_t> &expected,
     EXPECT_EQ(expected.back(), actual.back()) << "warnings";
     for (size_t i = 0; i < expected.size(); ++i)
         if (expected[i] != actual[i]) {
-            double e, a;
+            cs_double e, a;
             memcpy(&e, &expected[i], 8);
             memcpy(&a, &actual[i], 8);
             FAIL() << "sample " << i << ": " << std::hexfloat << e << " vs " << a;
@@ -1099,14 +1100,14 @@ TEST(Jit, MathsFunctions) {
 }
 
 // Pairs of numbers where functions of them are special.
-const std::vector<double> &oddNumbers() {
-    const double inf = std::numeric_limits<double>::infinity();
-    static const std::vector<double> numbers = {
+const std::vector<cs_double> &oddNumbers() {
+    const cs_double inf = std::numeric_limits<cs_double>::infinity();
+    static const std::vector<cs_double> numbers = {
         0.0, -0.0, 0.3, -0.3, 0.5, -0.5, 1, -1, 1.5, -1.5, 2, -2, 2.5, -2.5, 3.7, -3.7,
         std::nextafter(0.5, 0), -std::nextafter(0.5, 0), std::nextafter(1, 0), -std::nextafter(1, 0),
         2147483648.5, -2147483648.5, 4503599627370495.5, -4503599627370495.5, 4503599627370497.0,
         -9007199254740992.0, 1e19, -1e19, 1e300, -1e300, 1e-310, -1e-310, inf, -inf,
-        std::numeric_limits<double>::quiet_NaN()};
+        std::numeric_limits<cs_double>::quiet_NaN()};
     return numbers;
 }
 Program oddProgram(const std::string &udo) {
@@ -2407,7 +2408,7 @@ void checkVoices(const Program &program, bool expected = true, const char *name 
 }
 
 // Notes that differ in p4 and p5, and start in turn.
-std::string notes(int count, double apart = 0, double length = 0.05) {
+std::string notes(int count, cs_double apart = 0, cs_double length = 0.05) {
     std::ostringstream score;
     for (int i = 0; i < count; ++i)
         score << "i1 " << i * apart << " " << length << " " << i * 37 % 200 << " "
@@ -3673,10 +3674,10 @@ INSTANTIATE_TEST_SUITE_P(Seeds, JitInlineRandom, testing::Range(1, 9));
 // 2 ^ k has code of its own for whole numbers from -512 to 512, and calls pow() for
 // the rest. Notes that run together get different exponents.
 TEST(Jit, PowersOfTwo) {
-    std::vector<double> exponents = oddNumbers();
-    for (double n : {3., 7., 12., 100., 510., 511., 512., 513., 1022., 1023., 1024., 1074., 1075.,
+    std::vector<cs_double> exponents = oddNumbers();
+    for (cs_double n : {3., 7., 12., 100., 510., 511., 512., 513., 1022., 1023., 1024., 1074., 1075.,
                      1e6, 4503599627370496., 6755399441055744., 5e-324, 1. / 12, 7. / 12})
-        for (double sign : {1., -1.}) {
+        for (cs_double sign : {1., -1.}) {
             exponents.push_back(sign * n);
             exponents.push_back(sign * std::nextafter(n, 0));
             exponents.push_back(sign * std::nextafter(n, 1e308));
@@ -3745,9 +3746,9 @@ TEST(Jit, BiquadMatchesTheOpcode) {
         if (notes == 1) checkBoth(program);
         else checkVoices(program, ksmps > 1);
         const auto output = render(program, JIT_ON);
-        double worst = 0;
+        cs_double worst = 0;
         for (size_t i = 0; i + 1 < output.size(); i += 2) {
-            double a, b;
+            cs_double a, b;
             std::memcpy(&a, &output[i], sizeof(a));
             std::memcpy(&b, &output[i + 1], sizeof(b));
             worst = std::max(worst, std::abs(a - b));
@@ -3852,7 +3853,7 @@ TEST(JitVoices, DivisionAndTangents) {
     for (int count : {2, 5, 8, 15}) {
         SCOPED_TRACE(count);
         // notes that start apart divide by zero at different samples
-        for (double apart : {0.0, 0.00073}) {
+        for (cs_double apart : {0.0, 0.00073}) {
             program.score = notes(count, apart, 0.01);
             program.options = apart ? "--sample-accurate" : "";
             checkVoices(program);

@@ -250,7 +250,7 @@ char *jit_c_emit(CSOUND *csound, const JIR *ir) {
   TEXT_BUFFER out = {csound, NULL, 0, 0};
   put(&out, "#include <math.h>\n#include <stdint.h>\n#include <string.h>\n"
             "typedef %s real;\n",
-      sizeof(cs_float) == sizeof(double) ? "double" : "float");
+      sizeof(cs_float) == sizeof(cs_double) ? "double" : "float");
   put(&out, "typedef int32_t (*CALL)(char *, char *);\n"
             "typedef int32_t (*BODY)(char *, int64_t, int64_t);\n");
   put(&out, "#define REAL(p, o) (*(real *)((p) + (o)))\n"
@@ -278,7 +278,7 @@ char *jit_c_emit(CSOUND *csound, const JIR *ir) {
     if (v->first < 0 || v->inMemory)
       continue;
     if (v->kind == JIR_CONSTANT)
-      put(&out, "  const real v%d = %a;\n", (int)i, (double)v->number);
+      put(&out, "  const real v%d = %a;\n", (int)i, (cs_double)v->number);
     else if (v->kind == JIR_TEMPORARY)
       put(&out, "  %s v%d = 0;\n", type, (int)i);
     else
