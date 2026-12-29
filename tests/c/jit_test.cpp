@@ -3386,9 +3386,7 @@ TEST(JitInline, SeveralNotesTogether) {
             }
         };
         checkInlined(program);
-        // or as something that can only be called. The interpreter crashes when one that
-        // takes its arguments by reference changes this much while notes play.
-        if (pole == onePoleByReference) continue;
+        // or as something that can only be called
         second.replace(second.find("kx + ks"), 7, "kx - tablei:k(ks, giSine, 1)");
         program.udo = "giSine ftgen 1, 0, 64, 10, 1\n" + udo;
         program.step = [&](CSOUND *cs, int block) {
