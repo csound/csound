@@ -228,7 +228,7 @@ endif()
 
 ### COMPILER OPTIMIZATION FLAGS
 option(USE_COMPILER_OPTIMIZATIONS "Use the default Csound compiler optimization flags" ON)
-option(USE_JIT "Compile UDOs and instruments to machine code with --enable-jit (experimental, arm64 macOS, or x86-64 Linux or Windows)" OFF)
+option(USE_JIT "Compile UDOs and instruments to machine code with --enable-jit (experimental, arm64 macOS, arm64 or x86-64 Linux, or x86-64 Windows)" OFF)
 option(USE_AVX2 "Require AVX2 instructions on x86-64 (no runtime CPU dispatch)" OFF)
 option(USE_APPLE_M1_BASELINE "On macOS arm64, tune for Apple M1 as the baseline CPU (-mcpu=apple-m1)" ON)
 ## USER OPTIONS ##
@@ -1599,6 +1599,13 @@ if(USE_JIT)
             Engine/jit/jit_arm64.c
             Engine/jit/jit_arm64_voices.c)
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+           CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64" AND
+           CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(JIT_BACKEND arm64)
+        set(jit_backend_SRCS
+            Engine/jit/jit_arm64.c
+            Engine/jit/jit_arm64_voices.c)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
            CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64" AND
            CMAKE_SIZEOF_VOID_P EQUAL 8)
         set(JIT_BACKEND x64)
@@ -1613,7 +1620,7 @@ if(USE_JIT)
             Engine/jit/jit_x64_voices.c)
     else()
         message(FATAL_ERROR
-            "USE_JIT needs arm64 macOS, x86-64 Linux or x86-64 Windows with MSVC")
+            "USE_JIT needs arm64 macOS, arm64 or x86-64 Linux, or x86-64 Windows with MSVC")
     endif()
     set(jit_SRCS
         ${jit_backend_SRCS}

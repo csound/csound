@@ -637,7 +637,7 @@ TEST(Jit, InstructionsMatchTheSystemAssembler) {
         {"blr x16", A64_BLR(16)},
         {"ret", A64_RET},
     };
-    std::string text = ".globl _words\n.p2align 2\n_words:\n";
+    std::string text = ".globl _words, words\n.p2align 2\n_words:\nwords:\n";
     for (const auto &item : cases) text += std::string(item.first) + "\n";
     const auto *words =
         static_cast<const uint32_t *>(systemCompile(text, "s", "words"));

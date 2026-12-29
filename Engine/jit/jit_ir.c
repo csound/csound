@@ -47,9 +47,32 @@ static cs_float audio_power(cs_float x, cs_float y) {
   return y == FL(0.0) ? FL(1.0) : POWER(x, y);
 }
 
+/* With -ffast-math, a compiler that knows a number is -0 can use 0. So these go
+   by the bits, and hide them from it. */
+static cs_float minus_zero(void) {
+  const volatile uint64_t hidden = (uint64_t)1 << 63;
+  const uint64_t bits = hidden;
+  cs_float value;
+  memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+
+static int32_t is_minus_zero(cs_float value) {
+  uint64_t bits;
+  memcpy(&bits, &value, sizeof(bits));
+  return bits == (uint64_t)1 << 63;
+}
+
+/* MOD, but dividing by zero gives that zero, which can be -0, or a denormal where
+   those compare equal to 0. A compiler that sees b == 0 can use 0 for b. */
+static cs_float mod_by_zero(cs_float a, cs_float b) {
+  const volatile cs_float hidden = b;
+  return b == FL(0.0) ? hidden : MOD(a, b);
+}
+
 enum { FN_SIN, FN_COS, FN_TAN, FN_ASIN, FN_ACOS, FN_ATAN, FN_SINH, FN_COSH,
-       FN_TANH, FN_EXP, FN_LOG, FN_LOG10, FN_LOG2, FN_MOD, FN_ATAN2, FN_POW,
-       FN_AUDIO_POW };
+       FN_TANH, FN_EXP, FN_LOG, FN_LOG10, FN_LOG2, FN_MOD, FN_MOD_BY_ZERO,
+       FN_ATAN2, FN_POW, FN_AUDIO_POW };
 const JIT_FUNCTION jit_functions[] = {
     [FN_SIN] = {"sin", SIN},
     [FN_COS] = {"cos", COS},
@@ -65,6 +88,7 @@ const JIT_FUNCTION jit_functions[] = {
     [FN_LOG10] = {"log10", LOG10},
     [FN_LOG2] = {"log2", log_base_2},
     [FN_MOD] = {"mod", NULL, MOD},
+    [FN_MOD_BY_ZERO] = {"mod_by_zero", NULL, mod_by_zero},
     [FN_ATAN2] = {"atan2", NULL, ATAN2},
     [FN_POW] = {"pow", NULL, POWER},
     [FN_AUDIO_POW] = {"audio_pow", NULL, audio_power},
@@ -772,32 +796,40 @@ static void restore_denormals(uint64_t before) {
 #endif
 }
 
+/* What the interpreter's opcode gives for one sample. */
+static cs_float try_opcode(CSOUND *csound, SUBR perf, cs_float a, cs_float b) {
+  INSDS instance = {.ksmps = 1};
+  cs_float out = FL(1.0);
+  /* EVAL starts the same way */
+  AOP op = {.h = {.insdshead = &instance}, .r = &out, .a = &a, .b = &b};
+  perf(csound, &op);
+  return out;
+}
+
 /* What floor, ceil and frac do with -0 and denormals depends on the compiler and
-   the C library. This tries the interpreter's opcode, and returns 1 if the result
-   needs one more op, by a constant, to match:
+   the C library, and can differ between the opcodes for a- and k-rate. This
+   tries the opcode, and returns 1 if the result needs one more op, by a constant,
+   to match:
    - With -ffast-math, floor and ceil can give 0 in place of -0, as -0 + 0 does.
    - Where arithmetic takes denormals for 0, so does the modf of glibc since 2.42,
      but it keeps the sign, as multiplying by 1 does. Each thread has its own
      setting for that, and this one need not be the one that plays the notes. */
-static int32_t needs_another(CSOUND *csound, JIR_OP op, JIR_OP *next,
-                             cs_float *by) {
-  cs_float in = (cs_float)copysign(0.0, -1.0), out = FL(1.0);
-  EVAL eval = {.r = &out, .a = &in};
+static int32_t needs_another(CSOUND *csound, JIR_OP op, SUBR perf,
+                             JIR_OP *next, cs_float *by) {
+  cs_float in = minus_zero();
   *next = JIR_ADD;
   *by = FL(0.0);
   switch (op) {
   case JIR_FLOOR:
-    int1_floor(csound, &eval);
-    return !signbit(out);
+    return !is_minus_zero(try_opcode(csound, perf, in, in));
   case JIR_CEIL:
     in = -FL(0.5);
-    int1_ceil(csound, &eval);
-    return !signbit(out);
+    return !is_minus_zero(try_opcode(csound, perf, in, in));
   case JIR_FRACTION: {
     const cs_float zero = FL(0.0);
     in = FL(1e-310);
     const uint64_t before = ignore_denormals();
-    frac1(csound, &eval);
+    const cs_float out = try_opcode(csound, perf, in, in);
     restore_denormals(before);
     *next = JIR_MUL;
     *by = FL(1.0);
@@ -806,6 +838,15 @@ static int32_t needs_another(CSOUND *csound, JIR_OP op, JIR_OP *next,
   default:
     return 0;
   }
+}
+
+/* The function for an opcode. The remainder of dividing by zero is 0, but with
+   -ffast-math it can be the zero that the opcode was given. */
+static int32_t function_for(CSOUND *csound, SUBR perf, int32_t function) {
+  if (function == FN_MOD &&
+      is_minus_zero(try_opcode(csound, perf, FL(1.0), minus_zero())))
+    return FN_MOD_BY_ZERO;
+  return function;
 }
 
 /* A power is just that if it is not divided by a third argument. */
@@ -922,7 +963,7 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
                     (kernel == KERNEL_BINARY &&
                      (op->oentry->flags & AOP_PRESERVE_INACTIVE));
     add_audio(csound, ir, (JIR_AUDIO_OP){code, dst, x, y, !keeps});
-    if (needs_another(csound, code, &next, &by)) {
+    if (needs_another(csound, code, kernels[i].perf, &next, &by)) {
       ir->values[dst].names += 2; /* as if the body did this */
       add_audio(csound, ir, (JIR_AUDIO_OP){
           next, dst, dst, constant_value(csound, ir, by), 1});
@@ -951,12 +992,13 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
         ir->values[x].number == FL(2.0)) {
       lower_power_of_two(csound, ir, dst, x, y, kernels[i].function);
     } else if (code == JIR_FUNCTION) {
-      emit(csound, ir, code, kernels[i].rate, dst, x, -1, kernels[i].function);
+      emit(csound, ir, code, kernels[i].rate, dst, x, -1,
+           function_for(csound, kernels[i].perf, kernels[i].function));
       ir->code[ir->codeCount - 1].c = y;
     } else {
       emit(csound, ir, code, kernels[i].rate, dst, x, y, -1);
     }
-    if (needs_another(csound, code, &next, &by))
+    if (needs_another(csound, code, kernels[i].perf, &next, &by))
       emit(csound, ir, next, kernels[i].rate, dst, dst,
            constant_value(csound, ir, by), -1);
   }

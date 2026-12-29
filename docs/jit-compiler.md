@@ -4,8 +4,8 @@ Status: steps 1 to 5 below are implemented, experimental and off by default.
 Written 26 December 2026 against `b1896aea6`.
 
 Csound turns UDOs and instruments into machine code itself, without LLVM, clang or
-any other compiler at run time. It covers any block size, on arm64 macOS, and on x86-64
-Linux and Windows. Everything else keeps running in the interpreter.
+any other compiler at run time. It covers any block size, on macOS and Linux with arm64,
+and on Linux and Windows with x86-64. Everything else keeps running in the interpreter.
 
 Step 1, the spike, asked whether a small in-tree code generator can get most of
 the speed of compiled C while matching the interpreter exactly. It can. Step 2
@@ -17,7 +17,7 @@ A further option compiles small UDOs into the code that calls them.
 
 ## Results
 
-These are from arm64 macOS, except in "x86-64 Linux" and "x86-64 Windows".
+These are from arm64 macOS, except in the sections named for other platforms.
 
 ### `setksmps 1`
 
@@ -206,6 +206,27 @@ from running together. The figures are for its UDO, whose four state lines are
 | | 8 | 2.6 | 21.6 | 2.6 |
 | N100 | 1 | 13.1 | 39.0 | 13.4 |
 
+### arm64 Linux
+
+The machine code is the same as on macOS. These are ns per voice-sample at `ksmps` 64, from
+`tests/benchmarks/jit_filters.py`, on one Apple M3 Pro. Linux ran in a Docker container
+(Ubuntu 24.04, GCC 13.3).
+
+| UDO with `setksmps 1` | Notes | Interpreter, Linux | Compiled, Linux | Compiled, macOS |
+| --- | ---: | ---: | ---: | ---: |
+| `zdf2pole` | 1 | 120.7 | 13.2 | 12.4 |
+| | 8 | 121.9 | 4.6 | 4.3 |
+| `biquad` | 1 | 59.0 | 5.6 | 5.0 |
+| | 8 | 59.4 | 2.2 | 1.9 |
+| `comb` | 1 | 67.5 | 4.5 | 4.0 |
+| | 8 | 67.4 | 4.4 | 4.4 |
+| `mvclpf1` | 1 | 295.6 | 30.6 | 29.6 |
+| | 8 | 295.2 | 52.0 | 29.6 |
+
+On Linux, running notes of `mvclpf1` together makes each one slower: 37 ns with two notes and
+41 with four. It calls `log2` for every sample, for one note after the other. Other arm64
+processors have not been measured.
+
 ### x86-64 Linux
 
 An Intel N100 with Ubuntu 24.04 and GCC 13.3, one note, in CPU time. The figures are ns
@@ -354,6 +375,11 @@ together, so step 5 rests on its own tests.
 The same comparison on x86-64 Linux gave no differences either: 2,099 files with
 audio, 17 whose own output varies, and 8 past the time limit.
 
+On arm64 Linux, 2,560 files were compared with the option off, on, and with UDOs compiled into
+their callers. None differed. 619 have audio that isn't silent, 18 vary by themselves, and 7 ran
+past the time limit. 384 tests of random programs with new seeds also matched, in builds from both GCC
+and Clang.
+
 On x86-64 Windows, 2,575 files gave the same samples and exit codes with the option off, on, and
 with UDOs compiled into their callers. Of these, 619 have audio that isn't silent.
 Another 18 vary by themselves, and 10 ran past the time limit.
@@ -373,7 +399,7 @@ small. They are not requirements of the design.
 | Notes run one by one through code that uses arrays | Together, like the rest |
 | UDOs that take arrays or strings stay calls in the code that uses them, with `--enable-jit-udo-inline` | Inlined |
 | On x86-64, up to 4 notes run together, two in each register | Four in each, where the processor has AVX2 |
-| arm64 macOS, x86-64 Linux and Windows | Other platforms through new backends |
+| arm64 macOS and Linux, x86-64 Linux and Windows | Other platforms through new backends |
 
 The planned order is:
 
@@ -968,9 +994,13 @@ operations in the same order.
   with NaN counts as false. The arm64 condition has to be chosen to match. On x86-64,
   `<` is compiled as `>` with the operands swapped, and `==` and `!=` also test the
   parity flag.
-- **The sign of zero.** GCC compiles the `floor` and `ceil` opcodes to code that gives
-  0 for -0, where the C library and the processor's own instructions give -0. The
-  compiler tries the opcode to see what this build does, and adds 0 if it has to.
+- **The sign of zero.** On x86-64, GCC compiles the `floor` and `ceil` opcodes to code
+  that gives 0 for -0, where the C library and the processor's own instructions give -0.
+  The compiler tries the opcode to see what this build does, and adds 0 if it has to.
+  `x % 0` is 0, but GCC on arm64 returns the divisor for it in some of the `%` opcodes, so
+  it can be -0 there. The compiler tries those too, and calls a function that does the
+  same. With `-ffast-math`, GCC can also turn a -0 it knows about into 0, so the trials
+  read theirs from a `volatile`.
 - **Denormals.** With `-ffast-math`, a Linux program can take them for 0. The `modf` of
   glibc 2.42 and later then gives 0 for the fraction of 1e-310, and older ones give
   1e-310. The compiler tries `frac` too, and multiplies by 1 if it has to. Each thread
@@ -1135,7 +1165,7 @@ installer test runs a UDO in the arm64 half, and in the Intel half if the Mac ca
 ## Turning it on
 
 - `USE_JIT`, a CMake option, off by default. It needs double precision, and arm64
-  macOS (alone or in a universal build), or x86-64 Linux or Windows. On Windows it needs
+  macOS (alone or in a universal build), arm64 Linux, or x86-64 Linux or Windows. On Windows it needs
   Visual Studio. MinGW, 32-bit Windows and Windows on ARM are not supported. CMake picks
   the backend.
 - `--enable-jit`, a command-line option, off by default.

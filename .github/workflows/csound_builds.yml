@@ -413,12 +413,21 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+        cc: [clang]
+        cxx: [clang++]
+        cflags: [-Wshorten-64-to-32 -Wpointer-sign -Wformat-security -Wimplicit-const-int-float-conversion]
+        cxxflags: [-Wshorten-64-to-32 -Wformat-security -Wimplicit-const-int-float-conversion -Wwritable-strings]
+        include:
+          # GCC's fast maths differs from Clang's in ways that the JIT has to match.
+          - os: ubuntu-24.04-arm
+            cc: gcc
+            cxx: g++
     runs-on: ${{ matrix.os }}
     env:
-      CC: clang
-      CXX: clang++
-      CFLAGS: -Wshorten-64-to-32 -Wpointer-sign -Wformat-security -Wimplicit-const-int-float-conversion
-      CXXFLAGS: -Wshorten-64-to-32 -Wformat-security -Wimplicit-const-int-float-conversion -Wwritable-strings
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+      CFLAGS: ${{ matrix.cflags }}
+      CXXFLAGS: ${{ matrix.cxxflags }}
     steps:
       - name: Checkout source code
         uses: actions/checkout@v7.0.1
