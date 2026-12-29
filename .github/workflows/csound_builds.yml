@@ -404,6 +404,62 @@ jobs:
           --output-on-failure
           --no-tests=error
 
+  # The JIT tests render a lot of audio. In the Debug and sanitizer builds of the
+  # other test jobs they take hours, so they have a Release build of their own.
+  # Windows runs them at the end of windows_build.
+  jit_tests:
+    name: JIT tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CC: clang
+      CXX: clang++
+      CFLAGS: -Wshorten-64-to-32 -Wpointer-sign -Wformat-security -Wimplicit-const-int-float-conversion
+      CXXFLAGS: -Wshorten-64-to-32 -Wformat-security -Wimplicit-const-int-float-conversion -Wwritable-strings
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Set up build reuse
+        uses: ./.github/actions/setup-build
+        with:
+          compiler-cache: 'true'
+          variant: jit
+
+      - name: Install dependencies
+        uses: ./.github/actions/native-test-deps
+
+      - name: Install GoogleTest
+        if: runner.os == 'macOS'
+        run: brew install googletest
+
+      - name: Configure build
+        run: >
+          cmake -S . -B build-jit -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DUSE_JIT=ON
+          -DBUILD_TESTS=ON
+          -DBUILD_STATIC_LIBRARY=ON
+          -DBUILD_INSTALLER=OFF
+          -DUSE_MP3=OFF
+          -DUSE_CURL=OFF
+
+      - name: Build unit tests
+        run: cmake --build build-jit --target unittests csound-bin
+
+      - name: Run JIT tests
+        run: >
+          ctest --test-dir build-jit
+          --tests-regex Jit
+          --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
+          --output-on-failure
+          --no-tests=error
+
   linux_build_vcpkg:
     name: Linux/Ubuntu build (vcpkg)
     runs-on: ubuntu-latest
@@ -1956,6 +2012,15 @@ jobs:
             ./build/*.py
             ./include/
           if-no-files-found: error
+
+      # The JIT is experimental, so the uploads above are built without it.
+      - name: Build unit tests with the JIT
+        run: |
+          cmake -B build -DUSE_JIT=ON
+          cmake --build build --config Release --target unittests
+
+      - name: Run JIT tests
+        run: ctest --test-dir build -C Release -R Jit -j --output-on-failure --no-tests=error
 
   windows_build_arm64:
     name: Windows ARM64 build (vcpkg)

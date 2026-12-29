@@ -3425,7 +3425,7 @@ class RandomUdos {
     bool globals, plain;
     int serial = 0;
     int pick(int n) { return static_cast<int>(random() % n); }
-    std::string of(const std::vector<std::string> &from) { return from[pick(from.size())]; }
+    std::string of(const std::vector<std::string> &from) { return from[pick((int)from.size())]; }
     std::string number() { return of({"0.5", "-0.25", "1", "0.125", "0.9", "-1.5"}); }
 
     struct Scope {
@@ -3462,7 +3462,7 @@ class RandomUdos {
         return " " + to + " = (abs(" + to + ") < 2 ? " + to + " : 0.3)\n";
     }
     std::string call(const Scope &s, const std::string &indent) {
-        const Udo &udo = udos[pick(udos.size())];
+        const Udo &udo = udos[pick((int)udos.size())];
         std::ostringstream text;
         std::string bounds;
         std::vector<std::string> used;
@@ -3569,7 +3569,7 @@ class RandomUdos {
     }
     std::string types(int count, const std::string &from) {
         std::string text;
-        for (int i = 0; i < count; ++i) text += from[pick(from.size())];
+        for (int i = 0; i < count; ++i) text += from[pick((int)from.size())];
         return text;
     }
 
