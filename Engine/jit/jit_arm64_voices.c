@@ -29,21 +29,15 @@ enum { FRAMES = 0, SAMPLE = 1, STOP = 2, FIRST_POINTER = 3, POINTERS = 13,
        SCRATCH_X = 16, SCRATCH_Y = 17, LINK_REGISTER = 30,
        SCRATCH_A = 29, SCRATCH_B = 30, SCRATCH_D = 31, STACK = 31 };
 
-enum { VECTORS = 29, SAVED_VECTORS = 8, MAX_PAIRS = 4, MAX_STACK = 4080 };
+enum { VECTORS = 29, SAVED_VECTORS = 8, MAX_STACK = 4080 };
 static const uint8_t vector_order[VECTORS] = {
     0,  1,  2,  3,  4,  5,  6,  7,  16, 17, 18, 19, 20, 21, 22,
     23, 24, 25, 26, 27, 28, 8,  9,  10, 11, 12, 13, 14, 15};
 
-/* Where a value that outlives a sample is. */
-typedef struct {
-  int32_t reg[MAX_PAIRS]; /* reg[0] is -1 if it is on the stack */
-  int32_t stack;          /* the first pair's place, in bytes */
-} PLACE;
-
 typedef struct {
   CODE code;
   int32_t pairs;
-  PLACE *places;      /* by value */
+  JIT_PLACE *places;      /* by value */
   int32_t *pointers;  /* by op: which of the audio pointers its first voice
                          uses, or -1 */
   int32_t pointerCount;
@@ -61,102 +55,18 @@ static int32_t warning_label(const VOICES *v, int32_t i, int32_t p) {
   return constant_label(v, ir->valueCount) + 2 * (ir->codeCount * p + i);
 }
 
-static int32_t take(uint8_t *used) {
-  for (int32_t r = 0; r < VECTORS; r++)
-    if (!used[vector_order[r]]) {
-      used[vector_order[r]] = 1;
-      return vector_order[r];
-    }
-  return -1;
-}
-
-/* Give at most limit registers to values that outlive a sample, best ones
-   first, and one to every temporary. Returns 0 if that leaves too few. */
-static int32_t try_allocate(VOICES *v, int32_t limit) {
-  JIR *ir = v->code.ir;
-  uint8_t used[32] = {0};
-  for (int32_t i = 0; i < ir->valueCount; i++) {
-    ir->values[i].reg = -1;
-    v->places[i].reg[0] = -1;
-  }
-  int32_t functions = 0;
-  for (int32_t i = 0; i < ir->codeCount; i++)
-    functions += ir->code[i].op == JIR_FUNCTION;
-  while (limit > 0) {
-    int32_t best = -1, most = 0;
-    for (int32_t i = 0; i < ir->valueCount; i++) {
-      const JIR_VALUE *value = &ir->values[i];
-      /* the next sample waits for what is written, so that comes first */
-      int32_t weight = value->uses + 2 * value->defs;
-      if (value->kind != JIR_TEMPORARY && value->first >= 0 &&
-          v->places[i].reg[0] < 0 && weight > most &&
-          !jit_ir_is_rare(value, functions) &&
-          (value->kind == JIR_CONSTANT ? 1 : v->pairs) <= limit) {
-        best = i;
-        most = weight;
-      }
-    }
-    if (best < 0)
-      break;
-    int32_t constant = ir->values[best].kind == JIR_CONSTANT;
-    for (int32_t p = 0; p < v->pairs; p++)
-      v->places[best].reg[p] =
-          constant && p > 0 ? v->places[best].reg[0] : take(used);
-    limit -= constant ? 1 : v->pairs;
-  }
-  for (int32_t at = 0; at < ir->codeCount; at++) {
-    const JIR_INSTR *in = &ir->code[at];
-    const int32_t operands[4] = {in->a, in->b, in->c, in->dst};
-    for (int32_t j = 0; j < 4; j++) {
-      const JIR_VALUE *value = operands[j] < 0 ? NULL : &ir->values[operands[j]];
-      if (value != NULL && value->kind == JIR_TEMPORARY && value->last == at &&
-          value->first != at)
-        used[value->reg] = 0;
-    }
-    JIR_VALUE *result = in->dst < 0 ? NULL : &ir->values[in->dst];
-    if (result == NULL || result->kind != JIR_TEMPORARY || result->first != at)
-      continue;
-    if ((result->reg = take(used)) < 0)
-      return 0;
-    if (result->last == at)
-      used[result->reg] = 0;
-  }
-  return 1;
-}
-
-static int32_t is_audio_op(const JIR *ir, const JIR_INSTR *in) {
-  return (in->op == JIR_LOAD_INPUT || in->op == JIR_STORE_OUTPUT) &&
-         !jit_ir_hoisted(ir, in);
-}
-
 static int32_t allocate(VOICES *v) {
-  JIR *ir = v->code.ir;
-  int32_t limit = VECTORS, size = 0;
-  while (!try_allocate(v, limit))
-    if (--limit < 0) {
-      if (!jit_ir_demote(ir))
-        return jit_ir_reject(ir, "an expression needs too many registers");
-      limit = VECTORS;
-    }
-  for (int32_t i = 0; i < ir->valueCount; i++)
-    if (ir->values[i].kind == JIR_MEMORY && ir->values[i].first >= 0 &&
-        v->places[i].reg[0] < 0) {
-      v->places[i].stack = size;
-      size += v->pairs * 16;
-    }
-  for (int32_t i = 0; i < ir->codeCount; i++) {
-    v->pointers[i] = -1;
-    if (is_audio_op(ir, &ir->code[i])) {
-      v->pointers[i] = v->pointerCount;
-      v->pointerCount += 2 * v->pairs;
-    }
-  }
+  int32_t size = jit_allocate_voices(v->code.ir, vector_order, VECTORS,
+                                     v->pairs, v->places, v->pointers,
+                                     &v->pointerCount);
+  if (size < 0)
+    return 0;
   v->pointerStack = size;
   if (v->pointerCount > POINTERS)
     size += (v->pointerCount - POINTERS) * 8;
   v->stackSize = (size + 15) & ~15;
   return v->stackSize <= MAX_STACK
-             ? 1 : jit_ir_reject(ir, "it needs too much stack");
+             ? 1 : jit_ir_reject(v->code.ir, "it needs too much stack");
 }
 
 /* The register with an operand of this pair. */
@@ -164,7 +74,7 @@ static int32_t operand(VOICES *v, int32_t index, int32_t p, int32_t scratch) {
   if (index < 0)
     return 0;
   const JIR_VALUE *value = &v->code.ir->values[index];
-  const PLACE *place = &v->places[index];
+  const JIT_PLACE *place = &v->places[index];
   if (value->kind == JIR_TEMPORARY)
     return value->reg;
   if (place->reg[0] >= 0)
@@ -225,7 +135,7 @@ static void put_base(VOICES *v, const JIR_VALUE *value, int32_t voice,
 /* Put a voice's half of a value, which is in v31 or x16, in its place. */
 static void put_in_place(VOICES *v, int32_t index, int32_t voice) {
   CODE *out = &v->code;
-  const PLACE *place = &v->places[index];
+  const JIT_PLACE *place = &v->places[index];
   int32_t isBool = out->ir->values[index].isBool, half = voice & 1;
   int32_t reg = place->reg[voice / 2], stack = place->stack + voice * 8;
   if (place->reg[0] < 0)
@@ -286,7 +196,7 @@ static void put_scatter(VOICES *v, int32_t voice) {
   int32_t half = voice & 1, base = -1;
   for (int32_t i = 0; i < ir->valueCount; i++) {
     const JIR_VALUE *value = &ir->values[i];
-    const PLACE *place = &v->places[i];
+    const JIT_PLACE *place = &v->places[i];
     int32_t from = value->isBool ? SCRATCH_X : SCRATCH_D;
     if (value->kind != JIR_MEMORY || value->defs == 0)
       continue;
@@ -315,19 +225,7 @@ static REGISTERS live_registers(const VOICES *v, int32_t i, int32_t p) {
                     1u << LINK_REGISTER, 0};
   for (int32_t j = 0; j < v->pointerCount && j < POINTERS; j++)
     live.x |= 1u << (FIRST_POINTER + j);
-  for (int32_t j = 0; j < ir->valueCount; j++) {
-    const JIR_VALUE *value = &ir->values[j];
-    if (value->kind == JIR_TEMPORARY) {
-      if (value->reg >= 0 && jit_ir_outlasts(value, i))
-        live.v |= 1u << value->reg;
-    } else {
-      /* the pairs before this one are done with the sample, and the ones after
-         it have yet to begin */
-      for (int32_t q = 0; v->places[j].reg[0] >= 0 && q < v->pairs; q++)
-        if (q < p || !jit_ir_is_dead(ir, j, q == p ? i : -1))
-          live.v |= 1u << v->places[j].reg[q];
-    }
-  }
+  live.v = jit_live_vectors(ir, v->places, v->pairs, i, p);
   return live;
 }
 
@@ -400,7 +298,7 @@ static void put_operation(VOICES *v, int32_t i, int32_t p) {
   int32_t b = operand(v, in->b, p, SCRATCH_B);
   int32_t d = SCRATCH_D, inStack = 0;
   if (in->dst >= 0) {
-    const PLACE *place = &v->places[in->dst];
+    const JIT_PLACE *place = &v->places[in->dst];
     if (ir->values[in->dst].kind == JIR_TEMPORARY)
       d = ir->values[in->dst].reg;
     else if (place->reg[0] >= 0)
@@ -559,7 +457,7 @@ int32_t jit_emit_voices(CSOUND *csound, JIR *ir, int32_t voices,
     jit_ir_reject(ir, "this build uses single precision");
     return 0;
   }
-  v.places = csound->Calloc(csound, values * sizeof(PLACE));
+  v.places = csound->Calloc(csound, values * sizeof(JIT_PLACE));
   v.pointers =
       csound->Calloc(csound, ((size_t)ir->codeCount + 1) * sizeof(int32_t));
   v.code.labels = csound->Calloc(

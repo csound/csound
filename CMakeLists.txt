@@ -1583,7 +1583,6 @@ if(USE_JIT)
     if(NOT USE_DOUBLE)
         message(FATAL_ERROR "USE_JIT needs double precision")
     endif()
-    # The x86-64 backend runs notes one at a time, not together.
     if(APPLE AND NOT IOS AND
        "${CMAKE_OSX_ARCHITECTURES}" MATCHES "^(arm64)?$" AND
        CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
@@ -1595,11 +1594,15 @@ if(USE_JIT)
            CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64" AND
            CMAKE_SIZEOF_VOID_P EQUAL 8)
         set(JIT_BACKEND x64)
-        set(jit_backend_SRCS Engine/jit/jit_x64.c)
+        set(jit_backend_SRCS
+            Engine/jit/jit_x64.c
+            Engine/jit/jit_x64_voices.c)
     elseif(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
            CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
         set(JIT_BACKEND x64)
-        set(jit_backend_SRCS Engine/jit/jit_x64.c)
+        set(jit_backend_SRCS
+            Engine/jit/jit_x64.c
+            Engine/jit/jit_x64_voices.c)
     else()
         message(FATAL_ERROR
             "USE_JIT needs arm64 macOS, x86-64 Linux or x86-64 Windows with MSVC")

@@ -12,7 +12,7 @@ the speed of compiled C while matching the interpreter exactly. It can. Step 2
 lets a compiled UDO use any opcode, by calling the ones that have no inline
 version. Step 3 drops the `setksmps 1` requirement, and accepts any argument types.
 Step 4 compiles whole instruments the same way. Step 5 runs a UDO for up to eight
-notes at a time. Steps 1 to 4 also work on x86-64, where notes run one at a time.
+notes at a time, or four on x86-64.
 A further option compiles small UDOs into the code that calls them.
 
 ## Results
@@ -222,8 +222,7 @@ program.
 | Instrument: 24 lines of audio operations | 64 | 27.8 | 6.1 | 4.6 times | 2.6 times |
 | Instrument: 40 lines of k-rate code | 16 | 56.6 | 15.8 | 3.6 times | 2.7 times |
 
-The two filters would also gain from running notes together, which only arm64 does so
-far.
+Several notes at once are faster still, as shown under "Several notes together on x86-64".
 
 Rounding, `%`, `^` and `taninv2` were opcode calls at first, and became inline code
 later. On the same machine, these are the figures for a small UDO with one line that
@@ -240,6 +239,28 @@ uses them, `oscili` and `out` included:
 | `taninv2` | 68.6 | 27.3 | 23.7 |
 
 The last four still call a function of the C library.
+
+### Several notes together on x86-64
+
+An instrument with an `oscili`, the UDO and `out` at `ksmps` 64, in ns per voice-sample for the
+UDO alone, compiled. Each is the fastest of five runs. Eight notes run as two groups of
+four. The first two UDOs are a state-variable filter and a ladder like those under "Several
+notes together", and the others are described under "Three filters and a delay to run again".
+
+| Machine | Notes | State-variable | Ladder | `zdf2pole` | `biquad` | `mvclpf1` | `comb` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| N100, Linux | 1 | 6.1 | 18.1 | 10.8 | 4.1 | 38.6 | 6.3 |
+| | 2 | 4.1 | 13.6 | 7.8 | 3.6 | 42.2 | 6.4 |
+| | 4 | 4.0 | 10.0 | 7.7 | 3.8 | 42.3 | 6.3 |
+| | 8 | 4.6 | 10.6 | 8.4 | 3.9 | 42.5 | 6.6 |
+| i5-1035G1, Windows | 1 | 5.6 | 19.8 | 11.7 | 4.6 | 28.5 | 5.1 |
+| | 2 | 3.6 | 12.2 | 6.6 | 3.1 | 28.5 | 4.6 |
+| | 4 | 3.6 | 8.1 | 5.6 | 0.5 | 29.5 | 5.1 |
+| | 8 | 2.5 | 7.1 | 4.6 | 2.0 | 28.5 | 5.6 |
+
+The figures from Windows are to about 1 ns. `mvclpf1` calls `log2` for every sample, for one
+note after the other, and the array in `comb` keeps its notes from running together at all. So
+neither gains, and on the N100 `mvclpf1` loses 10%.
 
 ### x86-64 Windows
 
@@ -351,7 +372,7 @@ small. They are not requirements of the design.
 | Notes run one by one with `-j` | Groups for each thread |
 | Notes run one by one through code that uses arrays | Together, like the rest |
 | UDOs that take arrays or strings stay calls in the code that uses them, with `--enable-jit-udo-inline` | Inlined |
-| On x86-64, notes run one by one | Together, as on arm64 |
+| On x86-64, up to 4 notes run together, two in each register | Four in each, where the processor has AVX2 |
 | arm64 macOS, x86-64 Linux and Windows | Other platforms through new backends |
 
 The planned order is:
@@ -522,9 +543,11 @@ one. Different notes don't wait for each other. So one vector register holds the
 same variable of two notes, and four such pairs run side by side, which also fills
 the time the processor would spend waiting.
 
-There is code for 2, 4 and 8 notes. A group of 15 runs as 8, 4, 2 and 1. Very long
-UDOs may lack the larger sizes, because of the limit on branches described under
-"The compiler". This covers UDOs with a sample loop that calls no opcodes, uses no
+There is code for 2, 4 and 8 notes. A group of 15 runs as 8, 4, 2 and 1. On x86-64 there
+is none for 8, so that is 4, 4, 4, 2 and 1. It has half as many vector registers, and with
+8 notes so much went through memory that it was hardly ever faster than two groups of 4. On
+arm64, very long UDOs may lack the larger sizes, because of the limit on branches described
+under "The compiler". This covers UDOs with a sample loop that calls no opcodes, uses no
 globals or p-fields and has no loops of its own.
 
 **Branches become masks.** Two notes in one register can't take different branches.
@@ -782,7 +805,7 @@ change the caller's variable if that is a global.
 With `--enable-jit-udo-inline`, a call to a UDO is replaced by the code of its body.
 That saves the call itself, which costs more than the body of a short filter, and lets
 the caller keep the UDO's variables in registers. It works for UDOs that call UDOs, for
-any block size, and for several notes together on arm64.
+any block size, and for several notes together.
 
 **A second piece of code.** The code described so far stays as it is, with its calls.
 When an instrument first plays, each piece of it is compiled again with the calls
@@ -977,6 +1000,8 @@ tests therefore compare against the same build on the same machine.
 | `jit_arm64_code.h` | Code buffer and labels, shared by those two |
 | `jit_arm64_encode.h` | Instruction encodings |
 | `jit_x64.c` | IR to x86-64 instructions, for one note |
+| `jit_x64_voices.c` | The same for several notes |
+| `jit_x64_code.h` | Code buffer, prologue and calling conventions, shared by those two |
 | `jit_x64_encode.h` | Instruction encodings for x86-64 |
 | `jit_c.c` | IR to C source, for tests only |
 | `jit_mem.c` | Executable memory |
@@ -1011,7 +1036,7 @@ needs only SSE2, which every x86-64 processor has, except for rounding. That nee
 which came in 2008. Without it, code that rounds is left to the interpreter.
 
 **Calls on Windows.** The instructions are the same as on Linux, but not the rules for calls.
-Tables at the top of `jit_x64.c` have the differences:
+Tables at the top of `jit_x64_code.h` have the differences:
 
 - Arguments are in other registers, and a caller leaves 32 bytes of stack for the function
   it calls to use.
@@ -1024,7 +1049,10 @@ Tables at the top of `jit_x64.c` have the differences:
 So code that is added to the backend has to follow these rules:
 
 - Don't push, pop or move the stack pointer. Only `put_saves` does, at the start and end. To
-  save registers around a call, use `put_registers`, which does what each system allows.
+  save registers around a call, use `put_registers`, which does what each system allows. In
+  code for several notes, `put_live` does that.
+- Go through the stack page by page, as `put_saves` does. Windows only maps a page of it when
+  the one before has been used, and code for several notes can need more than one.
 - Name the arguments of a function `FIRST`, `SECOND` and `THIRD`, not by their registers.
 - Don't call anything `small`, `near`, `far`, `min` or `max`. Windows headers define macros
   with these names.
@@ -1151,7 +1179,11 @@ many. That is the most that running together could gain. Notes are not counted w
 13. **Calls on x86-64:** a caller with known values in every register that calls preserve, and
     an opcode that overwrites everything else, including the stack that Windows sets aside
     for it. The calls are in a UDO, and in one compiled into its caller. On Windows, the
-    unwind data too. Of 16 bugs planted in the Windows code, the tests catch all.
+    unwind data too. Of 16 bugs planted in the Windows code, the tests catch all. The same is
+    done for 2, 4 and 8 notes that run together, with up to some pages of stack, and for the
+    parts of the instrument around that call. Of 40 bugs planted in the code for several
+    notes, the tests catch 33. The others can't change the output, since they repeat work or
+    are in the handling of true values that such code never writes back.
 14. **Existing suites:** run them with the option on and off, and compare the
    samples that every test file renders.
 

@@ -161,3 +161,106 @@ int32_t jit_allocate(JIR *ir, const JIT_REGISTERS *set, int32_t *pointers) {
     }
   return 1;
 }
+
+/* Give at most limit registers to values that outlive a sample, best ones
+   first, and one to every temporary. Returns 0 if that leaves too few. */
+static int32_t try_allocate_voices(JIR *ir, const uint8_t *order,
+                                   int32_t count, int32_t pairs,
+                                   JIT_PLACE *places, int32_t limit) {
+  uint8_t used[32] = {0};
+  for (int32_t i = 0; i < ir->valueCount; i++) {
+    ir->values[i].reg = -1;
+    places[i].reg[0] = -1;
+  }
+  int32_t functions = 0;
+  for (int32_t i = 0; i < ir->codeCount; i++)
+    functions += ir->code[i].op == JIR_FUNCTION;
+  while (limit > 0) {
+    int32_t best = -1, most = 0;
+    for (int32_t i = 0; i < ir->valueCount; i++) {
+      const JIR_VALUE *value = &ir->values[i];
+      if (value->kind != JIR_TEMPORARY && value->first >= 0 &&
+          places[i].reg[0] < 0 && weight(value) > most &&
+          !jit_ir_is_rare(value, functions) &&
+          (value->kind == JIR_CONSTANT ? 1 : pairs) <= limit) {
+        best = i;
+        most = weight(value);
+      }
+    }
+    if (best < 0)
+      break;
+    int32_t constant = ir->values[best].kind == JIR_CONSTANT;
+    for (int32_t p = 0; p < pairs; p++)
+      places[best].reg[p] = constant && p > 0 ? places[best].reg[0]
+                                              : take(order, count, used);
+    limit -= constant ? 1 : pairs;
+  }
+  for (int32_t at = 0; at < ir->codeCount; at++) {
+    const JIR_INSTR *in = &ir->code[at];
+    const int32_t operands[4] = {in->a, in->b, in->c, in->dst};
+    for (int32_t j = 0; j < 4; j++) {
+      const JIR_VALUE *value = operands[j] < 0 ? NULL : &ir->values[operands[j]];
+      if (value != NULL && value->kind == JIR_TEMPORARY && value->last == at &&
+          value->first != at)
+        used[value->reg] = 0;
+    }
+    JIR_VALUE *result = in->dst < 0 ? NULL : &ir->values[in->dst];
+    if (result == NULL || result->kind != JIR_TEMPORARY || result->first != at)
+      continue;
+    if ((result->reg = take(order, count, used)) < 0)
+      return 0;
+    if (result->last == at)
+      used[result->reg] = 0;
+  }
+  return 1;
+}
+
+int32_t jit_allocate_voices(JIR *ir, const uint8_t *order, int32_t count,
+                            int32_t pairs, JIT_PLACE *places,
+                            int32_t *pointers, int32_t *pointerCount) {
+  int32_t limit = count, size = 0;
+  while (!try_allocate_voices(ir, order, count, pairs, places, limit))
+    if (--limit < 0) {
+      if (!jit_ir_demote(ir)) {
+        jit_ir_reject(ir, "an expression needs too many registers");
+        return -1;
+      }
+      limit = count;
+    }
+  for (int32_t i = 0; i < ir->valueCount; i++)
+    if (ir->values[i].kind == JIR_MEMORY && ir->values[i].first >= 0 &&
+        places[i].reg[0] < 0) {
+      places[i].stack = size;
+      size += pairs * 16;
+    }
+  *pointerCount = 0;
+  for (int32_t i = 0; i < ir->codeCount; i++) {
+    const JIR_INSTR *in = &ir->code[i];
+    pointers[i] = -1;
+    if ((in->op == JIR_LOAD_INPUT || in->op == JIR_STORE_OUTPUT) &&
+        !jit_ir_hoisted(ir, in)) {
+      pointers[i] = *pointerCount;
+      *pointerCount += 2 * pairs;
+    }
+  }
+  return size;
+}
+
+uint32_t jit_live_vectors(const JIR *ir, const JIT_PLACE *places,
+                          int32_t pairs, int32_t i, int32_t p) {
+  uint32_t live = 0;
+  for (int32_t j = 0; j < ir->valueCount; j++) {
+    const JIR_VALUE *value = &ir->values[j];
+    if (value->kind == JIR_TEMPORARY) {
+      if (value->reg >= 0 && jit_ir_outlasts(value, i))
+        live |= 1u << value->reg;
+    } else {
+      /* the pairs before this one are done with the sample, and the ones after
+         it have yet to begin */
+      for (int32_t q = 0; places[j].reg[0] >= 0 && q < pairs; q++)
+        if (q < p || !jit_ir_is_dead(ir, j, q == p ? i : -1))
+          live |= 1u << places[j].reg[q];
+    }
+  }
+  return live;
+}

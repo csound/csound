@@ -84,7 +84,9 @@ std::vector<Case> cases() {
             }
             for (const auto &l : logic) add(l.name + x, x64_bits(l.op, d, s));
             add("ucomisd " + x, x64_ucomisd(d, s));
-            add("cmpeqpd " + x, x64_equal_pd(d, s));
+            for (const X64_COMPARE how : {X64_EQUAL, X64_LESS, X64_LESS_EQUAL, X64_UNEQUAL})
+                add("cmppd " + x + ", " + std::to_string(how), x64_compare_pd(d, s, how));
+            add(std::string("movmskpd ") + r32[d] + ", " + xmm(s), x64_signs(d, s));
             for (const X64_ROUND how : {X64_DOWN, X64_UP, X64_TO_ZERO, X64_CURRENT}) {
                 add("roundsd " + x + ", " + std::to_string(how), x64_round_sd(d, s, how));
                 add("roundpd " + x + ", " + std::to_string(how), x64_round_pd(d, s, how));
@@ -127,6 +129,8 @@ std::vector<Case> cases() {
                 add(m.name + "sd " + x + q, x64_sd_mem(m.op, i, mem));
             for (const auto &l : logic) add(l.name + x + o, x64_bits_mem(l.op, i, mem));
             add("movsd " + q + ", " + xmm(i), x64_store_sd(mem, i));
+            add("movhpd " + x + q, x64_load_high(i, mem));
+            add("movhpd " + q + ", " + xmm(i), x64_store_high(mem, i));
             add("movupd " + x + o, x64_load_pd(i, mem));
             add("movupd " + o + ", " + xmm(i), x64_store_pd(mem, i));
             add(std::string("mov ") + r64[i] + ", " + q, x64_load(1, i, mem));
@@ -171,6 +175,7 @@ std::vector<Case> cases() {
                 x64_shr(d, count));
         for (const auto &c : conditions)
             add(std::string("set") + c.name + " " + r8[d], x64_setcc(c.number, d));
+        add(std::string("neg ") + r64[d], x64_neg(d));
         add(std::string("push ") + r64[d], x64_push(d));
         add(std::string("pop ") + r64[d], x64_pop(d));
         add(std::string("call ") + r64[d], x64_call(d));
@@ -440,15 +445,21 @@ std::vector<uint8_t> trashEverything() {
 using Caller = int32_t (*)(JIT_FRAME *, JIT_FN, Registers *);
 Caller caller;
 size_t callerSize;
-JIT_FN called[2 * JIT_SHAPES]; // of the UDO, and then of the instrument
-int calls, walks, savedFp;
+// The code of the UDO, and then of the instrument. Then that of the UDO for several notes,
+// and of the instrument between the calls that they run together.
+enum { VOICES = 2 * JIT_SHAPES, STEPS = VOICES + JIT_VOICE_SIZES, CALLED = STEPS + 3 };
+JIT_FN called[CALLED];
+int calls, walks, savedFp, mostSavedFp, callsOf[CALLED];
 template <int shape> int32_t checked(JIT_FRAME *frame) {
     Registers after{};
     const int32_t status = caller(frame, called[shape], &after);
+    ++callsOf[shape];
     if (calls++ == 0 || memcmp(&after, &callers, sizeof(after)) != 0)
         EXPECT_EQ(0, memcmp(&after, &callers, sizeof(after))) << "registers after call " << calls;
     return status;
 }
+
+template <int voices> void checkedVoices(JIT_FRAME *frames) { checked<voices>(frames); }
 
 // From inside a function that compiled code called: undo the calls one by one, as an
 // error does, up to the caller of that code.
@@ -481,6 +492,7 @@ void walk() {
                     savedFp += op == 8;
                     i += op == 8 || op == 1; // these have another unit
                 }
+                mostSavedFp = std::max(mostSavedFp, savedFp);
             }
         RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, entry, &context, &data, &frame,
                          nullptr);
@@ -491,7 +503,8 @@ void walk() {
 #endif
 }
 
-std::vector<double> perform(const std::string &orchestra, bool jit, bool inlined, const Memory &trash) {
+std::vector<double> perform(const std::string &orchestra, bool jit, bool inlined, const Memory &trash,
+                            int notes = 1) {
     std::unique_ptr<CSOUND, decltype(&csoundDestroy)> cs(
         csoundCreate(nullptr, nullptr), csoundDestroy);
     // warnings of division by zero also come from inside a call
@@ -517,7 +530,9 @@ std::vector<double> perform(const std::string &orchestra, bool jit, bool inlined
             if (!strcmp(info->name, "Test")) code = info->ip->jit;
         EXPECT_NE(nullptr, code);
         if (code == nullptr) return {};
-        const JIT_FN checks[] = {checked<0>, checked<1>, checked<2>, checked<3>, checked<4>, checked<5>};
+        const JIT_FN checks[] = {checked<0>, checked<1>, checked<2>, checked<3>, checked<4>, checked<5>,
+                                 nullptr, nullptr, nullptr, checked<9>, checked<10>, checked<11>};
+        const JIT_VOICES_FN voices[] = {checkedVoices<6>, checkedVoices<7>, checkedVoices<8>};
         static_assert(std::size(checks) == std::size(called));
         // the UDO can be in the code of the instrument too
         for (int i = 0; i < (inlined ? 2 : 1) * JIT_SHAPES; ++i) {
@@ -528,8 +543,20 @@ std::vector<double> perform(const std::string &orchestra, bool jit, bool inlined
             called[i] = shape ? shape->fn : nullptr;
             if (called[i]) shape->fn = checks[i];
         }
+        for (int i = 0; notes > 1 && i < JIT_VOICE_SIZES; ++i) {
+            JIT_VOICES_FN &fn = code->shapes[JIT_SAMPLE_LOOP].voices[i];
+            called[VOICES + i] = reinterpret_cast<JIT_FN>(fn); // the thunk ignores the result
+            if (fn) fn = voices[i];
+        }
+        JIT_TEMPLATE *instr = cs->engineState.instrtxtp[1]->jit;
+        for (int i = 0; notes > 1 && i < 3 && i < instr->stepCount; ++i) {
+            JIT_FN &fn = instr->steps[i].code.fn;
+            called[STEPS + i] = fn;
+            if (fn) fn = checks[STEPS + i];
+        }
     }
-    csoundEventString(cs.get(), "i1 0 1", 0);
+    for (int i = 0; i < notes; ++i)
+        csoundEventString(cs.get(), ("i1 0 1 " + std::to_string(i)).c_str(), 0);
     EXPECT_EQ(0, csoundStart(cs.get()));
     std::vector<double> output;
     for (int block = 0; block < 10 && csoundPerformKsmps(cs.get()) == 0; ++block)
@@ -587,6 +614,51 @@ TEST(JitX64, CallsKeepRegistersAndCanBeUndone) {
 #ifdef _WIN32
     EXPECT_EQ(0, fewest);
     EXPECT_EQ(10, most); // xmm6 to xmm15
+#endif
+}
+
+// The same for notes that run together. Only the code for them can be what runs here.
+TEST(JitX64, NotesTogetherKeepRegistersAndCanBeUndone) {
+    const std::vector<uint8_t> code = callWithValues();
+    Memory thunk(code), trash(trashEverything());
+    ASSERT_NE(nullptr, thunk.code);
+    callerSize = code.size();
+    mostSavedFp = 0;
+    for (int notes : {2, 4, 8})
+        for (int count : {1, 2, 5, 14, 60, 200}) { // which take up to some pages of stack
+            SCOPED_TRACE(std::to_string(notes) + " notes, " + std::to_string(count));
+            std::string udo = "sr = 48000\nksmps = 16\n0dbfs = 1\nopcode Test,a,ak\n setksmps 1\n"
+                              " ain,kx xin\n kin = k(ain)\n kt = " +
+                              std::string(count % 2 ? "0.1" : "frac(kx * 3)") + "\n";
+            std::string sum = " ksum = kt\n";
+            for (int i = 0; i < count; ++i) {
+                const std::string k = "ks" + std::to_string(i), n = std::to_string(i + 1);
+                udo += " " + k + " init 0." + n + "\n " + k + " = " + k + " * 0.5 + kin * 0." + n +
+                       (i % 3 ? "" : " + sin(kx * " + n + ")") + "\n";
+                sum += " ksum = ksum + " + k + "\n";
+            }
+            udo += " kd = kx / (kx - kx)\n if kd > 0 then\n  kt = kt + 0.25\n endif\n" + sum +
+                   " xout ain * 0.1 + a(ksum * 0.01)\nendop\ninstr 1\n a1 oscili 0.5, 330 + p4\n"
+                   " k1 line 0.1, 0.1, 0.9\n k2 = k1 / (k1 - k1)\n a2 Test a1, k1\n"
+                   " k2 = k1 / (k1 - k1)\n out a2\nendin\n";
+            caller = nullptr;
+            const auto expected = perform(udo, false, false, trash, notes);
+            caller = reinterpret_cast<Caller>(thunk.code);
+            calls = walks = 0;
+            std::fill(std::begin(callsOf), std::end(callsOf), 0);
+            const auto actual = perform(udo, true, false, trash, notes);
+            ASSERT_EQ(160u, expected.size());
+            EXPECT_EQ(0, memcmp(expected.data(), actual.data(), expected.size() * sizeof(double)));
+            const int size = std::min(notes, 4);
+            for (int i = 0; i < JIT_VOICE_SIZES; ++i)
+                EXPECT_EQ(2 << i == size ? 10 * notes / size : 0, callsOf[VOICES + i]);
+            EXPECT_EQ(10 * notes, callsOf[STEPS]);
+            EXPECT_EQ(10 * notes, callsOf[STEPS + 1]);
+            // each part of the instrument warns once, and so does every sample of the UDO
+            EXPECT_GE(walks, 10 * notes * 2 + 10 * 16 * notes / size);
+        }
+#ifdef _WIN32
+    EXPECT_EQ(10, mostSavedFp); // xmm6 to xmm15
 #endif
 }
 } // namespace

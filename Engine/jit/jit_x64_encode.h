@@ -161,11 +161,28 @@ static inline X64_INSTR x64_round_pd(int32_t d, int32_t s, X64_ROUND how) {
   x64_byte(&in, (int32_t)how);
   return in;
 }
-/* d = all ones where d == s, and otherwise zeros, for two doubles */
-static inline X64_INSTR x64_equal_pd(int32_t d, int32_t s) {
+/* d = all ones where it compares with s like this, and otherwise zeros, for two
+   doubles. With NaN, only X64_UNEQUAL holds. */
+typedef enum { X64_EQUAL = 0, X64_LESS = 1, X64_LESS_EQUAL = 2,
+               X64_UNEQUAL = 4 } X64_COMPARE;
+static inline X64_INSTR x64_compare_pd(int32_t d, int32_t s, X64_COMPARE how) {
   X64_INSTR in = x64_code(X64_66 | X64_0F | 0xC2, d, s, NULL);
-  x64_byte(&in, 0);
+  x64_byte(&in, (int32_t)how);
   return in;
+}
+static inline X64_INSTR x64_equal_pd(int32_t d, int32_t s) {
+  return x64_compare_pd(d, s, X64_EQUAL);
+}
+/* The low bits of d = the signs of two doubles */
+static inline X64_INSTR x64_signs(int32_t d, int32_t s) {
+  return x64_code(X64_66 | X64_0F | 0x50, d, s, NULL);
+}
+/* Only the high half of a register, which leaves the low half as it is */
+static inline X64_INSTR x64_load_high(int32_t d, X64_MEM s) {
+  return x64_code(X64_66 | X64_0F | 0x16, d, 0, &s);
+}
+static inline X64_INSTR x64_store_high(X64_MEM d, int32_t s) {
+  return x64_code(X64_66 | X64_0F | 0x17, s, 0, &d);
 }
 /* The bits of two doubles as whole numbers, times 2^52 */
 static inline X64_INSTR x64_shift_left_52(int32_t d) {
@@ -238,6 +255,9 @@ static inline X64_INSTR x64_alu_number(X64_ALU op, int32_t wide, int32_t d,
 }
 static inline X64_INSTR x64_test(int32_t wide, int32_t a, int32_t b) {
   return x64_code(x64_width(wide) | 0x85, b, a, NULL);
+}
+static inline X64_INSTR x64_neg(int32_t d) {
+  return x64_code(X64_WIDE | 0xF7, 3, d, NULL);
 }
 static inline X64_INSTR x64_imul(int32_t d, int32_t s) {
   return x64_code(X64_WIDE | X64_0F | 0xAF, d, s, NULL);

@@ -66,9 +66,7 @@ static void free_template(CSOUND *csound, JIT_TEMPLATE *jit) {
   csound->Free(csound, jit);
 }
 
-/* Add code to all and free it. Returns its place, counted from 1 so that it is
-   not NULL as a function pointer. */
-static uintptr_t gather(CSOUND *csound, JIT_BYTES *all, JIT_BYTES *code) {
+uintptr_t jit_gather(CSOUND *csound, JIT_BYTES *all, JIT_BYTES *code) {
   size_t at = all->size;
   all->size += code->size;
   all->bytes = csound->ReAlloc(csound, all->bytes, all->size);
@@ -108,7 +106,7 @@ static int32_t emit_shape(CSOUND *csound, JIR *ir, JIT_CODE *result,
   JIT_BYTES code;
   if (!jit_emit(csound, ir, &code))
     return 0;
-  result->fn = (JIT_FN)gather(csound, all, &code);
+  result->fn = (JIT_FN)jit_gather(csound, all, &code);
   result->loop = ir->shape == JIT_SAMPLE_LOOP;
   result->calls = ir->calls;
   result->arrays = ir->arrays;
@@ -134,7 +132,7 @@ static int32_t emit_voices(CSOUND *csound, JIR *ir, JIT_CODE *result,
     for (int32_t i = 0; i < JIT_VOICE_SIZES; i++) {
       if (!jit_emit_voices(csound, ir, 2 << i, &code))
         break;
-      result->voices[i] = (JIT_VOICES_FN)gather(csound, all, &code);
+      result->voices[i] = (JIT_VOICES_FN)jit_gather(csound, all, &code);
       most = 2 << i;
     }
   return most;

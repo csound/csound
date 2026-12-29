@@ -28,10 +28,11 @@ extern "C" {
 #endif
 
 namespace {
+// How many notes the code runs together at most.
 #ifdef __aarch64__
-const bool runsNotesTogether = true;
+const int mostTogether = 8;
 #else
-const bool runsNotesTogether = false; // the x86-64 code is for one at a time
+const int mostTogether = 4;
 #endif
 
 using Engine = std::unique_ptr<CSOUND, decltype(&csoundDestroy)>;
@@ -727,7 +728,7 @@ TEST(Jit, CodeTooLongForItsBranches) {
 #ifdef __aarch64__
         {50, true, 3}, {2000, true, 2}, {14000, false, 0}};
 #else
-        {50, true, 0}, {2000, true, 0}, {14000, true, 0}};
+        {50, true, 2}, {2000, true, 2}, {14000, true, 2}};
 #endif
     for (const auto &c : cases) {
         SCOPED_TRACE(c.count);
@@ -1168,7 +1169,7 @@ TEST(Jit, RoundingRemaindersAnglesAndPowers) {
             const bool mayFail = fails || f == "(x ^ -1.5)";
             EXPECT_EQ(0, code.calls) << f;
             EXPECT_EQ(mayFail ? 2 : 0, code.arrays) << f;
-            EXPECT_EQ(runsNotesTogether && !mayFail, code.voices[0] != nullptr) << f;
+            EXPECT_EQ(!mayFail, code.voices[0] != nullptr) << f;
         }
 }
 
@@ -2401,7 +2402,7 @@ void checkVoices(const Program &program, bool expected = true, const char *name 
     EXPECT_TRUE(notSilent(reference)) << "the test proves nothing";
     expectSame(reference, render(program, JIT_ON,
                                  [&](CSOUND *cs) { countVoices(cs, name); }));
-    if (expected && runsNotesTogether) EXPECT_GT(runsTogether(), 0);
+    if (expected) EXPECT_GT(runsTogether(), 0);
     else EXPECT_EQ(0, runsTogether());
 }
 
@@ -3367,7 +3368,7 @@ TEST(JitInline, SeveralNotesTogether) {
             Program program{udo, voiceBody, notes(count)};
             program.blocks = 12;
             checkInlined(program);
-            if (count > 1 && runsNotesTogether) {
+            if (count > 1) {
                 render(program, JIT_INLINING, [](CSOUND *cs) { watchInlined(cs, "Test"); });
                 EXPECT_GT(runsTogether(), 0);
             }
@@ -3719,7 +3720,7 @@ TEST(Jit, PowersOfTwo) {
                                             " kx xin\n xout 2 ^ kx\nendop\n", 0));
     const JIT_CODE &code = jitCode(cs.get(), "Test")->shapes[JIT_SAMPLE_LOOP];
     EXPECT_EQ(0, code.calls + code.arrays);
-    EXPECT_EQ(runsNotesTogether, code.voices[0] != nullptr);
+    EXPECT_NE(nullptr, code.voices[0]);
 }
 
 // A biquad as a UDO, against the interpreter and the opcode in C.
@@ -3779,8 +3780,8 @@ TEST(JitVoices, AnyNumberOfNotes) {
         program.blocks = 12;
         checkVoices(program, count > 1);
         if (count == 15) {
-            EXPECT_EQ(together[0], together[1]);
-            EXPECT_EQ(together[1], together[2]);
+            EXPECT_EQ(together[0] * (mostTogether == 8 ? 1 : 3), together[1]);
+            EXPECT_EQ(together[1] * (mostTogether == 8 ? 1 : 0), together[2]);
         }
     }
 }
@@ -4126,7 +4127,7 @@ TEST(JitVoices, ThreadsAndResets) {
                                                  voiceBody + "\nendin\n").c_str(), 0));
         const JIT_TEMPLATE *jit = jitCode(cs.get(), "1");
         ASSERT_NE(nullptr, jit);
-        if (runsNotesTogether) EXPECT_EQ(2, jit->stepCount);
+        EXPECT_EQ(2, jit->stepCount);
         csoundEventString(cs.get(), notes(5).c_str(), 0);
         ASSERT_EQ(0, csoundStart(cs.get()));
         for (int i = 0; i < 5; ++i) csoundPerformKsmps(cs.get());
@@ -4164,17 +4165,20 @@ std::string instrument(const std::string &body, int number = 1) {
 const std::string countedBody = "a1 oscili 0.5, 330 + p4\na1 Test a1, 0.2, 0.4\nout a1";
 
 TEST(JitCounts, WidthsAndSingleNotes) {
-    if (!runsNotesTogether) GTEST_SKIP() << "no code for notes together";
     const std::string orchestra = svf + instrument(countedBody);
     EXPECT_EQ((Lines{"count instr 1: 150 note blocks, 150 together",
-                     "count instr 1: UDO calls run by 8: 80, by 4: 40, by 2: 20, alone: 10"}),
+                     mostTogether == 8
+                         ? "count instr 1: UDO calls run by 8: 80, by 4: 40, by 2: 20, alone: 10"
+                         : "count instr 1: UDO calls run by 8: 0, by 4: 120, by 2: 20, alone: 10"}),
               countLines(orchestra, notes(15, 0, 1), 10));
     EXPECT_EQ((Lines{"count instr 1: 10 note blocks, 0 together",
                      "count instr 1: 10 alone, there was no other note"}),
               countLines(orchestra, notes(1, 0, 1), 10));
     // 64 at a time, and one that is left over
     EXPECT_EQ((Lines{"count instr 1: 650 note blocks, 640 together",
-                     "count instr 1: UDO calls run by 8: 640, by 4: 0, by 2: 0, alone: 0",
+                     mostTogether == 8
+                         ? "count instr 1: UDO calls run by 8: 640, by 4: 0, by 2: 0, alone: 0"
+                         : "count instr 1: UDO calls run by 8: 0, by 4: 640, by 2: 0, alone: 0",
                      "count instr 1: 10 alone, there was no other note",
                      "count instr 1: 10 of those were next to another note"}),
               countLines(orchestra, notes(65, 0, 1), 10));
@@ -4185,16 +4189,7 @@ TEST(JitCounts, WidthsAndSingleNotes) {
               countLines(orchestra, "i1 0 1 0\ni1 0.0017 1 0\n", 15, "--sample-accurate"));
 }
 
-TEST(JitCounts, CodeForOneVoice) {
-    if (runsNotesTogether) GTEST_SKIP() << "there is code for more";
-    const Lines lines = countLines(svf + instrument(countedBody), notes(3, 0, 1), 4);
-    ASSERT_EQ(4u, lines.size());
-    EXPECT_EQ("count instr 1: 12 alone, it cannot run with others", lines[1]);
-    EXPECT_EQ("count instr 1: Test cannot be shared (the x86-64 code is for one voice)", lines[3]);
-}
-
 TEST(JitCounts, WhyNotesRunAlone) {
-    if (!runsNotesTogether) GTEST_SKIP() << "no code for notes together";
     const std::string calls = "opcode Slow,a,a\n setksmps 1\n ain xin\n kx tonek k(ain), 900\n"
                               " ky portk kx, 0.1\n kx tonek ky, 9\n xout a(kx + ky)\nendop\n"
                               "opcode Block,a,a\n ain xin\n xout ain * 0.5\nendop\n";
@@ -4238,7 +4233,7 @@ TEST(JitCounts, RedefinitionsThreadsAndResets) {
     int redefined = 0;
     for (const std::string &line : lines)
         redefined += line.find("a UDO was defined again") != std::string::npos;
-    if (runsNotesTogether) EXPECT_EQ(1, redefined) << testing::PrintToString(lines);
+    EXPECT_EQ(1, redefined) << testing::PrintToString(lines);
     // an instrument that is defined again has a count of its own
     const Lines both = countLines(orchestra, "f0 1\ni1 0 0.01 0\ni1 0 0.01 0\n", 40, "",
                                   [&](CSOUND *cs, int block) {
@@ -4322,7 +4317,7 @@ TEST_P(JitVoicesRandom, SameSamples) {
         expectSame(expected, actual);
         if (testing::Test::HasFailure()) return;
     }
-    if (runsNotesTogether) EXPECT_GE(runs, 48);
+    EXPECT_GE(runs, 48);
 }
 INSTANTIATE_TEST_SUITE_P(Seeds, JitVoicesRandom, testing::Range(1, 9));
 

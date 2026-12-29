@@ -49,6 +49,9 @@ int32_t jit_emit(CSOUND *csound, JIR *ir, JIT_BYTES *code);
 int32_t jit_emit_voices(CSOUND *csound, JIR *ir, int32_t voices,
                         JIT_BYTES *code);
 
+/* Add code to all and free it. Returns its place, counted from 1 so that it is
+   not NULL as a function pointer. */
+uintptr_t jit_gather(CSOUND *csound, JIT_BYTES *all, JIT_BYTES *code);
 /* Copy code to memory that can run it, or return NULL. */
 void *jit_code_alloc(const JIT_BYTES *code, size_t *mapped);
 void jit_code_free(void *code, size_t mapped);
@@ -66,6 +69,26 @@ typedef struct {
    pointers gets the register for its address. Either is -1 if there is none.
    Returns 0 if an expression needs more than there are. */
 int32_t jit_allocate(JIR *ir, const JIT_REGISTERS *set, int32_t *pointers);
+
+/* In code for several voices, each vector register holds a value of two. Where
+   one that outlives a sample is: */
+typedef struct {
+  int32_t reg[JIT_MOST_LANES / 2]; /* by pair. The first is -1 if it is on the
+                                      stack */
+  int32_t stack;                   /* the first pair's place, in bytes */
+} JIT_PLACE;
+
+/* Set the register of each temporary, and the place of each other value. For an
+   op that reads or writes audio, pointers gets the number of the pointer for its
+   first voice, and otherwise -1. Returns the size of the stack that values need,
+   or -1 with ir->reason set. */
+int32_t jit_allocate_voices(JIR *ir, const uint8_t *order, int32_t count,
+                            int32_t pairs, JIT_PLACE *places,
+                            int32_t *pointers, int32_t *pointerCount);
+/* The vector registers that must outlast a function that op i calls for pair p,
+   one bit each. */
+uint32_t jit_live_vectors(const JIR *ir, const JIT_PLACE *places,
+                          int32_t pairs, int32_t i, int32_t p);
 
 /* Labels after the IR's own: three exits, then one constant per value. */
 static inline int32_t jit_error_exit(const JIR *ir) { return ir->labelCount; }

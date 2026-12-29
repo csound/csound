@@ -330,17 +330,13 @@ static int32_t compile_part(CSOUND *csound, JIT_TEMPLATE *jit,
   done = jit_ir_build_part(csound, &ir, jit->instr, JIT_ANY_BLOCK, from, to) &&
          jit_emit(csound, &ir, &code);
   if (done) {
-    all->bytes = csound->ReAlloc(csound, all->bytes, all->size + code.size);
-    memcpy(all->bytes + all->size, code.bytes, code.size);
-    csound->Free(csound, code.bytes);
     /* the place, counted from 1, until it is mapped */
-    result->fn = (JIT_FN)(uintptr_t)(all->size + 1);
+    result->fn = (JIT_FN)jit_gather(csound, all, &code);
     result->calls = ir.calls;
     result->arrays = ir.arrays;
     result->bindings = ir.bindings;
     result->bindingCount = ir.bindingCount;
     ir.bindings = NULL;
-    all->size += code.size;
   }
   jit_ir_free(csound, &ir);
   return done;
