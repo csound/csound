@@ -402,7 +402,7 @@ endin
     EXPECT_EQ(activeP1s(csound, 1).size(), 0u);
     EXPECT_FALSE(isOnActanchor(csound, played));
     expectChainConsistent(csound);
-    EXPECT_EQ(PERF_ATOMIC_GET(csound->engineState.instrtxtp[1]->active), 0);
+    EXPECT_EQ(csound->engineState.instrtxtp[1]->active, 0);
 }
 
 TEST_F(ActiveLookupTests, PlayInstanceActiveCountAccounting)
@@ -501,6 +501,183 @@ endin
     caller->pds = savedPds;
     EXPECT_TRUE(isOnActanchor(csound, n2));
     EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{FL(2.0)}));
+    expectChainConsistent(csound);
+}
+
+TEST_F(ActiveLookupTests, Turnoff2IOnPlayInitWithNullCursorIsSafe)
+{
+    compileOrchestra(R"ORC(
+instr 1
+  turnoff2i 3
+  chnset(1, "turnoff2iRan")
+endin
+instr PlayInit
+  ref:InstrDef init 1
+  inst@global:Instr = play(ref)
+endin
+instr 3
+endin
+)ORC");
+    // play() runs init_pass via init_instance with actflg == 0 and pds == NULL.
+    // The unmatched i-time turnoff2 (instr 3 exists but has no instances) must
+    // not walk the null performance cursor.
+    sendScore("i \"PlayInit\" 0 1\n");
+    EXPECT_EQ(channelValue("turnoff2iRan"), FL(1.0));
+    INSDS *node = findNode(1, FL(1.0));
+    ASSERT_NE(node, nullptr);
+    EXPECT_EQ(node->linked, 0);
+    EXPECT_NE(node->actflg, 0);
+    expectChainConsistent(csound);
+}
+
+TEST_F(ActiveLookupTests, MaxallocTurnoffSkipsUncountedPlayInstance)
+{
+    compileOrchestra(R"ORC(
+instr 1
+endin
+instr PlayIt
+  ref:InstrDef init 1
+  inst@global:Instr = play(ref)
+endin
+)ORC");
+    INSTRTXT *tp = csound->engineState.instrtxtp[1];
+    ASSERT_NE(tp, nullptr);
+
+    // scoreA has a different p1 from the play instance so it is not a tie
+    // candidate for played, while maxalloc still matches on insno alone.
+    INSDS *scoreA = insertNote(1, FL(2.0), FL(10.0));
+    ASSERT_NE(scoreA, nullptr);
+    EXPECT_EQ(scoreA->linked, 1);
+    sendScore("i \"PlayIt\" 0 1\n");
+    INSDS *played = nullptr;
+    std::vector<INSDS *> nodes = collectActanchor(csound);
+    std::vector<INSDS *> rest;
+    for (INSDS *ip : nodes) {
+        if (ip == scoreA)
+            continue;
+        if (ip->insno == 1 && ip->actflg != 0 && ip->linked == 0 &&
+            played == nullptr) {
+            played = ip;
+            continue;
+        }
+        rest.push_back(ip);
+    }
+    ASSERT_NE(played, nullptr);
+    std::vector<INSDS *> order = {scoreA, played};
+    order.insert(order.end(), rest.begin(), rest.end());
+    // Put [scoreA, played] at the front of actanchor so mode 2 (newest) would
+    // otherwise pick the trailing uncounted play instance.
+    relinkActanchor(csound, order);
+
+    tp->maxalloc = 1;
+    tp->turnoff_mode = 2;
+    EXPECT_EQ(tp->active, 1);
+
+    cs_float pfields[64];
+    std::fill(pfields, pfields + 64, FL(0.0));
+    pfields[1] = FL(2.0);
+    pfields[3] = FL(10.0);
+    EVTBLK evt{};
+    evt.opcod = 'i';
+    evt.p = pfields;
+    evt.pcnt = 8;
+    evt.p2orig = FL(0.0);
+    evt.p3orig = FL(10.0);
+    INSDS *created = nullptr;
+    evt.pinstance = &created;
+
+    ASSERT_EQ(insert_event(csound, 1, &evt), 0);
+    ASSERT_NE(created, nullptr);
+    EXPECT_NE(created, played);
+    EXPECT_EQ(created->linked, 1);
+    EXPECT_NE(created->actflg, 0);
+    EXPECT_TRUE(isOnActanchor(csound, created));
+    EXPECT_TRUE(isOnActanchor(csound, played));
+    EXPECT_NE(played->actflg, 0);
+    EXPECT_EQ(tp->active, 1);
+    expectChainConsistent(csound);
+}
+
+TEST_F(ActiveLookupTests, TieClaimSkipsInstanceWithInFlightTurnoff)
+{
+    compileOrchestra(R"ORC(
+instr 1
+endin
+instr PlayIt
+  ref:InstrDef init 1
+  inst@global:Instr = play(ref)
+endin
+)ORC");
+    INSTRTXT *tp = csound->engineState.instrtxtp[1];
+    sendScore("i \"PlayIt\" 0 1\n");
+    INSDS *playA = nullptr;
+    std::vector<INSDS *> nodes = collectActanchor(csound);
+    std::vector<INSDS *> rest;
+    for (INSDS *ip : nodes) {
+        if (ip->insno == 1 && ip->actflg != 0 && ip->linked == 0 &&
+            playA == nullptr) {
+            playA = ip;
+            continue;
+        }
+        rest.push_back(ip);
+    }
+    ASSERT_NE(playA, nullptr);
+    std::vector<INSDS *> front = {playA};
+    front.insert(front.end(), rest.begin(), rest.end());
+    relinkActanchor(csound, front);
+    ASSERT_LT(playA->offtim, FL(0.0));
+
+    // Finite incoming notes never become held tie candidates themselves.
+    auto tryTieInsert = [&](INSDS **out) -> int32_t {
+        cs_float pfields[64];
+        std::fill(pfields, pfields + 64, FL(0.0));
+        pfields[1] = FL(1.0);
+        pfields[3] = FL(10.0);
+        EVTBLK evt{};
+        evt.opcod = 'i';
+        evt.p = pfields;
+        evt.pcnt = 8;
+        evt.p2orig = FL(0.0);
+        evt.p3orig = FL(10.0);
+        *out = nullptr;
+        evt.pinstance = out;
+        return insert_event(csound, 1, &evt);
+    };
+
+    // Turnoff already claimed this instance (instance_turnoff_claim set
+    // FINALIZING before deact_internal unlinks it and clears actflg).
+    playA->turnoff_pending = INSTANCE_TURNOFF_FINALIZING;
+    INSDS *firstNew = nullptr;
+    ASSERT_EQ(tryTieInsert(&firstNew), 0);
+    ASSERT_NE(firstNew, nullptr);
+    EXPECT_NE(firstNew, playA);
+    EXPECT_EQ(firstNew->linked, 1);
+    EXPECT_EQ(playA->init_running, 0);
+    EXPECT_TRUE(isOnActanchor(csound, playA));
+    EXPECT_NE(firstNew->actflg, 0);
+    playA->turnoff_pending = INSTANCE_TURNOFF_NONE;
+
+    // Queued turnoff request on an instance not yet running init must also
+    // be skipped rather than failing tie selection with InitError.
+    playA->turnoff_pending = INSTANCE_TURNOFF_REQUESTED;
+    INSDS *secondNew = nullptr;
+    ASSERT_EQ(tryTieInsert(&secondNew), 0);
+    ASSERT_NE(secondNew, nullptr);
+    EXPECT_NE(secondNew, playA);
+    EXPECT_NE(secondNew, firstNew);
+    EXPECT_EQ(secondNew->linked, 1);
+    EXPECT_EQ(playA->init_running, 0);
+    playA->turnoff_pending = INSTANCE_TURNOFF_NONE;
+
+    // Once no turnoff is pending, the held play instance still ties normally.
+    int32_t activeBeforeTie = tp->active;
+    INSDS *tied = nullptr;
+    ASSERT_EQ(tryTieInsert(&tied), 0);
+    ASSERT_NE(tied, nullptr);
+    EXPECT_EQ(tied, playA);
+    EXPECT_EQ(tied->init_running, 0);
+    EXPECT_NE(tied->init_done, 0);
+    EXPECT_EQ(tp->active, activeBeforeTie);
     expectChainConsistent(csound);
 }
 

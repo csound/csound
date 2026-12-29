@@ -255,6 +255,38 @@ int32_t instance_init_begin(CSOUND *csound, INSDS *ip)
   return result;
 }
 
+/* Find a held tie candidate and claim it for init under async_instance_lock.
+   Every turnoff/deactivation publishes turnoff_pending under this lock before
+   unlinking from actanchor, so selection and claim cannot be interleaved by a
+   turnoff; a turnoff arriving after the claim sees init_running > 0 and defers
+   to instance_init_finish. Candidates already being turned off are skipped. */
+static INSDS *find_and_claim_held_instance(CSOUND *csound, int32_t insno,
+                                           cs_float p1, const INSTRTXT *tp)
+{
+  INSDS *ip;
+
+  async_instance_lock(csound);
+  for (ip = csound->actanchor.nxtact; ip != NULL; ip = ip->nxtact) {
+    int32_t depth, state;
+    if (ip->insno != insno || !ATOMIC_GET8(ip->actflg) ||
+        ip->offtim >= FL(0.0) || ip->p1.value != p1 ||
+        (tp != NULL && ip->instr != tp) || ip->prvact == NULL)
+      continue;
+    depth = ATOMIC_GET(ip->init_running);
+    state = ATOMIC_GET(ip->turnoff_pending);
+    if (state == INSTANCE_TURNOFF_FINALIZING ||
+        state == INSTANCE_TURNOFF_RECLAIM ||
+        (state == INSTANCE_TURNOFF_REQUESTED && depth == 0))
+      continue;
+    ATOMIC_SET(ip->init_running, depth + 1);
+    ATOMIC_SET(ip->init_done, 0);
+    async_instance_unlock(csound);
+    return ip;
+  }
+  async_instance_unlock(csound);
+  return NULL;
+}
+
 INSTANCE_INIT_RESULT instance_init_finish(CSOUND *csound, INSDS *ip)
 {
   int32_t depth;
@@ -2094,7 +2126,9 @@ void maxalloc_turnoff(CSOUND *csound, int32_t insno) {
     INSDS *ip, *ip2 = NULL, *nip;
     for (ip = csound->actanchor.nxtact; ip != NULL; ip = nip) {
       nip = ip->nxtact;
-      if ((int32_t) ip->insno != insno)
+      /* Only linked instances count toward tp->active; turning off an
+         uncounted play instance would not free a maxalloc slot. */
+      if ((int32_t) ip->insno != insno || !ip->linked)
         continue;
       ip2 = ip;
       if (tp->turnoff_mode == 1) /* turnoff oldest */
@@ -2183,25 +2217,14 @@ int32_t insert_new(CSOUND *csound, int32_t insno,
       return(0);
     }
   }
-  /* if find this insno, active, with indef (tie) & matching p1
-      and tie was not suppressed */
-  ip = find_held_instance(csound, insno, newevtp->p[1], tp);
+  /* Find and atomically claim this insno, active, with indef (tie) & matching
+     p1 (unless tie was suppressed); an instance already being turned off is
+     skipped so the event allocates a fresh instance instead. */
+  ip = find_and_claim_held_instance(csound, insno, newevtp->p[1], tp);
   if (ip != NULL) {
     csound->tieflag++;
     ip->tieflag = 1;
     tie = 1;
-  }
-  if (tie) {
-    ATOMIC_SET(ip->init_done, 0);
-    if (UNLIKELY(instance_init_begin(csound, ip) != CSOUND_SUCCESS)) {
-      ip->tieflag = 0;
-      if (csound->tieflag > 0)
-        csound->tieflag--;
-      release_cpu_power(csound, tp);
-      return csound->InitError(csound,
-                               Str("cannot reinitialize instrument %d while "
-                                   "it is being turned off\n"), insno);
-    }
   }
 
   if(!tie) {

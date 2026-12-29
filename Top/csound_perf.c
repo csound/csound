@@ -62,7 +62,7 @@ static inline int32_t node_perf_instance(CSOUND *csound, INSDS *insds,
   if (insds->ksmps == csound->ksmps) {
     insds->kcounter = csound->kcounter;
     /* The chain belongs to insds; callbacks may redirect its pds. */
-    while (error == 0 && (opstart = opstart->nxtp) != NULL) {
+    while (error == 0 && (opstart = opstart->nxtp) != NULL && insds->actflg) {
       /* In case of jumping need this repeat of opstart */
       insds->pds = opstart;
       error = (*opstart->perf)(csound, opstart); /* run each opcode */
@@ -94,8 +94,8 @@ static inline int32_t node_perf_instance(CSOUND *csound, INSDS *insds,
          i += incr, insds->spin += insmps, insds->spout += lksmps) {
       insds->ksmps_no_end = i + incr >= n ? early % lksmps : 0;
       opstart = (OPDS *)insds;
-      while (error == 0 &&
-             (opstart = opstart->nxtp) != NULL) {
+      while (error == 0 && (opstart = opstart->nxtp) != NULL &&
+             insds->actflg) {
         insds->pds = opstart;
         error = (*opstart->perf)(csound, opstart); /* run each opcode */
         opstart = insds->pds;
