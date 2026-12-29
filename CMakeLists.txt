@@ -1896,6 +1896,12 @@ if((APPLE AND NOT IOS) OR (OSXCROSS_TARGET))
     if(APPLE AND NOT IOS)
         set(CSOUND_PRIVATE_LIBS "${CSOUND_PRIVATE_LIBS} -lm -ldl ${ACCELERATE_LIBRARY}")
     endif()
+    if(USE_JIT AND JIT_BACKEND STREQUAL "arm64")
+        # To ask whether the app may run code made at run time.
+        list(APPEND libcsound_LIBS "-framework Security" "-framework CoreFoundation")
+        set(CSOUND_PRIVATE_LIBS
+            "${CSOUND_PRIVATE_LIBS} -framework Security -framework CoreFoundation")
+    endif()
 endif()
 
 if(WIN32)

@@ -26,6 +26,7 @@
 #include <unistd.h>
 #endif
 #if defined(__APPLE__) && defined(__aarch64__)
+#include <Security/Security.h>
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #endif
@@ -82,12 +83,66 @@ void jit_code_free(void *code, size_t mapped) {
   VirtualFree(code, 0, MEM_RELEASE);
 }
 #else
-/* The system can refuse: macOS does under the hardened runtime without the
-   allow-jit entitlement, and so do some Linux security policies. */
+#if defined(__APPLE__) && defined(__aarch64__)
+/* Under the hardened runtime, the app needs one of these. Without them, macOS
+   ends the process in pthread_jit_write_protect_np or when the code runs. mmap
+   can't tell us: it works once a library without the hardened runtime is
+   loaded. */
+static int32_t allowed;
+
+static int32_t has_entitlement(SecTaskRef task, CFStringRef name) {
+  CFTypeRef value = SecTaskCopyValueForEntitlement(task, name, NULL);
+  int32_t has = value != NULL && CFEqual(value, kCFBooleanTrue);
+  if (value != NULL)
+    CFRelease(value);
+  return has;
+}
+
+/* 1 unless the app is known to be without the hardened runtime */
+static int32_t is_hardened(void) {
+  SecCodeRef self = NULL;
+  CFDictionaryRef info = NULL;
+  uint32_t flags = kSecCodeSignatureRuntime;
+  if (SecCodeCopySelf(kSecCSDefaultFlags, &self) == errSecSuccess &&
+      SecCodeCopySigningInformation(self, kSecCSDefaultFlags, &info) ==
+          errSecSuccess) {
+    CFNumberRef value = CFDictionaryGetValue(info, kSecCodeInfoFlags);
+    if (value == NULL ||
+        !CFNumberGetValue(value, kCFNumberSInt32Type, &flags))
+      flags = kSecCodeSignatureRuntime;
+  }
+  if (info != NULL)
+    CFRelease(info);
+  if (self != NULL)
+    CFRelease(self);
+  return (flags & kSecCodeSignatureRuntime) != 0;
+}
+
+static void find_allowed(void) {
+  SecTaskRef task = SecTaskCreateFromSelf(NULL);
+  if (task != NULL) {
+    allowed =
+        has_entitlement(task, CFSTR("com.apple.security.cs.allow-jit")) ||
+        has_entitlement(task, CFSTR("com.apple.security.cs."
+                                    "allow-unsigned-executable-memory")) ||
+        has_entitlement(task, CFSTR("com.apple.security.cs."
+                                    "disable-executable-page-protection"));
+    CFRelease(task);
+  }
+  if (!allowed)
+    allowed = !is_hardened();
+}
+#endif
+
+/* The system can refuse, as some Linux security policies do. */
 void *jit_code_alloc(const JIT_BYTES *code, size_t *mapped) {
   size_t page = (size_t)getpagesize();
   size_t size = (code->size + page - 1) / page * page;
 #if defined(__APPLE__) && defined(__aarch64__)
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, find_allowed);
+  if (!allowed)
+    return NULL;
   void *memory = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,
                       MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
   if (memory == MAP_FAILED)

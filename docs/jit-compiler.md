@@ -1109,10 +1109,17 @@ that forbids code made at run time makes these fail. If any step fails, discard 
 and interpret, with no error
 to the user.
 
-An app using the hardened runtime needs `com.apple.security.cs.allow-jit`.
-`platform/osx/csound.entitlements` does not have it. When another app loads the
-library, that app's entitlements count, not Csound's. For now it runs from local
-builds, so leave the entitlement decision until after it.
+On macOS, an app that uses the hardened runtime needs
+`com.apple.security.cs.allow-jit`. Without it the JIT interprets. The code asks for the
+entitlement first, because `mmap` can succeed without it once the app has loaded a
+library that doesn't use the hardened runtime. macOS then ends the process when the
+code is written. `allow-unsigned-executable-memory` and
+`disable-executable-page-protection` also allow it.
+
+When another app loads the library, that app's entitlements count, not Csound's. For the
+`csound` command, CMake writes `csound.entitlements` in the build directory, with
+`allow-jit` only if `USE_JIT` is on, and the installer is signed with that file.
+The installer is built for arm64 and x86-64 at once, which `USE_JIT` does not support yet.
 
 ## Turning it on
 
@@ -1204,7 +1211,8 @@ if the speed target is missed after checking the generated loop against clang's.
 
 - `-ffast-math` lets the interpreter's rounding vary between builds. Do we want
   exact matching as a lasting promise, or only as a test for now?
-- Should released macOS builds carry the `allow-jit` entitlement?
+- How should the macOS installer, which has arm64 and x86-64 in one library, be built
+  with the JIT?
 
 ## Engine bugs found along the way
 

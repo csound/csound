@@ -659,6 +659,20 @@ if(BUILD_TESTS)
     gtest_discover_tests(json_udt_tests
         PROPERTIES LABELS "json-udt")
 
+    if(USE_JIT AND JIT_BACKEND STREQUAL "arm64" AND TARGET csound-bin)
+        # The hardened runtime with the entitlements that releases are signed
+        # with, and without allow-jit.
+        foreach(allowed IN ITEMS ON OFF)
+            add_test(NAME JitHardenedRuntime.allow_jit_${allowed}
+                COMMAND ${CMAKE_COMMAND}
+                    -DCSOUND=$<TARGET_FILE:csound-bin>
+                    -DENTITLEMENTS=${CMAKE_BINARY_DIR}/csound.entitlements
+                    -DALLOWED=${allowed}
+                    -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/jit-hardened-${allowed}
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/jit_hardened_test.cmake)
+        endforeach()
+    endif()
+
     set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/server_test_locks.cmake")
     message(STATUS "Building unit tests")
