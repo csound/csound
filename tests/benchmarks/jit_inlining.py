@@ -93,6 +93,76 @@ endop
 MIX_CALL = " as Mix as, ain, 0.25\n"
 MIX_LINE = " as = as*(1 - 0.25) + ain*0.25\n"
 
+# UDOs that call an opcode: one per block, and one with some audio arithmetic.
+SMOOTH = """
+opcode Smooth, k, kk
+ kin, kamt xin
+ ks portk kin, 0.01
+ xout ks*kamt + kin*0.1
+endop
+"""
+SMOOTH_CALL = " kc Smooth kc, 0.9\n"
+SMOOTH_LINE = " kp%d portk kc, 0.01\n kc = kp%d*0.9 + kc*0.1\n"
+TONE = """
+opcode Soft, a, ak
+ ain, kcf xin
+ af tone ain, kcf
+ xout af*0.8 + ain*0.1
+endop
+"""
+TONE_CALL = " as Soft as, 2000\n"
+TONE_LINE = " af%d tone as, 2000\n as = af%d*0.8 + as*0.1\n"
+
+# A comb filter for one sample, with its delay line in an array.
+COMB = """
+opcode Comb, k, kk
+ kin, kfb xin
+ kLine[] init 301
+ kat init 0
+ kout = kin + kLine[kat]*kfb
+ kLine[kat] = kout
+ kat = (kat + 1 < 301 ? kat + 1 : 0)
+ xout kout*0.5
+endop
+"""
+COMB_CALL = "  ks Comb ks, 0.5\n"
+COMB_LINE = """  ko = ks + kLine%d[kat%d]*0.5
+  kLine%d[kat%d] = ko
+  kat%d = (kat%d + 1 < 301 ? kat%d + 1 : 0)
+  ks = ko*0.5
+"""
+
+# Filters that go over the block themselves, with an opcode call between them.
+LOWPASS = """
+opcode Low, a, ak
+ ain, kc xin
+ aout init 0
+ kz1 init 0
+ kz2 init 0
+ kz3 init 0
+ kn = 0
+ while kn < ksmps do
+  kz1 = kz1 + kc*(ain[kn] - kz1)
+  kz2 = kz2 + kc*(kz1 - kz2)
+  kz3 = kz3 + kc*(kz2 - kz3)
+  aout[kn] = kz3
+  kn += 1
+ od
+ xout aout
+endop
+"""
+LOWPASS_CALL = " as Low as, kc\n as tone as, 9000\n"
+LOWPASS_LINE = """ kn = 0
+ while kn < ksmps do
+  kx%d = kx%d + kc*(as[kn] - kx%d)
+  ky%d = ky%d + kc*(kx%d - ky%d)
+  kz%d = kz%d + kc*(ky%d - kz%d)
+  as[kn] = kz%d
+  kn += 1
+ od
+ as tone as, 9000
+"""
+
 
 def numbered(line, count):
     return "".join(line.replace("%d", str(i)) for i in range(count))
@@ -132,11 +202,11 @@ endop
 """
 
 
-def block(body):
+def block(body, inits=""):
     return f"""
 opcode Test, a, ak
  ain, kc xin
- as = ain
+{inits} as = ain
 {body} xout as
 endop
 """
@@ -158,6 +228,18 @@ PIECES = {  # name: (with calls, written out)
     "1 solver": (SOLVE + loop("", SOLVE_CALL), loop("", SOLVE_LINE)),
     "10 mixes of blocks": (MIX + block(MIX_CALL * STAGES),
                            block(MIX_LINE * STAGES)),
+    "10 smoothers (portk)": (
+        SMOOTH + block(SMOOTH_CALL * STAGES + " as = as*kc\n"),
+        block(numbered(SMOOTH_LINE, STAGES) + " as = as*kc\n")),
+    "10 soft tones (tone)": (TONE + block(TONE_CALL * STAGES),
+                             block(numbered(TONE_LINE, STAGES))),
+    "4 combs in arrays": (
+        COMB + loop("", COMB_CALL * 4),
+        loop("".join(f" kLine{i}[] init 301\n kat{i} init 0\n"
+                     for i in range(4)), numbered(COMB_LINE, 4))),
+    "4 loops next to tone": (
+        LOWPASS + block(LOWPASS_CALL * 4),
+        block(numbered(LOWPASS_LINE, 4), states(["kx", "ky", "kz"], 4))),
 }
 
 
@@ -167,7 +249,13 @@ def main():
     parser.add_argument("--notes", type=int, nargs="+", default=[1, 8])
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--seconds", type=int, default=40)
+    parser.add_argument("--only", nargs="+", metavar="WORD",
+                        help="just the pieces with one of these in the name")
     args = parser.parse_args()
+    if args.only:
+        for name in list(PIECES):
+            if not any(word in name for word in args.only):
+                del PIECES[name]
     jit = ["--enable-jit"]
     inline = ["--enable-jit", "--enable-jit-udo-inline"]
     modes = [("interpreter", 0, []), ("JIT", 0, jit), ("JIT inline", 0, inline),

@@ -48,6 +48,9 @@ UDOs written out by hand:
 python3 tests/benchmarks/jit_inlining.py build/csound --notes 1 8
 ```
 
+Some of its UDOs call opcodes or use arrays. `--only tone combs` times just the pieces with one of
+these words in their name.
+
 ## Range for-in loops
 
 [`range_loop/`](range_loop/README.md) compares a for-in loop over a literal

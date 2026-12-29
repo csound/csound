@@ -2902,20 +2902,20 @@ static int32_t run_jit_loop(CSOUND *csound, UOPCODE *p,
   frame.end = (uint64_t)end;
   frame.spinStep = (uint64_t)csound->inchnls * sizeof(cs_float);
   jit = jit_inlined(jit, &frame);
-  int32_t status;
-  if (jit->calls || jit->arrays) {
-    OPCODE_EXECUTION execution;
+  const int32_t executes = jit->calls || jit->arrays;
+  OPCODE_EXECUTION execution;
+  if (executes) {
     opcode_execution_enter(csound, &execution, OPCODE_PERF, ip, NULL);
-    status = jit->fn(&frame);
-    opcode_execution_leave(&execution);
-  } else {
-    status = jit->fn(&frame);
+    frame.execution = &execution;
   }
+  int32_t status = jit->fn(&frame);
   uint64_t runs = (status == JIT_DONE ? frame.end : frame.sample + 1) -
                   (uint64_t)*sample;
   if (!jit->calls) /* otherwise it counts them itself */
     ip->kcounter += runs;
-  jit_count_inlined(jit, &frame, runs);
+  status = jit_end_inlined(jit, &frame, runs, status);
+  if (executes)
+    opcode_execution_leave(&execution);
   *sample = (int32_t)frame.sample;
   *error = frame.error;
   return status;
@@ -3294,7 +3294,7 @@ void useropcd_run_voices(CSOUND *csound, UOPCODE **calls, int32_t count,
     jit->voices[which](frames);
     for (int32_t i = 0; i < size; i++) {
       UOPCODE *p = calls[joined[from + i]];
-      jit_count_inlined(jit, &frames[i], CS_KSMPS);
+      jit_end_inlined(jit, &frames[i], CS_KSMPS, JIT_DONE);
       execution->instrument = p->h.insdshead;
       errors[joined[from + i]] =
         udo_finish_local_ksmps(csound, p, 0, 0, (int32_t)CS_KSMPS);
@@ -3660,6 +3660,66 @@ int32_t useropcd_pass_by_ref(CSOUND *csound, UOPCODE *p)
   return error > 0 ? error : OK;
 }
 
+#ifdef USE_JIT
+int32_t user_opcode_finish(CSOUND *csound, UOPCODE *p, INSDS *ip,
+                           int32_t error)
+{
+  OPDS *op = ip->pds;
+  INSDS *caller = p->h.insdshead;
+  const OPCODINFO *info = p->buf->opcode_info;
+  const int32_t byReference = p->h.perf == (SUBR)useropcd_pass_by_ref;
+
+  while (error == OK && p->ip != NULL && op != NULL &&
+         (op = op->nxtp) != NULL && ATOMIC_GET8(ip->actflg)) {
+    ip->pds = op;
+    error = op->perf(csound, op);
+    if (ip->pds != NULL)
+      op = ip->pds;
+  }
+  if (error > 0 || p->ip == NULL || !ATOMIC_GET8(ip->actflg))
+    goto endop;
+  if (byReference) {
+    if (p->copies == UDO_COPIES_UNKNOWN)
+      pbr_find_copies(p);
+    if ((p->copies & UDO_COPIES_OUTPUTS) &&
+        UNLIKELY(pbr_sync_pass_through_outputs(csound, p, ip, 0) != OK ||
+                 pbr_writeback_pass_through_inputs(csound, p, ip, 0) != OK))
+      return csound->PerfError(
+        csound, &p->h,
+        Str("pass-by-reference UDO value changed capacity during performance\n"));
+  } else {
+    const CS_VARIABLE *current = info->out_arg_pool->head;
+    if (UNLIKELY(udo_snapshot_outputs(csound, p, 0) != OK))
+      return csound->PerfError(csound, &p->h,
+                               Str("UDO output changed capacity during performance\n"));
+    for (int32_t i = 0; i < info->outchns; i++, current = current->next) {
+      if (current->varType == &CS_VAR_TYPE_I ||
+          current->varType == &CS_VAR_TYPE_b ||
+          current->subType == &CS_VAR_TYPE_I)
+        continue;
+      if (UNLIKELY(UDO_COPY_PERF_VALUE(csound, current, (void *)p->ar[i],
+                                       (void *)p->buf->iobufp_ptrs[i],
+                                       caller) != OK))
+        return csound->PerfError(
+          csound, &p->h,
+          Str("UDO output changed capacity during performance\n"));
+    }
+    udo_refresh_init_rate_outputs(p, 1);
+  }
+
+ endop:
+  if (p->ip == NULL) { /* the instrument is over: loop to last opds */
+    while (caller->pds != NULL && caller->pds->nxtp != NULL)
+      caller->pds = caller->pds->nxtp;
+  } else if (byReference) {
+    ip->pds = NULL;
+  } else {
+    ip->ksmps_offset = 0;
+    ip->ksmps_no_end = 0;
+  }
+  return error > 0 ? error : OK;
+}
+#endif
 
 /*
   This opcode sets the local ksmps for an instrument

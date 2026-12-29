@@ -117,6 +117,7 @@ static int32_t emit_shape(CSOUND *csound, JIR *ir, JIT_CODE *result,
   result->bases = ir->bases;
   result->baseCount = ir->baseCount;
   result->counterCount = ir->counterCount;
+  result->reaches = ir->reaches;
   ir->bindings = NULL;
   ir->bases = NULL;
   result->instructions = code.instructions;
@@ -277,9 +278,29 @@ static void inline_calls(CSOUND *csound, JIT_TEMPLATE *jit) {
   }
 }
 
+/* Give up inlined code with the body of a UDO that gives its outputs at init,
+   if that wasn't known when it was made. */
+static void retire_code(const JIT_STATE *state) {
+  for (const JIT_TEMPLATE *jit = state->all; jit != NULL; jit = jit->next)
+    for (int32_t i = 0; i < JIT_SHAPES; i++) {
+      JIT_CODE *code = jit->shapes[i].inlined;
+      for (int32_t j = 1; code != NULL && j < code->baseCount; j++)
+        if (code->bases[j].kind == JIT_BASE_CALL && !code->bases[j].gives)
+          for (const JIT_TEMPLATE *body = state->all; body != NULL;
+               body = body->next)
+            if (body->serial == code->bases[j].serial && body->gives)
+              code->retired = 1;
+    }
+}
+
 void jit_plan(CSOUND *csound, INSTRTXT *instr) {
   const JIT_STATE *state = jit_state(csound);
   JIT_COUNTS *counts;
+  int32_t gifts = 0;
+  for (INSTRTXT *at = instr; at != NULL; at = at->nxtinstxt)
+    gifts |= jit_ir_find_gifts(at);
+  if (gifts && state != NULL && state->inlining)
+    retire_code(state);
   for (INSTRTXT *at = instr; at != NULL; at = at->nxtinstxt)
     if (at->jit != NULL && !at->jit->planned) {
       at->jit->planned = 1;
@@ -388,6 +409,8 @@ static int32_t call_fits(const JIT_BASE *base, UOPCODE *call) {
 const JIT_CODE *jit_find_inlined(const JIT_CODE *code, JIT_FRAME *frame) {
   const JIT_CODE *inlined = code->inlined;
   int32_t known = 1;
+  if (inlined->retired)
+    return code;
   char **bases = frame->bases;
   bases[0] = (char *)frame->lclbas;
   for (int32_t i = 1; i < inlined->baseCount; i++) {
@@ -430,14 +453,99 @@ const JIT_CODE *jit_find_inlined(const JIT_CODE *code, JIT_FRAME *frame) {
   }
   for (int32_t i = 0; i < inlined->counterCount; i++)
     frame->counts[i] = FL(0.0);
+  if (inlined->reaches) {
+    frame->code = inlined;
+    frame->execution = opcode_execution_current();
+  }
   return inlined;
+}
+
+/* The call to the UDO that has this base. */
+static UOPCODE *call_of(const JIT_FRAME *frame, int64_t base) {
+  const JIT_BASE *at = &frame->code->bases[base];
+  return (UOPCODE *)(frame->bases[at->from] + at->offset);
+}
+
+/* What useropcd_pass_by_copy and useropcd_pass_by_ref do before the body. */
+static void enter_body(JIT_FRAME *frame, int64_t base) {
+  UOPCODE *call = call_of(frame, base);
+  INSDS *caller = call->h.insdshead, *ip = call->ip;
+  caller->pds = &call->h;
+  ip->relesing = caller->relesing;
+  ip->spin = caller->spin;
+  ip->spout = caller->spout;
+  ip->ksmps_offset = caller->ksmps_offset;
+  ip->ksmps_no_end = caller->ksmps_no_end;
+  frame->execution->instrument = ip;
+  frame->call = base;
+}
+
+/* And after it */
+static void leave_body(JIT_FRAME *frame, int64_t base) {
+  UOPCODE *call = call_of(frame, base);
+  if (frame->code->bases[base].byReference) {
+    call->ip->pds = NULL;
+  } else {
+    call->ip->ksmps_offset = 0;
+    call->ip->ksmps_no_end = 0;
+  }
+  frame->execution->instrument = call->h.insdshead;
+  frame->call = frame->code->bases[base].from;
+}
+
+void jit_enter(JIT_FRAME *frame, int64_t base) {
+  enter_body(frame, base);
+  call_of(frame, base)->ip->kcounter++;
+}
+
+int32_t jit_leave(JIT_FRAME *frame, int64_t base) {
+  UOPCODE *call = call_of(frame, base);
+  const INSDS *caller = call->h.insdshead;
+  leave_body(frame, base);
+  const UOPCODE *outer =
+      frame->call != 0 ? call_of(frame, frame->call) : frame->udo;
+  return (outer != NULL && outer->ip == NULL) || caller->pds != &call->h ||
+         !ATOMIC_GET8(caller->actflg);
+}
+
+/* Enter the bodies that lead to this one, from the innermost that is entered
+   already. */
+static void enter_bodies(JIT_FRAME *frame, int64_t base, int64_t entered) {
+  if (base != entered) {
+    enter_bodies(frame, frame->code->bases[base].from, entered);
+    enter_body(frame, base);
+  }
+}
+
+int32_t jit_fall_back(JIT_FRAME *frame, int64_t base, int64_t offset) {
+  OPDS *op = (OPDS *)(frame->bases[base] + offset);
+  const int64_t entered = frame->call;
+  enter_bodies(frame, base, entered);
+  op->insdshead->pds = op;
+  frame->error = op->perf(frame->csound, op);
+  while (frame->error == OK && frame->call != entered)
+    leave_body(frame, frame->call);
+  return frame->error;
+}
+
+int32_t jit_finish_bodies(JIT_FRAME *frame, int32_t status) {
+  int32_t error = status == JIT_ERROR ? frame->error : OK;
+  while (frame->call != 0) {
+    UOPCODE *call = call_of(frame, frame->call);
+    error = user_opcode_finish(frame->csound, call,
+                               frame->execution->instrument, error);
+    frame->execution->instrument = call->h.insdshead;
+    frame->call = frame->code->bases[frame->call].from;
+  }
+  frame->error = error;
+  return error != OK ? JIT_ERROR : JIT_RESUME;
 }
 
 void jit_add_counts(const JIT_CODE *code, const JIT_FRAME *frame,
                     uint64_t runs) {
   for (int32_t i = 1; i < code->baseCount; i++) {
     const JIT_BASE *base = &code->bases[i];
-    if (base->kind != JIT_BASE_CALL)
+    if (base->kind != JIT_BASE_CALL || base->enters)
       continue;
     INSDS *ip = ((UOPCODE *)(frame->bases[base->from] + base->offset))->ip;
     if (ip != NULL)
@@ -463,7 +571,7 @@ int32_t jit_run(CSOUND *csound, const JIT_CODE *code, UOPCODE *udo,
   if ((uint64_t)ip->ksmps_offset + ip->ksmps_no_end < size)
     code = jit_inlined(code, &frame);
   int32_t status = code->fn(&frame);
-  jit_count_inlined(code, &frame, 1);
+  status = jit_end_inlined(code, &frame, 1, status);
   *next = status == JIT_RESUME && (udo == NULL || udo->ip != NULL) &&
                   ip->pds != NULL
               ? ip->pds->nxtp : NULL;
@@ -496,7 +604,7 @@ int32_t jit_instr_run(CSOUND *csound, INSDS *ip, int32_t cycles,
   ip->kcounter--; /* the code counts a cycle as it begins */
   int32_t status = code->fn(&frame);
   more = status == JIT_DONE ? frame.end - 1 : frame.sample;
-  jit_count_inlined(code, &frame, more + 1);
+  status = jit_end_inlined(code, &frame, more + 1, status);
   ip->kcounter = kcounter + more;
   ip->spin = spin + more * (uint64_t)csound->inchnls;
   ip->spout = spout + more;

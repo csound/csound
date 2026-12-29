@@ -440,7 +440,7 @@ std::vector<uint8_t> trashEverything() {
 using Caller = int32_t (*)(JIT_FRAME *, JIT_FN, Registers *);
 Caller caller;
 size_t callerSize;
-JIT_FN called[JIT_SHAPES];
+JIT_FN called[2 * JIT_SHAPES]; // of the UDO, and then of the instrument
 int calls, walks, savedFp;
 template <int shape> int32_t checked(JIT_FRAME *frame) {
     Registers after{};
@@ -491,7 +491,7 @@ void walk() {
 #endif
 }
 
-std::vector<double> perform(const std::string &orchestra, bool jit, const Memory &trash) {
+std::vector<double> perform(const std::string &orchestra, bool jit, bool inlined, const Memory &trash) {
     std::unique_ptr<CSOUND, decltype(&csoundDestroy)> cs(
         csoundCreate(nullptr, nullptr), csoundDestroy);
     // warnings of division by zero also come from inside a call
@@ -499,7 +499,7 @@ std::vector<double> perform(const std::string &orchestra, bool jit, const Memory
         if (caller && strstr(format, "ivision by zero") != nullptr) walk();
     });
     csoundSetOption(cs.get(), "-n -d -m4");
-    if (jit) csoundSetOption(cs.get(), "--enable-jit");
+    if (jit) csoundSetOption(cs.get(), inlined ? "--enable-jit-udo-inline" : "--enable-jit");
     struct Op { OPDS h; cs_float *result, *in; };
     csoundAppendOpcode(cs.get(), "trash", sizeof(OPDS), 0, "", "", nullptr,
                        reinterpret_cast<SUBR>(trash.code), nullptr);
@@ -517,10 +517,16 @@ std::vector<double> perform(const std::string &orchestra, bool jit, const Memory
             if (!strcmp(info->name, "Test")) code = info->ip->jit;
         EXPECT_NE(nullptr, code);
         if (code == nullptr) return {};
-        const JIT_FN checks[] = {checked<0>, checked<1>, checked<2>};
-        for (int i = 0; i < JIT_SHAPES; ++i) {
-            called[i] = code->shapes[i].fn;
-            if (called[i]) code->shapes[i].fn = checks[i];
+        const JIT_FN checks[] = {checked<0>, checked<1>, checked<2>, checked<3>, checked<4>, checked<5>};
+        static_assert(std::size(checks) == std::size(called));
+        // the UDO can be in the code of the instrument too
+        for (int i = 0; i < (inlined ? 2 : 1) * JIT_SHAPES; ++i) {
+            JIT_TEMPLATE *from = i < JIT_SHAPES ? code : cs->engineState.instrtxtp[1]->jit;
+            if (from == nullptr) continue;
+            JIT_CODE *shape = &from->shapes[i % JIT_SHAPES];
+            if (inlined) shape = shape->inlined;
+            called[i] = shape ? shape->fn : nullptr;
+            if (called[i]) shape->fn = checks[i];
         }
     }
     csoundEventString(cs.get(), "i1 0 1", 0);
@@ -529,7 +535,7 @@ std::vector<double> perform(const std::string &orchestra, bool jit, const Memory
     for (int block = 0; block < 10 && csoundPerformKsmps(cs.get()) == 0; ++block)
         output.insert(output.end(), csoundGetSpout(cs.get()), csoundGetSpout(cs.get()) + 16);
 #ifdef _WIN32
-    const std::vector<JIT_FN> gone(called, called + JIT_SHAPES);
+    const std::vector<JIT_FN> gone(std::begin(called), std::end(called));
     cs.reset();
     DWORD64 base;
     for (JIT_FN fn : gone)
@@ -547,10 +553,12 @@ TEST(JitX64, CallsKeepRegistersAndCanBeUndone) {
     callerSize = code.size();
     int fewest = 99, most = 0;
     for (const char *local : {"", " setksmps 1\n"})
-        for (const char *call : {"", " kw walk kx\n trash\n kt = kt + kw\n"})
+        for (const char *call : {"", " kw walk kx\n trash\n kt = kt + kw\n",
+                                 " kw Inner kx\n kt = kt + kw\n"}) // these calls, inlined
             for (int count : {1, 2, 5, 9, 14, 30}) {
                 SCOPED_TRACE(std::string(local) + call + std::to_string(count));
-                std::string udo = "sr = 48000\nksmps = 16\n0dbfs = 1\nopcode Test,a,ak\n" +
+                std::string udo = "sr = 48000\nksmps = 16\n0dbfs = 1\nopcode Inner,k,k\n kx xin\n"
+                                  " kw walk kx\n trash\n xout kw\nendop\nopcode Test,a,ak\n" +
                                   std::string(local) + " ain,kx xin\n kin = k(ain)\n kt = " +
                                   (count % 2 ? "0.1" : "frac(kx * 3)") + "\n"; // needs one more register
                 std::string sum = " ksum = kt";
@@ -566,9 +574,9 @@ TEST(JitX64, CallsKeepRegistersAndCanBeUndone) {
                 calls = walks = 0;
                 const Caller used = caller;
                 caller = nullptr; // no walk from the interpreter
-                const auto expected = perform(udo, false, trash);
+                const auto expected = perform(udo, false, false, trash);
                 caller = used;
-                const auto actual = perform(udo, true, trash);
+                const auto actual = perform(udo, true, strstr(call, "Inner") != nullptr, trash);
                 ASSERT_EQ(160u, expected.size());
                 EXPECT_EQ(0, memcmp(expected.data(), actual.data(), expected.size() * sizeof(double)));
                 EXPECT_GT(calls, 0);

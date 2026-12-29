@@ -174,6 +174,11 @@ void csound_publish_latest_udos(CSOUND *);
 int32_t user_opcode_can_inline(UOPCODE *, int32_t byReference,
                                int32_t copiesInputs);
 
+/* Finish such a call, which compiled code began and left after the opcode at
+   ip->pds had returned error. ip is the instance that runs the body, which the
+   call may have lost. Returns what the call returns. */
+int32_t user_opcode_finish(CSOUND *, UOPCODE *, INSDS *ip, int32_t error);
+
 /* Storage a pass-by-ref UDO argument was rewired onto (a caller argument or
    output work buffer), or NULL for an ordinary local or a pass-by-copy call.
    The returned pointer is borrowed and only valid while the instance is

@@ -48,6 +48,10 @@ typedef enum {
   JIR_LOAD_INPUT,                      /* dst = sample of argument */
   JIR_STORE_OUTPUT,                    /* sample of argument = a */
   JIR_CALL,                            /* run the opcode at offset arg */
+  /* Around the inlined body with base arg, if it calls opcodes: what the engine
+     does before the body, and after it if nothing stopped it. JIR_CALL and
+     JIR_LEAVE can end the code for the interpreter to go on. */
+  JIR_ENTER, JIR_LEAVE,
   /* Array opcodes, at offset arg. Each has inline code for the usual case, and
      otherwise calls the opcode, which can fail but not jump. */
   JIR_ARRAY_GET,                       /* dst = element */
@@ -120,7 +124,8 @@ typedef struct {
   JIR_RATE rate;
   int32_t dst, a, b; /* values, or -1 */
   int32_t arg;       /* argument index, label number, function number, or
-                        offset of an opcode from lclbas in bytes */
+                        offset of an opcode from base in bytes */
+  int32_t base;      /* of the body that the op belongs to */
   /* The indexes of an array op: b then c, or if fixed is not -1 a constant */
   int32_t c;
   int32_t dimensions;
@@ -146,6 +151,7 @@ typedef struct {
   int32_t outside;     /* so does an opcode that this code leaves out */
   int32_t written;     /* an opcode other than xin can write it */
   int32_t initial;     /* the init pass can read it */
+  int32_t reached;     /* an opcode that inline code can fall back on names it */
   /* In an inlined body, value can be the caller's. The pointer to it is then
      that of the binding leader, unless that is -1 and the variable is unused
      but still what the pointer leads to. */
@@ -153,12 +159,17 @@ typedef struct {
 } JIR_NAME;
 
 /* What one attempt at inlining tells the next. */
-enum { JIR_MAX_SKIPPED = 32 };
+enum { JIR_MAX_SKIPPED = 64 };
 typedef struct {
   const TEXT *skipped[JIR_MAX_SKIPPED]; /* calls to leave alone */
   int32_t skippedCount;
   const TEXT *culprit; /* the call that the last attempt failed at */
+  const INSTRTXT *callers[JIR_MAX_SKIPPED]; /* bodies that call opcodes, */
+  int32_t callerCount;    /* although one could think that they don't, */
+  const INSTRTXT *caller; /* and what the last attempt found to be one */
   int32_t done;        /* how many it has inlined */
+  int32_t again;       /* it knows now that some are best left alone */
+  const TEXT *calls[JIT_MAX_BASES + 1]; /* those, by their base */
 } JIR_INLINING;
 
 typedef struct {
@@ -171,6 +182,7 @@ typedef struct {
   int32_t depth;       /* how many calls the body is inside */
   int32_t base;        /* where its own variables are */
   int32_t firstLabel;
+  int32_t enters;      /* it is between JIR_ENTER and JIR_LEAVE */
   const INSTRTXT *bodies[8]; /* the ones it is inside, by depth */
   JIT_BASE *bases;     /* the first is not used */
   int32_t baseCount, baseSpace;
@@ -184,6 +196,7 @@ typedef struct {
   int32_t labelCount;
   int32_t calls;     /* number of JIR_CALL */
   int32_t arrays;    /* number of ops that can fail */
+  int32_t reaches;   /* an inlined body can call an opcode */
   int32_t reinit;    /* a call can rerun the init pass of this instance */
   int32_t sharedWrites; /* a shared variable is written */
   JIR_AUDIO_OP pending[JIR_MAX_FUSED]; /* audio ops that will share a loop */
@@ -205,6 +218,9 @@ int32_t jit_ir_build_part(CSOUND *csound, JIR *ir, INSTRTXT *instr,
    that can be done. Repeats itself without the calls that don't work out. */
 int32_t jit_ir_build_inlined(CSOUND *csound, JIR *ir, INSTRTXT *instr,
                              int32_t shape);
+/* Set gives in the templates of UDOs that this instrument calls like that.
+   Returns 1 if any of these did not have it. */
+int32_t jit_ir_find_gifts(const INSTRTXT *instr);
 /* Turn a sample loop without calls into one that several voices can run in
    step, by writing under masks in place of branches. Like jit_ir_build. */
 int32_t jit_ir_mask(CSOUND *csound, JIR *ir);
@@ -231,6 +247,14 @@ static inline uintptr_t jit_function_address(int32_t number) {
    this many voices. */
 void jit_warn_zero_divisor(CSOUND *csound, int64_t voices);
 
+/* What JIR_ENTER and JIR_LEAVE call. The second returns whether the caller of
+   the body, or its own caller, has stopped or moved on. */
+void jit_enter(JIT_FRAME *frame, int64_t base);
+int32_t jit_leave(JIT_FRAME *frame, int64_t base);
+/* Run the opcode at this offset in an inlined body, for an op that can fail.
+   Sets the error of the frame and returns it. */
+int32_t jit_fall_back(JIT_FRAME *frame, int64_t base, int64_t offset);
+
 /* What the backends know of the opcode structs that array ops stand for. */
 static inline int32_t jit_ir_array_reads(JIR_OP op) {
   return op == JIR_ARRAY_GET || op == JIR_ARRAY_GET_BLOCK;
@@ -238,6 +262,10 @@ static inline int32_t jit_ir_array_reads(JIR_OP op) {
 /* Those, and the others that call their opcode in a rare case. */
 static inline int32_t jit_ir_can_fail(const JIR_INSTR *in) {
   return in->op >= JIR_ARRAY_GET && in->op <= JIR_CHECK_POWER;
+}
+/* Whether the code can end after this op for the interpreter to go on. */
+static inline int32_t jit_ir_can_stop(const JIR_INSTR *in) {
+  return in->op == JIR_CALL || in->op == JIR_LEAVE;
 }
 static inline int32_t jit_ir_array_slot(JIR_OP op) {
   return (int32_t)(jit_ir_array_reads(op) ? offsetof(ARRAY_GET, arrayDat)

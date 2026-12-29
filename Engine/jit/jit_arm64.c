@@ -44,21 +44,36 @@ static const uint8_t general_order[GENERAL_REGS] = {5, 6,  7,  8,  9,
 static const JIT_REGISTERS registers = {
     fp_order, FP_REGS, SAVED_FP_REGS, general_order, GENERAL_REGS};
 
-/* Load the pointer that is offset bytes from lclbas. */
-static void put_slot(CODE *out, int32_t reg, int32_t offset) {
+/* Load one of the frame's bases. */
+static void put_base(CODE *out, int32_t reg, int32_t number) {
+  put(out, A64_LDR_X(reg, FRAME - out->shift,
+                     (int32_t)offsetof(JIT_FRAME, bases) + number * 8));
+}
+
+/* reg = from + offset, by way of reg */
+static void put_offset(CODE *out, int32_t reg, int32_t from, int32_t offset) {
+  if (offset >= 4096)
+    put(out, A64_ADD_IMM_LSL12(reg, from, offset >> 12));
+  if (offset % 4096 != 0 || offset == 0)
+    put(out, A64_ADD_IMM(reg, offset >= 4096 ? reg : from, offset % 4096));
+}
+
+/* Load the pointer that is offset bytes from lclbas, or from another base. */
+static void put_slot(CODE *out, int32_t reg, int32_t number, int32_t offset) {
   int32_t base = LOCALS - out->shift;
-  if (offset <= 4095 * 8) {
+  if (number > 0) {
+    put_base(out, reg, number);
+    if (offset > 4095 * 8) {
+      put_offset(out, reg, reg, offset);
+      offset = 0;
+    }
+    put(out, A64_LDR_X(reg, reg, offset));
+  } else if (offset <= 4095 * 8) {
     put(out, A64_LDR_X(reg, base, offset));
   } else {
     put_number(out, reg, (uint32_t)offset);
     put(out, A64_LDR_X_X(reg, base, reg));
   }
-}
-
-/* Load one of the frame's bases. */
-static void put_base(CODE *out, int32_t reg, int32_t number) {
-  put(out, A64_LDR_X(reg, FRAME - out->shift,
-                     (int32_t)offsetof(JIT_FRAME, bases) + number * 8));
 }
 
 /* The address of a value's memory. */
@@ -71,7 +86,7 @@ static void put_address(CODE *out, int32_t reg, const JIR_VALUE *value) {
     if (value->offset % 4096 != 0)
       put(out, A64_ADD_IMM(reg, reg, value->offset % 4096));
   } else if (value->slot >= 0) {
-    put_slot(out, reg, value->slot);
+    put_slot(out, reg, 0, value->slot);
   } else if (value->offset < 4096) {
     put(out, A64_ADD_IMM(reg, base, value->offset));
   } else {
@@ -92,7 +107,7 @@ static void put_local(CODE *out, const JIR_VALUE *value, int32_t t,
     put_base(out, index, value->base); /* the offset is within reach */
     base = index;
   } else if (value->slot >= 0) {
-    put_slot(out, index, value->slot);
+    put_slot(out, index, 0, value->slot);
     base = index;
     off = 0;
   }
@@ -194,6 +209,29 @@ static void put_saves(CODE *out, int32_t fp, int32_t restore) {
                      : A64_STP_D(8 + r, 9 + r, STACK, base + r * 8));
   if (restore)
     put(out, A64_ADD_IMM(STACK, STACK, size));
+}
+
+/* The same as put_call for an opcode of an inlined body. */
+static void put_inner_call(CODE *out, const JIR_INSTR *in) {
+  const JIT_BASE *body = &out->ir->bases[in->base];
+  put_base(out, SCRATCH_X, in->base);
+  put_offset(out, OPCODE, SCRATCH_X, in->arg);
+  put(out, A64_LDR_X(SCRATCH_Y, OPCODE, offsetof(OPDS, insdshead)));
+  put(out, A64_STR_X(OPCODE, SCRATCH_Y, offsetof(INSDS, pds)));
+  put(out, A64_LDR_X(SCRATCH_X, OPCODE, offsetof(OPDS, perf)));
+  put(out, A64_MOV_X(0, ENGINE));
+  put(out, A64_MOV_X(1, OPCODE));
+  put(out, A64_BLR(SCRATCH_X));
+  put_to(out, A64_CBNZ_W(0, 0), jit_error_exit(out->ir));
+  put_slot(out, SCRATCH_X, body->from,
+           body->offset + (int32_t)offsetof(UOPCODE, ip));
+  put_to(out, A64_CBZ_X(SCRATCH_X, 0), jit_resume_exit(out->ir));
+  put(out, A64_LDR_X(SCRATCH_X, SCRATCH_X, offsetof(INSDS, pds)));
+  put(out, A64_CMP_X(SCRATCH_X, OPCODE));
+  put_to(out, A64_B_COND(A64_NE, 0), jit_resume_exit(out->ir));
+  put(out, A64_LDR_X(SCRATCH_X, OPCODE, offsetof(OPDS, insdshead)));
+  put(out, A64_LDRB_W(SCRATCH_X, SCRATCH_X, offsetof(INSDS, actflg)));
+  put_to(out, A64_CBZ_W(SCRATCH_X, 0), jit_resume_exit(out->ir));
 }
 
 /* What the interpreter does around each opcode. */
@@ -459,7 +497,7 @@ static void put_array(CODE *out, int32_t i) {
   int32_t b = operand(out, in->b, SCRATCH_B, SCRATCH_X);
   int32_t c = operand(out, in->c, SCRATCH_D, SCRATCH_X);
   int32_t d = result != NULL && result->reg >= 0 ? result->reg : SCRATCH_A;
-  put_slot(out, array, slot);
+  put_slot(out, array, in->base, slot);
   put(out, A64_LDR_W(SCRATCH_X, array, offsetof(ARRAYDAT, dimensions)));
   if (in->op == JIR_ARRAY_LENGTH) {
     put(out, A64_CMP_W_IMM(SCRATCH_X, in->fixed[0]));
@@ -496,7 +534,7 @@ static void put_array(CODE *out, int32_t i) {
       put(out, A64_MUL_X(SCRATCH_Y, SCRATCH_Y, SCRATCH_X));
       put_index(out, i, array, in->fixed[1], c);
       put(out, A64_ADD_X(SCRATCH_Y, SCRATCH_Y, array));
-      put_slot(out, array, slot);
+      put_slot(out, array, in->base, slot);
     }
     put(out, A64_LDR_X(SCRATCH_X, array, offsetof(ARRAYDAT, allocated)));
     if (blocks) { /* its end, in bytes, must be within that */
@@ -506,17 +544,17 @@ static void put_array(CODE *out, int32_t i) {
       put(out, A64_MUL_X(SCRATCH_Y, SCRATCH_Y, array));
       put(out, A64_CMP_X(SCRATCH_X, SCRATCH_Y));
       put_unusual(out, A64_LO, i);
-      put_slot(out, array, slot);
+      put_slot(out, array, in->base, slot);
       put(out, A64_LDR_X(SCRATCH_X, array, offsetof(ARRAYDAT, data)));
       put_to(out, A64_CBZ_X(SCRATCH_X, 0), jit_rare_label(out->ir, i));
       put(out, A64_ADD_X(SCRATCH_X, SCRATCH_X, SCRATCH_Y));
       put(out, A64_LDR_X(SCRATCH_Y, frame, offsetof(JIT_FRAME, blockBytes)));
       put(out, A64_SUB_X(SCRATCH_X, SCRATCH_X, SCRATCH_Y));
       if (in->op == JIR_ARRAY_GET_BLOCK) {
-        put_slot(out, array, in->arg + (int32_t)offsetof(ARRAY_GET, out));
+        put_slot(out, array, in->base, in->arg + (int32_t)offsetof(ARRAY_GET, out));
         put_copy(out, array, SCRATCH_X);
       } else {
-        put_slot(out, array, in->arg + (int32_t)offsetof(ARRAY_SET, value));
+        put_slot(out, array, in->base, in->arg + (int32_t)offsetof(ARRAY_SET, value));
         put_copy(out, SCRATCH_X, array);
       }
     } else {
@@ -575,6 +613,20 @@ static void put_opcode(CODE *out, int32_t i, REGISTERS live) {
       put_local(out, value, value->reg, 1);
   }
   put_registers(out, live, 0, 0, 0);
+  if (in->base > 0) {
+    put(out, A64_MOV_X(0, frame));
+    put_number(out, 1, (uint32_t)in->base);
+    put_number(out, 2, (uint32_t)in->arg);
+    put_function(out, (uintptr_t)jit_fall_back);
+    put(out, A64_MOV_X(SCRATCH_X, 0));
+    put_registers(out, live, 0, 0, 1);
+    if (size > 0)
+      put(out, A64_ADD_IMM(STACK, STACK, size));
+    put_to(out, A64_CBNZ_W(SCRATCH_X, 0), jit_failed_exit(out->ir));
+    if (in->dst >= 0 && out->ir->values[in->dst].reg >= 0)
+      put_load(out, in->dst, out->ir->values[in->dst].reg);
+    return;
+  }
   if (in->arg < 4096) {
     put(out, A64_ADD_IMM(SCRATCH_Y, LOCALS - out->shift, in->arg));
   } else {
@@ -677,7 +729,19 @@ static void put_operation(CODE *out, int32_t i, const int32_t *pointers) {
     put(out, A64_STR_D_LSL3(a, audio(out, pointers[i], in->arg),
                             SAMPLE - out->shift));
     break;
-  case JIR_CALL: put_call(out, in->arg); break;
+  case JIR_CALL:
+    if (in->base > 0) put_inner_call(out, in);
+    else put_call(out, in->arg);
+    break;
+  case JIR_ENTER:
+  case JIR_LEAVE:
+    put(out, A64_MOV_X(0, FRAME));
+    put_number(out, 1, (uint32_t)in->arg);
+    put_function(out, in->op == JIR_ENTER ? (uintptr_t)jit_enter
+                                          : (uintptr_t)jit_leave);
+    if (in->op == JIR_LEAVE)
+      put_to(out, A64_CBNZ_W(0, 0), jit_resume_exit(ir));
+    break;
   case JIR_SPLAT: put(out, A64_DUP_2D(d, a)); break;
   case JIR_CLEAR_EDGES:
     put_clear_edges(out, &ir->values[in->arg]);

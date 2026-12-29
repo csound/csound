@@ -268,12 +268,16 @@ UDOs written out by hand. The Mac is an Apple M3 Pro and the PC an Intel N100.
 
 | On arm64 | Interpreter | Compiled | Inlined | By hand |
 | --- | ---: | ---: | ---: | ---: |
-| 10 one-pole filters, in a loop over the samples | 223.9 | 177.8 | 7.2 | 6.9 |
-| The same, in new-style UDOs | 358.2 | 223.2 | 8.4 | 6.3 |
-| 10 one-pole filters, with `setksmps 1` | 220.2 | 180.0 | 6.5 | 6.0 |
-| 10 filter sections, in a loop | 496.1 | 197.1 | 16.2 | 15.5 |
-| 1 solver, in a loop | 218.9 | 27.8 | 6.9 | 6.6 |
-| 10 mixes of audio blocks | 12.8 | 9.2 | 3.7 | 2.3 |
+| 10 one-pole filters, in a loop over the samples | 221.7 | 172.7 | 7.3 | 6.9 |
+| The same, in new-style UDOs | 370.7 | 229.1 | 9.2 | 6.8 |
+| 10 one-pole filters, with `setksmps 1` | 213.7 | 176.3 | 7.5 | 7.0 |
+| 10 filter sections, in a loop | 517.4 | 192.2 | 18.2 | 17.2 |
+| 1 solver, in a loop | 230.9 | 27.0 | 6.7 | 6.9 |
+| 10 mixes of audio blocks | 12.0 | 8.7 | 3.4 | 1.9 |
+| 10 smoothers that call `portk`, once per block | 4.2 | 4.0 | 2.6 | 2.3 |
+| 10 filters that call `tone` | 31.2 | 27.8 | 25.2 | 18.4 |
+| 4 comb filters with their delay in an array | 256.5 | 79.7 | 10.5 | 10.5 |
+| 4 filters with a loop of their own, next to `tone` | 229.7 | 21.1 | 20.8 | 22.1 |
 
 | On x86-64 | Interpreter | Compiled | Inlined | By hand |
 | --- | ---: | ---: | ---: | ---: |
@@ -284,6 +288,10 @@ UDOs written out by hand. The Mac is an Apple M3 Pro and the PC an Intel N100.
 | 1 solver, in a loop | 262.6 | 70.3 | 19.6 | 20.0 |
 | 10 mixes of audio blocks | 36.0 | 28.1 | 10.7 | 2.6 |
 
+The four last rows on arm64 have UDOs that call opcodes, use arrays or loop over single
+samples. On x86-64 the comb filters went from 448.0 in the interpreter to 22.9 inlined. The
+filters with a loop of their own stay calls, as explained in "Compiling UDOs into their callers".
+
 These are made to show the cost of calls. Of 18 UDOs from the libsyi library, measured on
 arm64, two spend much of their time in calls. An equaliser that makes ten calls for each sample went from 285
 compiled to 93 inlined, and a wavefolder from 66 to 36. The others stayed the same.
@@ -292,6 +300,9 @@ compiled to 93 inlined, and a wavefolder from 66 to 36. The others stayed the sa
 
 Output is bit-identical to the interpreter in every test, including 2,000 random
 UDOs, 800 random instruments and 400 random UDOs played by 2 to 15 notes.
+With `--enable-jit-udo-inline`, about 23,000 random programs were compared on arm64, and 2,108
+test files with audio gave the same samples. None differed, and 17 vary by themselves.
+
 Rendering the command-line test files with the option off and on also gives the
 same samples: 1,322 files with audio, and none that differ. 15 more could not be
 compared, because the interpreter's own output varies from run to run, and 5 ran
@@ -318,7 +329,7 @@ small. They are not requirements of the design.
 | Notes only share calls to UDOs with `setksmps 1` that call no opcodes | Larger blocks and more opcodes, if it pays (see "Batching at other block sizes") |
 | Notes run one by one with `-j` | Groups for each thread |
 | Notes run one by one through code that uses arrays | Together, like the rest |
-| UDOs that call opcodes or use arrays stay calls in the code that uses them, with `--enable-jit-udo-inline` | Inlined |
+| UDOs that take arrays or strings stay calls in the code that uses them, with `--enable-jit-udo-inline` | Inlined |
 | On x86-64, notes run one by one | Together, as on arm64 |
 | arm64 macOS, x86-64 Linux and Windows | Other platforms through new backends |
 
@@ -777,17 +788,44 @@ other arguments are copied. Audio by copy brings along the samples outside the n
 **What the init pass can see.** It reads some variables that nothing has set yet in this
 note. They still have what the last note with the same instance left there. Those are
 always written to memory. Other variables of an inlined body need not be, if each block
-sets them before it reads them.
+sets them before it reads them. An instrument that is compiled later can call a UDO in a way
+that needs more of its variables. Then the inlined code that left them out isn't used any more.
 
 **Looking at variables.** A variable that nothing else reads isn't written to memory. So a host
 that lists a UDO's variables without turning the debugger on can see old values. With the
 debugger on, the interpreter runs and they are current.
 
-**What stays a call.** UDOs with opcode calls or arrays in their body, single audio
-samples, powers that could be 0 to the power 0, a sample rate or block size of their own
-(`setksmps 1` is fine if the caller also runs one sample at a time), nothing to do during
-performance, or a call to themselves. Also new-style UDOs that change an argument
-which is a constant.
+**Opcodes in the body.** An opcode that has no inline code is called, and finds the engine
+as if the interpreter had called the UDO. So two small C functions run around such a body.
+`jit_enter` hands the caller's place in the block to the UDO's instance, moves its clock on
+and makes it the current instance. `jit_leave` puts the caller's back. A body that calls nothing needs neither.
+Its clock moves on later, for the whole block at once.
+
+After each call, the code checks for an error, and whether the note was stopped or the opcode
+jumped, as it does outside of bodies. Arrays, single samples and powers have their usual inline
+code, and call their opcode in the unusual cases, which enters the bodies only for that call.
+
+**Ending in the middle.** If an opcode stops the note or leaves out the rest of the body, the
+compiled code is left there and then. The interpreter finishes each body, from the innermost
+out, and then the UDO or instrument around them. For that, everything it can read must be in
+memory at each call. This includes what `xout` names, since a body that ends early still
+hands on its outputs, as they were in the block before.
+
+**What stays a call.** UDOs with array or string arguments, opcodes that jump to a label by
+themselves (`timout`, `loop_lt`), `reinit`, a sample rate or block size of their own
+(`setksmps 1` is fine if the caller also runs one sample at a time), or nothing to do during
+performance. Also new-style UDOs that change an argument which is a constant. A UDO that calls
+itself is inlined once, with a call in its body. Code that has a `reinit` of its own inlines
+nothing, as that can set up its calls anew.
+
+**What is faster as a call.** Two kinds of UDOs are left alone for speed:
+
+- One that goes over single samples in a loop and calls nothing, if the code around it calls
+  opcodes. Each of those calls takes registers away, which the loop needs. The UDO on its own
+  has them all, and is called only once per block.
+- One that calls opcodes and is behind a condition, in code for blocks of one sample. The check
+  at the start of the block includes calls that then don't run. That made a piece with many
+  such UDOs 15% slower than without inlining, and leaving them out makes it 12% faster.
 
 ## Calling C functions
 
@@ -1078,8 +1116,9 @@ many. That is the most that running together could gain. Notes are not counted w
     that go back and forth between it and the plain code in each block. Calls with one
     variable twice, notes that use an instance again, redefinition, init passes that skip
     a call, and random UDOs that call each other. The tests also compare how many blocks
-    each instance has counted. To find gaps, 27 bugs were planted in the checks above one at
-    a time.
+    each instance has counted. In the bodies, two test opcodes report what they can see of the
+    engine, and end the body in each way there is. To find gaps, 77 bugs were planted in
+    the code above one at a time.
 13. **Calls on x86-64:** a caller with known values in every register that calls preserve, and
     an opcode that overwrites everything else, including the stack that Windows sets aside
     for it. On Windows, the unwind data too. Of 16 bugs planted in the Windows code, the

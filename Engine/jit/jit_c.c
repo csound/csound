@@ -81,8 +81,45 @@ static OPERAND operand(const JIR *ir, int32_t index) {
 #define FRAME_FIELD(field) ((int)offsetof(JIT_FRAME, field))
 #define INSTANCE_FIELD(field) ((int)offsetof(INSDS, field))
 
-static void put_call(TEXT_BUFFER *out, const JIR *ir, int32_t offset) {
-  put(out, "    { char *op = l + %d;\n", (int)offset);
+/* The memory that the offsets of an opcode count from. */
+static OPERAND body_base(int32_t base) {
+  OPERAND result;
+  if (base > 0)
+    snprintf(result.text, sizeof(result.text), "PTR(f, %d)",
+             (int)offsetof(JIT_FRAME, bases) + 8 * (int)base);
+  else
+    snprintf(result.text, sizeof(result.text), "l");
+  return result;
+}
+
+/* A call of one of the functions for inlined bodies */
+static OPERAND body_function(uintptr_t function) {
+  OPERAND result;
+  snprintf(result.text, sizeof(result.text), "((BODY)%lluu)",
+           (unsigned long long)function);
+  return result;
+}
+
+static void put_inner_call(TEXT_BUFFER *out, const JIR *ir,
+                           const JIR_INSTR *in) {
+  const JIT_BASE *body = &ir->bases[in->base];
+  put(out, "    { char *op = %s + %d, *own = PTR(op, %d);\n",
+      body_base(in->base).text, (int)in->arg, (int)offsetof(OPDS, insdshead));
+  put(out, "      PTR(own, %d) = op;\n", INSTANCE_FIELD(pds));
+  put(out, "      if ((error = ((CALL)PTR(op, %d))(csound, op))) goto failed;\n",
+      (int)offsetof(OPDS, perf));
+  put(out, "      if (!PTR(%s, %d) || PTR(own, %d) != op || !own[%d])\n"
+           "        goto resume; }\n", body_base(body->from).text,
+      (int)body->offset + (int)offsetof(UOPCODE, ip), INSTANCE_FIELD(pds),
+      INSTANCE_FIELD(actflg));
+}
+
+static void put_call(TEXT_BUFFER *out, const JIR *ir, const JIR_INSTR *in) {
+  if (in->base > 0) {
+    put_inner_call(out, ir, in);
+    return;
+  }
+  put(out, "    { char *op = l + %d;\n", (int)in->arg);
   put(out, "      PTR(ip, %d) = op;\n", INSTANCE_FIELD(pds));
   put(out, "      if ((error = ((CALL)PTR(op, %d))(csound, op))) goto failed;\n",
       (int)offsetof(OPDS, perf));
@@ -139,9 +176,15 @@ static void put_opcode(TEXT_BUFFER *out, const JIR *ir, const JIR_INSTR *in) {
       put(out, "        %s = v%d;\n", place(ir, operands[j]).text,
           (int)operands[j]);
   }
-  put(out, "        PTR(ip, %d) = op;\n", INSTANCE_FIELD(pds));
-  put(out, "        if ((error = ((CALL)PTR(op, %d))(csound, op))) goto failed;"
-           "\n", (int)offsetof(OPDS, perf));
+  if (in->base > 0) {
+    put(out, "        if ((error = %s(f, %d, %d))) goto failed;\n",
+        body_function((uintptr_t)jit_fall_back).text, (int)in->base,
+        (int)in->arg);
+  } else {
+    put(out, "        PTR(ip, %d) = op;\n", INSTANCE_FIELD(pds));
+    put(out, "        if ((error = ((CALL)PTR(op, %d))(csound, op)))"
+             " goto failed;\n", (int)offsetof(OPDS, perf));
+  }
   if (in->dst >= 0 && !ir->values[in->dst].inMemory)
     put(out, "        v%d = %s;\n", (int)in->dst, place(ir, in->dst).text);
 }
@@ -149,7 +192,8 @@ static void put_opcode(TEXT_BUFFER *out, const JIR *ir, const JIR_INSTR *in) {
 static void put_array(TEXT_BUFFER *out, const JIR *ir, const JIR_INSTR *in) {
   const int32_t blocks =
       in->op == JIR_ARRAY_GET_BLOCK || in->op == JIR_ARRAY_SET_BLOCK;
-  put(out, "    { char *op = l + %d, *array = PTR(op, %d);\n", (int)in->arg,
+  put(out, "    { char *op = %s + %d, *array = PTR(op, %d);\n",
+      body_base(in->base).text, (int)in->arg,
       (int)jit_ir_array_slot(in->op));
   if (in->op == JIR_ARRAY_LENGTH) {
     put(out, "      if (INT(array, %d) >= %d) %s = INT(PTR(array, %d), %d);\n",
@@ -181,7 +225,8 @@ static void put_array(TEXT_BUFFER *out, const JIR *ir, const JIR_INSTR *in) {
 static void put_sample(TEXT_BUFFER *out, const JIR *ir, const JIR_INSTR *in) {
   const OPERAND index = operand(ir, in->b);
   const OPERAND audio = address(ir, in->fixed[0]);
-  put(out, "    { char *op = l + %d;\n", (int)in->arg);
+  put(out, "    { char *op = %s + %d;\n", body_base(in->base).text,
+      (int)in->arg);
   put(out, "      if (%s >= 0 && %s < (real)(last / sizeof(real)) &&\n",
       index.text, index.text);
   put(out, "          (uint64_t)%s >= first / sizeof(real))\n", index.text);
@@ -207,7 +252,8 @@ char *jit_c_emit(CSOUND *csound, const JIR *ir) {
             "typedef %s real;\n",
       sizeof(cs_float) == sizeof(double) ? "double" : "float");
   put(&out, "typedef int32_t (*CALL)(char *, char *);\n"
-            "#define REAL(p, o) (*(real *)((p) + (o)))\n"
+            "typedef int32_t (*BODY)(char *, int64_t, int64_t);\n");
+  put(&out, "#define REAL(p, o) (*(real *)((p) + (o)))\n"
             "#define INT(p, o) (*(int32_t *)((p) + (o)))\n"
             "#define COUNT(p, o) (*(uint64_t *)((p) + (o)))\n"
             "#define PTR(p, o) (*(char **)((p) + (o)))\n");
@@ -294,8 +340,8 @@ char *jit_c_emit(CSOUND *csound, const JIR *ir) {
             (unsigned long long)jit_function_address(in->arg), a.text);
       break;
     case JIR_CHECK_POWER:
-      put(&out, "    if (%s == 0 && %s == 0) { char *op = l + %d;\n", a.text,
-          b.text, (int)in->arg);
+      put(&out, "    if (%s == 0 && %s == 0) { char *op = %s + %d;\n",
+          a.text, b.text, body_base(in->base).text, (int)in->arg);
       put_opcode(&out, ir, in);
       put(&out, "    }\n");
       break;
@@ -312,7 +358,15 @@ char *jit_c_emit(CSOUND *csound, const JIR *ir) {
       put(&out, "    ar[%d][n] = %s;\n", (int)in->arg, a.text);
       break;
     case JIR_CALL:
-      put_call(&out, ir, in->arg);
+      put_call(&out, ir, in);
+      break;
+    case JIR_ENTER:
+      put(&out, "    %s(f, %d, 0);\n",
+          body_function((uintptr_t)jit_enter).text, (int)in->arg);
+      break;
+    case JIR_LEAVE:
+      put(&out, "    if (%s(f, %d, 0)) goto resume;\n",
+          body_function((uintptr_t)jit_leave).text, (int)in->arg);
       break;
     case JIR_ARRAY_GET:
     case JIR_ARRAY_SET:

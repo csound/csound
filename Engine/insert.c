@@ -1210,12 +1210,12 @@ void opcode_execution_unwind(const CSOUND *csound)
     opcode_execution = opcode_execution->outer;
 }
 
-#ifdef CSOUND_WASI_REALTIME
 OPCODE_EXECUTION *opcode_execution_current(void)
 {
   return opcode_execution;
 }
 
+#ifdef CSOUND_WASI_REALTIME
 void opcode_execution_restore(OPCODE_EXECUTION *execution)
 {
   opcode_execution = execution;

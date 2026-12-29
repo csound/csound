@@ -55,6 +55,11 @@ typedef struct {
   uint64_t endByte;
   uint64_t blockBytes;
   uint64_t edges;      /* not 0 if part of the block is inactive */
+  /* For code with inlined UDOs that call opcodes. Only call is always set. */
+  const struct jit_code *code;
+  OPCODE_EXECUTION *execution; /* the current one */
+  int64_t call;        /* the JIT_BASE of the innermost of them that is running,
+                          or 0. Not 0 on return if the code left it. */
   /* For code with inlined UDOs, by JIT_BASE from 1 on. The first is lclbas.
      These and the counts are only set as far as the code needs them. */
   char *bases[JIT_MAX_BASES + 1];
@@ -116,6 +121,8 @@ typedef struct {
   int32_t copiesInputs; /* and a by-reference call must copy some, or none */
   int32_t counter;     /* what counts the runs, or -1 if each run of the code
                           runs it */
+  int32_t enters;      /* it calls opcodes, so its clock runs as it does */
+  int32_t gives;       /* as in the template of the body, when it was compiled */
 } JIT_BASE;
 
 typedef struct jit_code {
@@ -133,6 +140,8 @@ typedef struct jit_code {
   struct jit_code *inlined;
   int32_t baseCount, counterCount;
   JIT_BASE *bases;
+  int32_t reaches;   /* an inlined UDO can call an opcode */
+  int32_t retired;   /* this inlined code is not to be used any more */
 } JIT_CODE;
 
 /* A part of an instrument that notes run one after another, and then a UDO
@@ -179,6 +188,9 @@ typedef struct jit_template {
   void *code;
   size_t codeSize;   /* bytes mapped */
   int32_t planned;   /* inlining has been tried */
+  int32_t gives;     /* for a UDO: a call by copy can hand on its outputs in the
+                        init pass, as the last note with its instance left
+                        them. So all code for it has to leave them in memory. */
   void *inlinedCode;
   size_t inlinedSize;
   JIT_COUNTS *counts; /* NULL unless notes are counted */
@@ -223,10 +235,12 @@ const JIT_CODE *jit_bind(const INSDS *ip, int32_t loop);
    the code of its template. Discards code that does not fit. */
 void jit_instr_check(const INSDS *ip);
 
-/* Set up a frame, all but its bases and counts. */
+/* Set up a frame, all but what is only for inlined UDOs. This runs for every
+   call, and compilers have a slow way to clear much more than this. */
 static inline void jit_frame_init(JIT_FRAME *frame, CSOUND *csound,
                                   UOPCODE *udo, INSDS *ip) {
-  memset(frame, 0, offsetof(JIT_FRAME, bases));
+  memset(frame, 0, offsetof(JIT_FRAME, code));
+  frame->call = 0;
   frame->csound = csound;
   frame->udo = udo;
   frame->ip = ip;
@@ -245,12 +259,18 @@ static inline const JIT_CODE *jit_inlined(const JIT_CODE *code,
   return code->inlined != NULL ? jit_find_inlined(code, frame) : code;
 }
 
-/* After running what jit_inlined gave: let the clocks of inlined UDOs pass this
-   many runs of the code. */
-static inline void jit_count_inlined(const JIT_CODE *code,
-                                     const JIT_FRAME *frame, uint64_t runs) {
+/* If the code left the bodies of inlined UDOs in the middle, have the
+   interpreter finish them. Returns the status of the code without them. */
+int32_t jit_finish_bodies(JIT_FRAME *frame, int32_t status);
+
+/* After running what jit_inlined gave, with this status: let the clocks of
+   inlined UDOs pass this many runs of the code, and finish what it left.
+   Returns the status to go by. */
+static inline int32_t jit_end_inlined(const JIT_CODE *code, JIT_FRAME *frame,
+                                      uint64_t runs, int32_t status) {
   if (code->baseCount > 0)
     jit_add_counts(code, frame, runs);
+  return frame->call != 0 ? jit_finish_bodies(frame, status) : status;
 }
 
 /* Run the opcode chain of ip once. Returns the error of the opcode that

@@ -41,14 +41,14 @@ static const uint8_t general_order[GENERAL_REGS] = {
     X64_RCX, X64_RDX, X64_RSI, X64_RDI, 8, 9, INSTANCE, OPCODE};
 
 /* SCRATCH_C is only for code with JIR_FRACTION, and otherwise the last of
-   fp_order. FIRST and SECOND are the arguments of a function. */
+   fp_order. FIRST, SECOND and THIRD are the arguments of a function. */
 #ifdef _WIN32
 /* Windows also preserves xmm6 to xmm15, all 128 bits, so they come last. A
    caller leaves room on the stack for a function to use. The stack pointer has
    to stay where the prologue leaves it, since that is what the unwind data
    describes. */
 enum { SCRATCH_A = 3, SCRATCH_B = 4, SCRATCH_D = 5, SCRATCH_C = 15 };
-enum { FIRST = X64_RCX, SECOND = X64_RDX };
+enum { FIRST = X64_RCX, SECOND = X64_RDX, THIRD = 8 };
 enum { FIXED_STACK = 1, CALLEE_SPACE = 32, SAVED_FP = 0xFFC0 };
 static const uint8_t fp_order[FP_REGS] = {0, 1, 2, 6, 7, 8, 9,
                                           10, 11, 12, 13, 14, 15};
@@ -56,7 +56,7 @@ static const uint8_t saved[] = {X64_RBX, X64_RBP, X64_RSI, X64_RDI,
                                 12, 13, 14, 15};
 #else
 enum { SCRATCH_A = 13, SCRATCH_B = 14, SCRATCH_D = 15, SCRATCH_C = 12 };
-enum { FIRST = X64_RDI, SECOND = X64_RSI };
+enum { FIRST = X64_RDI, SECOND = X64_RSI, THIRD = X64_RDX };
 enum { FIXED_STACK = 0, CALLEE_SPACE = 0, SAVED_FP = 0 };
 static const uint8_t fp_order[FP_REGS] = {0, 1, 2, 3, 4, 5, 6,
                                           7, 8, 9, 10, 11, 12};
@@ -171,15 +171,17 @@ static void put_compare_field(CODE *out, int32_t wide, X64_MEM mem,
   put(out, x64_alu_number(X64_CMP_R, wide, 0, &mem, number));
 }
 
-/* Load the pointer that is offset bytes from lclbas. */
-static void put_slot(CODE *out, int32_t reg, int32_t offset) {
-  put(out, x64_load(1, reg, x64_at(LOCALS, offset)));
-}
-
 /* Load one of the frame's bases. */
 static void put_base(CODE *out, int32_t reg, int32_t number) {
   put(out, x64_load(1, reg, in_frame(offsetof(JIT_FRAME, bases) +
                                      (size_t)number * 8)));
+}
+
+/* Load the pointer that is offset bytes from lclbas, or from another base. */
+static void put_slot(CODE *out, int32_t reg, int32_t number, int32_t offset) {
+  if (number > 0)
+    put_base(out, reg, number);
+  put(out, x64_load(1, reg, x64_at(number > 0 ? reg : LOCALS, offset)));
 }
 
 /* The address of a value's memory. */
@@ -189,7 +191,7 @@ static void put_address(CODE *out, int32_t reg, const JIR_VALUE *value) {
     if (value->offset != 0)
       put(out, x64_alu_number(X64_ADD_R, 1, reg, NULL, value->offset));
   } else if (value->slot >= 0)
-    put_slot(out, reg, value->slot);
+    put_slot(out, reg, 0, value->slot);
   else
     put(out, x64_lea(reg, x64_at(LOCALS, value->offset)));
 }
@@ -206,7 +208,7 @@ static void put_local(CODE *out, const JIR_VALUE *value, int32_t t,
     put_base(out, address, value->base);
     mem = x64_at(address, value->offset);
   } else if (value->slot >= 0) {
-    put_slot(out, address, value->slot);
+    put_slot(out, address, 0, value->slot);
     mem = x64_at(address, 0);
   }
   if (value->isBool)
@@ -409,6 +411,30 @@ static void put_saves(CODE *out, int32_t restore) {
   }
 }
 
+/* The same as put_call for an opcode of an inlined body. */
+static void put_inner_call(CODE *out, const JIR_INSTR *in) {
+  const JIT_BASE *body = &out->ir->bases[in->base];
+  put_base(out, SCRATCH_X, in->base);
+  put(out, x64_lea(OPCODE, x64_at(SCRATCH_X, in->arg)));
+  put(out, x64_load(1, SCRATCH_X, field(OPCODE, offsetof(OPDS, insdshead))));
+  put(out, x64_store(1, field(SCRATCH_X, offsetof(INSDS, pds)), OPCODE));
+  put(out, x64_load(1, FIRST, in_frame(offsetof(JIT_FRAME, csound))));
+  put(out, x64_mov(1, SECOND, OPCODE));
+  put(out, x64_call_mem(field(OPCODE, offsetof(OPDS, perf))));
+  put(out, x64_test(0, X64_RAX, X64_RAX));
+  put_to(out, x64_jcc(X64_NE, 0), jit_error_exit(out->ir));
+  put_slot(out, SCRATCH_X, body->from,
+           body->offset + (int32_t)offsetof(UOPCODE, ip));
+  put(out, x64_test(1, SCRATCH_X, SCRATCH_X));
+  put_to(out, x64_jcc(X64_E, 0), jit_resume_exit(out->ir));
+  put(out, x64_alu_mem(X64_CMP_R, 1, OPCODE,
+                       field(SCRATCH_X, offsetof(INSDS, pds))));
+  put_to(out, x64_jcc(X64_NE, 0), jit_resume_exit(out->ir));
+  put(out, x64_load_byte(SCRATCH_X, field(SCRATCH_X, offsetof(INSDS, actflg))));
+  put(out, x64_test(0, SCRATCH_X, SCRATCH_X));
+  put_to(out, x64_jcc(X64_E, 0), jit_resume_exit(out->ir));
+}
+
 /* What the interpreter does around each opcode. */
 static void put_call(CODE *out, int32_t offset) {
   put(out, x64_lea(OPCODE, x64_at(LOCALS, offset)));
@@ -588,7 +614,8 @@ static REGISTERS live_registers(const CODE *out, int32_t i,
 }
 
 /* Save registers on the stack, which stays a multiple of 16, or restore them.
-   With FIXED_STACK, there is room for them above CALLEE_SPACE. Leaves rax, and xmm0 unless it is one of them. */
+   With FIXED_STACK, there is room for them above CALLEE_SPACE. Leaves rax, and
+   xmm0 unless it is one of them. */
 static void put_registers(CODE *out, REGISTERS set, int32_t restore) {
   int32_t size = 0, at = CALLEE_SPACE;
   for (int32_t r = 0; r < 16; r++)
@@ -701,7 +728,7 @@ static void put_array(CODE *out, int32_t i) {
   int32_t b = operand(out, in->b, SCRATCH_B, SCRATCH_X);
   int32_t c = operand(out, in->c, SCRATCH_D, SCRATCH_X);
   int32_t d = result != NULL && result->reg >= 0 ? result->reg : SCRATCH_A;
-  put_slot(out, array, slot);
+  put_slot(out, array, in->base, slot);
   if (in->op == JIR_ARRAY_LENGTH) {
     put_compare_field(out, 0, field(array, offsetof(ARRAYDAT, dimensions)),
                       in->fixed[0]);
@@ -741,7 +768,7 @@ static void put_array(CODE *out, int32_t i) {
       put(out, x64_imul(SCRATCH_Y, SCRATCH_X));
       put_index(out, i, array, in->fixed[1], c);
       put(out, x64_alu(X64_ADD_R, 1, SCRATCH_Y, array));
-      put_slot(out, array, slot);
+      put_slot(out, array, in->base, slot);
     }
     put(out, x64_load(1, SCRATCH_X,
                       field(array, offsetof(ARRAYDAT, allocated))));
@@ -751,7 +778,7 @@ static void put_array(CODE *out, int32_t i) {
       put(out, x64_imul(SCRATCH_Y, array));
       put(out, x64_alu(X64_CMP_R, 1, SCRATCH_X, SCRATCH_Y));
       put_unusual(out, X64_B, i);
-      put_slot(out, array, slot);
+      put_slot(out, array, in->base, slot);
       put(out, x64_load(1, SCRATCH_X, field(array, offsetof(ARRAYDAT, data))));
       put(out, x64_test(1, SCRATCH_X, SCRATCH_X));
       put_unusual(out, X64_E, i);
@@ -759,10 +786,10 @@ static void put_array(CODE *out, int32_t i) {
       put(out, x64_load(1, SCRATCH_Y, block_bytes));
       put(out, x64_alu(X64_SUB_R, 1, SCRATCH_X, SCRATCH_Y));
       if (in->op == JIR_ARRAY_GET_BLOCK) {
-        put_slot(out, array, in->arg + (int32_t)offsetof(ARRAY_GET, out));
+        put_slot(out, array, in->base, in->arg + (int32_t)offsetof(ARRAY_GET, out));
         put_copy(out, array, SCRATCH_X);
       } else {
-        put_slot(out, array, in->arg + (int32_t)offsetof(ARRAY_SET, value));
+        put_slot(out, array, in->base, in->arg + (int32_t)offsetof(ARRAY_SET, value));
         put_copy(out, SCRATCH_X, array);
       }
     } else {
@@ -824,6 +851,18 @@ static void put_opcode(CODE *out, int32_t i, REGISTERS live) {
       put_local(out, value, value->reg, 1);
   }
   put_registers(out, live, 0);
+  if (in->base > 0) {
+    put(out, x64_mov(1, FIRST, FRAME));
+    put_number(out, SECOND, (uint64_t)in->base);
+    put_number(out, THIRD, (uint64_t)in->arg);
+    put_function(out, (uintptr_t)jit_fall_back);
+    put_registers(out, live, 1);
+    put(out, x64_test(0, X64_RAX, X64_RAX));
+    put_to(out, x64_jcc(X64_NE, 0), jit_failed_exit(out->ir));
+    if (in->dst >= 0 && out->ir->values[in->dst].reg >= 0)
+      put_load(out, in->dst, out->ir->values[in->dst].reg);
+    return;
+  }
   put(out, x64_lea(SECOND, x64_at(LOCALS, in->arg)));
   put(out, x64_load(1, SCRATCH_X, in_frame(offsetof(JIT_FRAME, ip))));
   put(out, x64_store(1, field(SCRATCH_X, offsetof(INSDS, pds)), SECOND));
@@ -934,7 +973,21 @@ static void put_operation(CODE *out, int32_t i, const int32_t *pointers) {
     put(out, x64_store_sd(x64_indexed(audio(out, pointers[i], in->arg), SAMPLE,
                                       3, 0), a));
     break;
-  case JIR_CALL: put_call(out, in->arg); break;
+  case JIR_CALL:
+    if (in->base > 0) put_inner_call(out, in);
+    else put_call(out, in->arg);
+    break;
+  case JIR_ENTER:
+  case JIR_LEAVE:
+    put(out, x64_mov(1, FIRST, FRAME));
+    put_number(out, SECOND, (uint64_t)in->arg);
+    put_function(out, in->op == JIR_ENTER ? (uintptr_t)jit_enter
+                                          : (uintptr_t)jit_leave);
+    if (in->op == JIR_LEAVE) {
+      put(out, x64_test(0, X64_RAX, X64_RAX));
+      put_to(out, x64_jcc(X64_NE, 0), jit_resume_exit(ir));
+    }
+    break;
   case JIR_SPLAT:
     put_move(out, d, a);
     put(out, x64_bits(X64_UNPCKL, d, d));
@@ -1087,8 +1140,8 @@ static size_t put_code(CODE *out, const int32_t *pointers) {
     size_t failed = put_skip(out, x64_jmp(0));
     out->labels[jit_resume_exit(ir)] = out->size;
     put_number(out, SCRATCH_Z, JIT_RESUME);
-    put(out, x64_store(1, in_frame(offsetof(JIT_FRAME, sample)), SAMPLE));
     end_skip(out, failed);
+    put(out, x64_store(1, in_frame(offsetof(JIT_FRAME, sample)), SAMPLE));
     end_skip(out, done);
   }
   for (int32_t i = 0; i < ir->valueCount; i++) {
