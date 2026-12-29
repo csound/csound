@@ -1,6 +1,7 @@
 // Compiled code against the interpreter, bit for bit. See
 // docs/jit-compiler.md.
 #define __BUILDING_LIBCSOUND
+#define NOMINMAX // for windows.h
 #include "csoundCore.h"
 #include "csdebug.h"
 #include "gtest/gtest.h"
@@ -13,7 +14,6 @@ extern "C" {
 #include <atomic>
 #include <cstdio>
 #include <cstring>
-#include <dlfcn.h>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -21,8 +21,11 @@ extern "C" {
 #include <random>
 #include <sstream>
 #include <string>
-#include <unistd.h>
 #include <vector>
+#ifndef _WIN32
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
 
 namespace {
 #ifdef __aarch64__
@@ -185,6 +188,7 @@ bool notSilent(const std::vector<uint64_t> &output) {
     return false;
 }
 
+#ifndef _WIN32
 struct TempFiles {
     std::string base;
     TempFiles() {
@@ -225,6 +229,11 @@ bool haveSystemCompiler() {
     static const bool found = system("cc --version >/dev/null 2>&1") == 0;
     return found;
 }
+#else
+// The generated C is checked on the other platforms.
+void *systemCompile(const std::string &, const char *, const char *) { return nullptr; }
+bool haveSystemCompiler() { return false; }
+#endif
 
 void useGeneratedC(CSOUND *cs, const char *name) {
     JIT_TEMPLATE *jit = jitCode(cs, name);
@@ -998,6 +1007,43 @@ TEST(Jit, DivisionAndTangentsWithManyValues) {
             udo << "\n xout a(ksum * 0.1)\nendop\n";
             checkBoth({udo.str(), callBody});
         }
+}
+
+// An opcode that ends the performance jumps through the code that called it.
+int64_t callsToLeap;
+TEST(Jit, ErrorsJumpOutOfCompiledCode) {
+    struct Leap { OPDS h; cs_float *result, *in; };
+    const auto add = [](CSOUND *cs) {
+        EXPECT_EQ(0, csoundAppendOpcode(cs, "leap", sizeof(Leap), 0, "k", "k", nullptr,
+            [](CSOUND *csound, void *op) -> int32_t {
+                Leap *p = static_cast<Leap *>(op);
+                *p->result = *p->in + 0.25;
+                if (callsToLeap-- == 0) csoundLongJmp(csound, 1);
+                return OK;
+            }, nullptr));
+    };
+    for (const char *local : {"", "setksmps 1\n", "setksmps 4\n"})
+        for (int count : {1, 6, 20})
+            for (int after : {0, 3, 20}) { // blocks
+                SCOPED_TRACE(std::string(local) + std::to_string(count) + " " + std::to_string(after));
+                std::ostringstream udo;
+                udo << "opcode Inner,k,k\n kx xin\n ky leap kx\n xout ky * 0.5\nendop\n"
+                    << "opcode Test,a,ak\n" << local << " ain,kx xin\n ksum = 0\n";
+                for (int i = 0; i < count; ++i)
+                    udo << " ks" << i << " init 0." << i + 1 << "\n ks" << i << " = ks" << i
+                        << " * 0.5 + sin(kx * " << i + 1 << ")\n ksum = ksum + ks" << i << "\n";
+                udo << " kl leap ksum\n kl = kl + Inner(kl)\n xout ain * 0.1 + a(kl * 0.01)\nendop\n";
+                Program program{udo.str(), callBody, "i1 0 1\n"};
+                const int runs = !local[0] ? 1 : program.ksmps / (local[9] - '0');
+                program.before = [&](CSOUND *cs) { add(cs); callsToLeap = after * runs * 2 + 1; };
+                const auto expected = render(program, JIT_OFF);
+                EXPECT_LT(expected.size(), size_t(program.ksmps) * program.blocks);
+                expectSame(expected, render(program, JIT_ON, [&](CSOUND *cs) {
+                    countBlocks(jitCode(cs, "Test"));
+                }));
+                if (after > 0) EXPECT_GT(jitBlocks, 0);
+                expectSame(expected, render(program, JIT_INLINING));
+            }
 }
 
 // Each function in and out of its domain, for control and audio signals.
@@ -1786,13 +1832,13 @@ TEST(Jit, KeepsMoreValuesThanThereAreRegisters) {
 
 TEST(Jit, ReachesVariablesFarFromTheStart) {
     // each audio local takes a whole block, which outruns the short offsets
-    std::string far = "kon = (kx > 0.5 ? 1 : 0)\n";
+    std::string busy = "kon = (kx > 0.5 ? 1 : 0)\n";
     for (int i = 0; i < 20; ++i)
-        far += "as" + std::to_string(i) + " = ain*" + std::to_string(i) + "\n";
-    far += "bz = (kx > 0.4)\nkz portk kx, 0.01\n";
+        busy += "as" + std::to_string(i) + " = ain*" + std::to_string(i) + "\n";
+    busy += "bz = (kx > 0.4)\nkz portk kx, 0.01\n";
     for (int i = 20; i < 24; ++i)
-        far += "kz" + std::to_string(i) + " = tanh(kz*" + std::to_string(i) + ")\n";
-    Program program{oneSample(far + "aout = as19 + kz23 + kz20 + kon\n"
+        busy += "kz" + std::to_string(i) + " = tanh(kz*" + std::to_string(i) + ")\n";
+    Program program{oneSample(busy + "aout = as19 + kz23 + kz20 + kon\n"
                                     "if kz < 0.6 || kon == 0 then\n aout = aout*0.5\nendif\n"
                                     "xout aout"), callBody};
     program.udo.erase(program.udo.find("bz = (kx > 0.4)\n"), 16);
@@ -1803,19 +1849,19 @@ TEST(Jit, ReachesVariablesFarFromTheStart) {
 
 TEST(Jit, CombinesBooleansFarFromTheStart) {
     // the opcode call keeps both booleans in memory
-    std::string far;
+    std::string busy;
     for (int i = 0; i < 20; ++i)
-        far += "as" + std::to_string(i) + " = ain*" + std::to_string(i) + "\n";
-    far += "bno:B = kx > 100\nbyes:B = kx < 100\nbnever:B = kx > 200\n"
+        busy += "as" + std::to_string(i) + " = ain*" + std::to_string(i) + "\n";
+    busy += "bno:B = kx > 100\nbyes:B = kx < 100\nbnever:B = kx > 200\n"
            "kz portk kx, 0.01\nksum = kz\n";
     int add = 1;
     for (const char *test : {"bno && byes", "byes && bno", "bno && bnever", "bno || byes",
                              "byes || bno", "bno || bnever"}) {
-        far += "if (" + std::string(test) + ") then\n ksum = ksum + " +
+        busy += "if (" + std::string(test) + ") then\n ksum = ksum + " +
                std::to_string(add) + "\nendif\n";
         add *= 2;
     }
-    Program program{oneSample(far + "xout as19 + ksum"), callBody};
+    Program program{oneSample(busy + "xout as19 + ksum"), callBody};
     program.ksmps = 1024;
     program.blocks = 4;
     checkBoth(program);

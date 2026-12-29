@@ -14,7 +14,6 @@ from the opcode is shown.
 import argparse
 import array
 import os
-import resource
 import subprocess
 import sys
 import tempfile
@@ -278,6 +277,24 @@ endin
 """
 
 
+def cpu_time(command, env):
+    """Run a program. Returns its exit code, output and seconds of CPU time."""
+    pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
+    if os.name == "nt":
+        import ctypes
+        with subprocess.Popen(command, env=env, **pipes) as process:
+            output = process.communicate()[0]
+            times = [ctypes.c_uint64() for _ in range(4)]
+            ctypes.windll.kernel32.GetProcessTimes(
+                ctypes.c_void_p(int(process._handle)), *map(ctypes.byref, times))
+            return process.returncode, output, times[3].value * 1e-7
+    import resource
+    before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime
+    done = subprocess.run(command, env=env, **pipes)
+    after = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime
+    return done.returncode, done.stdout, after - before
+
+
 def run(program, text, options):
     """Seconds of CPU time."""
     with tempfile.TemporaryDirectory() as folder:
@@ -285,12 +302,10 @@ def run(program, text, options):
         with open(path, "w") as f:
             f.write(text)
         env = dict(os.environ, OPCODE7DIR64=os.path.dirname(program))
-        before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime
-        done = subprocess.run([program, "-d", *options, path], env=env,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        if done.returncode != 0:
-            sys.exit(done.stdout.decode(errors="replace"))
-        return resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime - before
+        code, output, seconds = cpu_time([program, "-d", *options, path], env)
+        if code != 0:
+            sys.exit(output.decode(errors="replace"))
+        return seconds
 
 
 def audio(program, text, jit):

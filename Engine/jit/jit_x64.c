@@ -1,5 +1,6 @@
 /*
-  jit_x64.c: x86-64 code for the JIT IR, with the calling convention of Linux.
+  jit_x64.c: x86-64 code for the JIT IR, with the calling convention of Linux or
+  of Windows.
 
   This file is part of Csound.
 
@@ -21,29 +22,51 @@
 #include "jit_backend.h"
 #include "jit_x64_encode.h"
 #include <stddef.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
-/* Calls preserve only rbx, rbp and r12 to r15, and no xmm register. The first
+/* Calls preserve rbx, rbp and r12 to r15, and on Windows more below. The first
    four have a fixed use, and the last two only in code that calls opcodes.
    Whatever else such code needs, it reads from the frame. */
 enum { FRAME = X64_RBX, LOCALS = X64_RBP, SAMPLE = 12, ARGS = 15,
        INSTANCE = 13, OPCODE = 14, STACK = X64_RSP,
-       SCRATCH_X = X64_RAX, SCRATCH_Y = 10, SCRATCH_Z = 11,
-       SCRATCH_A = 13, SCRATCH_B = 14, SCRATCH_D = 15,
-       SCRATCH_C = 12 }; /* only in code with JIR_FRACTION */
+       SCRATCH_X = X64_RAX, SCRATCH_Y = 10, SCRATCH_Z = 11 };
 /* In audio loops, the sample's offset and the end, both in bytes. */
 enum { INDEX = SCRATCH_Z, LOOP_END = SCRATCH_Y };
-/* The arguments of a function */
-enum { FIRST = X64_RDI, SECOND = X64_RSI };
 
 /* Registers in the order they are handed out. */
 enum { FP_REGS = 13, GENERAL_REGS = 8, GENERAL_REGS_WITH_CALLS = 6 };
-static const uint8_t fp_order[FP_REGS] = {0, 1, 2, 3, 4, 5, 6,
-                                          7, 8, 9, 10, 11, 12};
 static const uint8_t general_order[GENERAL_REGS] = {
     X64_RCX, X64_RDX, X64_RSI, X64_RDI, 8, 9, INSTANCE, OPCODE};
 
+/* SCRATCH_C is only for code with JIR_FRACTION, and otherwise the last of
+   fp_order. FIRST and SECOND are the arguments of a function. */
+#ifdef _WIN32
+/* Windows also preserves xmm6 to xmm15, all 128 bits, so they come last. A
+   caller leaves room on the stack for a function to use. The stack pointer has
+   to stay where the prologue leaves it, since that is what the unwind data
+   describes. */
+enum { SCRATCH_A = 3, SCRATCH_B = 4, SCRATCH_D = 5, SCRATCH_C = 15 };
+enum { FIRST = X64_RCX, SECOND = X64_RDX };
+enum { FIXED_STACK = 1, CALLEE_SPACE = 32, SAVED_FP = 0xFFC0 };
+static const uint8_t fp_order[FP_REGS] = {0, 1, 2, 6, 7, 8, 9,
+                                          10, 11, 12, 13, 14, 15};
+static const uint8_t saved[] = {X64_RBX, X64_RBP, X64_RSI, X64_RDI,
+                                12, 13, 14, 15};
+#else
+enum { SCRATCH_A = 13, SCRATCH_B = 14, SCRATCH_D = 15, SCRATCH_C = 12 };
+enum { FIRST = X64_RDI, SECOND = X64_RSI };
+enum { FIXED_STACK = 0, CALLEE_SPACE = 0, SAVED_FP = 0 };
+static const uint8_t fp_order[FP_REGS] = {0, 1, 2, 3, 4, 5, 6,
+                                          7, 8, 9, 10, 11, 12};
 static const uint8_t saved[] = {X64_RBX, X64_RBP, 12, 13, 14, 15};
+#endif
 enum { SAVED = sizeof(saved) };
+
+/* Enough for the prologue: one unit for each general register, and two for the
+   stack and for each xmm register */
+enum { UNWIND_UNITS = SAVED + 2 + 2 * 10 };
 
 typedef struct {
   size_t end; /* of the instruction, whose last four bytes are a distance */
@@ -59,6 +82,11 @@ typedef struct {
   size_t *labels;
   FIXUP *fixups;
   size_t fixupCount, fixupSpace;
+  uint32_t savedFp; /* registers that the prologue saves, one bit each */
+  /* With FIXED_STACK, what the prologue does, last thing first */
+  uint16_t unwind[UNWIND_UNITS];
+  int32_t unwindStart;
+  size_t prologue; /* its size */
 } CODE;
 
 /* 16 bytes that clear the sign of two doubles */
@@ -236,9 +264,19 @@ static void put_binary(CODE *out, JIR_OP op, int32_t two, int32_t d, int32_t a,
   put_move(out, d, to);
 }
 
+static int32_t has_sse41(void) {
+#ifdef _MSC_VER
+  int info[4];
+  __cpuid(info, 1);
+  return info[2] >> 19 & 1;
+#else
+  return __builtin_cpu_supports("sse4.1");
+#endif
+}
+
 static void put_round(CODE *out, int32_t two, int32_t d, int32_t a,
                       X64_ROUND how) {
-  if (!__builtin_cpu_supports("sse4.1"))
+  if (!has_sse41())
     jit_ir_reject(out->ir, "rounding needs a processor with SSE4.1");
   if (!two && d != a) /* it leaves the high half, so would wait for d */
     put_move(out, d, a);
@@ -313,13 +351,62 @@ static void put_branch(CODE *out, int32_t cond, int32_t holds, int32_t label) {
   put_to(out, x64_jcc(cond, 0), label);
 }
 
+/* Room for all registers that put_registers can have to save */
+static int32_t live_space(void) {
+  int32_t count = FP_REGS + GENERAL_REGS;
+  for (int32_t i = 0; i < FP_REGS; i++)
+    count -= SAVED_FP >> fp_order[i] & 1;
+  for (int32_t i = 0; i < GENERAL_REGS; i++)
+    for (int32_t j = 0; j < SAVED; j++)
+      count -= general_order[i] == saved[j];
+  return (count * 8 + 15) & ~15;
+}
+
+/* Note for the unwind data what the prologue has just done. */
+static void add_unwind(CODE *out, int32_t op, int32_t info, int32_t extra) {
+  if (!FIXED_STACK)
+    return;
+  if (extra >= 0)
+    out->unwind[--out->unwindStart] = (uint16_t)extra;
+  out->unwind[--out->unwindStart] =
+      (uint16_t)(out->size | (size_t)(op | info << 4) << 8);
+  out->prologue = out->size;
+}
+
 static void put_saves(CODE *out, int32_t restore) {
-  if (restore)
-    put(out, x64_alu_number(X64_ADD_R, 1, STACK, NULL, 8));
-  for (int32_t i = 0; i < SAVED; i++)
-    put(out, restore ? x64_pop(saved[SAVED - 1 - i]) : x64_push(saved[i]));
-  if (!restore) /* with the return address, a multiple of 16 */
-    put(out, x64_alu_number(X64_SUB_R, 1, STACK, NULL, 8));
+  enum { PUSH, ALLOC_LARGE, ALLOC_SMALL, SAVE_XMM = 8 }; /* unwind codes */
+  const int32_t fp = FIXED_STACK ? CALLEE_SPACE + live_space() : 0;
+  int32_t stack = fp;
+  for (int32_t r = 0; r < 16; r++)
+    stack += (int32_t)(out->savedFp >> r & 1) * 16;
+  /* with the return address and an even number of others, a multiple of 16 */
+  stack += 8;
+  if (!restore) {
+    out->unwindStart = UNWIND_UNITS;
+    for (int32_t i = 0; i < SAVED; i++) {
+      put(out, x64_push(saved[i]));
+      add_unwind(out, PUSH, saved[i], -1);
+    }
+    put(out, x64_alu_number(X64_SUB_R, 1, STACK, NULL, stack));
+    if (stack <= 128)
+      add_unwind(out, ALLOC_SMALL, stack / 8 - 1, -1);
+    else
+      add_unwind(out, ALLOC_LARGE, 0, stack / 8);
+  }
+  int32_t at = fp;
+  for (int32_t r = 0; r < 16; r++)
+    if (out->savedFp >> r & 1) {
+      put(out, restore ? x64_load_pd(r, x64_at(STACK, at))
+                       : x64_store_pd(x64_at(STACK, at), r));
+      if (!restore)
+        add_unwind(out, SAVE_XMM, r, at / 16);
+      at += 16;
+    }
+  if (restore) {
+    put(out, x64_alu_number(X64_ADD_R, 1, STACK, NULL, stack));
+    for (int32_t i = 0; i < SAVED; i++)
+      put(out, x64_pop(saved[SAVED - 1 - i]));
+  }
 }
 
 /* What the interpreter does around each opcode. */
@@ -496,19 +583,20 @@ static REGISTERS live_registers(const CODE *out, int32_t i,
   }
   for (int32_t j = 0; j < SAVED; j++)
     live.general &= ~(1u << saved[j]);
+  live.fp &= ~(uint32_t)SAVED_FP;
   return live;
 }
 
 /* Save registers on the stack, which stays a multiple of 16, or restore them.
-   Leaves rax, and xmm0 unless it is one of them. */
+   With FIXED_STACK, there is room for them above CALLEE_SPACE. Leaves rax, and xmm0 unless it is one of them. */
 static void put_registers(CODE *out, REGISTERS set, int32_t restore) {
-  int32_t size = 0, at = 0;
+  int32_t size = 0, at = CALLEE_SPACE;
   for (int32_t r = 0; r < 16; r++)
     size += (int32_t)((set.general >> r & 1) + (set.fp >> r & 1)) * 8;
   size = (size + 15) & ~15;
   if (size == 0)
     return;
-  if (!restore)
+  if (!restore && !FIXED_STACK)
     put(out, x64_alu_number(X64_SUB_R, 1, STACK, NULL, size));
   for (int32_t r = 0; r < 16; r++)
     if (set.fp >> r & 1) {
@@ -522,7 +610,7 @@ static void put_registers(CODE *out, REGISTERS set, int32_t restore) {
                        : x64_store(1, x64_at(STACK, at), r));
       at += 8;
     }
-  if (restore)
+  if (restore && !FIXED_STACK)
     put(out, x64_alu_number(X64_ADD_R, 1, STACK, NULL, size));
 }
 
@@ -925,7 +1013,8 @@ static void put_constants(CODE *out) {
   put_padding(out); /* for the next function */
 }
 
-static void put_code(CODE *out, const int32_t *pointers) {
+/* Returns where the instructions end. */
+static size_t put_code(CODE *out, const int32_t *pointers) {
   const JIR *ir = out->ir;
   int32_t repeats = ir->shape == JIT_SAMPLE_LOOP;
   int32_t exits = ir->calls || ir->arrays;
@@ -1014,7 +1103,24 @@ static void put_code(CODE *out, const int32_t *pointers) {
   put_saves(out, 1);
   put(out, x64_ret());
   put_rare_cases(out, pointers);
+  size_t end = out->size;
   put_constants(out);
+  return end;
+}
+
+/* Add the function's UNWIND_INFO after its constants. The rare cases after the
+   return use the stack like the rest, so one entry is enough. */
+static void put_unwind(CODE *out, size_t end, JIT_BYTES *code) {
+  const int32_t count = UNWIND_UNITS - out->unwindStart;
+  const uint8_t header[4] = {1, (uint8_t)out->prologue, (uint8_t)count, 0};
+  JIT_FUNCTION_ENTRY *entry = out->csound->Malloc(out->csound, sizeof(*entry));
+  *entry = (JIT_FUNCTION_ENTRY){0, (uint32_t)end, (uint32_t)out->size};
+  put_bytes(out, header, sizeof(header));
+  put_bytes(out, out->unwind + out->unwindStart,
+            (size_t)count * sizeof(out->unwind[0]));
+  put_padding(out); /* the number of units it is read with is even */
+  code->functions = entry;
+  code->functionCount = 1;
 }
 
 int32_t jit_emit(CSOUND *csound, JIR *ir, JIT_BYTES *code) {
@@ -1031,20 +1137,31 @@ int32_t jit_emit(CSOUND *csound, JIR *ir, JIT_BYTES *code) {
       csound->Calloc(csound, ((size_t)ir->codeCount + 1) * sizeof(int32_t));
   out.labels =
       csound->Calloc(csound, (size_t)label_count(ir) * sizeof(size_t));
+  *code = (JIT_BYTES){0};
   if (jit_allocate(ir, &registers, pointers)) {
-    put_code(&out, pointers);
+    out.savedFp = fractions ? 1u << SCRATCH_C : 0;
+    for (int32_t i = 0; i < ir->valueCount; i++)
+      if (!ir->values[i].isBool && ir->values[i].reg >= 0)
+        out.savedFp |= 1u << ir->values[i].reg;
+    out.savedFp &= SAVED_FP;
+    size_t end = put_code(&out, pointers);
     for (size_t i = 0; i < out.fixupCount; i++)
       set_distance(&out, out.fixups[i].end,
                    out.labels[out.fixups[i].label]);
+    if (FIXED_STACK)
+      put_unwind(&out, end, code);
   }
   csound->Free(csound, pointers);
   csound->Free(csound, out.labels);
   csound->Free(csound, out.fixups);
   if (ir->reason[0] != '\0') {
     csound->Free(csound, out.code);
+    csound->Free(csound, code->functions);
     return 0;
   }
-  *code = (JIT_BYTES){out.code, out.size, out.instructions};
+  code->bytes = out.code;
+  code->size = out.size;
+  code->instructions = out.instructions;
   return 1;
 }
 

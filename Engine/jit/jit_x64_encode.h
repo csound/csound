@@ -104,9 +104,9 @@ static inline X64_INSTR x64_code(int32_t opcode, int32_t reg, int32_t rm,
   } else {
     /* rbp and r13 as a base always have an offset, and rsp and r12 always
        have the byte for an index */
-    int32_t small = x64_is_int8(mem->offset);
+    int32_t isByte = x64_is_int8(mem->offset);
     int32_t mode = mem->offset == 0 && (base & 7) != X64_RBP ? 0
-                   : small ? 0x40 : 0x80;
+                   : isByte ? 0x40 : 0x80;
     if (index != X64_NONE || (base & 7) == X64_RSP) {
       x64_byte(&in, mode | reg | 4);
       x64_byte(&in, mem->shift << 6 |
@@ -226,7 +226,7 @@ static inline X64_INSTR x64_alu_number(X64_ALU op, int32_t wide, int32_t d,
     return in;
   }
   if (mem == NULL && d == X64_RAX) { /* this one has a shorter form */
-    in = (X64_INSTR){0, {0}};
+    in.size = 0;
     if (wide)
       x64_byte(&in, 0x48);
     x64_byte(&in, (int32_t)op << 3 | 5);

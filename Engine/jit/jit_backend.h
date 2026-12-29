@@ -27,10 +27,19 @@
 /* Machine code. Functions are put one after another, so the size must be a
    multiple of the alignment that the backend's functions need, up to 16. */
 typedef struct {
-  uint8_t *bytes; /* free with csound->Free */
+  uint8_t *bytes; /* free this and functions with csound->Free */
   size_t size;
   int32_t instructions;
+  struct jit_function *functions; /* in order, only on Windows */
+  int32_t functionCount;
 } JIT_BYTES;
+
+/* Where a function begins and ends in the code, and what Windows needs to undo
+   its use of the stack: its UNWIND_INFO, also in the code. Same layout as
+   RUNTIME_FUNCTION. */
+typedef struct jit_function {
+  uint32_t begin, end, unwind;
+} JIT_FUNCTION_ENTRY;
 
 /* The build has one backend, which defines these two. They return 0 with
    ir->reason set if there is no code. */
@@ -41,7 +50,7 @@ int32_t jit_emit_voices(CSOUND *csound, JIR *ir, int32_t voices,
                         JIT_BYTES *code);
 
 /* Copy code to memory that can run it, or return NULL. */
-void *jit_code_alloc(const uint8_t *code, size_t length, size_t *mapped);
+void *jit_code_alloc(const JIT_BYTES *code, size_t *mapped);
 void jit_code_free(void *code, size_t mapped);
 
 /* The registers that hold values, by number, in the order to use them in. */

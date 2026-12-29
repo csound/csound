@@ -1,22 +1,30 @@
-// The x86-64 parts of the JIT: instructions and executable memory. See
+// The x86-64 parts of the JIT: instructions, executable memory and calls. See
 // docs/jit-compiler.md.
 #define __BUILDING_LIBCSOUND
+#define NOMINMAX // for windows.h
 #include "csoundCore.h"
 #include "gtest/gtest.h"
 extern "C" {
+#include "jit.h"
 #include "../../Engine/jit/jit_backend.h"
 #include "../../Engine/jit/jit_x64_encode.h"
 }
+#include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
-#include <dlfcn.h>
 #include <fstream>
 #include <limits>
 #include <memory>
 #include <string>
-#include <unistd.h>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
 
 namespace {
 const char *const r64[] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
@@ -178,6 +186,7 @@ std::vector<Case> cases() {
     return all;
 }
 
+#ifndef _WIN32 // these bytes are the same on Windows
 // Assemble text into a library and return a symbol from it, or NULL.
 const void *assemble(const std::string &source, const char *symbol) {
     char base[] = "/tmp/csound-jit-XXXXXX";
@@ -228,12 +237,26 @@ TEST(JitX64, InstructionsMatchTheSystemAssembler) {
     }
     RecordProperty("instructions", static_cast<int>(all.size()));
 }
+#endif
+
+// The registers for the arguments of a function
+#ifdef _WIN32
+const int first = X64_RCX, second = X64_RDX, third = 8;
+#else
+const int first = X64_RDI, second = X64_RSI, third = X64_RDX;
+#endif
 
 struct Memory {
     size_t size = 0; // first, since setting code sets it
     void *code;
     explicit Memory(const std::vector<uint8_t> &bytes)
-        : code(jit_code_alloc(bytes.data(), bytes.size(), &size)) {}
+        : code(allocate(bytes, &size)) {}
+    static void *allocate(const std::vector<uint8_t> &bytes, size_t *size) {
+        JIT_BYTES all{};
+        all.bytes = const_cast<uint8_t *>(bytes.data());
+        all.size = bytes.size();
+        return jit_code_alloc(&all, size);
+    }
     ~Memory() { jit_code_free(code, size); }
 };
 
@@ -242,18 +265,18 @@ void put(std::vector<uint8_t> &out, const X64_INSTR &in) {
 }
 
 TEST(JitX64, CodeRunsAndCannotBeWritten) {
-    // double sum(const double *from, long count): the square roots of all, or
+    // double sum(const double *from, int64_t count): the square roots of all, or
     // 0 for none
     std::vector<uint8_t> code;
     put(code, x64_bits(X64_XOR, 0, 0));
     put(code, x64_alu(X64_XOR_R, 0, X64_RAX, X64_RAX));
-    put(code, x64_test(1, X64_RSI, X64_RSI));
+    put(code, x64_test(1, second, second));
     put(code, x64_jcc(X64_LE, 0));
     const size_t skip = code.size(), loop = skip;
-    put(code, x64_sd_mem(X64_SQRT, 9, x64_indexed(X64_RDI, X64_RAX, 3, 0)));
-    put(code, x64_sd(X64_ADD, 0, 9));
+    put(code, x64_sd_mem(X64_SQRT, 5, x64_indexed(first, X64_RAX, 3, 0)));
+    put(code, x64_sd(X64_ADD, 0, 5));
     put(code, x64_alu_number(X64_ADD_R, 1, X64_RAX, nullptr, 1));
-    put(code, x64_alu(X64_CMP_R, 1, X64_RAX, X64_RSI));
+    put(code, x64_alu(X64_CMP_R, 1, X64_RAX, second));
     put(code, x64_jcc(X64_L, 0));
     const int32_t back = static_cast<int32_t>(loop) - static_cast<int32_t>(code.size());
     memcpy(&code[code.size() - 4], &back, 4);
@@ -268,12 +291,17 @@ TEST(JitX64, CodeRunsAndCannotBeWritten) {
         ASSERT_NE(nullptr, memory.code);
         EXPECT_GE(memory.size, code.size());
         EXPECT_EQ(0, memcmp(memory.code, code.data(), code.size()));
-        const auto sum = reinterpret_cast<double (*)(const double *, long)>(memory.code);
+        const auto sum = reinterpret_cast<double (*)(const double *, int64_t)>(memory.code);
         const double values[] = {1, 4, 9, 2.25, 0};
         EXPECT_EQ(7.5, sum(values, 5));
         EXPECT_EQ(1, sum(values, 1));
         EXPECT_EQ(0, sum(values, 0));
 
+#ifdef _WIN32
+        MEMORY_BASIC_INFORMATION info;
+        ASSERT_NE(0u, VirtualQuery(memory.code, &info, sizeof(info)));
+        EXPECT_EQ(DWORD(PAGE_EXECUTE_READ), info.Protect);
+#else
         std::ifstream maps("/proc/self/maps");
         std::string line;
         bool found = false;
@@ -288,6 +316,7 @@ TEST(JitX64, CodeRunsAndCannotBeWritten) {
             EXPECT_STREQ("r-xp", access);
         }
         EXPECT_TRUE(found);
+#endif
     }
 }
 
@@ -306,8 +335,8 @@ TEST(JitX64, ComparisonsAndConversions) {
         for (int opposite = 0; opposite < 2; ++opposite) {
             std::vector<uint8_t> code;
             put(code, x64_ucomisd(0, 1));
-            put(code, x64_setcc(c.cond ^ opposite, X64_RSI));
-            put(code, x64_movzx_byte(X64_RAX, X64_RSI));
+            put(code, x64_setcc(c.cond ^ opposite, 8));
+            put(code, x64_movzx_byte(X64_RAX, 8));
             put(code, x64_ret());
             Memory memory(code);
             ASSERT_NE(nullptr, memory.code);
@@ -327,5 +356,229 @@ TEST(JitX64, ComparisonsAndConversions) {
     EXPECT_EQ(-2, convert(-2.9));
     for (double value : {nan, 1e10, -1e10, 2147483648.0})
         EXPECT_EQ(std::numeric_limits<int>::min(), convert(value)) << value;
+}
+
+// ---- Calls
+
+#ifdef _WIN32
+const std::vector<int> kept = {X64_RBX, X64_RBP, X64_RSI, X64_RDI, 12, 13, 14, 15};
+const std::vector<int> keptFp = {6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+const int calleeSpace = 32;
+#else
+const std::vector<int> kept = {X64_RBX, X64_RBP, 12, 13, 14, 15};
+const std::vector<int> keptFp;
+const int calleeSpace = 0;
+#endif
+
+struct Registers {
+    uint64_t general[16], fp[16][2];
+};
+// What the caller has in the registers that it expects to keep. Addresses of code are
+// the hardest to tell from return addresses.
+Registers callersValues() {
+    Registers all{};
+    for (int r : kept) all.general[r] = reinterpret_cast<uintptr_t>(&csoundCreate) + 16 + r;
+    for (int r : keptFp)
+        for (int half = 0; half < 2; ++half)
+            all.fp[r][half] = 0x0123456789abcdefull * (2 * r + half + 1);
+    return all;
+}
+const Registers callers = callersValues();
+
+// int32_t call(JIT_FRAME *, JIT_FN, Registers *after): call code with callersValues,
+// and tell what is in those registers afterwards.
+std::vector<uint8_t> callWithValues() {
+    std::vector<uint8_t> code;
+    const int fp = calleeSpace, slot = fp + 16 * static_cast<int>(keptFp.size());
+    // with the return address and an even number of others, a multiple of 16
+    const int size = slot + 8;
+    for (int r : kept) put(code, x64_push(r));
+    put(code, x64_alu_number(X64_SUB_R, 1, X64_RSP, nullptr, size));
+    for (size_t i = 0; i < keptFp.size(); ++i)
+        put(code, x64_store_pd(x64_at(X64_RSP, fp + 16 * static_cast<int>(i)), keptFp[i]));
+    put(code, x64_store(1, x64_at(X64_RSP, slot), third));
+    put(code, x64_mov(1, X64_RAX, second));
+    put(code, x64_mov_number(10, reinterpret_cast<uintptr_t>(&callers)));
+    const auto values = [&](int from, bool store) {
+        for (int r : keptFp) {
+            const X64_MEM at = x64_at(from, static_cast<int>(offsetof(Registers, fp)) + 16 * r);
+            put(code, store ? x64_store_pd(at, r) : x64_load_pd(r, at));
+        }
+        for (int r : kept)
+            put(code, store ? x64_store(1, x64_at(from, 8 * r), r) : x64_load(1, r, x64_at(from, 8 * r)));
+    };
+    values(10, false);
+    put(code, x64_call(X64_RAX));
+    put(code, x64_load(1, 10, x64_at(X64_RSP, slot)));
+    values(10, true);
+    for (size_t i = 0; i < keptFp.size(); ++i)
+        put(code, x64_load_pd(keptFp[i], x64_at(X64_RSP, fp + 16 * static_cast<int>(i))));
+    put(code, x64_alu_number(X64_ADD_R, 1, X64_RSP, nullptr, size));
+    for (size_t i = kept.size(); i-- > 0;) put(code, x64_pop(kept[i]));
+    put(code, x64_ret());
+    return code;
+}
+
+// int32_t trash(CSOUND *, void *): an opcode that leaves nothing in any register that a
+// function can change, nor in the stack that its caller has to leave it.
+std::vector<uint8_t> trashEverything() {
+    std::vector<uint8_t> code;
+    put(code, x64_mov_number(X64_RAX, 0xdeadbeefdeadbeefull));
+    for (int i = 0; i < calleeSpace; i += 8)
+        put(code, x64_store(1, x64_at(X64_RSP, 8 + i), X64_RAX));
+    for (int r = 0; r < 16; ++r) {
+        if (r != X64_RSP && std::find(kept.begin(), kept.end(), r) == kept.end())
+            put(code, x64_mov(1, r, X64_RAX));
+        if (std::find(keptFp.begin(), keptFp.end(), r) == keptFp.end())
+            put(code, x64_equal_pd(r, r)); // sets all bits, or none for NaN
+    }
+    put(code, x64_alu(X64_XOR_R, 0, X64_RAX, X64_RAX));
+    put(code, x64_ret());
+    return code;
+}
+
+using Caller = int32_t (*)(JIT_FRAME *, JIT_FN, Registers *);
+Caller caller;
+size_t callerSize;
+JIT_FN called[JIT_SHAPES];
+int calls, walks, savedFp;
+template <int shape> int32_t checked(JIT_FRAME *frame) {
+    Registers after{};
+    const int32_t status = caller(frame, called[shape], &after);
+    if (calls++ == 0 || memcmp(&after, &callers, sizeof(after)) != 0)
+        EXPECT_EQ(0, memcmp(&after, &callers, sizeof(after))) << "registers after call " << calls;
+    return status;
+}
+
+// From inside a function that compiled code called: undo the calls one by one, as an
+// error does, up to the caller of that code.
+void walk() {
+#ifdef _WIN32
+    CONTEXT context;
+    RtlCaptureContext(&context);
+    const DWORD64 end = reinterpret_cast<DWORD64>(caller);
+    bool compiled = false;
+    for (int depth = 0; depth < 100; ++depth) {
+        if (context.Rip >= end && context.Rip < end + callerSize) {
+            ++walks;
+            EXPECT_TRUE(compiled);
+            const DWORD64 *general = &context.Rax; // numbered as in the code
+            for (int r : kept) EXPECT_EQ(callers.general[r], general[r]) << "register " << r;
+            for (int r : keptFp) EXPECT_EQ(0, memcmp(callers.fp[r], &context.Xmm0 + r, 16)) << "xmm" << r;
+            return;
+        }
+        DWORD64 base, frame;
+        void *data;
+        RUNTIME_FUNCTION *entry = RtlLookupFunctionEntry(context.Rip, &base, nullptr);
+        ASSERT_NE(nullptr, entry) << "nothing known of the code at depth " << depth;
+        for (JIT_FN fn : called)
+            if (fn && base + entry->BeginAddress == reinterpret_cast<DWORD64>(fn)) {
+                compiled = true;
+                const auto *info = reinterpret_cast<const uint8_t *>(base + entry->UnwindData);
+                savedFp = 0;
+                for (int i = 0; i < info[2]; ++i) {
+                    const int op = info[5 + 2 * i] & 15;
+                    savedFp += op == 8;
+                    i += op == 8 || op == 1; // these have another unit
+                }
+            }
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, entry, &context, &data, &frame,
+                         nullptr);
+    }
+    ADD_FAILURE() << "the caller was not found";
+#else
+    ++walks;
+#endif
+}
+
+std::vector<double> perform(const std::string &orchestra, bool jit, const Memory &trash) {
+    std::unique_ptr<CSOUND, decltype(&csoundDestroy)> cs(
+        csoundCreate(nullptr, nullptr), csoundDestroy);
+    // warnings of division by zero also come from inside a call
+    csoundSetMessageCallback(cs.get(), [](CSOUND *, int, const char *format, va_list) {
+        if (caller && strstr(format, "ivision by zero") != nullptr) walk();
+    });
+    csoundSetOption(cs.get(), "-n -d -m4");
+    if (jit) csoundSetOption(cs.get(), "--enable-jit");
+    struct Op { OPDS h; cs_float *result, *in; };
+    csoundAppendOpcode(cs.get(), "trash", sizeof(OPDS), 0, "", "", nullptr,
+                       reinterpret_cast<SUBR>(trash.code), nullptr);
+    csoundAppendOpcode(cs.get(), "walk", sizeof(Op), 0, "k", "k", nullptr,
+                       [](CSOUND *, void *op) -> int32_t {
+                           *static_cast<Op *>(op)->result = *static_cast<Op *>(op)->in * 0.5;
+                           if (caller) walk();
+                           return OK;
+                       }, nullptr);
+    EXPECT_EQ(0, csoundCompileOrc(cs.get(), orchestra.c_str(), 0)) << orchestra;
+    for (auto &fn : called) fn = nullptr;
+    if (jit) {
+        JIT_TEMPLATE *code = nullptr;
+        for (OPCODINFO *info = cs->opcodeInfo; info; info = info->prv)
+            if (!strcmp(info->name, "Test")) code = info->ip->jit;
+        EXPECT_NE(nullptr, code);
+        if (code == nullptr) return {};
+        const JIT_FN checks[] = {checked<0>, checked<1>, checked<2>};
+        for (int i = 0; i < JIT_SHAPES; ++i) {
+            called[i] = code->shapes[i].fn;
+            if (called[i]) code->shapes[i].fn = checks[i];
+        }
+    }
+    csoundEventString(cs.get(), "i1 0 1", 0);
+    EXPECT_EQ(0, csoundStart(cs.get()));
+    std::vector<double> output;
+    for (int block = 0; block < 10 && csoundPerformKsmps(cs.get()) == 0; ++block)
+        output.insert(output.end(), csoundGetSpout(cs.get()), csoundGetSpout(cs.get()) + 16);
+#ifdef _WIN32
+    const std::vector<JIT_FN> gone(called, called + JIT_SHAPES);
+    cs.reset();
+    DWORD64 base;
+    for (JIT_FN fn : gone)
+        if (fn) EXPECT_EQ(nullptr, RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(fn), &base, nullptr));
+#endif
+    return output;
+}
+
+TEST(JitX64, CallsKeepRegistersAndCanBeUndone) {
+    const std::vector<uint8_t> code = callWithValues();
+    Memory thunk(code), trash(trashEverything());
+    ASSERT_NE(nullptr, thunk.code);
+    ASSERT_NE(nullptr, trash.code);
+    caller = reinterpret_cast<Caller>(thunk.code);
+    callerSize = code.size();
+    int fewest = 99, most = 0;
+    for (const char *local : {"", " setksmps 1\n"})
+        for (const char *call : {"", " kw walk kx\n trash\n kt = kt + kw\n"})
+            for (int count : {1, 2, 5, 9, 14, 30}) {
+                SCOPED_TRACE(std::string(local) + call + std::to_string(count));
+                std::string udo = "sr = 48000\nksmps = 16\n0dbfs = 1\nopcode Test,a,ak\n" +
+                                  std::string(local) + " ain,kx xin\n kin = k(ain)\n kt = " +
+                                  (count % 2 ? "0.1" : "frac(kx * 3)") + "\n"; // needs one more register
+                std::string sum = " ksum = kt";
+                for (int i = 0; i < count; ++i) {
+                    const std::string k = "ks" + std::to_string(i), n = std::to_string(i + 1);
+                    udo += " " + k + " init 0." + n + "\n " + k + " = " + k + " * 0.5 + kin * 0." + n +
+                           (i % 3 ? "" : " + sin(kx * " + n + ")") + "\n";
+                    sum += " + " + k;
+                }
+                udo += call + std::string(" kd = kx / (kx - kx)\n if kd > 0 then\n  kt = kt + 0.25\n endif\n") +
+                       sum + "\n xout ain * 0.1 + a(ksum * 0.01)\nendop\ninstr 1\n a1 oscili 0.5, 330\n"
+                       " k1 line 0.1, 0.1, 0.9\n a2 Test a1, k1\n out a2\nendin\n";
+                calls = walks = 0;
+                const Caller used = caller;
+                caller = nullptr; // no walk from the interpreter
+                const auto expected = perform(udo, false, trash);
+                caller = used;
+                const auto actual = perform(udo, true, trash);
+                ASSERT_EQ(160u, expected.size());
+                EXPECT_EQ(0, memcmp(expected.data(), actual.data(), expected.size() * sizeof(double)));
+                EXPECT_GT(calls, 0);
+                EXPECT_GT(walks, 0);
+                fewest = std::min(fewest, savedFp);
+                most = std::max(most, savedFp);
+            }
+#ifdef _WIN32
+    EXPECT_EQ(0, fewest);
+    EXPECT_EQ(10, most); // xmm6 to xmm15
+#endif
 }
 } // namespace

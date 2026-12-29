@@ -349,7 +349,7 @@ static int32_t compile_part(CSOUND *csound, JIT_TEMPLATE *jit,
 void jit_voices_plan(CSOUND *csound, JIT_TEMPLATE *jit) {
   int32_t count = 0, local = 1, last, from = 0, step = 0, joins = 0;
   int32_t known = jit->shapes[JIT_ANY_BLOCK].fn != NULL;
-  JIT_BYTES all = {NULL, 0, 0};
+  JIT_BYTES all = {0};
   PLACED_OP *ops = place_ops(csound, jit->instr, &count);
   if (ops == NULL)
     return;
@@ -405,7 +405,7 @@ void jit_voices_plan(CSOUND *csound, JIT_TEMPLATE *jit) {
     jit->stepCount = step;
     if (done && all.size > 0)
       jit->stepMemory =
-          jit_code_alloc(all.bytes, all.size, &jit->stepMemorySize);
+          jit_code_alloc(&all, &jit->stepMemorySize);
     for (int32_t i = 0; i < step; i++)
       if (jit->steps[i].code.fn != NULL)
         jit->steps[i].code.fn = (JIT_FN)(
@@ -419,6 +419,7 @@ void jit_voices_plan(CSOUND *csound, JIT_TEMPLATE *jit) {
                       (int)joins);
   }
   csound->Free(csound, all.bytes);
+  csound->Free(csound, all.functions);
   csound->Free(csound, ops);
 }
 

@@ -683,14 +683,14 @@ static void lower_power_of_two(CSOUND *csound, JIR *ir, int32_t dst, int32_t x,
   int32_t size = add_value(csound, ir, JIR_TEMPORARY, 0, NULL);
   int32_t biased = add_value(csound, ir, JIR_TEMPORARY, 0, NULL);
   int32_t whole = add_value(csound, ir, JIR_TEMPORARY, 0, NULL);
-  int32_t small = add_value(csound, ir, JIR_TEMPORARY, 1, NULL);
+  int32_t fits = add_value(csound, ir, JIR_TEMPORARY, 1, NULL);
   int32_t same = add_value(csound, ir, JIR_TEMPORARY, 1, NULL);
   int32_t other = ir->labelCount++, end = ir->labelCount++;
   emit(csound, ir, JIR_ABS, JIR_BLOCK, size, y, -1, -1);
   emit(csound, ir, JIR_ADD, JIR_BLOCK, biased, y, bias, -1);
   emit(csound, ir, JIR_SUB, JIR_BLOCK, whole, biased, bias, -1);
-  emit(csound, ir, JIR_LE, JIR_BLOCK, small, size, limit, -1);
-  emit(csound, ir, JIR_JUMP_IF_NOT, JIR_BLOCK, -1, small, -1, other);
+  emit(csound, ir, JIR_LE, JIR_BLOCK, fits, size, limit, -1);
+  emit(csound, ir, JIR_JUMP_IF_NOT, JIR_BLOCK, -1, fits, -1, other);
   emit(csound, ir, JIR_EQ, JIR_BLOCK, same, whole, y, -1);
   emit(csound, ir, JIR_JUMP_IF_NOT, JIR_BLOCK, -1, same, -1, other);
   emit(csound, ir, JIR_POWER_OF_TWO, JIR_BLOCK, dst, biased, -1, -1);
@@ -1560,12 +1560,12 @@ static void share_counters(CSOUND *csound, JIR *ir) {
 }
 
 int32_t jit_ir_is_dead(const JIR *ir, int32_t value, int32_t i) {
-  enum { FAR = 400 }; /* it is only worth a short look */
+  enum { FURTHEST = 400 }; /* it is only worth a short look */
   int32_t joined = 0; /* where all paths from op i have met again */
   if (ir->shape != JIT_SAMPLE_LOOP || ir->values[value].kind != JIR_MEMORY ||
       (i >= 0 && jit_ir_can_fail(&ir->code[i])))
     return 0;
-  for (int32_t at = i + 1; at < ir->codeCount && at <= i + FAR; at++) {
+  for (int32_t at = i + 1; at < ir->codeCount && at <= i + FURTHEST; at++) {
     const JIR_INSTR *in = &ir->code[at];
     if (in->a == value || in->b == value || in->c == value ||
         (in->op == JIR_SELECT && in->dst == value))
@@ -1577,10 +1577,10 @@ int32_t jit_ir_is_dead(const JIR *ir, int32_t value, int32_t i) {
       return at >= joined && !jit_ir_hoisted(ir, in);
     if (in->op > JIR_LABEL) {
       int32_t to = at + 1;
-      while (to < ir->codeCount && to <= i + FAR &&
+      while (to < ir->codeCount && to <= i + FURTHEST &&
              (ir->code[to].op != JIR_LABEL || ir->code[to].arg != in->arg))
         to++;
-      if (to >= ir->codeCount || to > i + FAR) /* or it goes back */
+      if (to >= ir->codeCount || to > i + FURTHEST) /* or it goes back */
         return 0;
       if (to > joined)
         joined = to;

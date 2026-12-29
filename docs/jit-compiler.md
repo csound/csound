@@ -4,20 +4,20 @@ Status: steps 1 to 5 below are implemented, experimental and off by default.
 Written 26 December 2026 against `b1896aea6`.
 
 Csound turns UDOs and instruments into machine code itself, without LLVM, clang or
-any other compiler at run time. It covers any block size, on arm64 macOS and x86-64
-Linux. Everything else keeps running in the interpreter.
+any other compiler at run time. It covers any block size, on arm64 macOS, and on x86-64
+Linux and Windows. Everything else keeps running in the interpreter.
 
 Step 1, the spike, asked whether a small in-tree code generator can get most of
 the speed of compiled C while matching the interpreter exactly. It can. Step 2
 lets a compiled UDO use any opcode, by calling the ones that have no inline
 version. Step 3 drops the `setksmps 1` requirement, and accepts any argument types.
 Step 4 compiles whole instruments the same way. Step 5 runs a UDO for up to eight
-notes at a time. Steps 1 to 4 also work on x86-64 Linux, where notes run one at a time.
+notes at a time. Steps 1 to 4 also work on x86-64, where notes run one at a time.
 A further option compiles small UDOs into the code that calls them.
 
 ## Results
 
-These are from arm64 macOS, except in "x86-64 Linux".
+These are from arm64 macOS, except in "x86-64 Linux" and "x86-64 Windows".
 
 ### `setksmps 1`
 
@@ -241,6 +241,25 @@ uses them, `oscili` and `out` included:
 
 The last four still call a function of the C library.
 
+### x86-64 Windows
+
+A laptop with an Intel i5-1035G1, Windows 11 and Visual Studio 2022, one note at a `ksmps`
+of 64, in the same units. Each is the fastest of two runs interpreted, or four compiled.
+Windows counts CPU time in steps of 16 ms, so the interpreter's figures are to about 6 ns and
+the compiled ones to about 1.5 ns.
+
+| UDO with `setksmps 1` | Interpreter | Compiled |
+| --- | ---: | ---: |
+| `zdf2pole` low-pass, `tan` inside | 228 | 13 |
+| `biquad` in orchestra code | 141 | 3 |
+| `tonek` and `portk` | 60 | 10 |
+| Six variables, three opcode calls | 233 | 20 |
+| Six variables, four `sin` | 228 | 13 |
+
+Calls preserve ten of the xmm registers on Windows, so variables could stay in them. That was
+tried and wasn't faster: five of six programs took 1 to 4 ns longer, and one took 4 ns less.
+The code would have to save all 128 bits of each one that it uses, every time it runs.
+
 ### UDOs compiled into their callers
 
 With `--enable-jit-udo-inline`, ns per voice-sample at `ksmps` 64, one note, the best of five
@@ -282,6 +301,10 @@ together, so step 5 rests on its own tests.
 The same comparison on x86-64 Linux gave no differences either: 2,099 files with
 audio, 17 whose own output varies, and 8 past the time limit.
 
+On x86-64 Windows, 2,575 files gave the same samples and exit codes with the option off, on, and
+with UDOs compiled into their callers. Of these, 619 have audio that isn't silent.
+Another 18 vary by themselves, and 10 ran past the time limit.
+
 ## Where this is going
 
 The finished compiler should accept any UDO or instrument, at any `ksmps`,
@@ -297,7 +320,7 @@ small. They are not requirements of the design.
 | Notes run one by one through code that uses arrays | Together, like the rest |
 | UDOs that call opcodes or use arrays stay calls in the code that uses them, with `--enable-jit-udo-inline` | Inlined |
 | On x86-64, notes run one by one | Together, as on arm64 |
-| arm64 macOS and x86-64 Linux | Other platforms through new backends |
+| arm64 macOS, x86-64 Linux and Windows | Other platforms through new backends |
 
 The planned order is:
 
@@ -313,8 +336,7 @@ The planned order is:
 
 Per-sample versions of more opcodes, such as `limit`, tables and oscillators,
 are speed improvements that can come in any
-order. So can a WebAssembly backend, and x86-64 on macOS and Windows. Windows has
-another calling convention.
+order. So can a WebAssembly backend, and x86-64 on macOS.
 
 Some limits are real. Most of Csound's roughly 1,300 opcode names will probably
 never need a per-sample version, because large opcodes spend their time inside
@@ -925,9 +947,29 @@ whole loop, because a call can overwrite the others.
 
 On x86-64 there are 13 for numbers and 8 for the rest, plus the scratch ones. A call on
 Linux can overwrite all of the 13, so in code with opcode calls every named local is loaded and
-stored around its use. The code needs only SSE2, which every x86-64 processor has,
+stored around its use. Windows does the same, since keeping them wasn't faster. The code needs only SSE2, which every x86-64 processor has,
 except for rounding. That needs SSE4.1, which came in 2008. Without it, code that rounds
 is left to the interpreter.
+
+**Calls on Windows.** The instructions are the same as on Linux, but not the rules for calls.
+Tables at the top of `jit_x64.c` have the differences:
+
+- Arguments are in other registers, and a caller leaves 32 bytes of stack for the function
+  it calls to use.
+- Calls preserve `rsi`, `rdi` and all 128 bits of `xmm6` to `xmm15` too. The code saves
+  those of them that it uses. The scratch registers are `xmm3` to `xmm5`, which need no
+  saving.
+- The stack pointer stays where the start of the function puts it. Room for the
+  registers that are saved around a call is part of that. This is for errors, as follows.
+
+**Errors on Windows.** `csoundLongJmp` can leave an opcode through the compiled code that
+called it. On 64-bit Windows, `longjmp` undoes each function on the way, and has to
+know how each one uses the stack. So the code of a function ends with its `UNWIND_INFO`, and
+`jit_mem.c` registers a table of the functions with `RtlAddFunctionTable`. Before it
+frees the memory, it takes the table out again. **Without the table, most jumps still work.**
+Whether they do depends on what happens to be on the stack, and if one doesn't, the process
+dies. So a test checks the data itself: from inside a call, it undoes the compiled code and
+compares all registers with what the caller had.
 
 **Long code.** On arm64 a conditional branch reaches 1 MB. If any branch would have to go
 further, that piece of code is dropped, and the rest are kept. About 1,500 calls to
@@ -967,7 +1009,9 @@ starting point for iOS and ahead-of-time export.
 **Executable memory.** On macOS, allocate with `MAP_JIT`, switch write access with
 `pthread_jit_write_protect_np`, and call `sys_icache_invalidate` before use. On
 Linux, write the code to ordinary memory and then make it executable and read-only
-with `mprotect`. If any step fails, discard the code and interpret, with no error
+with `mprotect`. On Windows, `VirtualAlloc` and `VirtualProtect` do the same. A process
+that forbids code made at run time makes these fail. If any step fails, discard the code
+and interpret, with no error
 to the user.
 
 An app using the hardened runtime needs `com.apple.security.cs.allow-jit`.
@@ -978,7 +1022,8 @@ builds, so leave the entitlement decision until after it.
 ## Turning it on
 
 - `USE_JIT`, a CMake option, off by default. It needs double precision, and arm64
-  macOS or x86-64 Linux. CMake picks the backend.
+  macOS, or x86-64 Linux or Windows. On Windows it needs Visual Studio. CMake picks the
+  backend.
 - `--enable-jit`, a command-line option, off by default.
 - `--enable-jit-udo-inline`, a command-line option, off by default. It turns the JIT on,
   and compiles UDOs into the code that calls them.
@@ -1035,7 +1080,11 @@ many. That is the most that running together could gain. Notes are not counted w
     a call, and random UDOs that call each other. The tests also compare how many blocks
     each instance has counted. To find gaps, 27 bugs were planted in the checks above one at
     a time.
-13. **Existing suites:** run them with the option on and off, and compare the
+13. **Calls on x86-64:** a caller with known values in every register that calls preserve, and
+    an opcode that overwrites everything else, including the stack that Windows sets aside
+    for it. On Windows, the unwind data too. Of 16 bugs planted in the Windows code, the
+    tests catch all.
+14. **Existing suites:** run them with the option on and off, and compare the
    samples that every test file renders.
 
 ## Continue or stop

@@ -228,7 +228,7 @@ endif()
 
 ### COMPILER OPTIMIZATION FLAGS
 option(USE_COMPILER_OPTIMIZATIONS "Use the default Csound compiler optimization flags" ON)
-option(USE_JIT "Compile UDOs and instruments to machine code with --enable-jit (experimental, arm64 macOS or x86-64 Linux)" OFF)
+option(USE_JIT "Compile UDOs and instruments to machine code with --enable-jit (experimental, arm64 macOS, or x86-64 Linux or Windows)" OFF)
 option(USE_AVX2 "Require AVX2 instructions on x86-64 (no runtime CPU dispatch)" OFF)
 option(USE_APPLE_M1_BASELINE "On macOS arm64, tune for Apple M1 as the baseline CPU (-mcpu=apple-m1)" ON)
 ## USER OPTIONS ##
@@ -1596,8 +1596,13 @@ if(USE_JIT)
            CMAKE_SIZEOF_VOID_P EQUAL 8)
         set(JIT_BACKEND x64)
         set(jit_backend_SRCS Engine/jit/jit_x64.c)
+    elseif(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
+           CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+        set(JIT_BACKEND x64)
+        set(jit_backend_SRCS Engine/jit/jit_x64.c)
     else()
-        message(FATAL_ERROR "USE_JIT needs arm64 macOS or x86-64 Linux")
+        message(FATAL_ERROR
+            "USE_JIT needs arm64 macOS, x86-64 Linux or x86-64 Windows with MSVC")
     endif()
     set(jit_SRCS
         ${jit_backend_SRCS}

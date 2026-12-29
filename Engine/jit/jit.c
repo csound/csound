@@ -73,7 +73,21 @@ static uintptr_t gather(CSOUND *csound, JIT_BYTES *all, JIT_BYTES *code) {
   all->size += code->size;
   all->bytes = csound->ReAlloc(csound, all->bytes, all->size);
   memcpy(all->bytes + at, code->bytes, code->size);
+  if (code->functionCount > 0) {
+    all->functions = csound->ReAlloc(
+        csound, all->functions,
+        (size_t)(all->functionCount + code->functionCount) *
+            sizeof(*all->functions));
+    for (int32_t i = 0; i < code->functionCount; i++) {
+      JIT_FUNCTION_ENTRY entry = code->functions[i];
+      entry.begin += (uint32_t)at;
+      entry.end += (uint32_t)at;
+      entry.unwind += (uint32_t)at;
+      all->functions[all->functionCount++] = entry;
+    }
+  }
   csound->Free(csound, code->bytes);
+  csound->Free(csound, code->functions);
   return (uintptr_t)at + 1;
 }
 
@@ -136,7 +150,7 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
   int32_t dump = csoundGetDebug(csound) & DEBUG_OPTIMIZER;
   int32_t oneSample = jit_ir_sets_one_sample(instr);
   JIT_TEMPLATE *jit = csound->Calloc(csound, sizeof(JIT_TEMPLATE));
-  JIT_BYTES all = {NULL, 0, 0};
+  JIT_BYTES all = {0};
   char reason[sizeof(((JIR *)NULL)->reason)] = "", name[128];
   JIT_COUNTS *counts = NULL;
   if (dump) {
@@ -187,11 +201,12 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
   }
   if (all.size > 0) {
     if (state->mode != JIT_NO_MEMORY)
-      jit->code = jit_code_alloc(all.bytes, all.size, &jit->codeSize);
+      jit->code = jit_code_alloc(&all, &jit->codeSize);
     if (jit->code == NULL)
       snprintf(reason, sizeof(reason), "executable memory is not available");
   }
   csound->Free(csound, all.bytes);
+  csound->Free(csound, all.functions);
   if (jit->code == NULL) {
     if (dump)
       csound->Message(csound, "JIT %s interpreted: %s\n", name, reason);
@@ -215,7 +230,7 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
    shapes where some can be put in. */
 static void inline_calls(CSOUND *csound, JIT_TEMPLATE *jit) {
   int32_t dump = csoundGetDebug(csound) & DEBUG_OPTIMIZER;
-  JIT_BYTES all = {NULL, 0, 0};
+  JIT_BYTES all = {0};
   char name[128];
   if (dump)
     name_template(csound, jit->instr, name, sizeof(name));
@@ -251,8 +266,9 @@ static void inline_calls(CSOUND *csound, JIT_TEMPLATE *jit) {
     jit_ir_free(csound, &ir);
   }
   if (all.size > 0)
-    jit->inlinedCode = jit_code_alloc(all.bytes, all.size, &jit->inlinedSize);
+    jit->inlinedCode = jit_code_alloc(&all, &jit->inlinedSize);
   csound->Free(csound, all.bytes);
+  csound->Free(csound, all.functions);
   for (int32_t i = 0; i < JIT_SHAPES; i++) {
     if (jit->inlinedCode == NULL)
       free_inlined(csound, &jit->shapes[i]);

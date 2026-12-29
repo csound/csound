@@ -19,39 +19,95 @@
 */
 
 #include "jit_backend.h"
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 #if defined(__APPLE__) && defined(__aarch64__)
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #endif
 
+#ifdef _WIN32
+/* An error can jump out of an opcode and through the code that called it.
+   longjmp undoes each function on the way, so Windows has to know how, from a
+   table. That comes after the code, with its offset in the last four bytes. The
+   system can refuse memory for code, as with Arbitrary Code Guard. */
+static RUNTIME_FUNCTION *function_table(uint8_t *memory, size_t size) {
+  uint32_t offset;
+  memcpy(&offset, memory + size - sizeof(offset), sizeof(offset));
+  return offset == 0 ? NULL : (RUNTIME_FUNCTION *)(memory + offset);
+}
+
+void *jit_code_alloc(const JIT_BYTES *code, size_t *mapped) {
+  SYSTEM_INFO info;
+  GetSystemInfo(&info);
+  const size_t page = info.dwPageSize;
+  const size_t offset = (code->size + 15) & ~(size_t)15;
+  const size_t table =
+      (size_t)code->functionCount * sizeof(JIT_FUNCTION_ENTRY);
+  const uint32_t place = code->functionCount > 0 ? (uint32_t)offset : 0;
+  const size_t size =
+      (offset + table + sizeof(place) + page - 1) / page * page;
+  DWORD before;
+  uint8_t *memory =
+      VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  if (memory == NULL)
+    return NULL;
+  memcpy(memory, code->bytes, code->size);
+  if (table > 0)
+    memcpy(memory + offset, code->functions, table);
+  memcpy(memory + size - sizeof(place), &place, sizeof(place));
+  /* never writable and executable at once */
+  if (!VirtualProtect(memory, size, PAGE_EXECUTE_READ, &before) ||
+      !FlushInstructionCache(GetCurrentProcess(), memory, size) ||
+      (table > 0 && !RtlAddFunctionTable(function_table(memory, size),
+                                         (DWORD)code->functionCount,
+                                         (DWORD64)memory))) {
+    VirtualFree(memory, 0, MEM_RELEASE);
+    return NULL;
+  }
+  *mapped = size;
+  return memory;
+}
+
+void jit_code_free(void *code, size_t mapped) {
+  if (code == NULL)
+    return;
+  RUNTIME_FUNCTION *table = function_table(code, mapped);
+  if (table != NULL)
+    RtlDeleteFunctionTable(table);
+  VirtualFree(code, 0, MEM_RELEASE);
+}
+#else
 /* The system can refuse: macOS does under the hardened runtime without the
    allow-jit entitlement, and so do some Linux security policies. */
-void *jit_code_alloc(const uint8_t *code, size_t length, size_t *mapped) {
+void *jit_code_alloc(const JIT_BYTES *code, size_t *mapped) {
   size_t page = (size_t)getpagesize();
-  size_t size = (length + page - 1) / page * page;
+  size_t size = (code->size + page - 1) / page * page;
 #if defined(__APPLE__) && defined(__aarch64__)
   void *memory = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,
                       MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
   if (memory == MAP_FAILED)
     return NULL;
   pthread_jit_write_protect_np(0);
-  memcpy(memory, code, length);
+  memcpy(memory, code->bytes, code->size);
   pthread_jit_write_protect_np(1);
-  sys_icache_invalidate(memory, length);
+  sys_icache_invalidate(memory, code->size);
 #else
   /* never writable and executable at once */
   void *memory = mmap(NULL, size, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANON, -1, 0);
   if (memory == MAP_FAILED)
     return NULL;
-  memcpy(memory, code, length);
+  memcpy(memory, code->bytes, code->size);
   if (mprotect(memory, size, PROT_READ | PROT_EXEC) != 0) {
     munmap(memory, size);
     return NULL;
   }
-  __builtin___clear_cache((char *)memory, (char *)memory + length);
+  __builtin___clear_cache((char *)memory, (char *)memory + code->size);
 #endif
   *mapped = size;
   return memory;
@@ -61,3 +117,4 @@ void jit_code_free(void *code, size_t mapped) {
   if (code != NULL)
     munmap(code, mapped);
 }
+#endif
