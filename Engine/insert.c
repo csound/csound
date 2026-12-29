@@ -2279,6 +2279,10 @@ int32_t insert_new(CSOUND *csound, int32_t insno,
     } else {
       csound->dag_changed++;      /* Need to remake DAG */
     }
+    /* Splice under async_instance_lock so link writes share synchronization
+       with find_and_claim_held_instance traversal and deact_internal unlink.
+       alloc_spinlock (held by realtime callers) is taken before this lock. */
+    async_instance_lock(csound);
     if (order == 1) { // MODE 1 = add to end
       INSDS *prvp, *nxtp;
       nxtp = &(csound->actanchor);
@@ -2314,6 +2318,7 @@ int32_t insert_new(CSOUND *csound, int32_t insno,
       ip->prvact = prvp;
       prvp->nxtact = ip;
     }
+    async_instance_unlock(csound);
 
     ip->tieflag = 0;
     ip->actflg++;                   /*    and mark the instr active */

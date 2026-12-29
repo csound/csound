@@ -1120,6 +1120,7 @@ struct UnlinkGateState {
     std::condition_variable cv;
     bool entered = false;
     bool released = false;
+    bool leftDeinit = false;
 };
 
 int32_t unlinkGateDeinit(CSOUND *csound, void *)
@@ -1133,22 +1134,39 @@ int32_t unlinkGateDeinit(CSOUND *csound, void *)
     if (!state->cv.wait_for(lock, std::chrono::seconds(10),
                             [state] { return state->released; }))
         return CSOUND_ERROR;
+    state->leftDeinit = true;
+    state->cv.notify_all();
     return CSOUND_SUCCESS;
 }
 
-struct ParcsInstanceLockGuard {
+struct ParcsInstanceLocksGuard {
     CSOUND *csound;
     int32_t previous;
+    bool initializedLocks = false;
 
-    explicit ParcsInstanceLockGuard(CSOUND *c)
+    explicit ParcsInstanceLocksGuard(CSOUND *c)
         : csound(c), previous(c->parcs_instance_lock)
     {
+        if (!csound->realtime_locks_initialized && CSOUND_SPINLOCK_AVAILABLE) {
+            EXPECT_EQ(CSOUND_SUCCESS,
+                      realtime_spin_lock_init(&csound->async_ref_spinlock));
+            EXPECT_EQ(CSOUND_SUCCESS,
+                      realtime_spin_lock_init(&csound->instance_spinlock));
+            EXPECT_EQ(CSOUND_SUCCESS,
+                      realtime_spin_lock_init(&csound->rt_event_spinlock));
+            initializedLocks = true;
+        }
         csound->parcs_instance_lock = 1;
     }
 
-    ~ParcsInstanceLockGuard()
+    ~ParcsInstanceLocksGuard()
     {
         csound->parcs_instance_lock = previous;
+        if (initializedLocks) {
+            realtime_spin_lock_destroy(&csound->rt_event_spinlock);
+            realtime_spin_lock_destroy(&csound->instance_spinlock);
+            realtime_spin_lock_destroy(&csound->async_ref_spinlock);
+        }
     }
 };
 
@@ -1174,7 +1192,7 @@ TEST_F(ActiveLookupTests, TurnoffUnlinkSharesAsyncInstanceLock)
     ASSERT_EQ(CSOUND_SUCCESS,
               csoundAppendOpcode(csound, "test_unlink_gate", sizeof(OPDS), 0,
                                  "", "", nullptr, nullptr, unlinkGateDeinit));
-    ParcsInstanceLockGuard parcsGuard(csound);
+    ParcsInstanceLocksGuard parcsGuard(csound);
     HostDataGuard hostGuard(csound, &state);
     compileOrchestra(R"ORC(
 instr 1
@@ -1207,9 +1225,15 @@ endin
         state.released = true;
     }
     state.cv.notify_all();
+    lock.lock();
+    bool sawLeftDeinit = state.cv.wait_for(
+        lock, std::chrono::seconds(10), [&] { return state.leftDeinit; });
+    lock.unlock();
 
+    // The worker has now returned from deinit_pass and is at the unlink
+    // attempt; give it ample time to reach async_instance_lock while held.
     bool unlinkedWhileLocked = false;
-    for (int32_t i = 0; i < 50; ++i) {
+    for (int32_t i = 0; i < 200; ++i) {
         if (target->prvact == nullptr || csound->actanchor.nxtact != target) {
             unlinkedWhileLocked = true;
             break;
@@ -1224,6 +1248,7 @@ endin
     worker.join();
 
     EXPECT_TRUE(sawEntered);
+    EXPECT_TRUE(sawLeftDeinit);
     EXPECT_FALSE(unlinkedWhileLocked);
     EXPECT_EQ(observedPrev, &csound->actanchor);
     EXPECT_EQ(observedHead, target);
@@ -1265,7 +1290,7 @@ endin
 
     INSTRTXT *tp = csound->engineState.instrtxtp[1];
     ASSERT_NE(tp, nullptr);
-    ParcsInstanceLockGuard parcsGuard(csound);
+    ParcsInstanceLocksGuard parcsGuard(csound);
     std::atomic<bool> inserterDone{false};
     std::atomic<int32_t> insertErrors{0};
 
