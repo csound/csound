@@ -167,9 +167,8 @@ static int32_t named_insno(CSOUND *csound, cs_float n)
 static int32_t turnoff_waits(CSOUND *csound, const EVTBLK *evt,
                              int32_t *waiting, uint64_t *ticket)
 {
-  const INSDS *ip;
   cs_float n, p1;
-  int32_t  insno, active = 0, in_init = 0;
+  int32_t  insno, active, defer;
 
   if (!csound->oparms->realtime || !is_turnoff(evt))
     return 0;
@@ -180,17 +179,10 @@ static int32_t turnoff_waits(CSOUND *csound, const EVTBLK *evt,
     *waiting = 0;                     /* refused when it is processed */
     return 0;
   }
-  /* a reinit clears actflg as it queues the pass, which restores it */
-  for (ip = csound->engineState.instrtxtp[insno]->instance; ip != NULL;
-       ip = ip->nxtinstance)
-    if (ip->p1.value == p1 && ip->offtim < 0.0) {
-      if (ATOMIC_GET(ip->init_running) > 0)
-        in_init = 1;
-      else if (ATOMIC_GET8(ip->actflg))
-        active = 1;
-    }
+  active = find_held_instance(csound, csound->engineState.instrtxtp[insno],
+                              0, p1, &defer) != NULL;
   if (alloc_queue_holds_note(csound, insno, p1, !active, waiting, ticket) ||
-      in_init)
+      defer)
     return 1;
   *waiting = 0;
   return 0;
@@ -1124,23 +1116,13 @@ static void section_amps(CSOUND *csound, int32_t enable_msgs)
 /* turn off an indef copy of instr insno, whose p1 is p1 */
 static void indef_off(CSOUND *csound, int32_t insno, cs_float p1)
 {
-  INSDS *ip;
-
-  if (LIKELY((ip = (csound->engineState.instrtxtp[insno])->instance) != NULL)) {
-    do {
-      if (ip->insno == insno          /* if find the insno */
-          && ip->actflg               /*      active       */
-          && ip->offtim < 0.0         /*  but indef, VL: currently this condition
-                                          cannot be removed, as it breaks turning
-                                          off extratime instances */
-          && ip->p1.value == p1) {
-        if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
-          csound->Message(csound, "turning off inf copy of instr %d\n",
-                          insno);
-        xturnoff(csound, ip);
-        return;                       /*      turn it off  */
-      }
-    } while ((ip = ip->nxtinstance) != NULL);
+  INSDS *ip = find_held_instance(csound, csound->engineState.instrtxtp[insno],
+                                insno, p1, NULL);
+  if (ip != NULL) {
+    if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
+      csound->Message(csound, "turning off inf copy of instr %d\n", insno);
+    xturnoff(csound, ip);
+    return;
   }
   csound->Message(csound,
                   Str("could not find playing instr %f\n"),

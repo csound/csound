@@ -942,7 +942,7 @@ static INSTRTXT *create_instrument0(CSOUND *csound, TREE *root,
   csoundAddVariable(csound, varPool, var);
 
 
-  ip = (INSTRTXT *)csound->Calloc(csound, sizeof(INSTRTXT));
+  ip = (INSTRTXT *)csound->Calloc(csound, sizeof(COMPILED_INSTR));
   ip->varPool = varPool;
   op = (OPTXT *)ip;
 
@@ -1265,7 +1265,7 @@ static INSTRTXT *create_global_instrument(CSOUND *csound, TREE *root,
   csoundAddVariable(csound, varPool, var);
   find_or_add_constant(csound, engineState->constantsPool, "0", 0);
 
-  ip = (INSTRTXT *)csound->Calloc(csound, sizeof(INSTRTXT));
+  ip = (INSTRTXT *)csound->Calloc(csound, sizeof(COMPILED_INSTR));
   ip->varPool = varPool;
   op = (OPTXT *)ip;
 
@@ -1326,7 +1326,7 @@ static INSTRTXT *create_instrument(CSOUND *csound, TREE *root,
   char *c;
   TREE *statements, *current;
 
-  ip = (INSTRTXT *)csound->Calloc(csound, sizeof(INSTRTXT));
+  ip = (INSTRTXT *)csound->Calloc(csound, sizeof(COMPILED_INSTR));
   ip->varPool = (CS_VAR_POOL *)root->markup;
   // ensure semantics-provided pool is usable; never replace it to avoid losing vars
   if (ip->varPool == NULL || (uintptr_t)ip->varPool < 0x1000) {
@@ -1901,6 +1901,7 @@ static void insert_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,
   }
  end:
   instrtxt->instance = instrtxt->act_instance = instrtxt->lst_instance = NULL;
+  ((COMPILED_INSTR *)instrtxt)->live_instances = NULL;
   engineState->instrtxtp[instrNum] = instrtxt;
   if(csound->GetDebug(csound) & DEBUG_COMPILER)
     csound->Message(csound, "instrument %d of %d: %p \n",

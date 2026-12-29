@@ -2,6 +2,8 @@
 #include "csoundCore.h"
 #include "gtest/gtest.h"
 extern "C" {
+#include "csound_orc.h"
+#include "csound_orc_compile.h"
 #include "inst_ops.h"
 }
 #include <string>
@@ -41,6 +43,107 @@ protected:
         ASSERT_EQ(csoundStart(csound), 0);
     }
 };
+
+TEST_F(ActiveChainTests, HeldLookupKeepsAllocationOrderAcrossMidiReuse)
+{
+    ASSERT_EQ(csoundCompileOrc(csound, "instr 1\nendin\n", 0), 0);
+    ASSERT_EQ(csoundStart(csound), 0);
+    auto *tp = csound->engineState.instrtxtp[1];
+    auto *def = reinterpret_cast<COMPILED_INSTR *>(tp);
+    MCHNBLK channel{};
+    MEVENT note{};
+    note.dat2 = 100;
+    auto startKey = [&](int key) {
+        note.dat1 = key;
+        EXPECT_EQ(insert_midi_event(csound, 1, &channel, &note), 0);
+        return channel.kinsptr[key];
+    };
+    auto *first = startKey(60);
+    auto *second = startKey(61);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(def->live_instances, second);
+    EXPECT_EQ(find_held_instance(csound, tp, 1, 1, nullptr), first);
+    xturnoff_now(csound, first);
+    EXPECT_EQ(find_held_instance(csound, tp, 1, 1, nullptr), second);
+    ASSERT_EQ(startKey(62), first);
+    EXPECT_EQ(find_held_instance(csound, tp, 1, 1, nullptr), first);
+    xturnoff_now(csound, first);
+    xturnoff_now(csound, second);
+    EXPECT_EQ(def->live_instances, nullptr);
+    EXPECT_EQ(tp->instance, first);
+    EXPECT_EQ(tp->lst_instance, second);
+}
+
+TEST_F(ActiveChainTests, PausedHeldNoteSurvivesReclamationAndRedefinition)
+{
+    ASSERT_EQ(csoundCompileOrc(csound, "prealloc 1, 16\ninstr 1\nendin\n", 0), 0);
+    ASSERT_EQ(csoundStart(csound), 0);
+    auto *original = csound->engineState.instrtxtp[1];
+    auto *def = reinterpret_cast<COMPILED_INSTR *>(original);
+    ASSERT_NE(original->instance, nullptr);
+    EXPECT_EQ(def->live_instances, nullptr);
+    csoundEventString(csound, "i 1 0 -1", 0);
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    INSDS *held = def->live_instances;
+    ASSERT_NE(held, nullptr);
+    ATOMIC_SET8(held->actflg, 0);
+    EXPECT_EQ(find_held_instance(csound, original, 1, 1, nullptr), nullptr);
+    ASSERT_FALSE(instance_is_reclaimable(csound, held));
+    free_inactive_instances(csound);
+    ASSERT_EQ(original->instance, held);
+    EXPECT_EQ(original->act_instance, nullptr);
+    ASSERT_EQ(csoundCompileOrc(csound, "instr 1\nkval init 1\nendin\n", 0), 0);
+    auto *replacement = csound->engineState.instrtxtp[1];
+    ASSERT_NE(original, replacement);
+    ATOMIC_SET8(held->actflg, 1);
+    EXPECT_EQ(find_held_instance(csound, original, 1, 1, nullptr), held);
+    EXPECT_EQ(find_held_instance(csound, replacement, 1, 1, nullptr), nullptr);
+    xturnoff_now(csound, held);
+    EXPECT_EQ(def->live_instances, nullptr);
+    EXPECT_EQ(replacement->act_instance, nullptr);
+}
+
+TEST_F(ActiveChainTests, SubinstrumentStaysLinkedOnceAcrossParentTie)
+{
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "instr 1\naChild subinstr 2\nendin\n"
+        "instr 2\naZero init 0\nout aZero\nendin\n", 0), 0);
+    ASSERT_EQ(csoundStart(csound), 0);
+    auto *tp = csound->engineState.instrtxtp[2];
+    csoundEventString(csound, "i 1 0 -1", 0);
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    ASSERT_NE(csound->actanchor.nxtact, nullptr);
+    ASSERT_EQ(csound->actanchor.nxtact->nxtact, nullptr);
+    auto *child = find_held_instance(csound, tp, 2, 2, nullptr);
+    ASSERT_NE(child, nullptr);
+    csoundEventString(csound, "i 1 0 -1", 0);
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    xturnoff_now(csound, csound->actanchor.nxtact);
+    EXPECT_EQ(reinterpret_cast<COMPILED_INSTR *>(tp)->live_instances, nullptr);
+    EXPECT_EQ(tp->act_instance, child);
+}
+
+TEST_F(ActiveChainTests, RealtimeTurnoffPollDefersWhileInstanceListIsBusy)
+{
+#if !CSOUND_SPINLOCK_AVAILABLE || \
+    (!defined(MSVC) && !defined(HAVE_ATOMIC_BUILTIN))
+    GTEST_SKIP() << "Realtime mode requires native spinlocks and atomics";
+#endif
+    ASSERT_EQ(csoundSetOption(csound, "--realtime"), 0);
+    ASSERT_EQ(csoundCompileOrc(csound, "instr 1\nendin\n", 0), 0);
+    ASSERT_EQ(csoundStart(csound), 0);
+    ASSERT_TRUE(csound->realtime_locks_initialized);
+    auto *tp = csound->engineState.instrtxtp[1];
+    int32_t defer = 0;
+    csoundSpinLock(&csound->instance_spinlock);
+    INSDS *match = find_held_instance(csound, tp, 0, 1, &defer);
+    csoundSpinUnLock(&csound->instance_spinlock);
+    EXPECT_EQ(match, nullptr);
+    EXPECT_TRUE(defer);
+    EXPECT_EQ(find_held_instance(csound, tp, 0, 1, &defer), nullptr);
+    EXPECT_FALSE(defer);
+}
 
 TEST_F(ActiveChainTests, TurningOffNextInstanceKeepsItsSuccessor)
 {
