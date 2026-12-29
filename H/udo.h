@@ -5,6 +5,7 @@
 #include "srconvert.h"
 
 typedef struct udo_output_snapshot UDO_OUTPUT_SNAPSHOT;
+struct opcode_execution_s; /* OPCODE_EXECUTION, which plugins do not see */
 
 typedef struct {
     OPCODINFO *opcode_info;
@@ -158,7 +159,8 @@ int32_t useropcd_local_ksmps(CSOUND *, UOPCODE*);
    Those with compiled code for several voices run together. execution is the
    current one, and errors gets what each returns. */
 void useropcd_run_voices(CSOUND *, UOPCODE **calls, int32_t count,
-                         int32_t *errors, OPCODE_EXECUTION *execution);
+                         int32_t *errors,
+                         struct opcode_execution_s *execution);
 int32_t useropcd_pass_by_copy(CSOUND *, UOPCODE*);
 int32_t useropcd_pass_by_ref(CSOUND *, UOPCODE *);
 void free_user_opcode_buffers(CSOUND *, UOPCODE *);
