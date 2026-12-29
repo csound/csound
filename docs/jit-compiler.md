@@ -246,7 +246,7 @@ The last four still call a function of the C library.
 A laptop with an Intel i5-1035G1, Windows 11 and Visual Studio 2022, one note at a `ksmps`
 of 64, in the same units. Each is the fastest of two runs interpreted, or four compiled.
 Windows counts CPU time in steps of 16 ms, so the interpreter's figures are to about 6 ns and
-the compiled ones to about 1.5 ns.
+the compiled ones to about 1.5 ns. UDOs were not compiled into their callers here.
 
 | UDO with `setksmps 1` | Interpreter | Compiled |
 | --- | ---: | ---: |
@@ -985,9 +985,9 @@ whole loop, because a call can overwrite the others.
 
 On x86-64 there are 13 for numbers and 8 for the rest, plus the scratch ones. A call on
 Linux can overwrite all of the 13, so in code with opcode calls every named local is loaded and
-stored around its use. Windows does the same, since keeping them wasn't faster. The code needs only SSE2, which every x86-64 processor has,
-except for rounding. That needs SSE4.1, which came in 2008. Without it, code that rounds
-is left to the interpreter.
+stored around its use. Windows does the same, since keeping them wasn't faster. The code
+needs only SSE2, which every x86-64 processor has, except for rounding. That needs SSE4.1,
+which came in 2008. Without it, code that rounds is left to the interpreter.
 
 **Calls on Windows.** The instructions are the same as on Linux, but not the rules for calls.
 Tables at the top of `jit_x64.c` have the differences:
@@ -999,6 +999,14 @@ Tables at the top of `jit_x64.c` have the differences:
   saving.
 - The stack pointer stays where the start of the function puts it. Room for the
   registers that are saved around a call is part of that. This is for errors, as follows.
+
+So code that is added to the backend has to follow these rules:
+
+- Don't push, pop or move the stack pointer. Only `put_saves` does, at the start and end. To
+  save registers around a call, use `put_registers`, which does what each system allows.
+- Name the arguments of a function `FIRST`, `SECOND` and `THIRD`, not by their registers.
+- Don't call anything `small`, `near`, `far`, `min` or `max`. Windows headers define macros
+  with these names.
 
 **Errors on Windows.** `csoundLongJmp` can leave an opcode through the compiled code that
 called it. On 64-bit Windows, `longjmp` undoes each function on the way, and has to
@@ -1060,8 +1068,8 @@ builds, so leave the entitlement decision until after it.
 ## Turning it on
 
 - `USE_JIT`, a CMake option, off by default. It needs double precision, and arm64
-  macOS, or x86-64 Linux or Windows. On Windows it needs Visual Studio. CMake picks the
-  backend.
+  macOS, or x86-64 Linux or Windows. On Windows it needs Visual Studio. MinGW, 32-bit
+  Windows and Windows on ARM are not supported. CMake picks the backend.
 - `--enable-jit`, a command-line option, off by default.
 - `--enable-jit-udo-inline`, a command-line option, off by default. It turns the JIT on,
   and compiles UDOs into the code that calls them.
@@ -1121,8 +1129,8 @@ many. That is the most that running together could gain. Notes are not counted w
     the code above one at a time.
 13. **Calls on x86-64:** a caller with known values in every register that calls preserve, and
     an opcode that overwrites everything else, including the stack that Windows sets aside
-    for it. On Windows, the unwind data too. Of 16 bugs planted in the Windows code, the
-    tests catch all.
+    for it. The calls are in a UDO, and in one compiled into its caller. On Windows, the
+    unwind data too. Of 16 bugs planted in the Windows code, the tests catch all.
 14. **Existing suites:** run them with the option on and off, and compare the
    samples that every test file renders.
 
