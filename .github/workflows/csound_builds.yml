@@ -2133,6 +2133,15 @@ jobs:
             ./include/
           if-no-files-found: error
 
+      # The JIT is experimental, so the uploads above are built without it.
+      - name: Build unit tests with the JIT
+        run: |
+          cmake -B build -DUSE_JIT=ON
+          cmake --build build --config Release --target unittests
+
+      - name: Run JIT tests
+        run: ctest --test-dir build -C Release -R Jit -j --output-on-failure --no-tests=error
+
   windows_build_i386:
     name: Windows 32-bit build (vcpkg)
     runs-on: windows-latest
