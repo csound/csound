@@ -221,7 +221,11 @@ static int32_t MidiInDeviceOpen(CSOUND *csound, void **userData, const char *dev
     /* MIDI input port */
     pname = CFStringCreateWithCString(NULL, "inport", defaultEncoding);
     ret = MIDIInputPortCreate(mclient, pname, ReadProc, refcon, &mport);
-    if (!ret){
+    if (ret)
+      csound->ErrorMsg(csound,
+                       Str("CoreMIDI: could not create input port (error %d)\n"),
+                       (int32_t) ret);
+    else {
       /* sources, we connect to all available input sources */
       if(O->msglevel || O->odebug)
         csound->Message(csound, Str("%d MIDI sources in system\n"), endpoints);
@@ -234,9 +238,15 @@ static int32_t MidiInDeviceOpen(CSOUND *csound, void **userData, const char *dev
                                        "mapped to ports\n")
                                  : Str("receiving from all sources\n"));
         for(k=0; k < endpoints; k++){
+          OSStatus err;
           endpoint = MIDIGetSource(k);
-          MIDIPortConnectSource(mport, endpoint, (void *)(long) port);
-          if(O->msglevel || O->odebug) {
+          /* a source that fails does not stop the others */
+          err = MIDIPortConnectSource(mport, endpoint, (void *)(long) port);
+          if (err)
+            csound->Warning(csound,
+                            Str("CoreMIDI: could not connect MIDI input device "
+                                "%d (error %d)\n"), k, (int32_t) err);
+          else if(O->msglevel || O->odebug) {
             if (mapped)
               csound->Message(csound,
                               Str("device %d mapped to channels %d to %d\n"),
@@ -253,8 +263,12 @@ static int32_t MidiInDeviceOpen(CSOUND *csound, void **userData, const char *dev
       }
       else{
         endpoint = MIDIGetSource(k);
-        MIDIPortConnectSource(mport, endpoint, (void *)(long) 0);
-        if(O->msglevel || O->odebug) {
+        ret = MIDIPortConnectSource(mport, endpoint, (void *)(long) 0);
+        if (ret)
+          csound->ErrorMsg(csound,
+                           Str("CoreMIDI: could not connect MIDI input device "
+                               "%d (error %d)\n"), k, (int32_t) ret);
+        else if(O->msglevel || O->odebug) {
           char name[128];
           getEndpointName(endpoint, name, sizeof(name));
           csound->Message(csound, Str("connecting midi device %d: %s\n"), k,
@@ -264,10 +278,20 @@ static int32_t MidiInDeviceOpen(CSOUND *csound, void **userData, const char *dev
 
     }
   }
-  refcon->mclient = mclient;
-  *userData = (void*) refcon;
+  else
+    csound->ErrorMsg(csound,
+                     Str("CoreMIDI: could not create MIDI client (error %d)\n"),
+                     (int32_t) ret);
   if (pname) CFRelease(pname);
   if (cname) CFRelease(cname);
+  if (ret) {
+    if (mclient) MIDIClientDispose(mclient);  /* and its port */
+    csound->Free(csound, mdata);
+    csound->Free(csound, refcon);
+    return -1;
+  }
+  refcon->mclient = mclient;
+  *userData = (void*) refcon;
   /* report success */
   return 0;
 }
