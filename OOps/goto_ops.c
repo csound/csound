@@ -275,13 +275,12 @@ int32_t turnoff2(CSOUND *csound, TURNOFF2 *p, int32_t isStringArg)
     else {
       xturnoff_now(csound, ip2);
     }
-
-
-
-    if (!p->h.insdshead->actflg) {  /* if current note was deactivated: */
-      while (CS_PDS->nxtp != NULL)
-        CS_PDS = CS_PDS->nxtp;            /* loop to last opds */
-    }
+  }
+  /* Mode 0 can deactivate the caller in the loop above; the parallel
+     dispatcher only stops early when the opcode cursor reaches the end. */
+  if (!p->h.insdshead->actflg) {  /* if current note was deactivated: */
+    while (CS_PDS->nxtp != NULL)
+      CS_PDS = CS_PDS->nxtp;            /* loop to last opds */
   }
   return OK;
 }

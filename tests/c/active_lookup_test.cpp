@@ -1,5 +1,6 @@
 #define __BUILDING_LIBCSOUND
 #include "csoundCore.h"
+#include "goto_ops.h"
 #include "udo.h"
 #include "gtest/gtest.h"
 
@@ -13,6 +14,7 @@ extern "C" void xturnoff_instance(CSOUND *, cs_float, int32_t, INSDS *,
 extern "C" void message_dequeue(CSOUND *);
 extern "C" int32_t csoundKillInstance(CSOUND *, cs_float, char *, int32_t,
                                       int32_t, int32_t);
+extern "C" int32_t turnoff2k(CSOUND *, void *);
 
 namespace {
 
@@ -60,12 +62,12 @@ std::vector<int32_t> actanchorInsnos(CSOUND *csound)
     return out;
 }
 
-std::vector<double> activeP1s(CSOUND *csound, int32_t insno)
+std::vector<cs_float> activeP1s(CSOUND *csound, int32_t insno)
 {
-    std::vector<double> out;
+    std::vector<cs_float> out;
     for (INSDS *ip : collectActanchor(csound)) {
         if (static_cast<int32_t>(ip->insno) == insno && ip->actflg != 0)
-            out.push_back(static_cast<double>(ip->p1.value));
+            out.push_back(ip->p1.value);
     }
     std::sort(out.begin(), out.end());
     return out;
@@ -102,8 +104,10 @@ protected:
 
     void TearDown() override
     {
-        if (csound != nullptr)
+        if (csound != nullptr) {
+            csoundDestroyMessageBuffer(csound);
             csoundDestroy(csound);
+        }
     }
 
     void compileOrchestra(const std::string &orc)
@@ -166,10 +170,10 @@ protected:
         return findNode(insno, p1);
     }
 
-    double channelValue(const char *name)
+    cs_float channelValue(const char *name)
     {
         int32_t err = 0;
-        double value = csoundGetControlChannel(csound, name, &err);
+        cs_float value = csoundGetControlChannel(csound, name, &err);
         EXPECT_EQ(err, 0);
         return value;
     }
@@ -201,15 +205,15 @@ endin
                   (std::vector<int32_t>{1, 2, 1, 1}));
     }
 
-    void runTurnoff2(cs_float p1, double mode)
+    void runTurnoff2(cs_float p1, cs_float mode)
     {
-        csoundSetControlChannel(csound, "t2p1", static_cast<double>(p1));
+        csoundSetControlChannel(csound, "t2p1", p1);
         csoundSetControlChannel(csound, "t2mode", mode);
         ASSERT_NE(insertNote(99, FL(99.0)), nullptr);
         ASSERT_EQ(actanchorInsnos(csound),
                   (std::vector<int32_t>{1, 2, 1, 1, 99}));
         ASSERT_EQ(csoundPerformKsmps(csound), CSOUND_SUCCESS);
-        EXPECT_EQ(activeP1s(csound, 99), (std::vector<double>{99.0}));
+        EXPECT_EQ(activeP1s(csound, 99), (std::vector<cs_float>{FL(99.0)}));
         expectChainConsistent(csound);
     }
 };
@@ -247,12 +251,12 @@ endin
     // Negative p1 turns off only the matching held note.
     char line[64];
     std::snprintf(line, sizeof(line), "i -%.10f 0 1\n",
-                  static_cast<double>(target));
+                  target);
     sendScore(line);
-    std::vector<double> remaining = activeP1s(csound, 1);
+    std::vector<cs_float> remaining = activeP1s(csound, 1);
     ASSERT_EQ(remaining.size(), 63u);
     EXPECT_EQ(std::count(remaining.begin(), remaining.end(),
-                         static_cast<double>(target)), 0);
+                         target), 0);
     expectChainConsistent(csound);
 
     // Turning off an untriggered p1 leaves every active note alone.
@@ -276,14 +280,14 @@ endin
     sendScore("i 1.25 0 -1\n");
     ASSERT_NE(findNode(1, FL(1.25)), nullptr);
     sendScore("i 1.25 0 -1\n");
-    EXPECT_EQ(activeP1s(csound, 1), (std::vector<double>{1.25}));
+    EXPECT_EQ(activeP1s(csound, 1), (std::vector<cs_float>{1.25}));
 
     sendScore("i 2 0 -1\n");
-    ASSERT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+    ASSERT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
     sendScore("i -1.25 0 1\n");
     pump(1);
     EXPECT_EQ(activeP1s(csound, 1).size(), 0u);
-    EXPECT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
 
     sendScore("i \"Foo\" 0 -1\n");
     INSDS *fooNode = nullptr;
@@ -295,7 +299,7 @@ endin
 
     sendScore("d \"Foo\" 0 0\n");
     pump(1);
-    EXPECT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
     EXPECT_FALSE(isOnActanchor(csound, fooNode));
     expectChainConsistent(csound);
 }
@@ -318,13 +322,13 @@ TEST_F(ActiveLookupTests, UnsortedActanchorStillFound)
     sendScore("i 1.5 0 -1 333\n");
     EXPECT_EQ(channelValue("lastP4"), 333.0);
     EXPECT_EQ(activeP1s(csound, 1),
-              (std::vector<double>{1.0, 1.5}));
+              (std::vector<cs_float>{1.0, 1.5}));
 
     // i -p1 turns off the matching trailing note and leaves the others.
     sendScore("i -1.5 0 1\n");
     pump(1);
-    EXPECT_EQ(activeP1s(csound, 1), (std::vector<double>{1.0}));
-    EXPECT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+    EXPECT_EQ(activeP1s(csound, 1), (std::vector<cs_float>{1.0}));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
     expectChainConsistent(csound);
 }
 
@@ -388,7 +392,7 @@ endin
 
     // i 1 ties the play instance in place instead of allocating a second note.
     sendScore("i 1 0 -1 555\n");
-    EXPECT_EQ(activeP1s(csound, 1), (std::vector<double>{1.0}));
+    EXPECT_EQ(activeP1s(csound, 1), (std::vector<cs_float>{1.0}));
     EXPECT_TRUE(isOnActanchor(csound, played));
     EXPECT_EQ(channelValue("lastP4"), 555.0);
 
@@ -397,6 +401,106 @@ endin
     pump(1);
     EXPECT_EQ(activeP1s(csound, 1).size(), 0u);
     EXPECT_FALSE(isOnActanchor(csound, played));
+    expectChainConsistent(csound);
+    EXPECT_EQ(PERF_ATOMIC_GET(csound->engineState.instrtxtp[1]->active), 0);
+}
+
+TEST_F(ActiveLookupTests, PlayInstanceActiveCountAccounting)
+{
+    compileOrchestra(R"ORC(
+instr 1
+endin
+instr PlayIt
+  ref:InstrDef init 1
+  myInst@global:Instr = play(ref)
+endin
+)ORC");
+    INSTRTXT *tp = csound->engineState.instrtxtp[1];
+    ASSERT_NE(tp, nullptr);
+    ASSERT_EQ(PERF_ATOMIC_GET(tp->active), 0);
+
+    // Direct turnoff of an uncounted play instance must not decrement active.
+    sendScore("i \"PlayIt\" 0 1\n");
+    INSDS *played = findNode(1, FL(1.0));
+    ASSERT_NE(played, nullptr);
+    EXPECT_EQ(played->linked, 0);
+    EXPECT_EQ(PERF_ATOMIC_GET(tp->active), 0);
+
+    sendScore("i -1 0 1\n");
+    pump(2);
+    EXPECT_EQ(activeP1s(csound, 1).size(), 0u);
+    EXPECT_EQ(PERF_ATOMIC_GET(tp->active), 0);
+
+    // A finite score tie adopting a play instance must also leave active
+    // unchanged both at tie time and when the tied note later expires.
+    sendScore("i \"PlayIt\" 0 1\n");
+    INSDS *playedAgain = findNode(1, FL(1.0));
+    ASSERT_NE(playedAgain, nullptr);
+    INSDS *tied = insertNote(1, FL(1.0), FL(0.05), FL(777.0));
+    ASSERT_EQ(tied, playedAgain);
+    EXPECT_TRUE(isOnActanchor(csound, tied));
+    EXPECT_EQ(activeP1s(csound, 1).size(), 1u);
+    EXPECT_EQ(PERF_ATOMIC_GET(tp->active), 0);
+
+    pump(100);  // well past p3 = 0.05s at sr=48000, ksmps=64
+    EXPECT_EQ(activeP1s(csound, 1).size(), 0u);
+    EXPECT_EQ(PERF_ATOMIC_GET(tp->active), 0);
+    expectChainConsistent(csound);
+
+    // maxalloc sees a clean zero baseline and admits one note at a time.
+    tp->maxalloc = 1;
+    tp->turnoff_mode = 2;
+    ASSERT_NE(insertNote(1, FL(1.0), FL(10.0)), nullptr);
+    ASSERT_NE(insertNote(1, FL(1.0), FL(10.0)), nullptr);
+    EXPECT_EQ(activeP1s(csound, 1).size(), 1u);
+    EXPECT_EQ(PERF_ATOMIC_GET(tp->active), 1);
+}
+
+TEST_F(ActiveLookupTests, Turnoff2Mode0SelfTurnoffAdvancesOpcodeCursor)
+{
+    compileOrchestra(R"ORC(
+instr 1
+  kA chnget "c1"
+  kB chnget "c1"
+endin
+instr 2
+endin
+)ORC");
+    INSDS *n1a = insertNote(1, FL(1.5));
+    INSDS *n2 = insertNote(2, FL(2.0));
+    INSDS *caller = insertNote(1, FL(1.0));
+    ASSERT_NE(n1a, nullptr);
+    ASSERT_NE(n2, nullptr);
+    ASSERT_NE(caller, nullptr);
+    relinkActanchor(csound, {n1a, n2, caller});
+    EXPECT_EQ(actanchorInsnos(csound), (std::vector<int32_t>{1, 2, 1}));
+
+    OPDS *firstOp = reinterpret_cast<OPDS *>(caller)->nxtp;
+    ASSERT_NE(firstOp, nullptr);
+    ASSERT_NE(firstOp->nxtp, nullptr);
+    OPDS *savedPds = caller->pds;
+    caller->pds = firstOp;
+
+    cs_float kInsNo = FL(1.0);
+    cs_float kFlags = FL(0.0);
+    cs_float kRelease = FL(0.0);
+    TURNOFF2 t2{};
+    t2.h.insdshead = caller;
+    t2.kInsNo = &kInsNo;
+    t2.kFlags = &kFlags;
+    t2.kRelease = &kRelease;
+    ASSERT_EQ(turnoff2k(csound, &t2), OK);
+
+    EXPECT_EQ(caller->actflg, 0);
+    EXPECT_EQ(n1a->actflg, 0);
+    // Parallel performance loops on opstart->nxtp after returning from perf;
+    // reaching NULL here means no opcode after turnoff2 can execute.
+    ASSERT_NE(caller->pds, nullptr);
+    EXPECT_EQ(caller->pds->nxtp, nullptr);
+
+    caller->pds = savedPds;
+    EXPECT_TRUE(isOnActanchor(csound, n2));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{FL(2.0)}));
     expectChainConsistent(csound);
 }
 
@@ -416,11 +520,11 @@ endin
 )ORC");
     sendScore("i \"PlayA\" 0 1\n");
     sendScore("i \"PlayB\" 0 1\n");
-    ASSERT_EQ(activeP1s(csound, 1), (std::vector<double>{1.0, 1.0}));
+    ASSERT_EQ(activeP1s(csound, 1), (std::vector<cs_float>{1.0, 1.0}));
 
     sendScore("i -1 0 1\n");
     pump(1);
-    EXPECT_EQ(activeP1s(csound, 1), (std::vector<double>{1.0}));
+    EXPECT_EQ(activeP1s(csound, 1), (std::vector<cs_float>{1.0}));
     expectChainConsistent(csound);
 
     sendScore("i -1 0 1\n");
@@ -486,7 +590,7 @@ TEST_F(ActiveLookupTests, Turnoff2NonContiguousMode0)
     setupMixedTurnoffChain();
     runTurnoff2(FL(1.0), 0.0);
     EXPECT_EQ(activeP1s(csound, 1).size(), 0u);
-    EXPECT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
 }
 
 TEST_F(ActiveLookupTests, Turnoff2NonContiguousMode1)
@@ -494,8 +598,8 @@ TEST_F(ActiveLookupTests, Turnoff2NonContiguousMode1)
     setupMixedTurnoffChain();
     runTurnoff2(FL(1.0), 1.0);
     EXPECT_EQ(activeP1s(csound, 1),
-              (std::vector<double>{1.5, 1.75}));
-    EXPECT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+              (std::vector<cs_float>{1.5, 1.75}));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
 }
 
 TEST_F(ActiveLookupTests, Turnoff2NonContiguousMode2)
@@ -519,8 +623,8 @@ TEST_F(ActiveLookupTests, Turnoff2NonContiguousMode2)
     EXPECT_TRUE(isOnActanchor(csound, n1a));
     EXPECT_TRUE(isOnActanchor(csound, n2));
     EXPECT_FALSE(isOnActanchor(csound, n1b));
-    EXPECT_EQ(activeP1s(csound, 1), (std::vector<double>{1.0}));
-    EXPECT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+    EXPECT_EQ(activeP1s(csound, 1), (std::vector<cs_float>{1.0}));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
 }
 
 TEST_F(ActiveLookupTests, Turnoff2NonContiguousP1Filter)
@@ -544,16 +648,16 @@ TEST_F(ActiveLookupTests, Turnoff2NonContiguousP1Filter)
     EXPECT_TRUE(isOnActanchor(csound, n1a));
     EXPECT_TRUE(isOnActanchor(csound, n2));
     EXPECT_FALSE(isOnActanchor(csound, n1b));
-    EXPECT_EQ(activeP1s(csound, 1), (std::vector<double>{1.0}));
-    EXPECT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+    EXPECT_EQ(activeP1s(csound, 1), (std::vector<cs_float>{1.0}));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
 }
 
 TEST_F(ActiveLookupTests, Turnoff2NonContiguousIndefOnly)
 {
     setupMixedTurnoffChain(true);
     runTurnoff2(FL(1.0), 8.0);
-    EXPECT_EQ(activeP1s(csound, 1), (std::vector<double>{1.75}));
-    EXPECT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+    EXPECT_EQ(activeP1s(csound, 1), (std::vector<cs_float>{1.75}));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
 }
 
 TEST_F(ActiveLookupTests, Turnoff2NonContiguousInstrRef)
@@ -585,7 +689,7 @@ endin
     EXPECT_TRUE(isOnActanchor(csound, n2));
     EXPECT_FALSE(isOnActanchor(csound, n1b));
     EXPECT_EQ(activeP1s(csound, 1).size(), 0u);
-    EXPECT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
 }
 
 TEST_F(ActiveLookupTests, XturnoffInstanceNonContiguousMode0)
@@ -595,7 +699,7 @@ TEST_F(ActiveLookupTests, XturnoffInstanceNonContiguousMode0)
     ASSERT_EQ(static_cast<int32_t>(ip->insno), 1);
     xturnoff_instance(csound, FL(1.0), 1, ip, 0, 0);
     EXPECT_EQ(activeP1s(csound, 1).size(), 0u);
-    EXPECT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
     expectChainConsistent(csound);
 }
 
@@ -604,8 +708,8 @@ TEST_F(ActiveLookupTests, XturnoffInstanceNonContiguousP1Filter)
     setupMixedTurnoffChain();
     xturnoff_instance(csound, FL(1.5), 1, csound->actanchor.nxtact, 4, 0);
     EXPECT_EQ(activeP1s(csound, 1),
-              (std::vector<double>{1.0, 1.75}));
-    EXPECT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+              (std::vector<cs_float>{1.0, 1.75}));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
     expectChainConsistent(csound);
 }
 
@@ -616,8 +720,8 @@ TEST_F(ActiveLookupTests, XturnoffInstanceNonContiguousMode1)
     xturnoff_instance(csound, FL(1.0), 1, firstOne, 1, 0);
     EXPECT_FALSE(isOnActanchor(csound, firstOne));
     EXPECT_EQ(activeP1s(csound, 1),
-              (std::vector<double>{1.5, 1.75}));
-    EXPECT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+              (std::vector<cs_float>{1.5, 1.75}));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
     expectChainConsistent(csound);
 }
 
@@ -626,8 +730,8 @@ TEST_F(ActiveLookupTests, XturnoffInstanceNonContiguousMode2)
     setupMixedTurnoffChain();
     xturnoff_instance(csound, FL(1.0), 1, csound->actanchor.nxtact, 2, 0);
     EXPECT_EQ(activeP1s(csound, 1),
-              (std::vector<double>{1.0, 1.5}));
-    EXPECT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+              (std::vector<cs_float>{1.0, 1.5}));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
     expectChainConsistent(csound);
 }
 
@@ -635,8 +739,8 @@ TEST_F(ActiveLookupTests, XturnoffInstanceNonContiguousIndefOnly)
 {
     setupMixedTurnoffChain();
     xturnoff_instance(csound, FL(1.0), 1, csound->actanchor.nxtact, 8, 0);
-    EXPECT_EQ(activeP1s(csound, 1), (std::vector<double>{1.75}));
-    EXPECT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+    EXPECT_EQ(activeP1s(csound, 1), (std::vector<cs_float>{1.75}));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
     expectChainConsistent(csound);
 }
 
@@ -653,7 +757,7 @@ TEST_F(ActiveLookupTests, XturnoffInstanceNonContiguousFromNonMatchingIp)
     ASSERT_NE(nodes, nullptr);
     xturnoff_instance(csound, FL(1.0), 1, nodes, 0, 0);
     EXPECT_TRUE(isOnActanchor(csound, nodes));
-    EXPECT_EQ(activeP1s(csound, 1), (std::vector<double>{1.0}));
+    EXPECT_EQ(activeP1s(csound, 1), (std::vector<cs_float>{1.0}));
     expectChainConsistent(csound);
 }
 
@@ -664,7 +768,7 @@ TEST_F(ActiveLookupTests, CsoundKillInstanceNonContiguousSync)
               CSOUND_SUCCESS);
     pump(1);
     EXPECT_EQ(activeP1s(csound, 1).size(), 0u);
-    EXPECT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
     expectChainConsistent(csound);
 }
 
@@ -676,7 +780,7 @@ TEST_F(ActiveLookupTests, CsoundKillInstanceNonContiguousAsync)
     message_dequeue(csound);
     pump(1);
     EXPECT_EQ(activeP1s(csound, 1).size(), 0u);
-    EXPECT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
     expectChainConsistent(csound);
 }
 
@@ -697,8 +801,8 @@ TEST_F(ActiveLookupTests, MaxallocTurnoffNonContiguousMode2)
     // After this insert the recycled block may be reused: check multisets only.
     INSDS *n1c = insertNote(1, FL(4.0));
     ASSERT_NE(n1c, nullptr);
-    EXPECT_EQ(activeP1s(csound, 1), (std::vector<double>{1.0, 4.0}));
-    EXPECT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+    EXPECT_EQ(activeP1s(csound, 1), (std::vector<cs_float>{1.0, 4.0}));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
     expectChainConsistent(csound);
 }
 
@@ -718,8 +822,8 @@ TEST_F(ActiveLookupTests, MaxallocTurnoffNonContiguousMode1)
 
     INSDS *n1c = insertNote(1, FL(4.0));
     ASSERT_NE(n1c, nullptr);
-    EXPECT_EQ(activeP1s(csound, 1), (std::vector<double>{3.0, 4.0}));
-    EXPECT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+    EXPECT_EQ(activeP1s(csound, 1), (std::vector<cs_float>{3.0, 4.0}));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
     expectChainConsistent(csound);
 }
 
@@ -742,8 +846,8 @@ TEST_F(ActiveLookupTests, MaxallocTurnoffNonContiguousExactBudget)
     INSDS *n1d = insertNote(1, FL(5.0));
     ASSERT_NE(n1d, nullptr);
     EXPECT_EQ(activeP1s(csound, 1),
-              (std::vector<double>{1.0, 3.0, 5.0}));
-    EXPECT_EQ(activeP1s(csound, 2), (std::vector<double>{2.0}));
+              (std::vector<cs_float>{1.0, 3.0, 5.0}));
+    EXPECT_EQ(activeP1s(csound, 2), (std::vector<cs_float>{2.0}));
     expectChainConsistent(csound);
 }
 
@@ -776,12 +880,12 @@ protected:
         return csound->actanchor.nxtact;
     }
 
-    std::vector<double> chainP1s()
+    std::vector<cs_float> chainP1s()
     {
-        std::vector<double> out;
+        std::vector<cs_float> out;
         for (INSDS *ip : collectActanchor(csound)) {
             EXPECT_NE(ip->actflg, 0);
-            out.push_back(static_cast<double>(ip->p1.value));
+            out.push_back(ip->p1.value);
         }
         return out;
     }
@@ -792,7 +896,7 @@ TEST_F(InsertNewOrderTests, Order0SortedInsert)
     callInsertNew(FL(20.0), 0);
     callInsertNew(FL(10.0), 0);
     callInsertNew(FL(30.0), 0);
-    EXPECT_EQ(chainP1s(), (std::vector<double>{10.0, 20.0, 30.0}));
+    EXPECT_EQ(chainP1s(), (std::vector<cs_float>{10.0, 20.0, 30.0}));
     expectChainConsistent(csound);
 }
 
@@ -801,11 +905,11 @@ TEST_F(InsertNewOrderTests, Order1AppendsToEndWithoutDefaultResplice)
     callInsertNew(FL(10.0), 0);
     callInsertNew(FL(20.0), 0);
     callInsertNew(FL(5.0), 1);
-    EXPECT_EQ(chainP1s(), (std::vector<double>{10.0, 20.0, 5.0}));
+    EXPECT_EQ(chainP1s(), (std::vector<cs_float>{10.0, 20.0, 5.0}));
     expectChainConsistent(csound);
 
     callInsertNew(FL(15.0), 1);
-    EXPECT_EQ(chainP1s(), (std::vector<double>{10.0, 20.0, 5.0, 15.0}));
+    EXPECT_EQ(chainP1s(), (std::vector<cs_float>{10.0, 20.0, 5.0, 15.0}));
     expectChainConsistent(csound);
 }
 
@@ -822,10 +926,10 @@ TEST_F(InsertNewOrderTests, Order2PushFrontEmptyAndNonEmpty)
     expectChainConsistent(csound);
 
     callInsertNew(FL(10.0), 0);
-    EXPECT_EQ(chainP1s(), (std::vector<double>{10.0, 50.0}));
+    EXPECT_EQ(chainP1s(), (std::vector<cs_float>{10.0, 50.0}));
 
     callInsertNew(FL(30.0), 2);
-    EXPECT_EQ(chainP1s(), (std::vector<double>{30.0, 10.0, 50.0}));
+    EXPECT_EQ(chainP1s(), (std::vector<cs_float>{30.0, 10.0, 50.0}));
     expectChainConsistent(csound);
 }
 

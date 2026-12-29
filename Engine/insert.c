@@ -3043,7 +3043,10 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
 
       opcode_native_creator_end(csound, current);
       deinit_pass(csound, current);
-      PERF_ATOMIC_ADD(csound->engineState.instrtxtp[current->insno]->active, -1);
+      /* create_instance() instances (linked == 0) are never added to active. */
+      if (current->linked)
+        PERF_ATOMIC_ADD(csound->engineState.instrtxtp[current->insno]->active,
+                        -1);
       if (current->xtratim > 0)
         PERF_ATOMIC_ADD(csound->engineState.instrtxtp[current->insno]->pending_release, -1);
       subtract_cpu_power(csound,

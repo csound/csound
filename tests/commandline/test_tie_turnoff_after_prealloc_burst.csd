@@ -109,8 +109,10 @@ instr CheckTurnoffs
 endin
 
 instr CheckFinal
-  if active:i(1) != 29 then
-    prints("final active(1)=%d, expected 29\n", active:i(1))
+  ; 32 score instances minus slots 17 and 23 = 30; the separate play instance
+  ; was never counted in active(1) and its turnoff must not decrement it.
+  if active:i(1) != 30 then
+    prints("final active(1)=%d, expected 30\n", active:i(1))
     exitnow(1)
   endif
   if active:i(2) != 0 then
