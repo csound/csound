@@ -5,8 +5,13 @@
 #include "gtest/gtest.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 extern "C" void xturnoff_instance(CSOUND *, cs_float, int32_t, INSDS *,
@@ -1108,6 +1113,213 @@ TEST_F(InsertNewOrderTests, Order2PushFrontEmptyAndNonEmpty)
     callInsertNew(FL(30.0), 2);
     EXPECT_EQ(chainP1s(), (std::vector<cs_float>{30.0, 10.0, 50.0}));
     expectChainConsistent(csound);
+}
+
+struct UnlinkGateState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool entered = false;
+    bool released = false;
+};
+
+int32_t unlinkGateDeinit(CSOUND *csound, void *)
+{
+    auto *state = static_cast<UnlinkGateState *>(csoundGetHostData(csound));
+    if (state == nullptr)
+        return CSOUND_SUCCESS;
+    std::unique_lock<std::mutex> lock(state->mutex);
+    state->entered = true;
+    state->cv.notify_all();
+    if (!state->cv.wait_for(lock, std::chrono::seconds(10),
+                            [state] { return state->released; }))
+        return CSOUND_ERROR;
+    return CSOUND_SUCCESS;
+}
+
+struct ParcsInstanceLockGuard {
+    CSOUND *csound;
+    int32_t previous;
+
+    explicit ParcsInstanceLockGuard(CSOUND *c)
+        : csound(c), previous(c->parcs_instance_lock)
+    {
+        csound->parcs_instance_lock = 1;
+    }
+
+    ~ParcsInstanceLockGuard()
+    {
+        csound->parcs_instance_lock = previous;
+    }
+};
+
+struct HostDataGuard {
+    CSOUND *csound;
+    void *previous;
+
+    HostDataGuard(CSOUND *c, void *data)
+        : csound(c), previous(csoundGetHostData(c))
+    {
+        csoundSetHostData(csound, data);
+    }
+
+    ~HostDataGuard() { csoundSetHostData(csound, previous); }
+};
+
+TEST_F(ActiveLookupTests, TurnoffUnlinkSharesAsyncInstanceLock)
+{
+#if !CSOUND_SPINLOCK_AVAILABLE
+    GTEST_SKIP() << "Requires spinlock support";
+#else
+    UnlinkGateState state;
+    ASSERT_EQ(CSOUND_SUCCESS,
+              csoundAppendOpcode(csound, "test_unlink_gate", sizeof(OPDS), 0,
+                                 "", "", nullptr, nullptr, unlinkGateDeinit));
+    ParcsInstanceLockGuard parcsGuard(csound);
+    HostDataGuard hostGuard(csound, &state);
+    compileOrchestra(R"ORC(
+instr 1
+  test_unlink_gate
+endin
+instr 2
+endin
+)ORC");
+
+    INSDS *target = insertNote(1, FL(1.0), FL(-1.0));
+    INSDS *neighbor = insertNote(2, FL(2.0), FL(-1.0));
+    ASSERT_NE(target, nullptr);
+    ASSERT_NE(neighbor, nullptr);
+    relinkActanchor(csound, {target, neighbor});
+    ASSERT_LT(target->offtim, FL(0.0));
+
+    std::thread worker([&]() { xturnoff_now(csound, target); });
+    // Non-fatal checks only after thread creation until worker has been joined.
+    std::unique_lock<std::mutex> lock(state.mutex);
+    bool sawEntered = state.cv.wait_for(
+        lock, std::chrono::seconds(10), [&] { return state.entered; });
+    lock.unlock();
+
+    // Worker is parked in deinit_pass after instance_turnoff_claim published
+    // FINALIZING and does not hold async_ref_spinlock. Holding that lock here
+    // means an unlink synchronized on async_instance_lock must not proceed.
+    csoundSpinLock(&csound->async_ref_spinlock);
+    {
+        std::lock_guard<std::mutex> relLock(state.mutex);
+        state.released = true;
+    }
+    state.cv.notify_all();
+
+    bool unlinkedWhileLocked = false;
+    for (int32_t i = 0; i < 50; ++i) {
+        if (target->prvact == nullptr || csound->actanchor.nxtact != target) {
+            unlinkedWhileLocked = true;
+            break;
+        }
+        csoundSleep(1);
+    }
+    INSDS *observedPrev = target->prvact;
+    INSDS *observedHead = csound->actanchor.nxtact;
+    INSDS *observedNeighborPrev = neighbor->prvact;
+    csoundSpinUnLock(&csound->async_ref_spinlock);
+
+    worker.join();
+
+    EXPECT_TRUE(sawEntered);
+    EXPECT_FALSE(unlinkedWhileLocked);
+    EXPECT_EQ(observedPrev, &csound->actanchor);
+    EXPECT_EQ(observedHead, target);
+    EXPECT_EQ(observedNeighborPrev, target);
+    EXPECT_EQ(target->actflg, 0);
+    EXPECT_EQ(target->prvact, nullptr);
+    EXPECT_FALSE(isOnActanchor(csound, target));
+    EXPECT_TRUE(isOnActanchor(csound, neighbor));
+    expectChainConsistent(csound);
+#endif
+}
+
+TEST_F(ActiveLookupTests, TieClaimConcurrentWithTurnoffStress)
+{
+#if !CSOUND_SPINLOCK_AVAILABLE
+    GTEST_SKIP() << "Requires spinlock support";
+#else
+    compileOrchestra(R"ORC(
+instr 1
+endin
+instr PlayIt
+  ref:InstrDef init 1
+  inst@global:Instr = play(ref)
+endin
+)ORC");
+    for (int32_t i = 0; i < 24; ++i)
+        sendScore("i \"PlayIt\" 0 1\n");
+
+    std::vector<INSDS *> playNodes;
+    for (INSDS *ip : collectActanchor(csound)) {
+        if (ip->insno == 1 && ip->linked == 0 && ip->actflg != 0)
+            playNodes.push_back(ip);
+    }
+    ASSERT_EQ(playNodes.size(), 24u);
+    for (INSDS *ip : playNodes) {
+        ASSERT_LT(ip->offtim, FL(0.0));
+        ASSERT_EQ(ip->p1.value, FL(1.0));
+    }
+
+    INSTRTXT *tp = csound->engineState.instrtxtp[1];
+    ASSERT_NE(tp, nullptr);
+    ParcsInstanceLockGuard parcsGuard(csound);
+    std::atomic<bool> inserterDone{false};
+    std::atomic<int32_t> insertErrors{0};
+
+    std::thread inserter([&]() {
+        cs_float pfields[64];
+        std::fill(pfields, pfields + 64, FL(0.0));
+        pfields[1] = FL(1.0);
+        pfields[3] = FL(-1.0);
+        EVTBLK evt{};
+        evt.opcod = 'i';
+        evt.p = pfields;
+        evt.pcnt = 8;
+        evt.p2orig = FL(0.0);
+        evt.p3orig = FL(-1.0);
+        evt.pinstance = nullptr;
+        for (int32_t i = 0; i < 4000; ++i) {
+            if (insert_event(csound, 1, &evt) != 0)
+                insertErrors.fetch_add(1, std::memory_order_relaxed);
+        }
+        inserterDone.store(true, std::memory_order_release);
+    });
+
+    std::vector<std::thread> turnoffers;
+    for (int32_t t = 0; t < 2; ++t) {
+        turnoffers.emplace_back([&, t]() {
+            for (int32_t i = 0; i < 500000; ++i) {
+                if (inserterDone.load(std::memory_order_acquire) && i >= 200)
+                    break;
+                INSDS *victim = playNodes[(i + t) % playNodes.size()];
+                xturnoff_now(csound, victim);
+            }
+        });
+    }
+    inserter.join();
+    for (std::thread &th : turnoffers)
+        th.join();
+    csound->init_event = nullptr;
+
+    // Drain turnoff requests queued by instance_init_finish after thread exit.
+    instance_process_pending_turnoffs(csound);
+    instance_process_pending_turnoffs(csound);
+
+    EXPECT_EQ(insertErrors.load(), 0);
+    EXPECT_EQ(csound->inerrcnt, 0);
+    expectChainConsistent(csound);
+    int32_t linkedActive = 0;
+    for (INSDS *ip : collectActanchor(csound)) {
+        EXPECT_NE(ip->actflg, 0);
+        EXPECT_EQ(ip->init_running, 0);
+        if (ip->insno == 1 && ip->linked != 0)
+            ++linkedActive;
+    }
+    EXPECT_EQ(tp->active, linkedActive);
+#endif
 }
 
 }  // namespace

@@ -256,10 +256,10 @@ int32_t instance_init_begin(CSOUND *csound, INSDS *ip)
 }
 
 /* Find a held tie candidate and claim it for init under async_instance_lock.
-   Every turnoff/deactivation publishes turnoff_pending under this lock before
-   unlinking from actanchor, so selection and claim cannot be interleaved by a
-   turnoff; a turnoff arriving after the claim sees init_running > 0 and defers
-   to instance_init_finish. Candidates already being turned off are skipped. */
+   deact_internal also unlinks from actanchor under this lock after publishing
+   turnoff_pending, so traversal cannot race link writes; a turnoff arriving
+   after the claim sees init_running > 0 and defers to instance_init_finish.
+   Candidates already being turned off are skipped. */
 static INSDS *find_and_claim_held_instance(CSOUND *csound, int32_t insno,
                                            cs_float p1, const INSTRTXT *tp)
 {
@@ -3155,6 +3155,9 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
       }
 
       if (ATOMIC_GET8(current->actflg) != 0) {
+        /* Unlink under async_ref_spinlock so tie lookup and other readers
+           holding async_instance_lock never race nxtact/prvact writes. */
+        async_instance_lock(csound);
         if (current->prvact &&
             (nxtp = current->prvact->nxtact = current->nxtact) != NULL) {
           nxtp->prvact = current->prvact;
@@ -3164,7 +3167,6 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
            Keep it until the node can be reused in a later render interval. */
         ATOMIC_SET(current->retired_epoch,
                    ATOMIC_GET(csound->performance_epoch));
-        async_instance_lock(csound);
         ATOMIC_SET(current->init_done, 0);
         ATOMIC_SET8(current->actflg, 0);
         closeFiles = current->fdchp != NULL &&
