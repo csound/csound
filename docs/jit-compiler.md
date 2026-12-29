@@ -246,7 +246,8 @@ The last four still call a function of the C library.
 A laptop with an Intel i5-1035G1, Windows 11 and Visual Studio 2022, one note at a `ksmps`
 of 64, in the same units. Each is the fastest of two runs interpreted, or four compiled.
 Windows counts CPU time in steps of 16 ms, so the interpreter's figures are to about 6 ns and
-the compiled ones to about 1.5 ns. UDOs were not compiled into their callers here.
+the compiled ones to about 1.5 ns. UDOs were not compiled into their callers here;
+that is measured in the next section.
 
 | UDO with `setksmps 1` | Interpreter | Compiled |
 | --- | ---: | ---: |
@@ -264,7 +265,8 @@ The code would have to save all 128 bits of each one that it uses, every time it
 
 With `--enable-jit-udo-inline`, ns per voice-sample at `ksmps` 64, one note, the best of five
 runs. `tests/benchmarks/jit_inlining.py` makes these. The last column is the same code with the
-UDOs written out by hand. The Mac is an Apple M3 Pro and the PC an Intel N100.
+UDOs written out by hand. The machines are an Apple M3 Pro, an Intel
+N100 with Linux, and the Windows laptop above.
 
 | On arm64 | Interpreter | Compiled | Inlined | By hand |
 | --- | ---: | ---: | ---: | ---: |
@@ -279,17 +281,36 @@ UDOs written out by hand. The Mac is an Apple M3 Pro and the PC an Intel N100.
 | 4 comb filters with their delay in an array | 256.5 | 79.7 | 10.5 | 10.5 |
 | 4 filters with a loop of their own, next to `tone` | 229.7 | 21.1 | 20.8 | 22.1 |
 
-| On x86-64 | Interpreter | Compiled | Inlined | By hand |
+| On x86-64 Linux | Interpreter | Compiled | Inlined | By hand |
 | --- | ---: | ---: | ---: | ---: |
-| 10 one-pole filters, in a loop over the samples | 463.4 | 405.9 | 19.0 | 18.3 |
-| The same, in new-style UDOs | 542.8 | 464.9 | 20.1 | 15.6 |
-| 10 one-pole filters, with `setksmps 1` | 448.3 | 409.8 | 18.9 | 18.7 |
-| 10 filter sections, in a loop | 935.9 | 454.7 | 34.3 | 39.5 |
-| 1 solver, in a loop | 262.6 | 70.3 | 19.6 | 20.0 |
-| 10 mixes of audio blocks | 36.0 | 28.1 | 10.7 | 2.6 |
+| 10 one-pole filters, in a loop over the samples | 467.1 | 379.6 | 15.9 | 17.1 |
+| The same, in new-style UDOs | 557.8 | 436.5 | 16.0 | 16.1 |
+| 10 one-pole filters, with `setksmps 1` | 457.2 | 375.4 | 17.4 | 15.8 |
+| 10 filter sections, in a loop | 930.0 | 429.4 | 36.5 | 34.9 |
+| 1 solver, in a loop | 235.5 | 64.2 | 20.9 | 20.4 |
+| 10 mixes of audio blocks | 32.2 | 21.6 | 8.2 | 4.7 |
+| 10 smoothers that call `portk`, once per block | 11.4 | 10.5 | 5.5 | 4.2 |
+| 10 filters that call `tone` | 46.9 | 37.4 | 29.1 | 23.2 |
+| 4 comb filters with their delay in an array | 424.2 | 172.6 | 22.1 | 20.4 |
+| 4 filters with a loop of their own, next to `tone` | 262.6 | 26.7 | 25.3 | 35.2 |
 
-The four last rows on arm64 have UDOs that call opcodes, use arrays or loop over single
-samples. On x86-64 the comb filters went from 448.0 in the interpreter to 22.9 inlined. The
+| On x86-64 Windows | Interpreter | Compiled | Inlined | By hand |
+| --- | ---: | ---: | ---: | ---: |
+| 10 one-pole filters, in a loop over the samples | 657 | 387 | 10 | 10 |
+| The same, in new-style UDOs | 1,015 | 470 | 14 | 8 |
+| 10 one-pole filters, with `setksmps 1` | 584 | 380 | 12 | 8 |
+| 10 filter sections, in a loop | 1,701 | 415 | 37 | 35 |
+| 1 solver, in a loop | 606 | 69 | 14 | 12 |
+| 10 mixes of audio blocks | 26.0 | 15.5 | 5.3 | 4.1 |
+| 10 smoothers that call `portk`, once per block | 12.6 | 8.1 | 6.1 | 2.8 |
+| 10 filters that call `tone` | 40.7 | 33.8 | 32.6 | 24.0 |
+| 4 comb filters with their delay in an array | 669 | 177 | 20 | 18 |
+| 4 filters with a loop of their own, next to `tone` | 618.5 | 27.3 | 26.9 | 31.7 |
+
+The figures without decimals are to about 2 ns, because of the clock on Windows, and are the best
+of four runs. The others had longer scores.
+
+The four last rows have UDOs that call opcodes, use arrays or loop over single samples. The
 filters with a loop of their own stay calls, as explained in "Compiling UDOs into their callers".
 
 These are made to show the cost of calls. Of 18 UDOs from the libsyi library, measured on
