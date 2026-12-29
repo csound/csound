@@ -3652,7 +3652,7 @@ static int32_t subinstrset_(CSOUND *csound, SUBINST *p, int32_t instno, int32_t 
   INSDS   *saved_curip = opcode_execution_instrument(csound);
   OPCODE_EXECUTION execution;
   CS_VAR_MEM   *pfield;
-  int32_t     n, init_op, inarg_ofs;
+  int32_t     n, init_op, inarg_ofs, new_instance;
   INSTANCE_INIT_RESULT initResult;
   int32_t jumped, landed;
   INIT_LANDING landing;
@@ -3671,7 +3671,8 @@ static int32_t subinstrset_(CSOUND *csound, SUBINST *p, int32_t instno, int32_t 
                                        "args greater than nchnls"));
   }
   /* IV - Oct 9 2002: copied this code from useropcdset() to fix some bugs */
-  if (!(pip->reinitflag | pip->tieflag) || p->ip == NULL) {
+  new_instance = !(pip->reinitflag | pip->tieflag) || p->ip == NULL;
+  if (new_instance) {
     /* get instance */
     INSTRTXT *tp = csound->engineState.instrtxtp[instno];
     p->ip = allocate_or_take_instance(csound, tp, instno);
@@ -3770,6 +3771,8 @@ static int32_t subinstrset_(CSOUND *csound, SUBINST *p, int32_t instno, int32_t 
                              instno);
   }
   ATOMIC_SET(p->ip->init_done, 0);
+  if (new_instance)
+    link_live_instance(csound, p->ip);
   opcode_execution_enter(csound, &execution, OPCODE_INIT, p->ip, (OPDS *)p->ip);
   p->ip->init_pass++;
   /* A jump from its instrument's init, on a thread where an init pass would

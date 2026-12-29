@@ -23,6 +23,13 @@
 #ifndef CSOUND_ORC_COMPILE_H
 #define CSOUND_ORC_COMPILE_H
 
+/* Compiler-owned definitions have a private tail. Keep the public INSTRTXT
+   prefix intact (including the engine's embedded instxtanchor sentinel). */
+typedef struct {
+  INSTRTXT text;
+  INSDS *live_instances;
+} COMPILED_INSTR;
+
 int32_t get_pfield(CSOUND *csound, ENGINE_STATE *engineState,
                    INSTRTXT *ip, char *s);
 int32_t tree_arg_list_count(TREE *root);
