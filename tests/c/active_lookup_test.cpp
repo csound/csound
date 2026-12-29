@@ -417,19 +417,19 @@ endin
 )ORC");
     INSTRTXT *tp = csound->engineState.instrtxtp[1];
     ASSERT_NE(tp, nullptr);
-    ASSERT_EQ(PERF_ATOMIC_GET(tp->active), 0);
+    ASSERT_EQ(csound->engineState.instrtxtp[1]->active, 0);
 
     // Direct turnoff of an uncounted play instance must not decrement active.
     sendScore("i \"PlayIt\" 0 1\n");
     INSDS *played = findNode(1, FL(1.0));
     ASSERT_NE(played, nullptr);
     EXPECT_EQ(played->linked, 0);
-    EXPECT_EQ(PERF_ATOMIC_GET(tp->active), 0);
+    EXPECT_EQ(tp->active, 0);
 
     sendScore("i -1 0 1\n");
     pump(2);
     EXPECT_EQ(activeP1s(csound, 1).size(), 0u);
-    EXPECT_EQ(PERF_ATOMIC_GET(tp->active), 0);
+    EXPECT_EQ(tp->active, 0);
 
     // A finite score tie adopting a play instance must also leave active
     // unchanged both at tie time and when the tied note later expires.
@@ -440,11 +440,11 @@ endin
     ASSERT_EQ(tied, playedAgain);
     EXPECT_TRUE(isOnActanchor(csound, tied));
     EXPECT_EQ(activeP1s(csound, 1).size(), 1u);
-    EXPECT_EQ(PERF_ATOMIC_GET(tp->active), 0);
+    EXPECT_EQ(tp->active, 0);
 
     pump(100);  // well past p3 = 0.05s at sr=48000, ksmps=64
     EXPECT_EQ(activeP1s(csound, 1).size(), 0u);
-    EXPECT_EQ(PERF_ATOMIC_GET(tp->active), 0);
+    EXPECT_EQ(tp->active, 0);
     expectChainConsistent(csound);
 
     // maxalloc sees a clean zero baseline and admits one note at a time.
@@ -453,7 +453,7 @@ endin
     ASSERT_NE(insertNote(1, FL(1.0), FL(10.0)), nullptr);
     ASSERT_NE(insertNote(1, FL(1.0), FL(10.0)), nullptr);
     EXPECT_EQ(activeP1s(csound, 1).size(), 1u);
-    EXPECT_EQ(PERF_ATOMIC_GET(tp->active), 1);
+    EXPECT_EQ(tp->active, 1);
 }
 
 TEST_F(ActiveLookupTests, Turnoff2Mode0SelfTurnoffAdvancesOpcodeCursor)
