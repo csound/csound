@@ -421,6 +421,9 @@ if(BUILD_TESTS)
 
     if(APPLE AND TARGET cmidi)
         add_dependencies(unittests cmidi)
+        # The module on stand-in CoreMIDI functions, which can fail.
+        target_sources(unittests PRIVATE cmidi_errors_test.cpp
+                                         fixtures/cmidi_test_module.c)
         # Give the test a directory with only the CoreMIDI plugin.
         set(TEST_COREMIDI_PLUGIN_DIR
             ${CMAKE_CURRENT_BINARY_DIR}/coremidi-plugin)
