@@ -266,6 +266,38 @@ static void free_udo_arg_pool(CSOUND *csound, CS_VAR_POOL *pool)
     csoundFreeVarPool(csound, pool);
 }
 
+/* Called under the registry mutex, which also guards struct rollback.
+   A rolled-back struct can leave an incomplete declaration. Rebuild only
+   those pools and keep the matching signature visible throughout. */
+static int32_t restore_declared_pools(CSOUND *csound, void *data)
+{
+    OPCODINFO *info = data;
+    if (info->in_arg_pool->varCount == info->inchns &&
+        info->out_arg_pool->varCount == info->outchns)
+      return OK;
+
+    OPCODINFO args = {0};
+    OENTRY entry = {0};
+    entry.opname = args.name = info->name;
+    args.intypes = info->intypes;
+    args.outtypes = info->outtypes;
+    args.in_arg_pool = csoundCreateVarPool(csound);
+    args.out_arg_pool = csoundCreateVarPool(csound);
+    int32_t result = parse_opcode_args(csound, &entry, &args);
+    csound->Free(csound, entry.intypes);
+    csound->Free(csound, entry.outypes);
+    if (result == OK) {
+      free_udo_arg_pool(csound, info->in_arg_pool);
+      free_udo_arg_pool(csound, info->out_arg_pool);
+      info->in_arg_pool = args.in_arg_pool;
+      info->out_arg_pool = args.out_arg_pool;
+    } else {
+      free_udo_arg_pool(csound, args.in_arg_pool);
+      free_udo_arg_pool(csound, args.out_arg_pool);
+    }
+    return result;
+}
+
 /** Adds a UDO definition as an T_OPCODE or T_OPCODE0 type to the symbol table
  * used at parse time.  An OENTRY is also added at this time so that at
  * verification time the opcode can be looked up to get its signature.
@@ -295,56 +327,28 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
     /* check if opcode is already defined */
     if (UNLIKELY(opc != NULL)) {
 
-      // check if the opcode is already declared
-      if (opc->flags & UNDEFINED) {
-        OPCODINFO *declInfo = (OPCODINFO *)opc->useropinfo;
-        int32_t defined = !(flags & UNDEFINED);
-        OENTRY parsedEntry = {0};
-        if (declInfo != NULL) {
-          CS_VAR_POOL *oldIn = declInfo->in_arg_pool;
-          CS_VAR_POOL *oldOut = declInfo->out_arg_pool;
-          parsedEntry.opname = (char *)opname;
-          declInfo->in_arg_pool = csoundCreateVarPool(csound);
-          declInfo->out_arg_pool = csoundCreateVarPool(csound);
-          if (UNLIKELY(parse_opcode_args(csound, &parsedEntry, declInfo) != 0)) {
-            csound->Free(csound, parsedEntry.intypes);
-            csound->Free(csound, parsedEntry.outypes);
-            free_udo_arg_pool(csound, declInfo->in_arg_pool);
-            free_udo_arg_pool(csound, declInfo->out_arg_pool);
-            declInfo->in_arg_pool = oldIn;
-            declInfo->out_arg_pool = oldOut;
-            return -3;
+      /* An exact declaration already owns the argument pools and signature.
+         Keep them alive for readers. Only one parse can claim the declaration,
+         so a second definition gets its own entry below. */
+      int32_t state = live_tables_lock(csound);
+      OPCODINFO *declInfo = (opc->flags & UNDEFINED) ? opc->useropinfo : NULL;
+      live_tables_unlock(csound, state);
+      if (declInfo != NULL) {
+        if (with_opcode_registry_lock(csound, restore_declared_pools, declInfo)
+            != OK)
+          return -3;
+        state = live_tables_lock(csound);
+        if (opc->flags & UNDEFINED) {
+          if (!(flags & UNDEFINED)) {
+            declInfo->newStyle = newStyle;
+            declInfo->typeTable = typeTable;
+            ATOMIC_SET(opc->flags, opc->flags & ~UNDEFINED);
+            ATOMIC_INCR(csound->opcode_def_generation);
           }
-          free_udo_arg_pool(csound, oldIn);
-          free_udo_arg_pool(csound, oldOut);
+          live_tables_unlock(csound, state);
+          return 0;
         }
-        void *mutex = opcode_registry_mutex(csound);
-        if (mutex != NULL)
-          csoundLockMutex(mutex);
-        if (declInfo != NULL) {
-          /* Keep equal strings: another compile may be reading them. */
-          if (strcmp(opc->intypes, parsedEntry.intypes) == 0 &&
-              strcmp(opc->outypes, parsedEntry.outypes) == 0) {
-            csound->Free(csound, parsedEntry.intypes);
-            csound->Free(csound, parsedEntry.outypes);
-          } else {
-            csound->Free(csound, opc->intypes);
-            csound->Free(csound, opc->outypes);
-            opc->intypes = parsedEntry.intypes;
-            opc->outypes = parsedEntry.outypes;
-          }
-          opc->dsblksiz = parsedEntry.dsblksiz;
-          declInfo->newStyle = newStyle;
-          declInfo->typeTable = typeTable;
-        }
-        if (defined) {
-          opc->flags &= ~UNDEFINED;
-        }
-        if (declInfo != NULL || defined)
-          ATOMIC_INCR(csound->opcode_def_generation);
-        if (mutex != NULL)
-          csoundUnlockMutex(mutex);
-        return 0;
+        live_tables_unlock(csound, state);
       }
 
       /* IV - Oct 31 2002: redefine old opcode if possible */

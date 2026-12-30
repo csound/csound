@@ -922,6 +922,44 @@ TEST_F (OrcCompileTests, testSplitArgs)
     csound->Free(csound, results);
 }
 
+TEST_F(OrcCompileTests, ConcurrentUdoDeclarationsKeepArgumentPools)
+{
+    const char *declaration = "declare SharedDecl(input:i):(i)\n";
+    TREE *first = csoundParseOrc(csound, declaration);
+    ASSERT_NE(nullptr, first);
+    OENTRY *entry = find_opcode_new(csound, "SharedDecl", "i", "i");
+    ASSERT_NE(nullptr, entry);
+    auto *info = (OPCODINFO *)entry->useropinfo;
+    ASSERT_NE(nullptr, info);
+    auto *inputs = info->in_arg_pool;
+    auto *outputs = info->out_arg_pool;
+    csoundDeleteTree(csound, first);
+
+    TREE *trees[2] = {};
+    std::atomic<int> ready{0};
+    auto parse = [&](int index) {
+        ++ready;
+        while (ready.load() < 2)
+            std::this_thread::yield();
+        trees[index] = csoundParseOrc(csound, declaration);
+    };
+    std::thread worker(parse, 0);
+    parse(1);
+    worker.join();
+    for (TREE *tree : trees) {
+        EXPECT_NE(nullptr, tree);
+        if (tree != nullptr)
+            csoundDeleteTree(csound, tree);
+    }
+    EXPECT_EQ(inputs, info->in_arg_pool);
+    EXPECT_EQ(outputs, info->out_arg_pool);
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound,
+        "opcode SharedDecl(input:i):i\n  xout input\nendop\n"));
+    EXPECT_NE(nullptr, info->ip);
+    EXPECT_EQ(inputs, info->in_arg_pool);
+    EXPECT_EQ(outputs, info->out_arg_pool);
+}
+
 TEST_F (OrcCompileTests, testMutuallyRecursiveUdoRateInference)
 {
     const char* orchestra = R"(

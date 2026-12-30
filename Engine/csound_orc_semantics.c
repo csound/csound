@@ -3494,7 +3494,7 @@ int32_t verify_opcode(CSOUND* csound, TREE* root, TYPE_TABLE* typeTable) {
      statement verified again, once its expressions are expanded or an
      argument is converted, warned the first time. */
   if (oentry && oentry != root->markup &&
-      (oentry->deprecated || (oentry->flags & _QQ))) {
+      (oentry->deprecated || (ATOMIC_GET(oentry->flags) & _QQ))) {
     char message[512];
     csoundOpcodeDeprecationMessage(oentry->opname, oentry->deprecated == 2,
                                   message, sizeof(message));

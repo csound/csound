@@ -2060,7 +2060,11 @@ static OPCODINFO *find_opcode_info(CSOUND *csound, OPCODINFO *infoList,
     if (UNLIKELY(strcmp(opinfo->name, opname) == 0 &&
                  inargs_match(opinfo->intypes, inargs) == 0 &&
                  strcmp(opinfo->outtypes, outargs) == 0)) {
-      if (opinfo->typeTable == typeTable) return opinfo;
+      /* A concurrent definition may claim a forward declaration. */
+      int32_t state = live_tables_lock(csound);
+      int32_t own = opinfo->typeTable == typeTable;
+      live_tables_unlock(csound, state);
+      if (own) return opinfo;
       if (newest == NULL) newest = opinfo;
     }
     opinfo = opinfo->prv; /* Move on: JPff suggestion */
