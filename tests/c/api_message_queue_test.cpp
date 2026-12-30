@@ -1,5 +1,6 @@
 #define __BUILDING_LIBCSOUND
 #include "csoundCore.h"
+#include "rendered_note.h"
 #include "gtest/gtest.h"
 #include <array>
 #include <climits>
@@ -628,13 +629,12 @@ TEST(PublicationTests, HeldNotesStartAgainAsTheyAreTurnedOff)
     }
 }
 
-// An event that finds a held note waits for the block that renders it. In that
-// block, this lets the note be paused before instr 2 goes on.
+// An event that finds a held note waits while a thread renders it. This lets the
+// note be paused before it goes on.
 struct HeldNotePause {
     bool enabled = false;
-    int calls = 0;
-    std::array<INSDS *, 2> notes{};
-    std::array<bool, 2> paused{};
+    INSDS *note = nullptr;
+    bool paused = false;
     int midiBytes = 0;
 
     static int32_t openMidi(CSOUND *, void **data, const char *)
@@ -655,18 +655,15 @@ struct HeldNotePause {
     {
         auto *self = static_cast<HeldNotePause *>(csoundGetHostData(csound));
         *static_cast<cs_float *>(value) = 0;
-        if (!self->enabled || self->calls >= 2)
+        if (!self->enabled || rendered_note_get(csound, 0) != self->note)
             return;
-        const int call = self->calls++;
-        const INSDS *note = self->notes[call];
-        const auto deadline = std::chrono::steady_clock::now() + 2s;
-        // a note that is held no longer was continued between two blocks
-        while (note != nullptr && ATOMIC_GET(note->init_done) &&
-               note->offtim < 0 &&
+        self->enabled = false;
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        while (ATOMIC_GET(self->note->init_done) &&
                std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(100us);
-        self->paused[call] = note != nullptr && !ATOMIC_GET(note->init_done);
-        *static_cast<cs_float *>(value) = call == 0;
+        self->paused = !ATOMIC_GET(self->note->init_done);
+        *static_cast<cs_float *>(value) = 1;
     }
 };
 
@@ -687,8 +684,6 @@ TEST(PublicationTests, PausedNoteSoundsInItsRelease)
         instr 1
           xtratim 0.03
           chnset chnget:k("released") + release(), "released"
-        endin
-        instr 2
           kPaused invalue "pause"
           if kPaused == 1 then
             turnoff2 1, 1, 1
@@ -696,14 +691,13 @@ TEST(PublicationTests, PausedNoteSoundsInItsRelease)
         endin
     )", 0), CSOUND_SUCCESS);
     ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
-    csoundEventString(csound, "i2 0 -1", 0);
     pause.midiBytes = 6;
     const INSTRTXT *tp = csound->engineState.instrtxtp[1];
     const auto ready = [&] {
-        size_t found = 0;
+        int found = 0;
         for (INSDS *ip = tp->instance; ip != nullptr; ip = ip->nxtinstance)
-            if (found < 2 && ATOMIC_GET(ip->init_done))
-                pause.notes[found++] = ip;
+            if (ATOMIC_GET(ip->init_done) && found++ == 0)
+                pause.note = ip;
         return found == 2;
     };
     for (int i = 0; i < 2000 && !ready(); ++i) {
@@ -711,16 +705,14 @@ TEST(PublicationTests, PausedNoteSoundsInItsRelease)
         std::this_thread::sleep_for(1ms);
     }
     ASSERT_TRUE(ready());
-    // the event is for the older one, and once that is over for the other one
+    // the event is for the older one, and once that is released for the other
     pause.enabled = true;
     csoundEventString(csound, "i1 0 0.01", 0);
     for (int i = 0; i < 80; ++i) {
         ASSERT_EQ(csoundPerformKsmps(csound), 0);
         std::this_thread::sleep_for(500us);
     }
-    EXPECT_EQ(pause.calls, 2);
-    EXPECT_TRUE(pause.paused[0]);
-    // between two blocks, the event continues the other one with no pause
+    EXPECT_TRUE(pause.paused);
     EXPECT_GT(csoundGetControlChannel(csound, "released", nullptr), 35);
     csoundDestroy(csound);
 }
@@ -742,13 +734,11 @@ TEST(PublicationTests, FailedTieEndsThePerformanceOfItsNote)
             chnset 1, "failed"
           endif
           chnset chnget:k("blocks") + 1, "blocks"
-        endin
-        instr 2
           kPaused invalue "pause"
         endin
     )", 0), CSOUND_SUCCESS);
     ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
-    csoundEventString(csound, "i2 0 -1\ni1 0 -1 1", 0);
+    csoundEventString(csound, "i1 0 -1 1", 0);
     const auto blocks = [&] {
         return static_cast<int>(csoundGetControlChannel(csound, "blocks", nullptr));
     };
@@ -757,13 +747,11 @@ TEST(PublicationTests, FailedTieEndsThePerformanceOfItsNote)
         std::this_thread::sleep_for(1ms);
     }
     ASSERT_GE(blocks(), 3);
-    pause.notes[0] = csound->engineState.instrtxtp[1]->instance;
+    pause.note = csound->engineState.instrtxtp[1]->instance;
     pause.enabled = true;
-    pause.calls = 0;
     csoundEventString(csound, "i1 0 -1 2", 0);
     ASSERT_EQ(csoundPerformKsmps(csound), 0);
-    EXPECT_TRUE(pause.paused[0]);
-    pause.enabled = false;
+    EXPECT_TRUE(pause.paused);
     const auto perform = [&] {
         for (int i = 0; i < 30; ++i) {
             EXPECT_EQ(csoundPerformKsmps(csound), 0);
@@ -773,6 +761,81 @@ TEST(PublicationTests, FailedTieEndsThePerformanceOfItsNote)
     };
     const int before = perform();
     EXPECT_EQ(perform(), before);
+    csoundDestroy(csound);
+}
+
+// The ties come faster than the init worker could wait for a block each.
+TEST(PublicationTests, ScoreEndsBesideFrequentTies)
+{
+    CSOUND *csound = csoundCreate(nullptr, nullptr);
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -m0 -d --realtime");
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        ksmps = 48
+        kr = 1000
+        instr 1
+          chnset chnget:i("ties") + 1, "ties"
+          a1 oscili 0.1, 300
+        endin
+        instr 2
+          if timeinstk() % 10 == 0 then
+            event "i", 1, 0, -1
+          endif
+        endin
+    )", 0), CSOUND_SUCCESS);
+    csoundEventString(csound, "i1 0 -1\ni2 0 -1\ne 1", 0);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    bool ended = false;
+    while (!ended && std::chrono::steady_clock::now() < deadline)
+        ended = csoundPerformKsmps(csound) != 0;
+    EXPECT_TRUE(ended);
+    EXPECT_GT(csoundGetControlChannel(csound, "ties", nullptr), 1);
+    csoundDestroy(csound);
+}
+
+// The performance and the init worker turn the same notes off.
+TEST(PublicationTests, NotesTurnedOffByTwoThreadsEndOnce)
+{
+    CSOUND *csound = csoundCreate(nullptr, nullptr);
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -m0 -d --realtime");
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        ksmps = 16
+        instr 1
+        endin
+        instr 2
+          turnoff2_i 1, 0, 0
+        endin
+        instr 3
+          turnoff2 1, 0, 0
+        endin
+    )", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    const INSTRTXT *tp = csound->engineState.instrtxtp[1];
+    const auto deadline = std::chrono::steady_clock::now() + 30s;
+    const auto performUntil = [&](const auto &done) {
+        while (!done() && std::chrono::steady_clock::now() < deadline) {
+            EXPECT_EQ(csoundPerformKsmps(csound), 0);
+            std::this_thread::yield();
+        }
+        return done();
+    };
+    for (int round = 0; round < 500; ++round) {
+        for (int i = 0; i < 10; ++i)
+            csoundEventString(csound,
+                ("i1." + std::to_string(100 + i) + " 0 -1").c_str(), 0);
+        ASSERT_TRUE(performUntil([&] { return tp->active == 10; })) << round;
+        csoundEventString(csound, "i3 0 0.001", 0);
+        csoundEventString(csound, "i2 0 0.001", 0);
+        ASSERT_TRUE(performUntil([&] {
+            return ATOMIC_GET(csound->alloc_queue_items) == 0 &&
+                   csound->actanchor.nxtact == nullptr;
+        })) << round;
+        ASSERT_EQ(tp->active, 0) << round;
+    }
     csoundDestroy(csound);
 }
 
@@ -1015,10 +1078,26 @@ TEST(PublicationTests, GlobalCodeThatExitsBeforeTheStartKeepsTheLock)
     }
 }
 
-// A body that was parsed first, but is merged last, has no performance pass.
+// The body merged last has no performance pass. It is parsed first, or before the
+// instrument that calls the UDO and after the body with one.
 TEST(PublicationTests, HeldNoteKeepsPerformingItsUdoInATie)
 {
-    for (const char *mode : {"-d", "--realtime"}) {
+    const std::string counting = R"(
+        opcode Count, i, i
+          ix xin
+          chnset chnget:k("count") + 1, "count"
+          xout ix
+        endop
+    )";
+    const std::string caller = R"(
+        instr 1
+          ix Count 1
+          chnset chnget:i("started") + 1, "started"
+        endin
+    )";
+    for (const char *mode : {"-d", "--realtime"})
+    for (const bool parsedFirst : {true, false}) {
+        SCOPED_TRACE(std::string(mode) + (parsedFirst ? " first" : " between"));
         CSOUND *csound = csoundCreate(nullptr, nullptr);
         ASSERT_NE(csound, nullptr);
         csoundCreateMessageBuffer(csound, 0);
@@ -1026,27 +1105,19 @@ TEST(PublicationTests, HeldNoteKeepsPerformingItsUdoInATie)
         csoundSetOption(csound, mode);
         ASSERT_EQ(csoundCompileOrc(csound, "ksmps = 48\n", 0), CSOUND_SUCCESS);
         ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+        if (!parsedFirst)
+            ASSERT_EQ(csoundCompileOrc(csound, counting.c_str(), 0),
+                      CSOUND_SUCCESS);
         TREE *silent = csoundParseOrc(csound, R"(
             opcode Count, i, i
               ix xin
               xout ix
             endop
         )");
-        TREE *counting = csoundParseOrc(csound, R"(
-            opcode Count, i, i
-              ix xin
-              chnset chnget:k("count") + 1, "count"
-              xout ix
-            endop
-            instr 1
-              ix Count 1
-              chnset chnget:i("started") + 1, "started"
-            endin
-        )");
         ASSERT_NE(silent, nullptr);
-        ASSERT_NE(counting, nullptr);
-        ASSERT_EQ(csoundCompileTree(csound, counting, 0), CSOUND_SUCCESS);
-        csoundDeleteTree(csound, counting);
+        ASSERT_EQ(csoundCompileOrc(csound, parsedFirst ?
+                      (counting + caller).c_str() : caller.c_str(), 0),
+                  CSOUND_SUCCESS);
         const auto channel = [&](const char *name) {
             return csoundGetControlChannel(csound, name, nullptr);
         };
@@ -1055,7 +1126,7 @@ TEST(PublicationTests, HeldNoteKeepsPerformingItsUdoInATie)
                 EXPECT_EQ(csoundPerformKsmps(csound), 0);
                 std::this_thread::sleep_for(500us);
             }
-            EXPECT_EQ(channel("started"), started) << mode;
+            EXPECT_EQ(channel("started"), started);
             const auto before = channel("count");
             for (int i = 0; i < 20; ++i) {
                 EXPECT_EQ(csoundPerformKsmps(csound), 0);
@@ -1064,12 +1135,12 @@ TEST(PublicationTests, HeldNoteKeepsPerformingItsUdoInATie)
             return channel("count") > before;
         };
         csoundEventString(csound, "i1 0 -1", 0);
-        EXPECT_TRUE(counts(1)) << mode;
+        EXPECT_TRUE(counts(1));
         ASSERT_EQ(csoundCompileTree(csound, silent, 0), CSOUND_SUCCESS);
         csoundDeleteTree(csound, silent);
-        EXPECT_TRUE(counts(1)) << mode;
+        EXPECT_TRUE(counts(1));
         csoundEventString(csound, "i1 0 -1", 0);
-        EXPECT_TRUE(counts(2)) << mode;
+        EXPECT_TRUE(counts(2));
         // a new note runs the body merged last
         csoundEventString(csound, "i-1 0 0", 0);
         for (int i = 0; i < 2000 && csound->actanchor.nxtact != nullptr; ++i) {
@@ -1077,9 +1148,53 @@ TEST(PublicationTests, HeldNoteKeepsPerformingItsUdoInATie)
             std::this_thread::sleep_for(500us);
         }
         csoundEventString(csound, "i1 0 -1", 0);
-        EXPECT_FALSE(counts(3)) << mode;
+        EXPECT_FALSE(counts(3));
         csoundDestroy(csound);
     }
+}
+
+// Its instance ends after the last call, and a declaration is none.
+TEST(PublicationTests, DeclarationsStayInTheSpaceOfTheGlobalCode)
+{
+    CSOUND *csound = csoundCreate(nullptr, nullptr);
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -m0 -d");
+    ASSERT_EQ(csoundCompileOrc(csound, "ksmps = 48\n", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    std::vector<std::thread> hosts;
+    std::atomic<int> compiled{0};
+    for (int host = 0; host < 3; ++host)
+        hosts.emplace_back([&, host] {
+            for (int i = 0; i < 600; ++i) {
+                const std::string code = "declare Later" + std::to_string(host) +
+                    "_" + std::to_string(i) + "(i:i):i\n";
+                if (csoundCompileOrc(csound, code.c_str(), 0) == CSOUND_SUCCESS)
+                    ++compiled;
+            }
+        });
+    for (auto &host : hosts)
+        host.join();
+    EXPECT_EQ(compiled, 1800);
+    csoundDestroy(csound);
+}
+
+// The global code of a queued compile jumps out of the merge.
+TEST(PublicationTests, QueuedGlobalCodeThatExitsIsMergedOnce)
+{
+    CSOUND *csound = csoundCreate(nullptr, nullptr);
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -m0 -d");
+    ASSERT_EQ(csoundCompileOrc(csound, "ksmps = 48\n", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    csoundCompileOrc(csound, "exitnow 3\n", 1);
+    int result = 0;
+    for (int i = 0; i < 10 && result == 0; ++i)
+        result = csoundPerformKsmps(csound);
+    EXPECT_NE(result, 0);
+    csoundPerformKsmps(csound);
+    csoundDestroy(csound);
 }
 
 TEST(PublicationTests, EvaluatedCodeReturnsItsOwnValue)
