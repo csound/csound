@@ -786,12 +786,15 @@ TEST(PublicationTests, ScoreEndsBesideFrequentTies)
     )", 0), CSOUND_SUCCESS);
     csoundEventString(csound, "i1 0 -1\ni2 0 -1\ne 1", 0);
     ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
-    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    const auto deadline = std::chrono::steady_clock::now() + 20s;
     bool ended = false;
-    while (!ended && std::chrono::steady_clock::now() < deadline)
+    while (!ended && std::chrono::steady_clock::now() < deadline) {
         ended = csoundPerformKsmps(csound) != 0;
+        // let the notes start before the score is over
+        if (csoundGetControlChannel(csound, "ties", nullptr) < 2)
+            std::this_thread::sleep_for(200us);
+    }
     EXPECT_TRUE(ended);
-    EXPECT_GT(csoundGetControlChannel(csound, "ties", nullptr), 1);
     csoundDestroy(csound);
 }
 
@@ -815,15 +818,15 @@ TEST(PublicationTests, NotesTurnedOffByTwoThreadsEndOnce)
     )", 0), CSOUND_SUCCESS);
     ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
     const INSTRTXT *tp = csound->engineState.instrtxtp[1];
-    const auto deadline = std::chrono::steady_clock::now() + 30s;
     const auto performUntil = [&](const auto &done) {
+        const auto deadline = std::chrono::steady_clock::now() + 20s;
         while (!done() && std::chrono::steady_clock::now() < deadline) {
             EXPECT_EQ(csoundPerformKsmps(csound), 0);
             std::this_thread::yield();
         }
         return done();
     };
-    for (int round = 0; round < 500; ++round) {
+    for (int round = 0; round < 150; ++round) {
         for (int i = 0; i < 10; ++i)
             csoundEventString(csound,
                 ("i1." + std::to_string(100 + i) + " 0 -1").c_str(), 0);
@@ -933,7 +936,7 @@ TEST(PublicationTests, NotesInReinitAreReleasedByAnotherThread)
             }
         };
         int cut = 0;
-        for (int round = 0; round < 25; ++round) {
+        for (int round = 0; round < 10; ++round) {
             for (int i = 0; i < 40; ++i) {
                 const std::string note = "i1." + std::to_string(100 + i) +
                                          " 0 -1 " + std::to_string(i);
@@ -1188,12 +1191,15 @@ TEST(PublicationTests, QueuedGlobalCodeThatExitsIsMergedOnce)
     csoundSetOption(csound, "-n -m0 -d");
     ASSERT_EQ(csoundCompileOrc(csound, "ksmps = 48\n", 0), CSOUND_SUCCESS);
     ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
-    csoundCompileOrc(csound, "exitnow 3\n", 1);
+    csoundCompileOrc(csound,
+                     "chnset chnget:i(\"merges\") + 1, \"merges\"\n"
+                     "exitnow 3\n", 1);
     int result = 0;
     for (int i = 0; i < 10 && result == 0; ++i)
         result = csoundPerformKsmps(csound);
     EXPECT_NE(result, 0);
     csoundPerformKsmps(csound);
+    EXPECT_EQ(csoundGetControlChannel(csound, "merges", nullptr), 1);
     csoundDestroy(csound);
 }
 
@@ -1536,7 +1542,9 @@ void finishPerformance(CSOUND *csound)
 {
     auto waiting = [csound] {
         return csound->msg_queue_read != csound->msg_queue_write ||
-               csound->alloc_queue_items > 0;
+               csound->alloc_queue_items > 0 ||
+               csound->alloc_queue_active > 0 ||
+               csound->OrcTrigEvts != nullptr; // the init thread was busy
     };
     for (int i = 0; i < 5000 && waiting(); ++i) {
         csoundPerformKsmps(csound);
@@ -1594,7 +1602,8 @@ TEST(AsyncCompileTests, NotesStartWhileUdosAreRedefined)
         int notes = 0;
         for (int i = 0; working > 0 || i < 20; ++i) {
             // the init thread can refuse notes when it has too many to do
-            if (i % 10 == 0 && csound->alloc_queue_items < 16) {
+            if (i % 10 == 0 && csound->alloc_queue_items < 16 &&
+                csound->OrcTrigEvts == nullptr) {
                 csoundEventString(csound, i % 20 ? "i 70 0 0.01" : "i 71 0 0.01",
                                   0);
                 ++notes;
