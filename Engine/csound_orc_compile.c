@@ -378,6 +378,71 @@ static void raise_udo_callers(CSOUND *csound) {
   } while (raised);
 }
 
+static int32_t takes_input(const TEXT *text, const char *name) {
+  for (int32_t i = 0; text->inlist != NULL && i < text->inlist->count; i++) {
+    if (strcmp(text->inlist->arg[i], name) == 0)
+      return 1;
+  }
+  return 0;
+}
+
+/* The temporaries of an expression lead to the statement that it is in. */
+static int32_t statement_performs(const OPTXT *op) {
+  const TEXT *text = &op->t;
+  if (text->outlist != NULL && text->outlist->count > 0 &&
+      text->outlist->arg[0][0] == '#') {
+    for (const OPTXT *user = op->nxtop; user != NULL; user = user->nxtop) {
+      if (takes_input(&user->t, text->outlist->arg[0]))
+        return statement_performs(user);
+    }
+  }
+  return !opcode_is_init_only_value_consumer(text->oentry);
+}
+
+static int32_t performance_reads(const OPTXT *getter) {
+  const char *value = getter->t.outlist->arg[0];
+  for (const OPTXT *op = getter->nxtop; op != NULL; op = op->nxtop) {
+    if (takes_input(&op->t, value) &&
+        !opcode_is_init_only_value_consumer(op->t.oentry) &&
+        statement_performs(op))
+      return 1;
+  }
+  return 0;
+}
+
+/* A getter that nothing needed after init when it was compiled reads in
+   performance too once a UDO that takes its value has a performance pass. Both
+   entries have the same init pass and data. */
+static void restore_perf_getters(CSOUND *csound, INSTRTXT *instrument) {
+  int32_t restored;
+  do {
+    restored = 0;
+    for (OPTXT *op = instrument->nxtop; op != NULL; op = op->nxtop) {
+      TEXT *text = &op->t;
+      const char *name = text->oentry != NULL ? text->oentry->opname : NULL;
+      OENTRY *follows = NULL;
+      if (name == NULL || text->outlist == NULL || text->outlist->count != 1)
+        continue;
+      if (strcmp(name, "##member_get_init") == 0) {
+        follows = find_opcode(csound, "##member_get");
+      }
+      else if (strcmp(name, "##array_get_init") == 0) {
+        const CS_VARIABLE *value = csoundFindVariableWithName(
+          csound, instrument->varPool, text->outlist->arg[0]);
+        if (value != NULL && value->varType == &CS_VAR_TYPE_S)
+          follows = find_opcode_exact(csound, "##array_get", "S", "S[]m");
+        else if (value != NULL && value->varType == &CS_VAR_TYPE_COMPLEX)
+          follows = find_opcode_exact(csound, "##array_get", ":Complex;",
+                                      ":Complex;[]m");
+      }
+      if (follows != NULL && performance_reads(op)) {
+        text->oentry = follows;
+        restored = 1;
+      }
+    }
+  } while (restored);
+}
+
 /* Puts a compilation's UDOs into service. Until then nothing that the engine
    can reach refers to their bodies or shows their rates: a note may start on
    another thread while they compile, and another compilation may merge. */
@@ -2390,11 +2455,21 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   finish_templates(csound, engineState, current_state);
   /* The chain still contains just this merge's definitions. */
   csound_publish_latest_udos(csound, engineState->instxtanchor.nxtinstxt);
-  if (ATOMIC_GET(csound->udoPerfRaises) != raises)
-    raise_udo_callers(csound);
-  /* now we need to patch up instr order */
   end = current_state->maxinsno;
   end = end < current_state->maxopcno ? current_state->maxopcno : end;
+  if (ATOMIC_GET(csound->udoPerfRaises) != raises) {
+    raise_udo_callers(csound);
+    for (i = 0; i <= end; i++) {
+      if (current_state->instrtxtp[i] != NULL)
+        restore_perf_getters(csound, current_state->instrtxtp[i]);
+    }
+  } else {
+    /* a UDO may have got a performance pass since these were parsed */
+    for (current = engineState->instxtanchor.nxtinstxt; current != NULL;
+         current = current->nxtinstxt)
+      restore_perf_getters(csound, current);
+  }
+  /* now we need to patch up instr order */
   {
     INSTRTXT sentinel;
     INSTRTXT *prev = &(current_state->instxtanchor);
