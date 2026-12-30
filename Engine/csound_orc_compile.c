@@ -2517,10 +2517,15 @@ static char *node2string(int32_t type) {
 static int32_t merge_engine_state(CSOUND *csound, ENGINE_STATE *engineState,
                                   TYPE_TABLE *typetable) {
   int32_t result = CSOUND_SUCCESS;
+  /* The compilation owns the struct types it defined until here. In service
+     they stay for good. If it is refused, they go unless another has them, so
+     that a corrected definition can take the name. */
   if (UNLIKELY(globals_conflict(csound, engineState, typetable))) {
     discard_compile_state(csound, engineState);
+    release_provisional_structs(csound, &typetable->retainedStructs);
     result = CSOUND_ERROR;
   } else {
+    commit_provisional_structs(csound, &typetable->retainedStructs);
     /* Give the named instruments their numbers only now: another compilation
        could merge between the two and take the same ones. */
     named_instr_assign_numbers(csound, engineState);
@@ -3045,9 +3050,6 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
     /* lock to ensure thread-safety */
     if (!async) {
       volatile int32_t merged = CSOUND_SUCCESS;
-      /* Commit retained structs before merge frees typeTable, so a deleted
-         earlier parse cannot roll them back out from under live instruments. */
-      commit_provisional_structs(csound, &typeTable->retainedStructs);
       release_provisional_instrs(csound, &typeTable->retainedInstrs);
       prepare_templates(csound, engineState);
       if (csound->oparms->realtime && csound->realtime_locks_initialized) {
@@ -3067,20 +3069,16 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       if (UNLIKELY(merged != CSOUND_SUCCESS))
         return merged;
     } else {
-      CONS_CELL *retained = typeTable->retainedStructs;
       CONS_CELL *retainedInstrs = typeTable->retainedInstrs;
-      typeTable->retainedStructs = NULL;
       typeTable->retainedInstrs = NULL;
       prepare_templates(csound, engineState);
       if (UNLIKELY(merge_state_enqueue(csound, engineState,
                                        typeTable) != CSOUND_SUCCESS)) {
-        typeTable->retainedStructs = retained;
         typeTable->retainedInstrs = retainedInstrs;
         csound->ErrorMsg(csound, "%s", Str("cannot merge compiled orchestra: "
                                            "async queue is full or busy\n"));
         goto invalid;
       }
-      commit_provisional_structs(csound, &retained);
       release_provisional_instrs(csound, &retainedInstrs);
     }
   } else {
