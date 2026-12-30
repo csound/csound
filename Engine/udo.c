@@ -2204,33 +2204,23 @@ int32_t user_opcode_rebind_args(CSOUND *csound, UOPCODE *p) {
 
 */
 
-void csound_publish_latest_udos(CSOUND *csound) {
-  OPCODINFO *cur;
-  if (csound == NULL) {
-    return;
-  }
-  for (cur = csound->opcodeInfo; cur != NULL; cur = cur->prv) {
-    OPCODINFO *head = cur;
-    OPCODINFO *scan;
-    /* One that is still compiling has no body. A call that shares its entry
-       runs the newest that has. */
-    for (scan = csound->opcodeInfo; scan != NULL; scan = scan->prv) {
-      if (scan == cur && cur->ip != NULL) {
-        break;
-      }
-      if (scan->ip != NULL &&
-          strcmp(scan->name, cur->name) == 0 &&
-          strcmp(scan->outtypes, cur->outtypes) == 0 &&
-          inargs_match(scan->intypes, cur->intypes) == 0) {
-        head = scan;
-        break;
-      }
-    }
+/* Registrations are in parse order. Only the bodies in this merge supersede
+   the definitions in service, even if their parses finished much earlier. */
+void csound_publish_latest_udos(CSOUND *csound, const INSTRTXT *body) {
+  for (; body != NULL; body = body->nxtinstxt) {
+    OPCODINFO *head = body->opcode_info;
+    if (head == NULL) continue;
+    for (OPCODINFO *cur = csound->opcodeInfo; cur != NULL; cur = cur->prv) {
+      if (strcmp(head->name, cur->name) != 0 ||
+          strcmp(head->outtypes, cur->outtypes) != 0 ||
+          inargs_match(head->intypes, cur->intypes) != 0)
+        continue;
 #ifdef HAVE_ATOMIC_BUILTIN
-    __atomic_store_n(&cur->latest, head, __ATOMIC_RELEASE);
+      __atomic_store_n(&cur->latest, head, __ATOMIC_RELEASE);
 #else
-    cur->latest = head;
+      cur->latest = head;
 #endif
+    }
   }
 }
 

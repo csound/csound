@@ -1868,6 +1868,19 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
        appended placeholder and the shared callback used by both bodies. */
     shared = find_shared_udo_entry(head, prototype, ep->opname);
   }
+  /* A fresh entry can be selected by another parse before this one merges,
+     or after it is discarded. Inherit the body in service for its signature.
+     Registration and merge both hold the opcode registry mutex. */
+  if (udo != NULL && shared == NULL && head != NULL) {
+    for (OPCODINFO *prior = csound->opcodeInfo; prior != NULL; prior = prior->prv) {
+      if (strcmp(prior->name, udo->name) == 0 &&
+          strcmp(prior->outtypes, udo->outtypes) == 0 &&
+          inargs_match(prior->intypes, udo->intypes) == 0) {
+        udo->latest = prior->latest;
+        break;
+      }
+    }
+  }
   entryCopy = csound->Malloc(csound, sizeof(OENTRY));
   memcpy(entryCopy, shared == NULL ? ep : prototype, sizeof(OENTRY));
   entryCopy->opname = ep->opname;

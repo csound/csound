@@ -2309,6 +2309,8 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   insert_opcodes(csound, csound->opcodeInfo, current_state);
   /* connect the ARGs prepare_templates() made before the merge */
   finish_templates(csound, engineState, current_state);
+  /* The chain still contains just this merge's definitions. */
+  csound_publish_latest_udos(csound, engineState->instxtanchor.nxtinstxt);
   /* now we need to patch up instr order */
   end = current_state->maxinsno;
   end = end < current_state->maxopcno ? current_state->maxopcno : end;
@@ -2335,7 +2337,6 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   }
   finish_instr_references(csound, engineState, 1);
   named_instr_publish_numbers(csound);
-  csound_publish_latest_udos(csound);
   if (csound->oparms->numThreads > 1) {
     PERF_ATOMIC_ADD(csound->dag_changed, 1);
   }
@@ -3110,7 +3111,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
   }
   csound->Free(csound, firstRates.nodes);
   if (engineState == &csound->engineState) {
-    csound_publish_latest_udos(csound);
+    csound_publish_latest_udos(csound, engineState->instxtanchor.nxtinstxt);
     commit_provisional_structs(csound, &typeTable->retainedStructs);
     release_provisional_instrs(csound, &typeTable->retainedInstrs);
     free_typetable(csound, typeTable);

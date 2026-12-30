@@ -328,6 +328,38 @@ TEST_F(AsyncMergeTests, NoteRunsTheMergedUdoUntilTheNextIsMerged)
     csoundDeleteTree(csound, next);
     ASSERT_NO_FATAL_FAILURE(note(30));
     csoundDeleteTree(csound, abandoned);
+
+    // Merge in reverse parse order. The last merge wins for both signatures,
+    // including after another compilation that defines neither of them.
+    TREE *first = csoundParseOrc(csound, orc(40).c_str());
+    TREE *second = csoundParseOrc(csound, orc(50).c_str());
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    ASSERT_EQ(csoundCompileTree(csound, second, 1), CSOUND_SUCCESS);
+    csoundDeleteTree(csound, second);
+    ASSERT_NO_FATAL_FAILURE(note(50));
+    ASSERT_EQ(csoundCompileTree(csound, first, 1), CSOUND_SUCCESS);
+    csoundDeleteTree(csound, first);
+    ASSERT_NO_FATAL_FAILURE(note(40));
+    ASSERT_EQ(csoundCompileOrc(csound, "instr 63\nendin\n", 1), CSOUND_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(note(40));
+}
+
+// A new caller can bind to the entry that a discarded parse prepended.
+TEST_F(AsyncMergeTests, NewCallerUsesTheMergedUdoAfterAnAbandonedParse)
+{
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "opcode pendingBody,i,i\n ix xin\n xout ix + 10\nendop\n", 0),
+        CSOUND_SUCCESS);
+    TREE *abandoned = csoundParseOrc(csound,
+        "opcode pendingBody,i,i\n ix xin\n xout ix + 20\nendop\n");
+    ASSERT_NE(abandoned, nullptr);
+    csoundDeleteTree(csound, abandoned);
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "instr 64\n ix pendingBody p4\n chnset k(ix), \"value\"\nendin\n", 1),
+        CSOUND_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(perform("i 64 0 0.001 1"));
+    EXPECT_EQ(channel("value"), 11);
 }
 
 // Each parse of a definition is compiled into its own: a second one, still to
