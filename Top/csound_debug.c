@@ -921,7 +921,7 @@ int32_t kperf_debug(CSOUND *csound) {
   if (!data || data->status != CSDEBUG_STATUS_STOPPED) {
     /* update orchestra time */
     engine_advance_clock(csound);
-    csound->curBeat += csound->curBeat_inc;
+    engine_set_beat(csound, csound->curBeat + csound->curBeat_inc);
   }
 
   /* if skipping time on request by 'a' score statement: */

@@ -361,13 +361,13 @@ static int32_t splice_before_instance(CSOUND *csound,
   if(nxtp == NULL) return CSOUND_ERROR;
   if(nxtp == ip || prvp == ip) return CSOUND_SUCCESS;
   if(ip->prvact != NULL) {
-    ip->prvact->nxtact = ip->nxtact;
+    PUBLISH(ip->prvact->nxtact, ip->nxtact);
     if (ip->nxtact != NULL)
       ip->nxtact->prvact = ip->prvact;
   }
-  ip->nxtact = nxtp;
+  PUBLISH(ip->nxtact, nxtp);
   ip->prvact = prvp;
-  prvp->nxtact = ip;
+  PUBLISH(prvp->nxtact, ip);
   nxtp->prvact = ip;
   return CSOUND_SUCCESS;
 }
@@ -386,14 +386,14 @@ static int32_t splice_after_instance(CSOUND *csound,
   if(nxtp == NULL) return CSOUND_ERROR;
   if(nxtp == ip || nxtp->nxtact == ip) return CSOUND_SUCCESS;
   if(ip->prvact != NULL) {
-    ip->prvact->nxtact = ip->nxtact;
+    PUBLISH(ip->prvact->nxtact, ip->nxtact);
     if (ip->nxtact != NULL)
       ip->nxtact->prvact = ip->prvact;
   }
-  ip->nxtact = nxtp->nxtact;
+  PUBLISH(ip->nxtact, nxtp->nxtact);
   if (ip->nxtact != NULL)
     ip->nxtact->prvact = ip;
-  nxtp->nxtact = ip;
+  PUBLISH(nxtp->nxtact, ip);
   ip->prvact = nxtp;
   return CSOUND_SUCCESS;
 }
@@ -453,14 +453,14 @@ int32_t play_instr(CSOUND *csound, LINEVENT2 *p) {
         while ((prvp = nxtp) &&
                (nxtp = prvp->nxtact) != NULL)
           ;
-        ip->nxtact = nxtp;
+        PUBLISH(ip->nxtact, nxtp);
         ip->prvact = prvp;
-        prvp->nxtact = ip;
+        PUBLISH(prvp->nxtact, ip);
 #ifdef PARCS
         if (csound->oparms->numThreads > 1 &&
             dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS) {
-          prvp->nxtact = nxtp;
-          ip->nxtact = NULL;
+          PUBLISH(prvp->nxtact, nxtp);
+          PUBLISH(ip->nxtact, NULL);
           ip->prvact = NULL;
           ATOMIC_SET(ip->init_done, 0);
           ATOMIC_SET8(ip->actflg, 0);
@@ -476,8 +476,6 @@ int32_t play_instr(CSOUND *csound, LINEVENT2 *p) {
 #endif
         if (csound->oparms->numThreads > 1) {
           PERF_ATOMIC_ADD(csound->dag_changed, 1);
-        } else {
-          csound->dag_changed++;
         }
 #if CSOUND_SPINLOCK_AVAILABLE
         if (locked)
@@ -776,13 +774,13 @@ int32_t splice_instance(CSOUND *csound, SPLICE_INSTR *p) {
         dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS) {
       if (ip->prvact != old_prv || ip->nxtact != old_nxt) {
         if (ip->prvact != NULL)
-          ip->prvact->nxtact = ip->nxtact;
+          PUBLISH(ip->prvact->nxtact, ip->nxtact);
         if (ip->nxtact != NULL)
           ip->nxtact->prvact = ip->prvact;
         ip->prvact = old_prv;
-        ip->nxtact = old_nxt;
+        PUBLISH(ip->nxtact, old_nxt);
         if (old_prv != NULL) {
-          old_prv->nxtact = ip;
+          PUBLISH(old_prv->nxtact, ip);
           if (old_nxt != NULL)
             old_nxt->prvact = ip;
         }
@@ -793,8 +791,6 @@ int32_t splice_instance(CSOUND *csound, SPLICE_INSTR *p) {
     if (res == CSOUND_SUCCESS) {
       if (csound->oparms->numThreads > 1) {
         PERF_ATOMIC_ADD(csound->dag_changed, 1);
-      } else {
-        csound->dag_changed++;
       }
     }
 #if CSOUND_SPINLOCK_AVAILABLE

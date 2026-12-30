@@ -36,7 +36,7 @@ void midifile_rewind_score(CSOUND *csound); /* midifile.c */
 
 int32_t csound_score_event(CSOUND *csound, char type,
                                  const cs_float *pfields, long numFields) {
-  if ((csound->engineStatus & CS_STATE_COMP) == 0) {
+  if ((engine_status(csound) & CS_STATE_COMP) == 0) {
       csound->Message(csound,
                     Str("Csound has not started yet, no events scheduled.\n"));
     return CSOUND_ERROR;
@@ -55,7 +55,7 @@ int32_t csound_score_event(CSOUND *csound, char type,
 int32_t csound_score_event_absolute(CSOUND *csound, char type,
                                          const cs_float *pfields, long numFields,
                                          cs_double time_ofs) {
-  if ((csound->engineStatus & CS_STATE_COMP) == 0) {
+  if ((engine_status(csound) & CS_STATE_COMP) == 0) {
       csound->Message(csound,
                     Str("Csound has not started yet, no events scheduled.\n"));
     return CSOUND_ERROR;
@@ -112,12 +112,12 @@ int32_t csoundReadScore(CSOUND *csound, const char *str) {
     corfile_rm(csound, &csound->scorestr);
   csound->scorestr = corfile_create_w(csound);
   corfile_puts(csound, (char *)str, csound->scorestr);
-  if (csound->engineStatus & CS_STATE_COMP)
+  if (engine_status(csound) & CS_STATE_COMP)
     corfile_puts(csound, "\n#exit\n", csound->scorestr);
   else
     corfile_puts(csound, "\ne\n#exit\n", csound->scorestr);
   corfile_flush(csound, csound->scorestr);
-  first = csound->scstr == NULL && (csound->engineStatus & CS_STATE_COMP) == 0;
+  first = csound->scstr == NULL && (engine_status(csound) & CS_STATE_COMP) == 0;
   guard.csound = csound;
   guard.outer = score_read;
   if (setjmp(guard.target)) {
@@ -193,7 +193,7 @@ static void set_score_offset(CSOUND *csound, cs_float offset) {
   if (offset < FL(0.0))
     return;
   /* if csoundCompile() was not called yet, just store the offset */
-  if (!(csound->engineStatus & CS_STATE_COMP))
+  if (!(engine_status(csound) & CS_STATE_COMP))
     return;
   /* an init that asked for a rewind: the rewind takes the score there; a
      seek back asks again, as it would rewind */

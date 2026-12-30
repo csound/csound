@@ -800,7 +800,7 @@ static int32_t ktriginstr_(CSOUND *csound, TRIGINSTR *p, int32_t stringname)
         if (UNLIKELY(absinsno < 1))
           return NOTOK;
         ip = &(csound->actanchor);
-        while ((ip = ip->nxtact) != NULL)
+        while ((ip = LOAD_LINK(ip->nxtact)) != NULL)
           if (ip->insno == absinsno) numinst++;
         if (numinst >= (int32_t) *p->maxinst)
           return OK;

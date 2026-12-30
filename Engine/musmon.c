@@ -36,17 +36,6 @@
 #include "csdebug.h"
 #include "opcode.h"
 
-/* The line readers' list, which a host's first line links a reader into from
-   its own thread (linevent.c): taken with acquire loads */
-#if defined(MSVC)
-#define LOAD_LINK(link) \
-  _InterlockedCompareExchangePointer((void *volatile *) &(link), NULL, NULL)
-#elif defined(HAVE_ATOMIC_BUILTIN)
-#define LOAD_LINK(link) __atomic_load_n(&(link), __ATOMIC_ACQUIRE)
-#else
-#define LOAD_LINK(link) (link)
-#endif
-
 #define SEGAMPS CS_AMPLMSG
 #define SORMSG  CS_RNGEMSG
 
@@ -803,7 +792,7 @@ int32_t csound_cleanup(CSOUND *csound)
       return 0;
     }
     /* will not clean up more than once */
-    csound->engineStatus &= ~(CS_STATE_CLN);
+    engine_status_clear(csound, CS_STATE_CLN);
 
     /* Close real-time audio before the rest of cleanup can leave a device
        queue to drain while the audio state is still intact. */
@@ -1676,7 +1665,7 @@ int32_t sense_events(CSOUND *csound)
   /* FIXME: the initialisation pass of real time */
   /*   events is not sorted by instrument number */
   /*   (although it never was sorted anyway...)  */
-  if (UNLIKELY(O->RTevents || getRemoteSocksIn(csound))) {
+  if (UNLIKELY(PERF_ATOMIC_GET(O->RTevents) || getRemoteSocksIn(csound))) {
     int32_t nrecvd;
     /* run all registered callback functions */
     EVT_CB_FUNC *fp = (EVT_CB_FUNC*) LOAD_LINK(csound->evtFuncChain);
@@ -1961,7 +1950,7 @@ static int32_t insert_event_node(CSOUND *csound, EVTNODE *e, int64_t time_ofs) {
     /* start beat: this is possibly wrong */
     evt->p2orig = (cs_float) (((start_time - engine_time_samples(st)/st->esr) /
                             st->ibeatTime)
-                           + (st->curBeat - st->beatOffs));
+                           + (engine_beat(st) - st->beatOffs));
     if (evt->p2orig < FL(0.0))
       evt->p2orig = FL(0.0);
     evt->p3orig = pf[3];
@@ -2052,7 +2041,7 @@ static int32_t insert_event_node(CSOUND *csound, EVTNODE *e, int64_t time_ofs) {
     prv->nxt = e;
   }
   /* Make sure sense_events() looks for RT events */
-  csound->oparms->RTevents = 1;
+  PERF_ATOMIC_SET(csound->oparms->RTevents, 1);
   csound_rt_event_unlock(csound);
 
   return 0;
@@ -2190,7 +2179,7 @@ void rewind_score(CSOUND *csound)
     csound->nxtbt = csound->curbt = csound->prvbt = 0.0;
     csound->nxtim = csound->curp2 = 0.0;
     csound->beatOffs = csound->timeOffs = 0.0;
-    csound->curBeat  = 0.0;
+    engine_set_beat(csound, 0.0);
     ENGINE_CLOCK_SET(csound, icurTimeSamples, 0);
     csound->cyclesRemaining = 0;
     STA(score_segment_polling) = 0;

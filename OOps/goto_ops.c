@@ -23,6 +23,7 @@
 */
 
 #include "csoundCore.h" 
+#include "engine_clock.h"
 #include "udo.h"   
 #include "goto_ops.h" 
 #include "aops.h"      
@@ -251,11 +252,11 @@ int32_t turnoff2(CSOUND *csound, TURNOFF2 *p, int32_t isStringArg)
   /*       return csoundPerfError(csound, &(p->h), */
   /*                              Str("turnoff2: invalid instrument number")); */
   /*     }   */
-  while ((ip = ip->nxtact) != NULL && (int32_t) ip->insno != insno);
+  while ((ip = LOAD_LINK(ip->nxtact)) != NULL && (int32_t) ip->insno != insno);
   if (ip == NULL)
     return OK;
   do {                        /* This loop does not terminate in mode=0 */
-    nip = ip->nxtact;
+    nip = LOAD_LINK(ip->nxtact);
     if (((mode & 8) && ip->offtim >= 0.0) ||
         ((mode & 4) && ip->p1.value != p1) ||
         (allow_release && ip->relesing)) {
@@ -267,7 +268,7 @@ int32_t turnoff2(CSOUND *csound, TURNOFF2 *p, int32_t isStringArg)
         xturnoff(csound, ip);
       }
       else {
-        nip = ip->nxtact;
+        nip = LOAD_LINK(ip->nxtact);
         xturnoff_now(csound, ip);
       }
     }

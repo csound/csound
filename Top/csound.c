@@ -1224,7 +1224,7 @@ static void jump_to_landing(CSOUND *csound, int32_t n) {
   }
   else {
     /* tells the cleanup that it owes the reset */
-    csound->engineStatus |= CS_STATE_JMP;
+    engine_status_set(csound, CS_STATE_JMP);
   }
   // printf("**** longjmp with %d\n", n);
 

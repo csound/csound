@@ -347,7 +347,7 @@ int32_t kperf(CSOUND *csound) {
   INSDS *ip;
   /* update orchestra time */
   engine_advance_clock(csound);
-  csound->curBeat += csound->curBeat_inc;
+  engine_set_beat(csound, csound->curBeat + csound->curBeat_inc);
 
   /* call message_dequeue to run API calls */
   message_dequeue(csound);
@@ -444,17 +444,17 @@ int32_t kperf(CSOUND *csound) {
   }
 #endif /* PARCS */
 
-  ip = csound->actanchor.nxtact;
+  ip = LOAD_LINK(csound->actanchor.nxtact);
   if (ip != NULL) {
     OPCODE_EXECUTION execution;
     opcode_execution_enter(csound, &execution, OPCODE_PERF, NULL, NULL);
     cs_double time_end = (csound->ksmps + csound->icurTimeSamples) / csound->esr;
 
     while (ip != NULL) { /* for each instr active:  */
-      INSDS *nxt = ip->nxtact;
+      INSDS *nxt = LOAD_LINK(ip->nxtact);
       kperf_run_instance(csound, ip, time_end, &execution);
       if (nxt == NULL) {
-        ip = ip->nxtact;
+        ip = LOAD_LINK(ip->nxtact);
       /* VL 13.04.21 this allows for deletions to operate
          correctly on the active list at perf time.
          This allows for turnoff2 to work correctly

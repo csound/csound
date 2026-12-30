@@ -2508,7 +2508,7 @@ static int32_t merge_engine_state(CSOUND *csound, ENGINE_STATE *engineState,
 static void run_merged_global_init(CSOUND *csound) {
   OPDS *ids = csound->ids; /* a note may be compiling this */
   /* run global i-time code, which before the start waits for it */
-  if (csound->engineStatus & CS_STATE_COMP)
+  if (engine_status(csound) & CS_STATE_COMP)
     init0(csound);
   csound->ids = ids;
 }

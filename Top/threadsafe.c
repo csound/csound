@@ -20,6 +20,7 @@
  */
 
 #include "csoundCore.h"
+#include "engine_clock.h"
 #include "csound_orc.h"
 #include "namedins.h"
 #include <stdlib.h>
@@ -241,9 +242,9 @@ void message_dequeue(CSOUND *csound) {
              dereferencing it. Keep the legacy API's address-based selection:
              a fresh instrument lookup could stop a different note. This check
              does not distinguish a new note that reuses the same address. */
-          ip = csound->actanchor.nxtact;
+          ip = LOAD_LINK(csound->actanchor.nxtact);
           while (ip != NULL && ip != target)
-            ip = ip->nxtact;
+            ip = LOAD_LINK(ip->nxtact);
           if (ip != NULL && (int32_t) ip->insno == insno)
             xturnoff_instance(csound, instr, insno, ip, mode, rls);
         }
@@ -440,7 +441,7 @@ int32_t csoundKillInstance(CSOUND *csound, cs_float instr, char *instrName,
   }
   ip = &(csound->actanchor);
 
-  while ((ip = ip->nxtact) != NULL && (int32_t) ip->insno != insno);
+  while ((ip = LOAD_LINK(ip->nxtact)) != NULL && (int32_t) ip->insno != insno);
   if (UNLIKELY(ip == NULL)) {
     return CSOUND_ERROR;
   }

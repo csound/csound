@@ -2125,7 +2125,7 @@ static void set_xtratim(CSOUND *csound, INSDS *ip)
     return;
   ip->offtim = (engine_time_samples(csound) +
                 ip->ksmps * (cs_double) ip->xtratim)/csound->esr;
-  ip->offbet = csound->curBeat + (csound->curBeat_inc * (cs_double) ip->xtratim);
+  ip->offbet = engine_beat(csound) + (csound->curBeat_inc * (cs_double) ip->xtratim);
   ip->relesing = 1;
   PERF_ATOMIC_ADD(csound->engineState.instrtxtp[ip->insno]->pending_release, 1);
 }
@@ -2330,8 +2330,6 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
     PERF_ATOMIC_ADD(tp->instcnt, 1);
     if (csound->oparms->numThreads > 1) {
       PERF_ATOMIC_ADD(csound->dag_changed, 1);
-    } else {
-      csound->dag_changed++;      /* Need to remake DAG */
     }
     if(order == 1) { // MODE 1 = add to end
       INSDS *prvp, *nxtp;
@@ -2342,7 +2340,7 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
         ;
       ip->nxtact = nxtp;
       ip->prvact = prvp;
-      prvp->nxtact = ip;
+      PUBLISH(prvp->nxtact, ip);
     }
     if(order == 2) { // MODE 2 = add to start
       INSDS *nxtp;
@@ -2366,7 +2364,7 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
       }
       ip->nxtact = nxtp;
       ip->prvact = prvp;
-      prvp->nxtact = ip;
+      PUBLISH(prvp->nxtact, ip);
     }
 
     ip->tieflag = 0;
@@ -2503,7 +2501,7 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
       ip->offtim = FLOOR(ip->offtim * csound->ekr +0.5)/csound->ekr;
     if (O->Beatmode) {
       p2 = ((p2*csound->esr - engine_time_samples(csound)) / csound->ibeatTime)
-        + csound->curBeat;
+        + engine_beat(csound);
       ip->offbet = p2 + ((cs_double) ip->p3.value*csound->esr / csound->ibeatTime);
     }
 #ifdef BETA
@@ -2615,8 +2613,6 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
   PERF_ATOMIC_ADD(tp->instcnt, 1);
   if (csound->oparms->numThreads > 1) {
     PERF_ATOMIC_ADD(csound->dag_changed, 1);
-  } else {
-    csound->dag_changed++;      /* Need to remake DAG */
   }
   if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME)) {
     char *name = csound->engineState.instrtxtp[insno]->insname;
@@ -2686,7 +2682,7 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
   }
   ip->nxtact       = nxtp;
   ip->prvact       = prvp;
-  prvp->nxtact     = ip;
+  PUBLISH(prvp->nxtact, ip);
   ip->actflg++;                         /* and mark the instr active */
 #ifdef PARCS
   if (csound->oparms->numThreads > 1)
@@ -2917,7 +2913,7 @@ static void sched_off_time(CSOUND *csound, INSDS *ip)
 
 #endif
     if (csound->oparms_.Beatmode) {
-      cs_double  tval = csound->curBeat + (0.505 * csound->curBeat_inc);
+      cs_double  tval = engine_beat(csound) + (0.505 * csound->curBeat_inc);
       if (ip->offbet <= tval) beat_expire(csound, tval);
     }
     else {
@@ -3246,8 +3242,6 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
         fdchclose(csound, current);
       if (csound->oparms->numThreads > 1) {
         PERF_ATOMIC_ADD(csound->dag_changed, 1);
-      } else {
-        csound->dag_changed++;
       }
       if (frame->completeTurnoff)
         instance_turnoff_complete(csound, current, 1);
@@ -3346,8 +3340,6 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
     deact_internal(csound, ip);
     if (csound->oparms->numThreads > 1) {
       PERF_ATOMIC_ADD(csound->dag_changed, 1);
-    } else {
-      csound->dag_changed++;      /* Need to remake DAG */
     }
     if (completeClaim)
       instance_turnoff_complete(csound, ip, 1);
@@ -3387,7 +3379,7 @@ void xturnoff_instance(CSOUND *csound, cs_float instr, int32_t insno, INSDS *ip,
   INSDS *ip2 = NULL, *nip;
   do {
     /* This loop does not terminate in mode=0 */
-    nip = ip->nxtact;
+    nip = LOAD_LINK(ip->nxtact);
     if (((mode & 8) && ip->offtim >= 0.0) ||
         ((mode & 4) && ip->p1.value != instr) ||
         (allow_release && ip->relesing)) {
@@ -3399,7 +3391,7 @@ void xturnoff_instance(CSOUND *csound, cs_float instr, int32_t insno, INSDS *ip,
         xturnoff(csound, ip);
       }
       else {
-        nip = ip->nxtact;
+        nip = LOAD_LINK(ip->nxtact);
         xturnoff_now(csound, ip);
       }
     }
