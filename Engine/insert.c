@@ -54,6 +54,16 @@ static void free_unlinked_instance(CSOUND *, INSDS *);
 static int32_t link_note_end_locked(CSOUND *, INSDS *);
 static void unlink_note_end_locked(CSOUND *, INSDS *);
 static void expire_notes(CSOUND *, cs_double end, int32_t beats);
+/* A held note that waits for the block that may render it to end, before the
+   init thread continues it for another event. */
+typedef struct {
+  INSDS *volatile note;
+  volatile uint64_t allocation_order;
+} PAUSED_NOTE;
+#define NOTE_IS_RENDERED INT32_MIN
+
+static int32_t insert_new(CSOUND *csound, int32_t insno, EVTBLK *newevtp,
+                          PAUSED_NOTE *paused);
 static int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn,
                            MEVENT *mep);
 static int32_t insert(CSOUND *csound, int32_t insno, EVTBLK *newevtp);
@@ -1804,6 +1814,68 @@ static int32_t realtime_reinit_pass(CSOUND *csound, const ALLOC_DATA *request)
   return error;
 }
 
+/* Lets the performance end the block that it is in. It may be waiting for a
+   lock that this thread holds for the item, so this gives them up. */
+static void wait_for_block(CSOUND *csound)
+{
+  long epoch = ATOMIC_GET(csound->performance_epoch);
+  csoundSpinUnLock(&csound->alloc_spinlock);
+  if (csound->init_pass_threadlock)
+    csoundUnlockMutex(csound->init_pass_threadlock);
+  while ((epoch & 1L) && ATOMIC_GET(csound->performance_epoch) == epoch)
+    csoundSleep(1);
+  if (csound->init_pass_threadlock)
+    csoundLockMutex(csound->init_pass_threadlock);
+  csoundSpinLock(&csound->alloc_spinlock);
+}
+
+/* An event may not continue the note paused for it after all: the instrument was
+   muted meanwhile, or the note is in release. The note goes on, if it is still
+   there. */
+static void resume_paused_note(CSOUND *csound, const PAUSED_NOTE *paused)
+{
+  INSDS *ip;
+  instance_list_lock(csound);
+  for (ip = csound->actanchor.nxtact; ip != NULL; ip = ip->nxtact) {
+    if (ip == paused->note &&
+        ip->private_data->allocation_order == paused->allocation_order)
+      break;
+  }
+  instance_list_unlock(csound);
+  if (ip != NULL)
+    instance_publish_ready(csound, ip);
+}
+
+/* Starts the note of a queued event. A fatal jump that is not made in an init
+   pass, such as when memory runs out, lands here on the init thread. */
+static int32_t insert_queued_note(CSOUND *csound, ALLOC_DATA *data)
+{
+  INIT_LANDING landing;
+  PAUSED_NOTE paused = { NULL, 0 };
+  volatile int32_t result = -1;
+  int32_t landed = init_landing_push(csound, &landing);
+
+  csoundSpinLock(&csound->alloc_spinlock);
+  if (!landed || setjmp(landing.target) == 0) {
+    /* a note queued before a rewind of the score does not start */
+    while (!queued_before_rewind(csound, data)) {
+      result = data->type == ALLOC_DATA_MIDI_EVENT ?
+        insert_midi(csound, data->insno, data->chn, &data->mep) :
+        insert_new(csound, data->insno, &data->blk, &paused);
+      if (result != NOTE_IS_RENDERED)
+        break;
+      result = -1;
+      wait_for_block(csound);
+    }
+  }
+  if (paused.note != NULL)
+    resume_paused_note(csound, &paused);
+  csoundSpinUnLock(&csound->alloc_spinlock);
+  if (landed)
+    init_landing_pop(&landing);
+  return result;
+}
+
 /*
  * creates a thread to process instance allocations
  */
@@ -1933,20 +2005,12 @@ uintptr_t event_insert_thread(void *p) {
         }
 
         case ALLOC_DATA_MIDI_EVENT:
-          csoundSpinLock(&csound->alloc_spinlock);
-          /* a note queued before a rewind of the score does not start */
-          if (!queued_before_rewind(csound, &data))
-            insert_midi(csound, data.insno, data.chn, &data.mep);
-          csoundSpinUnLock(&csound->alloc_spinlock);
+          insert_queued_note(csound, &data);
           break;
 
         case ALLOC_DATA_SCORE_EVENT:
         {
-          int32_t result = -1;
-          csoundSpinLock(&csound->alloc_spinlock);
-          if (!queued_before_rewind(csound, &data))
-            result = insert(csound, data.insno, &data.blk);
-          csoundSpinUnLock(&csound->alloc_spinlock);
+          int32_t result = insert_queued_note(csound, &data);
           /* insert() copies p-fields and keeps strarg for INSDS::strarg. */
           if (result == 0)
             data.blk.strarg = NULL;
@@ -2346,12 +2410,12 @@ static void schedule_note_end(CSOUND *csound, INSDS *ip, int32_t tie)
   }
 }
 
-/* insert new event with different instance orderings
-   order = 0 - standard order
-   order = 1 - add to the end of chain
+/* insert new event
+   For a held note that a block may be rendering, on another thread, this stops
+   it, sets paused and gives NOTE_IS_RENDERED. Call again after the block.
 */
 static int32_t insert_new(CSOUND *csound, int32_t insno,
-                   EVTBLK *newevtp, int32_t order)
+                   EVTBLK *newevtp, PAUSED_NOTE *paused)
 {
   INSTRTXT  *tp;
   INSDS     *ip;
@@ -2400,20 +2464,23 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
     }
   }
   ip = find_held_instance(csound, tp, 0, newevtp->p[1], NULL);
-  if (ip != NULL) {
+  /* A held note that the performance is turning off right now is over: this
+     one starts anew, as it would a moment later. */
+  if (ip != NULL && instance_init_begin(csound, ip) == CSOUND_SUCCESS) {
+    int32_t renders = ATOMIC_GET(ip->init_done);
+    ATOMIC_SET(ip->init_done, 0);
+    /* a block that starts from here on skips the note */
+    if (paused != NULL && renders &&
+        (ATOMIC_GET(csound->performance_epoch) & 1L)) {
+      paused->note = ip;
+      paused->allocation_order = ip->private_data->allocation_order;
+      (void)instance_init_finish(csound, ip);
+      release_cpu_power(csound, tp);
+      return NOTE_IS_RENDERED;
+    }
     csound->tieflag++;
     ip->tieflag = 1;
     tie = 1;
-    ATOMIC_SET(ip->init_done, 0);
-    if (UNLIKELY(instance_init_begin(csound, ip) != CSOUND_SUCCESS)) {
-      ip->tieflag = 0;
-      if (csound->tieflag > 0)
-        csound->tieflag--;
-      release_cpu_power(csound, tp);
-      return csound->InitError(csound,
-                               Str("cannot reinitialize instrument %d while "
-                                   "it is being turned off\n"), insno);
-    }
   }
 
   if(!tie) {
@@ -2566,27 +2633,7 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
     if(ip->instance_id == 0)
       ip->instance_id = csound->instance_count;
     instance_list_lock(csound);
-    if(order == 1) { // MODE 1 = add to end
-      INSDS *prvp, *nxtp;
-      nxtp = &(csound->actanchor);
-      // splice at end of chain
-      while ((prvp = nxtp) &&
-             (nxtp = prvp->nxtact) != NULL)
-        ;
-      ip->nxtact = nxtp;
-      ip->prvact = prvp;
-      PUBLISH(prvp->nxtact, ip);
-    }
-    if(order == 2) { // MODE 2 = add to start
-      INSDS *nxtp;
-      nxtp = &(csound->actanchor);
-      // splice at the top of chaing
-      ip->nxtact = nxtp->nxtact;
-      nxtp->nxtact->prvact = ip;
-      if (nxtp->nxtact) nxtp->nxtact->prvact = ip;
-      ip->prvact = nxtp;
-    }
-    else {  // default order
+    {
       INSDS *prvp, *nxtp;
       nxtp = &(csound->actanchor);
       // standard splice: instrument number and p1 ascending order
@@ -2671,7 +2718,7 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
 
 int32_t insert(CSOUND *csound, int32_t insno,
                      EVTBLK *newevtp) {
-  return insert_new(csound, insno, newevtp, 0);
+  return insert_new(csound, insno, newevtp, NULL);
 }
 
 
