@@ -19,12 +19,21 @@ class AppleChecks(unittest.TestCase):
         for paths, expected in [
             (["docs/diagrams/array.svg", "README.md"], ("skip", False, False)),
             (["Engine/insert.c", "BUILD.md"], ("smoke", False, False)),
-            (["tests/macos_installer_plugin_test.py"], ("smoke", True, False)),
-            (["Top/csmodule.c"], ("smoke", True, False)),
+            ([".github/README.md", "Top/README.rst"], ("skip", False, False)),
+            (["tests/commandline/helper.py", "tests/main.c"], ("smoke", False, False)),
+            (["TopLevel/main.c", "platform/ioscross/build.sh"], ("smoke", False, False)),
+            (["tests/new_package_test.py"], ("smoke", True, False)),
+            (["Top/new_module.c"], ("smoke", True, False)),
+            (["tests/c/fixtures/subdir/new_plugin.c"], ("smoke", True, False)),
+            (["languages/python/new_binding.py"], ("smoke", True, False)),
+            (["installer/macosx/scripts/new_script.sh"], ("smoke", True, False)),
             (["platform/ios/build.sh"], ("smoke", False, True)),
             (["platform/ios/build.sh", "platform/osx/dependencies.env"], ("smoke", True, True)),
+            (["CMakeLists.txt"], ("smoke", True, True)),
+            (["cmake/modules/new_module.cmake"], ("smoke", True, True)),
             (["include/csound.h"], ("smoke", True, True)),
-            ([".github/workflows/csound_builds.yml"], ("smoke", True, True)),
+            (["InOut/new_driver.c"], ("smoke", True, True)),
+            ([".github/actions/new_action/action.yml"], ("smoke", True, True)),
         ]:
             with self.subTest(paths=paths):
                 self.assertEqual(apple.for_changes(paths), expected)
@@ -50,7 +59,7 @@ class AppleChecks(unittest.TestCase):
     def test_direct_push_and_missing_base(self, git):
         git.side_effect = ["base", b"Top/main.c\0", "parent", subprocess.CalledProcessError(1, "git")]
         self.assertEqual(apple.select("push", {"before": "base"}, "head", False),
-                         ("smoke", False, False, []))
+                         ("smoke", True, False, []))
         self.assertEqual(apple.select("push", {"before": "missing"}, "head", False),
                          ("full", True, True, []))
 
@@ -85,7 +94,7 @@ class AppleChecks(unittest.TestCase):
         runs = {"workflow_runs": [{"id": 21, "head_sha": "other"}]}
         command.side_effect = ["base pr", "tree", json.dumps(runs), b"Top/main.c\0"]
         self.assertEqual(apple.select("push", {"before": "base"}, "merge", False),
-                         ("smoke", False, False, []))
+                         ("smoke", True, False, []))
 
     @patch.dict("os.environ", GITHUB_REPOSITORY="csound/csound")
     @patch("subprocess.check_output")
@@ -94,7 +103,7 @@ class AppleChecks(unittest.TestCase):
         command.side_effect = ["base pr", "tree", json.dumps(runs),
                                subprocess.CalledProcessError(1, "gh"), b"Top/main.c\0"]
         self.assertEqual(apple.select("push", {"before": "base"}, "merge", False),
-                         ("smoke", False, False, []))
+                         ("smoke", True, False, []))
 
     @patch.dict("os.environ", GITHUB_REPOSITORY="csound/csound")
     @patch("subprocess.check_output")

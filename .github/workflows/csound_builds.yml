@@ -1101,6 +1101,8 @@ jobs:
 
       - name: Plan native tests
         env:
+          # Check every suite rule here. Local builds may omit PortMidi.
+          CSOUND_VERIFY_MACOS_SMOKE: '1'
           TEST_MODE: ${{ needs.update_version.outputs.macos_tests }}
           CHANGED_CSDS: ${{ needs.update_version.outputs.changed_csds }}
         run: |

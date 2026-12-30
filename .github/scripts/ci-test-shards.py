@@ -17,24 +17,6 @@ import xml.etree.ElementTree as ET
 
 SOURCE = Path(__file__).resolve().parents[2]
 
-# Keep native Apple backends and shared tests that exercise the Mac build.
-MACOS_CTEST_PREFIXES = (
-    "CoreMidi", "CpuMeterTests", "Backends/DctTests", "Backends/FftBackendTests",
-    "Thread", "PerfThreads", "ParallelEvent", "Realtime", "Atomic", "ApiMessageQueue",
-    "EngineTests", "StartFailureTests", "Plugin", "LongPluginSearchPath",
-    "plugin_precision_compatibility", "IOTests", "Diskin2", "Soundin", "Sndfile",
-    "PortMidi", "RtAudio", "GlobalEnv", "AlignedAllocation", "CsdCompile",
-    "OrcCompile", "RmsTests", "float_conversion_fallback", "numeric_type_compatibility",
-)
-MACOS_CSDS = {
-    "fft_array_test.csd", "rfft_array_test.csd", "test_cross2_fft_state.csd",
-    "test_pffft_precision.csd", "test_csound_object_audio.csd", "test_csd_midifileb.csd",
-    "test_connect_gain.csd", "test_async_diskin2_crossfade.csd", "test_diskin2_nested_reuse.csd",
-    "test_fout_array_state.csd", "test_gen01.csd", "test_sliceview_multithread_realtime.csd",
-    "test_schedule.csd", "test_compilestr_at_sign.csd", "test_osc_server.csd",
-    "test_ftsave_text_roundtrip.csd",
-}
-
 
 def require_same(actual, expected, label):
     """Raise ValueError for missing or extra entries, including duplicates."""
@@ -45,17 +27,16 @@ def require_same(actual, expected, label):
 
 
 def inventory(build):
-    """Return configured CTest cases and CSD names allowed by native skip rules."""
+    """Return configured CTest cases and runnable CSDs with their metadata."""
     result = subprocess.run(
         ["ctest", "--test-dir", str(build), "--show-only=json-v1"],
-        check=True, capture_output=True, text=True,
+        check=True, stdout=subprocess.PIPE, text=True,
     )
     ctest = json.loads(result.stdout)["tests"]
     # Use the harness's discovery and native skip rules, including new tests.
     sys.path.insert(0, str(SOURCE / "tests/commandline"))
     from test_metadata import discover_tests
-    csd = [test.filename for test in discover_tests(SOURCE / "tests/commandline")
-           if not test.skip]
+    csd = [test for test in discover_tests(SOURCE / "tests/commandline") if not test.skip]
     return ctest, csd
 
 
@@ -70,32 +51,30 @@ def assign_groups(groups, weights, shards, suite):
         totals[index] += cost
 
 
-def macos_smoke(groups, csd, changed):
-    """Keep whole fixture groups, plus new and changed native CSD tests."""
-    groups = [group for group in groups
-              if any(name.startswith(MACOS_CTEST_PREFIXES) for name in group)]
-    return groups, [name for name in csd if name in MACOS_CSDS
-                    or f"tests/commandline/{name}" in changed]
-
-
-def require_macos_tests(names, csd):
-    """Fail both Mac plans if the build omitted an Apple backend or baseline test."""
-    # Backend 2 is vDSP. Linux also runs the other FFT and DCT backends.
+def macos_smoke_tests(ctest, csds):
+    """Read the baseline from CTest labels and in-file CSD metadata."""
+    names = {test["name"] for test in ctest
+             if any(prop["name"] == "LABELS" and "macos-smoke" in prop["value"]
+                    for prop in test.get("properties", []))}
+    # Require the Apple backends in both modes, even if a build stopped
+    # discovering them. Backend 2 is vDSP.
     for pattern in ("Backends/DctTests.*/2", "Backends/FftBackendTests.*/2",
                     "CoreMidiInputTests.*", "CoreMidiOutputTests.*",
                     "CoreMidiErrorTests.*", "CpuMeterTests.Mach*"):
         if not any(fnmatchcase(name, pattern) for name in names):
-            raise ValueError(f"No macOS tests matching {pattern}")
-    missing = MACOS_CSDS.difference(csd)
-    if missing:
-        raise ValueError(f"Missing native macOS smoke tests: {sorted(missing)}")
+            raise ValueError(f"No macOS smoke tests matching {pattern}")
+    baseline = {test.filename for test in csds if test.macos_smoke}
+    if not baseline:
+        raise ValueError("No native CSDs marked macos_smoke")
+    return names, baseline
 
 
-def partition(ctest, csd, count, timings=None, macos_changes=None, macos_full=False):
+def partition(ctest, csds, count, timings=None, macos_changes=None, macos_full=False):
     """Assign every test once, keeping linked CTest fixtures on the same shard."""
     if count < 1:
         raise ValueError("Shard count must be positive")
     names = [test["name"] for test in ctest]
+    csd = [test.filename for test in csds]
     for suite in (names, csd):
         if len(set(suite)) != len(suite):
             raise ValueError("Duplicate test names")
@@ -112,13 +91,15 @@ def partition(ctest, csd, count, timings=None, macos_changes=None, macos_full=Fa
         groups = [group for group in groups if not group & members]
         groups.append(set().union(*linked))
     plan = {}
+    if macos_full or macos_changes is not None:
+        smoke_tests, smoke_csds = macos_smoke_tests(ctest, csds)
     if macos_changes is not None:
         # CTest indices refer to the full build, even for the short Mac run.
         plan["inventory"] = {"ctest": sorted(names), "csd": sorted(csd)}
-        groups, csd = macos_smoke(groups, csd, macos_changes)
+        groups = [group for group in groups if group & smoke_tests]
+        csd = [name for name in csd if name in smoke_csds
+               or f"tests/commandline/{name}" in macos_changes]
         names = [name for group in groups for name in group]
-    if macos_full or macos_changes is not None:
-        require_macos_tests(names, csd)
     shards = [{"ctest": [], "csd": []} for _ in range(count)]
     timings = timings or {}
     assign_groups(groups, timings.get("ctest", {}), shards, "ctest")
@@ -211,7 +192,7 @@ def run_shard(args):
     ctest, csd = inventory(args.build)
     expected = plan.get("inventory", plan)
     require_same([test["name"] for test in ctest], expected["ctest"], "CTest inventory")
-    require_same(csd, expected["csd"], "CSD inventory")
+    require_same([test.filename for test in csd], expected["csd"], "CSD inventory")
     selected = plan["shards"][args.shard]
     results = args.results.resolve()
     results.mkdir(parents=True, exist_ok=True)

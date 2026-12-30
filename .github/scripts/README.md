@@ -65,12 +65,23 @@ when the PR head, base and tested Git tree match. The Mac results artifact
 records the base and tree in its name. If it expires, the usual path rules
 apply. If Git cannot compare the commits, run all Apple checks.
 
-The short run covers CoreMIDI, Mach, vDSP, plugins, threads, file I/O and
-other native code. `ci-test-shards.py` keeps linked fixtures together and
-adds new or changed native CSDs to the smoke tests. To reproduce it locally,
-save the changed paths as a JSON array in `changes.json` (use `[]` for the
-baseline). Replace `--macos-smoke changes.json` with `--macos-full` for the
-full suite. Both modes check that the build includes the Apple backends.
+The short run takes its tests from the build and the CSDs.
+
+- Set the CTest label `macos-smoke` where CMake registers a test. For the
+  shared `unittests` executable, `tests/c/test_properties.cmake` labels
+  whole suites after GoogleTest discovery. New cases in those suites
+  inherit the label. Mac CI sets `CSOUND_VERIFY_MACOS_SMOKE` so discovery
+  fails if a suite rule no longer matches. Run
+  `ctest --test-dir build -N -L macos-smoke` to list the labeled tests.
+- Set `macos_smoke = true` in a CSD's `<CsTest>` block to run it on every
+  Mac check. New and changed native CSDs also run on the PR that changes
+  them. The usual skip rules apply.
+
+`ci-test-shards.py` keeps linked fixtures together. Both Mac modes check
+for CoreMIDI, Mach and vDSP coverage and a nonempty CSD baseline.
+To reproduce the short run locally, save the changed paths as a JSON
+array in `changes.json` (use `[]` for the baseline). Replace
+`--macos-smoke changes.json` with `--macos-full` for the full suite.
 
 ```sh
 python3 .github/scripts/ci-test-shards.py plan --count 1 --build build \
@@ -81,8 +92,9 @@ python3 .github/scripts/ci-test-shards.py audit \
   --plan build/plan.json --results build/ci-results
 ```
 
-Changes to shared build files, public headers or I/O request both Apple
-packages. Platform and installer changes request the affected package.
+Changes to shared build files, CI, public headers or I/O request both
+Apple packages. The directory rules in `apple-ci.py` also cover new and
+renamed files in each platform's build, installer and test directories.
 The installer and iOS jobs share a queue across non-release runs. Release
 packages use a separate queue and `macos-latest`. Ubuntu builds the Android
 and Daisy packages.

@@ -1,5 +1,6 @@
 <CsTest>
 description = "PFFFT keeps the build's sample precision in FFT and DCT operations"
+macos_smoke = true
 [expect]
 exit = 0
 output = ["Total assertions: 130", "Failed: 0"]

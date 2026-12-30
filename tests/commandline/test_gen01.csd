@@ -1,5 +1,6 @@
 <CsTest>
 description = "testing GEN01 importing files"
+macos_smoke = true
 
 [expect]
 exit = 0

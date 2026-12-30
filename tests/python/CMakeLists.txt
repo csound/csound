@@ -9,6 +9,7 @@ if(Python3_FOUND)
                 --cc ${CMAKE_C_COMPILER} --cxx ${CMAKE_CXX_COMPILER}
                 --include-dir ${CMAKE_SOURCE_DIR}/include
                 --generated-include-dir ${CMAKE_BINARY_DIR}/include)
+        set_tests_properties(numeric_type_compatibility PROPERTIES LABELS macos-smoke)
         if(UNIX AND NOT CMAKE_CROSSCOMPILING)
             # Link the host normally so sanitizer runtimes start before Csound.
             add_executable(plugin_precision_host ../c/plugin_precision_host.c)
@@ -20,6 +21,7 @@ if(Python3_FOUND)
                     --include-dir ${CMAKE_SOURCE_DIR}/include
                     --generated-include-dir ${CMAKE_BINARY_DIR}/include
                     --host $<TARGET_FILE:plugin_precision_host>)
+            set_tests_properties(plugin_precision_compatibility PROPERTIES LABELS macos-smoke)
         endif()
     endif()
     if(BUILD_TESTS)

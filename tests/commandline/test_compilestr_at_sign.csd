@@ -1,5 +1,6 @@
 <CsTest>
 description = "compilestr preserves at signs in source and compiled string literals"
+macos_smoke = true
 [expect]
 exit = 0
 output = ["compiled@literal", "dynamic global=7"]

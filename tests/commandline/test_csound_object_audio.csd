@@ -1,5 +1,6 @@
 <CsTest>
 description = "Csound objects preserve audio with different input/output channels and block sizes"
+macos_smoke = true
 [expect]
 exit = 0
 </CsTest>

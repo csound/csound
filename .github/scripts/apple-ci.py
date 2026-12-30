@@ -7,23 +7,18 @@ from pathlib import Path
 import subprocess
 
 
-SHARED = ("cmake/", "include/", "InOut/", ".github/actions/setup-build/")
-BUILD_FILES = {"CMakeLists.txt", ".github/workflows/csound_builds.yml",
-               ".github/scripts/apple-ci.py"}
-INSTALLER_FILES = {
-    ".github/scripts/build-macos-deps.sh", "tests/macos_installer_plugin_test.py",
-    "tests/upgrade_7_0.py", "tests/c/fixtures/requested_opcode_plugin.c",
-    "Top/argdecode.c", "Top/csmodule.c", "languages/python/ctcsound.py",
-}
+SHARED_DIRS = ("cmake/", "include/", "InOut/", ".github/")
+INSTALLER_DIRS = ("platform/osx/", "installer/macosx/", "Top/",
+                  "tests/c/fixtures/", "languages/python/")
 
 
 def for_changes(paths):
     """Return test mode, installer and iOS flags for a PR or direct push."""
     if all(p.startswith("docs/") or p.endswith((".md", ".rst")) for p in paths):
         return "skip", False, False
-    shared = any(p in BUILD_FILES or p.startswith(SHARED) for p in paths)
+    shared = any(p == "CMakeLists.txt" or p.startswith(SHARED_DIRS) for p in paths)
     installer = shared or any(
-        p in INSTALLER_FILES or p.startswith(("platform/osx/", "installer/macosx/"))
+        p.startswith(INSTALLER_DIRS) or (p.endswith(".py") and os.path.dirname(p) == "tests")
         for p in paths)
     ios = shared or any(p.startswith("platform/ios/") for p in paths)
     return "smoke", installer, ios
