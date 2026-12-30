@@ -27,19 +27,23 @@ extern "C" {
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define ON_ARM64
 #endif
-#ifndef ON_ARM64
+#ifdef __wasm__
+// no header
+#elif !defined(ON_ARM64)
 #include <xmmintrin.h>
 #elif defined(_MSC_VER)
 #include <intrin.h>
 #endif
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasm__)
 #include <dlfcn.h>
 #include <unistd.h>
 #endif
 
 namespace {
 // How many notes the code runs together at most.
-#ifdef ON_ARM64
+#ifdef __wasm__
+const int mostTogether = 1;
+#elif defined(ON_ARM64)
 const int mostTogether = 8;
 #else
 const int mostTogether = 4;
@@ -199,7 +203,7 @@ bool notSilent(const std::vector<uint64_t> &output) {
     return false;
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasm__)
 struct TempFiles {
     std::string base;
     TempFiles() {
@@ -733,9 +737,54 @@ TEST(Jit, VariablesReplacedAfterACFunction) {
     }
 }
 
+// Jumps to anywhere, which WebAssembly takes unless one leads into a loop.
+TEST(Jit, GotosThatCross) {
+    std::mt19937 random(7);
+    auto pick = [&](int n) { return static_cast<int>(random() % n); };
+    int compiled = 0, intoLoops = 0;
+    for (int round = 0; round < 80; ++round) {
+        const int count = 2 + pick(7), jumps = 1 + pick(round % 2 ? 3 : 9);
+        std::ostringstream udo;
+        udo << "opcode Test,a,a\n setksmps 1\n ax xin\n kx = k(ax)\n ky init 0.1\n kn = 0\n";
+        std::vector<int> from;
+        for (int i = 0; i < jumps; ++i) from.push_back(pick(count));
+        for (int i = 0; i < count; ++i) {
+            udo << "L" << i << ":\n ky = ky * 0.7" << i << " + kx * 0." << i + 1 << " - 0.01\n kn = kn + 1\n";
+            for (int at : from)
+                if (at == i) udo << " if (kn * " << 1 + pick(5) << " + " << pick(5) << ") % " << 2 + pick(4)
+                                 << " == 0 && kn < 30 kgoto L" << pick(count) << "\n";
+        }
+        udo << " xout a(ky * 0.1)\nendop\n";
+        SCOPED_TRACE(udo.str());
+        Program program{udo.str(), "a1 oscili 0.5, 330 + p4\nout Test(a1)"};
+        program.blocks = 5;
+        const auto expected = render(program, JIT_OFF);
+        EXPECT_TRUE(notSilent(expected));
+        jitBlocks = 0;
+        const auto actual = render(program, JIT_ON, [&](CSOUND *cs) {
+            if (jitCode(cs, "Test")) countBlocks(jitCode(cs, "Test"));
+        });
+        expectSame(expected, actual);
+        const std::string why = reason(udo.str(), "sample loop");
+        EXPECT_EQ(why == "(none)", jitBlocks > 0);
+        if (why == "(none)") ++compiled;
+        else if (why == "a goto leads into a loop") ++intoLoops;
+        else ADD_FAILURE() << why;
+        if (testing::Test::HasFailure()) return;
+    }
+#ifdef __wasm__
+    EXPECT_GT(intoLoops, 5);
+    EXPECT_GT(compiled, 40);
+#else
+    EXPECT_EQ(80, compiled);
+#endif
+}
+
 TEST(Jit, CodeTooLongForItsBranches) {
     struct { int count; bool loop; int sizes; } cases[] = {
-#ifdef ON_ARM64
+#ifdef __wasm__
+        {50, true, 0}, {2000, true, 0}, {14000, true, 0}};
+#elif defined(ON_ARM64)
         {50, true, 3}, {2000, true, 2}, {16000, false, 0}};
 #else
         {50, true, 2}, {2000, true, 2}, {14000, true, 2}};
@@ -1023,6 +1072,9 @@ TEST(Jit, DivisionAndTangentsWithManyValues) {
 // An opcode that ends the performance jumps through the code that called it.
 int64_t callsToLeap;
 TEST(Jit, ErrorsJumpOutOfCompiledCode) {
+#if defined(__wasm__) && !defined(CSOUND_WASI_REALTIME)
+    GTEST_SKIP() << "longjmp stops this build";
+#endif
     struct Leap { OPDS h; cs_float *result, *in; };
     const auto add = [](CSOUND *cs) {
         EXPECT_EQ(0, csoundAppendOpcode(cs, "leap", sizeof(Leap), 0, "k", "k", nullptr,
@@ -1179,7 +1231,7 @@ TEST(Jit, RoundingRemaindersAnglesAndPowers) {
             const bool mayFail = fails || f == "(x ^ -1.5)";
             EXPECT_EQ(0, code.calls) << f;
             EXPECT_EQ(mayFail ? 2 : 0, code.arrays) << f;
-            EXPECT_EQ(!mayFail, code.voices[0] != nullptr) << f;
+            EXPECT_EQ(!mayFail && mostTogether > 1, code.voices[0] != nullptr) << f;
         }
 }
 
@@ -1207,6 +1259,10 @@ private:
     }
     static void set(uint64_t value) { __asm__ volatile("msr fpcr, %0" : : "r"(value)); }
 #endif
+#elif defined(__wasm__) // where they never are
+    static constexpr uint64_t mask = 0;
+    static uint64_t get() { return 0; }
+    static void set(uint64_t) {}
 #else
     static constexpr uint64_t mask = 0x8040;
     static uint64_t get() { return _mm_getcsr(); }
@@ -2473,7 +2529,7 @@ void checkVoices(const Program &program, bool expected = true, const char *name 
     EXPECT_TRUE(notSilent(reference)) << "the test proves nothing";
     expectSame(reference, render(program, JIT_ON,
                                  [&](CSOUND *cs) { countVoices(cs, name); }));
-    if (expected) EXPECT_GT(runsTogether(), 0);
+    if (expected && mostTogether > 1) EXPECT_GT(runsTogether(), 0);
     else EXPECT_EQ(0, runsTogether());
 }
 
@@ -3441,7 +3497,7 @@ TEST(JitInline, SeveralNotesTogether) {
             checkInlined(program);
             if (count > 1) {
                 render(program, JIT_INLINING, [](CSOUND *cs) { watchInlined(cs, "Test"); });
-                EXPECT_GT(runsTogether(), 0);
+                EXPECT_EQ(mostTogether > 1, runsTogether() > 0);
             }
         }
         checkInlined({udo, voiceBody, notes(12, 0.0031, 0.0177), "--sample-accurate"});
@@ -3789,7 +3845,7 @@ TEST(Jit, PowersOfTwo) {
                                             " kx xin\n xout 2 ^ kx\nendop\n", 0));
     const JIT_CODE &code = jitCode(cs.get(), "Test")->shapes[JIT_SAMPLE_LOOP];
     EXPECT_EQ(0, code.calls + code.arrays);
-    EXPECT_NE(nullptr, code.voices[0]);
+    EXPECT_EQ(mostTogether > 1, code.voices[0] != nullptr);
 }
 
 // A biquad as a UDO, against the interpreter and the opcode in C.
@@ -3848,7 +3904,7 @@ TEST(JitVoices, AnyNumberOfNotes) {
         Program program{svf, voiceBody, notes(count)};
         program.blocks = 12;
         checkVoices(program, count > 1);
-        if (count == 15) {
+        if (count == 15 && mostTogether > 1) {
             EXPECT_EQ(together[0] * (mostTogether == 8 ? 1 : 3), together[1]);
             EXPECT_EQ(together[1] * (mostTogether == 8 ? 1 : 0), together[2]);
         }
@@ -4197,7 +4253,7 @@ TEST(JitVoices, ThreadsAndResets) {
                                                  voiceBody + "\nendin\n").c_str(), 0));
         const JIT_TEMPLATE *jit = jitCode(cs.get(), "1");
         ASSERT_NE(nullptr, jit);
-        EXPECT_EQ(2, jit->stepCount);
+        EXPECT_EQ(mostTogether > 1 ? 2 : 0, jit->stepCount);
         csoundEventString(cs.get(), notes(5).c_str(), 0);
         ASSERT_EQ(0, csoundStart(cs.get()));
         for (int i = 0; i < 5; ++i) csoundPerformKsmps(cs.get());
@@ -4235,6 +4291,7 @@ std::string instrument(const std::string &body, int number = 1) {
 const std::string countedBody = "a1 oscili 0.5, 330 + p4\na1 Test a1, 0.2, 0.4\nout a1";
 
 TEST(JitCounts, WidthsAndSingleNotes) {
+    if (mostTogether == 1) GTEST_SKIP() << "notes run one at a time here";
     const std::string orchestra = svf + instrument(countedBody);
     EXPECT_EQ((Lines{"count instr 1: 150 note blocks, 150 together",
                      mostTogether == 8
@@ -4260,6 +4317,7 @@ TEST(JitCounts, WidthsAndSingleNotes) {
 }
 
 TEST(JitCounts, WhyNotesRunAlone) {
+    if (mostTogether == 1) GTEST_SKIP() << "notes run one at a time here";
     const std::string calls = "opcode Slow,a,a\n setksmps 1\n ain xin\n kx tonek k(ain), 900\n"
                               " ky portk kx, 0.1\n kx tonek ky, 9\n xout a(kx + ky)\nendop\n"
                               "opcode Block,a,a\n ain xin\n xout ain * 0.5\nendop\n";
@@ -4288,6 +4346,7 @@ TEST(JitCounts, WhyNotesRunAlone) {
 }
 
 TEST(JitCounts, RedefinitionsThreadsAndResets) {
+    if (mostTogether == 1) GTEST_SKIP() << "notes run one at a time here";
     const std::string orchestra = svf + instrument(countedBody);
     const std::string slow = "opcode Test,a,akk\n setksmps 1\n ain,kf,kq xin\n"
                              " kx randh kf, 100\n xout ain * a(kx)\nendop\n";
@@ -4333,6 +4392,7 @@ TEST(JitCounts, RedefinitionsThreadsAndResets) {
 }
 
 TEST(JitCounts, LongListsEndInDots) {
+    if (mostTogether == 1) GTEST_SKIP() << "notes run one at a time here";
     std::string udo = "opcode Slow,a,a\n setksmps 1\n ain xin\n k1 = k(ain)\n";
     for (const char *name : {"tonek", "atonek", "resonk", "portk", "port", "lfo", "randh", "randi",
                              "rand", "samphold", "mirror", "wrap", "limit", "ntrpol", "tablei",
@@ -4387,7 +4447,7 @@ TEST_P(JitVoicesRandom, SameSamples) {
         expectSame(expected, actual);
         if (testing::Test::HasFailure()) return;
     }
-    EXPECT_GE(runs, 48);
+    if (mostTogether > 1) EXPECT_GE(runs, 48);
 }
 INSTANTIATE_TEST_SUITE_P(Seeds, JitVoicesRandom, testing::Range(1, 9));
 
