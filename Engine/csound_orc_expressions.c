@@ -22,6 +22,7 @@
 */
 
 #include "csoundCore.h"
+#include "opcode.h"
 #include "csound_orc.h"
 #include "csound_orc_expressions.h"
 #include "csound_type_system.h"
@@ -71,7 +72,7 @@ int32_t opcode_is_init_only_value_consumer(const OENTRY* entry)
   }
   /* A two-phase opcode may use init only for setup. Keep its expressions in
      performance context so k-indexed reads follow the array rate contract. */
-  return entry->perf == NULL;
+  return entry_perf(entry) == NULL;
 }
 
 static TREE* tree_tail(TREE* node) {

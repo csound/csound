@@ -2205,12 +2205,17 @@ int32_t user_opcode_rebind_args(CSOUND *csound, UOPCODE *p) {
 */
 
 /* Registrations are in parse order. Only the bodies in this merge supersede
-   the definitions in service, even if their parses finished much earlier. */
+   the definitions in service, even if their parses finished much earlier. A
+   new caller binds to the entry registered last, so one that is newer than its
+   body takes that body's rate too. One that has not been merged yet runs at
+   both rates until it is. */
 void csound_publish_latest_udos(CSOUND *csound, const INSTRTXT *body) {
   for (; body != NULL; body = body->nxtinstxt) {
     OPCODINFO *head = body->opcode_info;
+    int32_t newer = 1;
     if (head == NULL) continue;
     for (OPCODINFO *cur = csound->opcodeInfo; cur != NULL; cur = cur->prv) {
+      if (cur == head) newer = 0;
       if (strcmp(head->name, cur->name) != 0 ||
           strcmp(head->outtypes, cur->outtypes) != 0 ||
           inargs_match(head->intypes, cur->intypes) != 0)
@@ -2220,6 +2225,8 @@ void csound_publish_latest_udos(CSOUND *csound, const INSTRTXT *body) {
 #else
       cur->latest = head;
 #endif
+      if (newer && cur->ip != NULL)
+        set_entry_perf(cur->oentry, entry_perf(head->oentry));
     }
   }
 }

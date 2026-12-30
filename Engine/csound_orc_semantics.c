@@ -3639,7 +3639,7 @@ static TREE* convert_boolean_args(CSOUND* csound, TREE* statement,
 
   if (entry == NULL || entry->init == printv) return statement;
   xout = !strcmp(entry->opname, "xout");
-  numeric = entry->init == eq || entry->perf == eq;
+  numeric = entry->init == eq || entry_perf(entry) == eq;
   if (!strcmp(entry->opname, "=.generic") && statement->left != NULL) {
     char* out = get_arg_type2(csound, statement->left, typeTable);
     audio = out != NULL && !strcmp(out, "a");
@@ -3658,7 +3658,7 @@ static TREE* convert_boolean_args(CSOUND* csound, TREE* statement,
     int32_t perf;
     if (type == NULL) break;
     if (is_in_var_arg(type)) varArg = type;
-    perf = xout || entry->perf != NULL;
+    perf = xout || entry_perf(entry) != NULL;
     if ((found = get_arg_type2(csound, *slot, typeTable)) == NULL) continue;
     opname = boolean_conversion(found, type, numeric, perf, &target);
     csound->Free(csound, found);

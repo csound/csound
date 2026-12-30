@@ -164,7 +164,7 @@ static int32_t udo_has_intrinsic_perf(CSOUND *csound,
         udo_entry_is_boolean_conversion(ttp->oentry)) {
       continue;
     }
-    if (ttp->oentry->perf != NULL) {
+    if (entry_perf(ttp->oentry) != NULL) {
       return 1;
     }
   }
@@ -225,7 +225,7 @@ static int32_t udo_calls_perf_definition(const UDO_RATES *rates,
         called->oentry == NULL) {
       continue;
     }
-    if (entry_with_rate(rates, called->oentry, &copy)->perf != NULL) {
+    if (entry_perf(entry_with_rate(rates, called->oentry, &copy)) != NULL) {
       return 1;
     }
   }
@@ -363,7 +363,7 @@ static void publish_udos(CSOUND *csound, ENGINE_STATE *engineState,
       instrument->opcode_info->ip = instrument;
   }
   for (size_t i = 0; i < rates->count; i++)
-    rates->nodes[i].entry->perf = rates->nodes[i].perf;
+    set_entry_perf(rates->nodes[i].entry, rates->nodes[i].perf);
   /* A plan depends on the rates of the UDOs its body calls. */
   for (instrument = engineState->instxtanchor.nxtinstxt;
        instrument != NULL; instrument = instrument->nxtinstxt) {
@@ -2144,6 +2144,29 @@ static void varpool_merge(CSOUND *csound, ENGINE_STATE *current_state,
   }
 }
 
+/* Whether a global of this compilation has the name of one in service, and
+   another type. The parser refuses that, but could not see the other if it was
+   merged since: the instruments here would then use its memory as theirs. */
+static int32_t globals_conflict(CSOUND *csound, const ENGINE_STATE *state) {
+  int32_t conflict = 0;
+  for (const CS_VARIABLE *var = state->varPool->head; var != NULL;
+       var = var->next) {
+    const CS_VARIABLE *live = csoundFindVariableWithName(
+      csound, csound->engineState.varPool, var->varName);
+    /* varpool_merge() has an instrument shadow an opcode */
+    if (live == NULL || live->varType == &CS_VAR_TYPE_OPCODEREF ||
+        var->varType == &CS_VAR_TYPE_OPCODEREF ||
+        (live->varType == var->varType && live->subType == var->subType))
+      continue;
+    csound->ErrorMsg(csound, Str("global variable %s is of type %s, but was "
+                                 "defined as %s since: orchestra not merged\n"),
+                     var->varName, var->varType->varTypeName,
+                     live->varType->varTypeName);
+    conflict = 1;
+  }
+  return conflict;
+}
+
 /* An argument that has to be looked up in the live engine. */
 typedef struct {
   INSTRTXT *instrument;
@@ -2465,11 +2488,21 @@ static char *node2string(int32_t type) {
   }
 }
 
-static void merge_engine_state(CSOUND *csound, ENGINE_STATE *engineState,
-                               TYPE_TABLE *typetable) {
-  enginestate_merge(csound, engineState);
-  enginestate_free(csound, engineState);
+static int32_t merge_engine_state(CSOUND *csound, ENGINE_STATE *engineState,
+                                  TYPE_TABLE *typetable) {
+  int32_t result = CSOUND_SUCCESS;
+  if (UNLIKELY(globals_conflict(csound, engineState))) {
+    discard_compile_state(csound, engineState);
+    result = CSOUND_ERROR;
+  } else {
+    /* Give the named instruments their numbers only now: another compilation
+       could merge between the two and take the same ones. */
+    named_instr_assign_numbers(csound, engineState);
+    enginestate_merge(csound, engineState);
+    enginestate_free(csound, engineState);
+  }
   free_typetable(csound, typetable);
+  return result;
 }
 
 static void run_merged_global_init(CSOUND *csound) {
@@ -2483,9 +2516,10 @@ static void run_merged_global_init(CSOUND *csound) {
 /** Merge and Dispose of engine state and type table,
     and run global i-time code
 */
-void merge_state(CSOUND *csound, ENGINE_STATE *engineState,
-                 TYPE_TABLE *typetable) {
+int32_t merge_state(CSOUND *csound, ENGINE_STATE *engineState,
+                    TYPE_TABLE *typetable) {
   INIT_LANDING landing;
+  volatile int32_t result = CSOUND_SUCCESS;
   int32_t landed = init_landing_push(csound, &landing);
   if (csound->init_pass_threadlock)
     csoundLockMutex(csound->init_pass_threadlock);
@@ -2494,18 +2528,21 @@ void merge_state(CSOUND *csound, ENGINE_STATE *engineState,
     if (csound->oparms->numThreads > 1)
       (void)dag_publish_active_snapshot_locked(csound);
 #endif
-    merge_engine_state(csound, engineState, typetable);
-    run_merged_global_init(csound);
+    result = merge_engine_state(csound, engineState, typetable);
+    if (result == CSOUND_SUCCESS)
+      run_merged_global_init(csound);
   }
   if (csound->init_pass_threadlock)
     csoundUnlockMutex(csound->init_pass_threadlock);
   if (landed)
     init_landing_pop(&landing);
+  return result;
 }
 
-void merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
-                          TYPE_TABLE *typetable) {
+int32_t merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
+                             TYPE_TABLE *typetable) {
   INIT_LANDING landing;
+  volatile int32_t result = CSOUND_SUCCESS;
   int32_t landed;
   volatile int32_t allocLocked = 0;
 #ifdef CSOUND_WASI_REALTIME
@@ -2532,12 +2569,12 @@ void merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
     if (csound->oparms->numThreads > 1)
       (void)dag_publish_active_snapshot_locked(csound);
 #endif
-    named_instr_assign_numbers(csound, engineState);
-    merge_engine_state(csound, engineState, typetable);
+    result = merge_engine_state(csound, engineState, typetable);
     csoundSpinUnLock(&csound->alloc_spinlock);
     allocLocked = 0;
     /* Global i-time opcodes may acquire the allocation lock themselves. */
-    run_merged_global_init(csound);
+    if (result == CSOUND_SUCCESS)
+      run_merged_global_init(csound);
   }
   if (csound->init_pass_threadlock)
     csoundUnlockMutex(csound->init_pass_threadlock);
@@ -2547,6 +2584,7 @@ void merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
   if (compile != NULL)
     compile->enabled = canRecover;
 #endif
+  return result;
 }
 
 typedef struct init_getter_use {
@@ -2582,7 +2620,7 @@ static int32_t specialize_init_getters(CSOUND *csound,
       OENTRY *initEntry;
       CS_VARIABLE *variable;
       const char *name;
-      if (entry == NULL || entry->init == NULL || entry->perf == NULL ||
+      if (entry == NULL || entry->init == NULL || entry_perf(entry) == NULL ||
           text->outlist == NULL || text->outlist->count != 1 ||
           text->outlist->arg[0][0] != '#') continue;
       name = entry->opname;
@@ -2980,6 +3018,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
     /* merge ENGINE_STATE */
     /* lock to ensure thread-safety */
     if (!async) {
+      volatile int32_t merged = CSOUND_SUCCESS;
       /* Commit retained structs before merge frees typeTable, so a deleted
          earlier parse cannot roll them back out from under live instruments. */
       commit_provisional_structs(csound, &typeTable->retainedStructs);
@@ -2988,22 +3027,19 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       if (csound->oparms->realtime && csound->realtime_locks_initialized) {
         /* A synchronous background caller needs the same publication lock
            as the realtime init queue. Rendering only tries this spinlock. */
-        merge_state_realtime(csound, engineState, typeTable);
+        merged = merge_state_realtime(csound, engineState, typeTable);
       } else {
-        /* now add the instruments with names, assigning them fake instr numbers */
-        named_instr_assign_numbers(csound, engineState);
-        {
-          INIT_LANDING apiLanding;
-          int32_t apiLanded = init_landing_push(csound, &apiLanding);
-          csoundLockMutex(csound->API_lock);
-          if (!apiLanded || setjmp(apiLanding.target) == 0) {
-            merge_state(csound, engineState, typeTable);
-          }
-          csoundUnlockMutex(csound->API_lock);
-          if (apiLanded)
-            init_landing_pop(&apiLanding);
-        }
+        INIT_LANDING apiLanding;
+        int32_t apiLanded = init_landing_push(csound, &apiLanding);
+        csoundLockMutex(csound->API_lock);
+        if (!apiLanded || setjmp(apiLanding.target) == 0)
+          merged = merge_state(csound, engineState, typeTable);
+        csoundUnlockMutex(csound->API_lock);
+        if (apiLanded)
+          init_landing_pop(&apiLanding);
       }
+      if (UNLIKELY(merged != CSOUND_SUCCESS))
+        return merged;
     } else {
       CONS_CELL *retained = typeTable->retainedStructs;
       CONS_CELL *retainedInstrs = typeTable->retainedInstrs;
@@ -3042,7 +3078,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
         /* VL: now the check is simply for oentry->perf, which is the
            only condition possible for perf-time code
         */
-        if (UNLIKELY(oentry->perf  != NULL)) {
+        if (UNLIKELY(entry_perf(oentry) != NULL)) {
           if(csoundGetDebug(csound) & DEBUG_COMPILER)
             csoundMessage(csound,
                           Str("%s: perf-time code in global space, ignored"),

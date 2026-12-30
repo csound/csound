@@ -105,6 +105,25 @@ void live_tables_unlock(CSOUND *csound, int32_t state);
 /* For csoundLongJmp(): an allocation may fail under the lock. */
 void live_tables_unwind(CSOUND *csound);
 
+/* A UDO's entry can be in use by other compiles when a merge settles its
+   rate. */
+static inline SUBR entry_perf(const OENTRY *entry) {
+#ifdef HAVE_ATOMIC_BUILTIN
+  return __atomic_load_n(&entry->perf, __ATOMIC_RELAXED);
+#else
+  return entry->perf;
+#endif
+}
+
+static inline void set_entry_perf(OENTRY *entry, SUBR perf) {
+  if (entry_perf(entry) == perf) return;
+#ifdef HAVE_ATOMIC_BUILTIN
+  __atomic_store_n(&entry->perf, perf, __ATOMIC_RELAXED);
+#else
+  entry->perf = perf;
+#endif
+}
+
 int32_t with_opcode_registry_lock(CSOUND *csound,
                                  int32_t (*work)(CSOUND *, void *), void *data);
 OENTRIES *find_opcode_entries(CSOUND *csound, char *shortName);

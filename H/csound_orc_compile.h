@@ -47,8 +47,9 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async);
 int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async);
 uint8_t file_to_int(CSOUND *csound, const char *name);
 void named_instr_assign_numbers(CSOUND *csound, ENGINE_STATE *engineState);
-void merge_state(CSOUND *csound, ENGINE_STATE *engineState,
-                 TYPE_TABLE *typetable);
-void merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
-                          TYPE_TABLE *typetable);
+/* Give CSOUND_ERROR if the compilation cannot join what was merged since. */
+int32_t merge_state(CSOUND *csound, ENGINE_STATE *engineState,
+                    TYPE_TABLE *typetable);
+int32_t merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
+                             TYPE_TABLE *typetable);
 #endif

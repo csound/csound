@@ -32,8 +32,8 @@
 
 int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async);
 int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async);
-void merge_state(CSOUND *csound, ENGINE_STATE *engineState,
-                 TYPE_TABLE* typetable);
+int32_t merge_state(CSOUND *csound, ENGINE_STATE *engineState,
+                    TYPE_TABLE* typetable);
 void xturnoff_instance(CSOUND *csound, cs_float instr, int32_t insno, INSDS *ip,
                   int32_t mode, int32_t allow_release);
 void csoundInputMessage(CSOUND *csound, const char *message);
@@ -43,7 +43,6 @@ int32_t csound_score_event(CSOUND *csound, char type,
 int32_t csound_score_event_absolute(CSOUND *csound, char type,
                                      const cs_float *pfields, long numFields,
                                      cs_double time_ofs);
-void named_instr_assign_numbers(CSOUND *csound, ENGINE_STATE *engineState);
 static void csound_table_copy_out(CSOUND *csound, int32_t table, cs_float *ptable);
 static void csound_table_copy_in(CSOUND *csound, int32_t table, const cs_float *ptable);
 
@@ -224,7 +223,6 @@ void message_dequeue(CSOUND *csound) {
           memcpy(&e, msg->args, sizeof(ENGINE_STATE *));
           memcpy(&t, msg->args + ARG_ALIGN,
                  sizeof(TYPE_TABLE *));
-          named_instr_assign_numbers(csound, e);
           merge_state(csound, e, t);
         }
         break;
