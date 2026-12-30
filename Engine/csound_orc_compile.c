@@ -248,9 +248,9 @@ static void collect_udo_rates(CSOUND *csound, ENGINE_STATE *engineState,
     if (instrument->opcode_info != NULL)
       rates->nodes[used++].entry = instrument->opcode_info->oentry;
   }
-  /* Use resolved definitions, never names. Some UDO overloads share an entry
-     and therefore a perf flag. Group that storage so a change reaches callers
-     of every such definition, including those compiled earlier. */
+  /* Use resolved definitions, never names. The entry holds the perf flag, so
+     there is one node for each. A change then reaches every caller of it,
+     including those compiled earlier. */
   qsort(rates->nodes, count, sizeof(UDO_RATE), compare_udo_rates);
   used = 0;
   for (size_t i = 0; i < count; i++) {

@@ -1145,13 +1145,13 @@ endop
     EXPECT_NE(nullptr, single->perf);
 }
 
-TEST_F(OrcCompileTests, UdoRatesReachCallersOfSharedEntries)
+TEST_F(OrcCompileTests, UdoRatesReachCallersOfTheirOverloadOnly)
 {
     ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
 declare Helper0(input:i):(i)
 declare Helper1(input:i):(i)
 declare Leaf(input:i):(i)
-; Registering the void overload first can make these definitions share an entry.
+; An overload must not take the entry of the void one registered before it.
 opcode Shared,0,0
   value:i = Helper0(1)
 endop
@@ -1172,20 +1172,27 @@ opcode Leaf(input:i):i
   xout input
 endop
 )"));
+    // the newest definition comes first
     std::vector<OPCODINFO *> shared;
     for (OPCODINFO *info = csound->opcodeInfo; info != nullptr; info = info->prv)
         if (strcmp(info->name, "Shared") == 0) shared.push_back(info);
     ASSERT_EQ(2u, shared.size());
     ASSERT_NE(shared[0]->ip, shared[1]->ip);
-    ASSERT_EQ(shared[0]->oentry, shared[1]->oentry);
-    for (const char *name : {"Helper0", "Helper1", "Shared", "Outer"}) {
+    ASSERT_NE(shared[0]->oentry, shared[1]->oentry);
+    EXPECT_NE(nullptr, shared[1]->oentry->perf);
+    for (const char *name : {"Helper0", "Helper1"}) {
         OENTRY *entry = find_opcode_new(csound, name, "i", "i");
         ASSERT_NE(nullptr, entry);
         EXPECT_NE(nullptr, entry->perf) << name;
     }
+    for (const char *name : {"Shared", "Outer"}) {
+        OENTRY *entry = find_opcode_new(csound, name, "i", "i");
+        ASSERT_NE(nullptr, entry);
+        EXPECT_EQ(nullptr, entry->perf) << name;
+    }
 }
 
-TEST_F(OrcCompileTests, UdoRatesKeepIntrinsicWorkInSharedEntries)
+TEST_F(OrcCompileTests, UdoRatesKeepIntrinsicWorkOfEachOverload)
 {
     ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
 opcode Shared,0,0
@@ -1198,18 +1205,19 @@ opcode Outer(input:i):i
   xout Shared(input)
 endop
 )"));
-    // These are distinct bodies sharing one callback flag. The second body's
-    // init-only work must not erase the first body's performance-time work.
+    // The second body's init-only work must not erase the first body's
+    // performance-time work, nor take it on. The newest definition comes first.
     std::vector<OPCODINFO *> shared;
     for (OPCODINFO *info = csound->opcodeInfo; info != nullptr; info = info->prv)
         if (strcmp(info->name, "Shared") == 0) shared.push_back(info);
     ASSERT_EQ(2u, shared.size());
     ASSERT_NE(shared[0]->ip, shared[1]->ip);
-    ASSERT_EQ(shared[0]->oentry, shared[1]->oentry);
-    EXPECT_NE(nullptr, shared[0]->oentry->perf);
+    ASSERT_NE(shared[0]->oentry, shared[1]->oentry);
+    EXPECT_EQ(nullptr, shared[0]->oentry->perf);
+    EXPECT_NE(nullptr, shared[1]->oentry->perf);
     OENTRY *outer = find_opcode_new(csound, "Outer", "i", "i");
     ASSERT_NE(nullptr, outer);
-    EXPECT_NE(nullptr, outer->perf);
+    EXPECT_EQ(nullptr, outer->perf);
 }
 
 

@@ -1841,21 +1841,6 @@ csoundSetOutputChannelCallback(CSOUND *csound,
 /*
  * OPCODES
  */
-static OENTRY *find_shared_udo_entry(CONS_CELL *head, const OENTRY *prototype,
-                                     const char *name) {
-  for (CONS_CELL *cell = head; cell != NULL; cell = cell->next) {
-    OENTRY *entry = cell->value;
-    if (entry->init == prototype->init && entry->perf == prototype->perf &&
-        entry->deinit == prototype->deinit &&
-        strcmp(entry->opname, name) == 0 && entry->outypes != NULL &&
-        entry->intypes != NULL &&
-        strcmp(entry->outypes, prototype->outypes) == 0 &&
-        strcmp(entry->intypes, prototype->intypes) == 0)
-      return entry;
-  }
-  return NULL;
-}
-
 static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
                                                   const OENTRY *ep,
                                                   int32_t prepend,
@@ -1868,18 +1853,10 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
 
   shortName = get_opcode_short_name(csound, ep->opname);
   head = cs_hash_table_get(csound, csound->opcodes, shortName);
-  const OENTRY *prototype = NULL;
-  OENTRY *shared = NULL;
-  if (udo != NULL && !prepend && head != NULL) {
-    prototype = find_opcode(csound, "##userOpcode");
-    /* Ordinary overloads can bind first to an earlier void entry. Keep the
-       appended placeholder and the shared callback used by both bodies. */
-    shared = find_shared_udo_entry(head, prototype, ep->opname);
-  }
   /* A fresh entry can be selected by another parse before this one merges,
      or after it is discarded. Inherit the body in service for its signature.
      Registration and merge both hold the opcode registry mutex. */
-  if (udo != NULL && shared == NULL && head != NULL) {
+  if (udo != NULL && head != NULL) {
     for (OPCODINFO *prior = csound->opcodeInfo; prior != NULL; prior = prior->prv) {
       if (strcmp(prior->name, udo->name) == 0 &&
           strcmp(prior->outtypes, udo->outtypes) == 0 &&
@@ -1890,9 +1867,8 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
     }
   }
   entryCopy = csound->Malloc(csound, sizeof(OENTRY));
-  memcpy(entryCopy, shared == NULL ? ep : prototype, sizeof(OENTRY));
-  entryCopy->opname = ep->opname;
-  entryCopy->useropinfo = shared == NULL ? udo : NULL;
+  memcpy(entryCopy, ep, sizeof(OENTRY));
+  entryCopy->useropinfo = udo;
 
   int32_t state = live_tables_lock(csound);
   if (head != NULL) {
@@ -1916,25 +1892,13 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
   }
 
   if (udo != NULL) {
-    if (shared != NULL) {
-      /* Notes call through this entry already. Until the new body is merged
-         they need the one that is in service. */
-      if (shared->useropinfo != NULL)
-        udo->latest = ((OPCODINFO *)shared->useropinfo)->latest;
-      shared->useropinfo = udo;
-      shared->dsblksiz = ep->dsblksiz;
-      shared->outypes = ep->outypes;
-      shared->intypes = ep->intypes;
-      shared->flags |= ep->flags;
-    }
-    OENTRY *entry = shared != NULL ? shared : entryCopy;
-    udo->oentry = entry;
+    udo->oentry = entryCopy;
     state = live_tables_lock(csound);
     udo->prv = csound->opcodeInfo;
     csound->opcodeInfo = udo;
     live_tables_unlock(csound, state);
     /* UDO definitions are already visible while this parse is verified. */
-    return add_opcode_def(csound, entry);
+    return add_opcode_def(csound, entryCopy);
   }
   return CSOUND_SUCCESS;
 }
