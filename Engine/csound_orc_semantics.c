@@ -1467,7 +1467,8 @@ static int32_t check_scalar_in_args(const char *found, const char *required)
   return 1;
 }
 
-int32_t check_in_args(CSOUND* csound, const char* inArgsFound, const char* opInArgs) {
+static int32_t match_in_args(CSOUND *csound, const char *inArgsFound,
+                             const char *opInArgs, int32_t *arrayConversions) {
   if ((inArgsFound == NULL || strlen(inArgsFound) == 0) &&
       (opInArgs == NULL || strlen(opInArgs) == 0)) {
     return 1;
@@ -1536,6 +1537,11 @@ int32_t check_in_args(CSOUND* csound, const char* inArgsFound, const char* opInA
             returnVal = 0;
             break;
           }
+          /* Only the input matcher permits an i[] to k[] conversion.
+             Wildcards accept the array as it is. */
+          if (arrayConversions && *argFound == '[' && *argRequired == '[' &&
+              !check_array_arg(argFound, argRequired))
+            (*arrayConversions)++;
           if (is_in_var_arg(argRequired)) {
             varArg = argRequired;
           }
@@ -1560,6 +1566,10 @@ int32_t check_in_args(CSOUND* csound, const char* inArgsFound, const char* opInA
 
     return returnVal;
   }
+}
+
+int32_t check_in_args(CSOUND *csound, const char *found, const char *required) {
+  return match_in_args(csound, found, required, NULL);
 }
 
 inline static int32_t is_out_var_arg(const char* arg) {
@@ -1732,6 +1742,37 @@ OENTRY* resolve_opcode_exact(CSOUND* csound, OENTRIES* entries,
   return NULL;
 }
 
+/* A NULL output list asks for the result type of a nested expression.
+   Prefer exact element rates even when another argument is a literal.
+   Preserve registration order on ties. Native entries such as ##array_set
+   rely on that order to choose their init and performance callbacks. */
+static OENTRY *resolve_array_opcode(CSOUND *csound, OENTRIES *entries,
+                                    const char *outputs, const char *inputs)
+{
+  OENTRY *best = NULL;
+  int32_t bestConversions = INT32_MAX;
+  /* Match the whole signature before allocating tokens for conversions. */
+  for (int32_t i = 0; i < entries->count; i++) {
+    OENTRY *entry = entries->entries[i];
+    if (same_overload_args(inputs, entry->intypes) &&
+        (outputs ? same_overload_args(outputs, entry->outypes)
+                 : args_required(entry->outypes) >= 0))
+      return entry;
+  }
+  for (int32_t i = 0; i < entries->count; i++) {
+    OENTRY *entry = entries->entries[i];
+    int32_t conversions = 0;
+    if (match_in_args(csound, inputs, entry->intypes, &conversions) <= 0 ||
+        conversions >= bestConversions) continue;
+    if (outputs ? !check_out_args(csound, outputs, entry->outypes)
+                : args_required(entry->outypes) < 0) continue;
+    if (conversions == 0) return entry;
+    bestConversions = conversions;
+    best = entry;
+  }
+  return best;
+}
+
 /* Given an OENTRIES list, resolve to a single OENTRY* based on the
  * found in- and out- argtypes.  Returns NULL if opcode could not be
  * resolved. If more than one entry matches, mechanism assumes there
@@ -1748,6 +1789,12 @@ OENTRY* resolve_opcode(CSOUND* csound, OENTRIES* entries,
     synterr(csound, Str("Found %d inputs, maximum is %d\n"),
             inCount, VARGMAX - 1);
     return NULL;
+  }
+  if ((inArgTypes && strchr(inArgTypes, '[')) ||
+      (outArgTypes && strchr(outArgTypes, '['))) {
+    return resolve_array_opcode(csound, entries,
+        outArgTypes && strcmp(outArgTypes, "0") ? outArgTypes : "",
+        inArgTypes && strcmp(inArgTypes, "0") ? inArgTypes : "");
   }
   /* A polymorphic or variadic entry must not shadow a concrete signature. */
   if ((exact = resolve_opcode_exact(csound, entries,
@@ -1795,6 +1842,13 @@ static OENTRY *resolve_inplace_rate_opcode(CSOUND *csound,
 char* resolve_opcode_get_outarg(CSOUND* csound, OENTRIES* entries,
                                 char* inArgTypes) {
   int32_t i;
+
+  if (inArgTypes && strchr(inArgTypes, '[')) {
+    int32_t count = args_required(inArgTypes);
+    if (count < 0 || count >= VARGMAX) return NULL;
+    OENTRY *entry = resolve_array_opcode(csound, entries, NULL, inArgTypes);
+    return entry != NULL ? entry->outypes : NULL;
+  }
 
   for (i = 0; i < entries->count; i++) {
     OENTRY* temp = entries->entries[i];
@@ -4211,11 +4265,12 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
       if (top->left != NULL && top->left->type == UDO_ANS_TOKEN) {
         top->left->markup = csoundParserStrdup(csound, top->left->value->lexeme);
         top->right->markup = csoundParserStrdup(csound, top->right->value->lexeme);
-        add_udo_definition(csound, false,
-                           top->value->lexeme,
-                           top->left->value->lexeme,
-                           top->right->value->lexeme,
-                           0x0000);
+        if (add_udo_definition(csound, false, top->value->lexeme,
+                               top->left->value->lexeme,
+                               top->right->value->lexeme, 0) != 0) {
+          anchor = NULL;
+          goto cleanup;
+        }
         udo_name = top->value->lexeme;
       } else {
         if(UNLIKELY(csoundGetDebug(csound) & DEBUG_SEMANTICS))
@@ -4245,11 +4300,11 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
         }
         top->left->markup = csoundParserStrdup(csound, outArgString);
         top->right->markup = csoundParserStrdup(csound, inArgString);
-        add_udo_definition(csound, true,
-                           current->left->value->lexeme,
-                           outArgString,
-                           inArgString,
-                           0x0000);
+        if (add_udo_definition(csound, true, current->left->value->lexeme,
+                               outArgString, inArgString, 0) != 0) {
+          anchor = NULL;
+          goto cleanup;
+        }
         udo_name = current->left->value->lexeme;
       }
       current->markup = typeTable->localPool;
@@ -4307,8 +4362,11 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
         anchor = NULL;
         goto cleanup;
       }
-      add_udo_definition(csound, false, current->value->lexeme,
-                         outArgStringDecl, inArgStringDecl, UNDEFINED);
+      if (add_udo_definition(csound, false, current->value->lexeme,
+                             outArgStringDecl, inArgStringDecl, UNDEFINED) != 0) {
+        anchor = NULL;
+        goto cleanup;
+      }
       if (UNLIKELY(csoundGetDebug(csound) & DEBUG_SEMANTICS))
 	csound->Message(csound, "UDO declared\n");
 

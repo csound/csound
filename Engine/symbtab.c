@@ -276,7 +276,6 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
 
     OENTRY    tmpEntry, *opc;
     OPCODINFO *inm;
-    int32_t len;
     int32_t isRedefinition = 0;
 
     if (UNLIKELY(!check_instr_name(opname))) {
@@ -284,13 +283,24 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
       return -1;
     }
 
-    len = (int32_t) strlen(intypes);
-    if (len == 1 && *intypes == '0') {
-      /* For no-input UDOs, OENTRY intypes is stored as "" not "o" */
-      opc = find_opcode_exact(csound, opname, outtypes, "");
-    } else {
-      opc = find_opcode_exact(csound, opname, outtypes, intypes);
+    /* A declaration or live redefinition still needs the original signature.
+       A change in bracket count alone cannot introduce a new overload. */
+    OENTRIES *entries = find_opcode2(csound, opname);
+    opc = resolve_opcode_exact(csound, entries, outtypes, intypes);
+    if (opc == NULL && (strchr(intypes, '[') || strchr(outtypes, '['))) {
+      const char *in = strcmp(intypes, "0") ? intypes : "";
+      const char *out = strcmp(outtypes, "0") ? outtypes : "";
+      for (int32_t i = 0; i < entries->count; i++) {
+        OENTRY *entry = entries->entries[i];
+        if (same_overload_args(in, entry->intypes) &&
+            same_overload_args(out, entry->outypes)) {
+          synterr(csound, Str("cannot overload %s by array rank alone\n"), opname);
+          csound->Free(csound, entries);
+          return -1;
+        }
+      }
     }
+    csound->Free(csound, entries);
 
     /* check if opcode is already defined */
     if (UNLIKELY(opc != NULL)) {

@@ -5873,6 +5873,40 @@ TEST_F(UdoRedefinitionTests, SameOpcodesOtherArguments)
     redefineUnderNotes(ShortBody, FL(15.0), SwappedBody, FL(25.0));
 }
 
+TEST_F(UdoRedefinitionTests, ArrayRankAloneCannotRedefineAnOpcode)
+{
+    ASSERT_NO_FATAL_FAILURE(start(R"(
+declare Extent(x:i[]):i
+opcode Extent(x:i[]):i
+  xout lenarray(x, 1)
+endop
+)", R"(
+instr 1
+  matrix:i[][] init 2, 3
+  chnset Extent(matrix), "out"
+endin
+)"));
+    ASSERT_NO_FATAL_FAILURE(event("i 1 0 0.001"));
+    EXPECT_EQ(FL(2.0), channel("out"));
+
+    ASSERT_NE(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
+opcode Extent(x:i[][]):i
+  xout lenarray(x, 2)
+endop
+)"));
+    csoundSetControlChannel(csound, "out", FL(0.0));
+    ASSERT_NO_FATAL_FAILURE(event("i 1 0 0.001"));
+    EXPECT_EQ(FL(2.0), channel("out"));
+
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
+opcode Extent(x:i[]):i
+  xout lenarray(x, 2)
+endop
+)"));
+    ASSERT_NO_FATAL_FAILURE(event("i 1 0 0.001"));
+    EXPECT_EQ(FL(3.0), channel("out"));
+}
+
 /* A reinit keeps the UDO instance, and so the body it was made from, whatever
    was compiled before or after it. */
 TEST_F(UdoRedefinitionTests, ReinitKeepsTheBodyOfTheInstance)

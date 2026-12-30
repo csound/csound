@@ -64,6 +64,7 @@ int32_t get_pfield_index(const char *name);
 
 void print_tree(CSOUND *, char *, TREE *);
 OENTRIES* find_opcode2(CSOUND*, char*);
+OENTRY* resolve_opcode_exact(CSOUND*, OENTRIES*, const char*, const char*);
 char* resolve_opcode_get_outarg(CSOUND* csound,
                                 OENTRIES* entries, char* inArgTypes);
 void do_baktrace(CSOUND *csound, uint64_t files);
