@@ -39,6 +39,7 @@ typedef struct pre_parm_s {
     MACRO           *macros;
     MACRO           *inherited; /* the first of the copies in it */
     CONS_CELL       *undefined; /* names of copies it took out */
+    MACRO           *options;   /* the command line's, until they are shared */
     MACRON          *alt_stack; //[MAX_INCLUDE_DEPTH];
     unsigned int macro_stack_ptr;
     unsigned int macro_stack_size;
@@ -77,6 +78,7 @@ typedef struct parse_parm_s {
     uint32_t        *ternary_depths;
     size_t          ternary_count, ternary_capacity;
     int             xsubstr;    /* count for substr */
+    CONS_CELL       *structs;   /* types this parse owns, until its tree does */
 } PARSE_PARM;
 
 void    csound_pre_free_macro_args(CSOUND*, MACRO**, MACRO*, int32_t);

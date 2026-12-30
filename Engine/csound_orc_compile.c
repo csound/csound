@@ -3152,13 +3152,16 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
    Also evaluates any global space code.
    async determines asynchronous operation of the
    merge stage.
+   open is set once the caller has to close_compile().
 */
-static int32_t compile_orc(CSOUND *csound, const char *str, int32_t async) {
+static int32_t compile_orc(CSOUND *csound, const char *str, int32_t async,
+                           volatile int32_t *open) {
   TREE *root;
   int32_t retVal = 1;
 
-  root = csoundParseOrc(csound, str);
+  root = open_parse_orc(csound, str);
   if (LIKELY(root != NULL)) {
+    *open = 1;
     // Parser already ran verify_tree; do not re-verify here to avoid pool/markup reentrancy hazards
     TYPE_TABLE* typeTable = (TYPE_TABLE*)root->markup;
     if (typeTable == NULL) {
@@ -3190,16 +3193,22 @@ static int32_t compile_orc(CSOUND *csound, const char *str, int32_t async) {
    frame's. The API_CALL is the caller's, out of this setjmp's frame. */
 static CS_NOINLINE int32_t compile_orc_own_jumps(CSOUND *csound,
                                                 API_CALL *call,
-                                                const char *str, int32_t async)
+                                                const char *str, int32_t async,
+                                                volatile int32_t *open)
 {
   int32_t retVal;
   if ((retVal = setjmp(call->target)))
     return retVal;
-  return compile_orc(csound, str, async);
+  return compile_orc(csound, str, async, open);
 }
 
 int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async) {
   int32_t retVal;
+  volatile int32_t open = 0;
+  /* A message callback may compile, for this instance or another, while a
+     compile on this thread counts its errors. */
+  const int32_t savedErrors = *orc_error_count();
+  *orc_error_count() = 0;
 #ifdef CSOUND_WASI_REALTIME
   if (csoundWasiIsWorkerThread()) {
     CSOUND_WASI_COMPILE_JUMP context;
@@ -3220,11 +3229,13 @@ int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async) {
     /* Never borrow the render caller's jump buffer. Only parser failures
        recover here; compilation disables the target before publishing state. */
     if (setjmp(context.target)) {
-      *orc_error_count() = 0;
       retVal = CSOUND_ERROR;
     } else {
-      retVal = compile_orc(csound, str, async);
+      retVal = compile_orc(csound, str, async, &open);
     }
+    if (open)
+      close_compile(csound);
+    *orc_error_count() = savedErrors;
     csoundWasiSwapCompileJumpContext(previous);
     if (scope != NULL) {
       csoundWasiSwapAllocScope(previousScope);
@@ -3236,8 +3247,11 @@ int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async) {
 #endif
   API_CALL call;
   api_call_begin(csound, &call);
-  retVal = compile_orc_own_jumps(csound, &call, str, async);
+  retVal = compile_orc_own_jumps(csound, &call, str, async, &open);
   api_call_end(&call);
+  if (open)
+    close_compile(csound);
+  *orc_error_count() = savedErrors;
   /* the first jump that an init pass of the global code took, as exitjmp
      would give it */
   return call.jumped ? call.jumped : retVal;

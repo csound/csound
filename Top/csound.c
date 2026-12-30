@@ -31,6 +31,7 @@
 #include "csoundCore.h"
 #include "engine_clock.h"
 #include "opcode.h"
+#include "csound_orc_structs.h"
 #include "csmodule.h"
 #include "csound_orc_optimize.h"
 #include "corfile.h"
@@ -1133,6 +1134,8 @@ static const CSOUND cenviron_ = {
     .dag_active_snapshot = NULL,
     .dag_active_retired = NULL,
     .provisionalInstrs = NULL,
+    .openCompiles = 0,
+    .unownedStructs = 0,
 
 };
 
@@ -1671,9 +1674,11 @@ int32_t csoundCompileTree(CSOUND *csound, TREE *root, int32_t async) {
      parse on this one. Preserve any enclosing compiler's diagnostics. */
   int32_t savedErrors = *orc_error_count();
   *orc_error_count() = 0;
+  open_compile(csound);
   api_call_begin(csound, &call);
   retVal = compile_tree_own_jumps(csound, &call, root, async);
   api_call_end(&call);
+  close_compile(csound);
   *orc_error_count() = savedErrors;
   /* the first jump that an init pass of the global code took */
   return call.jumped ? call.jumped : retVal;

@@ -80,7 +80,15 @@ int32_t process_struct_definitions_two_phase_tracked(CSOUND *csound,
                                                      TREE *structDefList,
                                                      CONS_CELL **newTypesOut);
 struct type_table;
-void rollback_struct_definitions(CSOUND *csound, CONS_CELL **newTypes);
+/* A struct that a parse defines can be found by the others at once, but is in
+   service only once a compile commits it. If each parse and compile that owns
+   it fails, it goes, when none is left running that may still refer to it:
+   each runs between these. The first is for a holder of the registry mutex. */
+void open_compile_locked(CSOUND *csound);
+void open_compile(CSOUND *csound);
+void close_compile(CSOUND *csound);
+/* csoundParseOrc(), which leaves its parse open if it gives a tree. */
+TREE *open_parse_orc(CSOUND *csound, const char *str);
 /* Retain provisional struct types created or adopted by a parsed tree until
    compilation commits them or tree deletion releases the last reference. */
 void retain_parsed_provisional_structs(CSOUND *csound, TREE *astTree,

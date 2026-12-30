@@ -2269,6 +2269,8 @@ struct CSOUND_ {
 #ifdef CSOUND_SPLIT_ENGINE_CLOCK
   ENGINE_CLOCK_WORDS kcounter_words, global_kcounter_words, icurTimeSamples_words;
 #endif
+  volatile long openCompiles;                                /* parses and compiles running now */
+  volatile long unownedStructs;                              /* struct types to drop once none runs */
   /*struct CSOUND_ **self;*/
   /**@}*/
 #endif /* __BUILDING_LIBCSOUND */
