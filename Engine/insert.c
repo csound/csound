@@ -196,26 +196,128 @@ static int32_t instance_has_perf_refs(const CSOUND *csound, const INSDS *ip)
   return (retired & 1L) && retired == current;
 }
 
-int32_t instance_is_reclaimable(const CSOUND *csound, const INSDS *ip)
+/* The allocation, reuse and live lists share the instance lock. The live
+   links are independent of performance order and of the retired successor
+   a render callback may still be following. */
+struct insds_private {
+  INSDS *next_live;
+  INSDS **prev_live;  /* link pointing here, including the definition's head */
+  uint64_t allocation_order;
+};
+
+static void instance_list_lock(CSOUND *csound)
+{
+  if (csound->realtime_locks_initialized || csound->parcs_instance_lock)
+    csoundSpinLock(&csound->instance_spinlock);
+}
+
+static void instance_list_unlock(CSOUND *csound)
+{
+  if (csound->realtime_locks_initialized || csound->parcs_instance_lock)
+    csoundSpinUnLock(&csound->instance_spinlock);
+}
+
+static int32_t instance_is_reclaimable_locked(const CSOUND *csound,
+                                              const INSDS *ip)
 {
   /* Observe inactive first: retirement publishes its epoch before actflg.
      Reading the render epoch first could miss a concurrent retirement. */
   return ip != NULL && !ATOMIC_GET8(ip->actflg) &&
          !instance_has_perf_refs(csound, ip) &&
          !instance_has_async_refs(ip) && !ATOMIC_GET(ip->init_running) &&
-         !ATOMIC_GET(ip->turnoff_pending);
+         !ATOMIC_GET(ip->turnoff_pending) &&
+         (ip->private_data == NULL || ip->private_data->prev_live == NULL);
 }
 
-static void inactive_instance_lock(CSOUND *csound)
+/* Deletion and redefinition also need to recognize paused live notes. */
+int32_t instance_is_reclaimable(CSOUND *csound, const INSDS *ip)
 {
-  if (csound->realtime_locks_initialized || csound->parcs_instance_lock)
-    csoundSpinLock(&csound->instance_spinlock);
+  int32_t result;
+  instance_list_lock(csound);
+  result = instance_is_reclaimable_locked(csound, ip);
+  instance_list_unlock(csound);
+  return result;
 }
 
-static void inactive_instance_unlock(CSOUND *csound)
+static void append_instance_locked(INSTRTXT *tp, INSDS *ip)
 {
-  if (csound->realtime_locks_initialized || csound->parcs_instance_lock)
-    csoundSpinUnLock(&csound->instance_spinlock);
+  INSDS *last = tp->lst_instance;
+  ip->prvinstance = last;
+  if (last != NULL) {
+    last->nxtinstance = ip;
+    ip->private_data->allocation_order =
+      last->private_data->allocation_order + 1;
+  }
+  else
+    tp->instance = ip;
+  tp->lst_instance = ip;
+  ip->linked = 1;
+}
+
+/* Link once on activation of a pooled score, MIDI or subinstr instance.
+   Ties, reinit and release keep their membership until deactivation. */
+void link_live_instance(CSOUND *csound, INSDS *ip)
+{
+  struct insds_private *node = ip->private_data;
+  INSDS **head = &((COMPILED_INSTR *)ip->instr)->live_instances;
+
+  instance_list_lock(csound);
+  node->next_live = *head;
+  node->prev_live = head;
+  if (*head != NULL)
+    (*head)->private_data->prev_live = &node->next_live;
+  *head = ip;
+  instance_list_unlock(csound);
+}
+
+static void unlink_live_instance_locked(INSDS *ip)
+{
+  struct insds_private *node = ip->private_data;
+  if (node->prev_live == NULL)
+    return;
+  *node->prev_live = node->next_live;
+  if (node->next_live != NULL)
+    node->next_live->private_data->prev_live = node->prev_live;
+  node->next_live = NULL;
+  node->prev_live = NULL;
+}
+
+/* A definition can have several instrument numbers. Only indef_off requires
+   the number to match as well as p1. Read p1 and offtim here because init
+   can change either. The realtime turnoff poll supplies defer so it can
+   retry on the next cycle if the list is busy or a match is in init. */
+INSDS *find_held_instance(CSOUND *csound, const INSTRTXT *tp, int32_t insno,
+                          cs_float p1, int32_t *defer)
+{
+  INSDS *ip, *match = NULL;
+  if (defer != NULL) {
+    *defer = 0;
+    if ((csound->realtime_locks_initialized || csound->parcs_instance_lock) &&
+        csoundSpinTryLock(&csound->instance_spinlock) != CSOUND_SUCCESS) {
+      *defer = 1;
+      return NULL;
+    }
+  }
+  else
+    instance_list_lock(csound);
+  for (ip = ((const COMPILED_INSTR *)tp)->live_instances; ip != NULL;
+       ip = ip->private_data->next_live) {
+    if (ip->offtim < 0.0 && ip->p1.value == p1 &&
+        (insno == 0 || ip->insno == insno)) {
+      /* A queued reinit temporarily clears actflg. */
+      if (defer != NULL && ATOMIC_GET(ip->init_running) > 0) {
+        *defer = 1;
+        break;
+      }
+      /* Preserve the first match in allocation order across slot reuse. */
+      if (ATOMIC_GET8(ip->actflg) &&
+          (match == NULL || ip->private_data->allocation_order <
+                            match->private_data->allocation_order))
+        match = ip;
+    }
+  }
+  instance_list_unlock(csound);
+  return match;
 }
 
 void async_instance_lock(CSOUND *csound)
@@ -454,14 +556,14 @@ static INSDS *take_inactive_instance(CSOUND *csound, INSTRTXT *tp)
   INSDS *current;
   INSDS *previous = NULL;
 
-  inactive_instance_lock(csound);
+  instance_list_lock(csound);
   current = tp->act_instance;
-  while (current != NULL && !instance_is_reclaimable(csound, current)) {
+  while (current != NULL && !instance_is_reclaimable_locked(csound, current)) {
     previous = current;
     current = current->nxtinactive;
   }
   if (current == NULL) {
-    inactive_instance_unlock(csound);
+    instance_list_unlock(csound);
     return NULL;
   }
   if (previous == NULL)
@@ -469,7 +571,7 @@ static INSDS *take_inactive_instance(CSOUND *csound, INSTRTXT *tp)
   else
     previous->nxtinactive = current->nxtinactive;
   current->nxtinactive = NULL;
-  inactive_instance_unlock(csound);
+  instance_list_unlock(csound);
   /* A previous deactivation may have deferred this close until its final
      asynchronous reader released the instance. No reader remains here. */
   if (current->fdchp != NULL)
@@ -496,16 +598,10 @@ INSDS *allocate_or_take_instance(CSOUND *csound, INSTRTXT *tp,
     return NULL;
 
   tp = ip->instr;
-  inactive_instance_lock(csound);
-  ip->prvinstance = tp->lst_instance;
-  if (tp->lst_instance != NULL)
-    tp->lst_instance->nxtinstance = ip;
-  else
-    tp->instance = ip;
-  tp->lst_instance = ip;
+  instance_list_lock(csound);
   ip->insno = (int16_t) insno;
-  ip->linked = 1;
-  inactive_instance_unlock(csound);
+  append_instance_locked(tp, ip);
+  instance_list_unlock(csound);
   return ip;
 }
 
@@ -514,10 +610,10 @@ void recycle_inactive_instance(CSOUND *csound, INSDS *ip)
   INSTRTXT *tp = ip->instr;
 
   /* The caller owns an inactive instance detached from this reuse list. */
-  inactive_instance_lock(csound);
+  instance_list_lock(csound);
   ip->nxtinactive = tp->act_instance;
   tp->act_instance = ip;
-  inactive_instance_unlock(csound);
+  instance_list_unlock(csound);
 }
 
 static void alloc_queue_lock(CSOUND *csound)
@@ -2172,18 +2268,11 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
       return(0);
     }
   }
-  /* if find this insno, active, with indef (tie) & matching p1
-     and tie was not suppressed */
-  for (ip = tp->instance; ip != NULL; ip = ip->nxtinstance) {
-    if (ip->actflg && ip->offtim < 0.0
-        && ip->p1.value == newevtp->p[1]) {
-      csound->tieflag++;
-      ip->tieflag = 1;
-      tie = 1;
-      break;
-    }
-  }
-  if (tie) {
+  ip = find_held_instance(csound, tp, 0, newevtp->p[1], NULL);
+  if (ip != NULL) {
+    csound->tieflag++;
+    ip->tieflag = 1;
+    tie = 1;
     ATOMIC_SET(ip->init_done, 0);
     if (UNLIKELY(instance_init_begin(csound, ip) != CSOUND_SUCCESS)) {
       ip->tieflag = 0;
@@ -2383,6 +2472,8 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
 
   // current event needs to be reset here
   csound->init_event = newevtp;
+  if (!tie)
+    link_live_instance(csound, ip);
   outer = note_init_enter(csound);
   error = csound->oparms->realtime ? realtime_init_pass(csound, ip) :
     init_pass(csound, ip);
@@ -2736,6 +2827,7 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
    }
   } else csound->init_event = NULL;
 
+  link_live_instance(csound, ip);
   outer = note_init_enter(csound);
   error = csound->oparms->realtime ? realtime_init_pass(csound, ip) :
     init_pass(csound, ip);
@@ -3140,15 +3232,15 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
            the free list. The realtime init thread may reuse it at once. */
         if (closeFiles)
           fdchclose(csound, current);
-        if (current->linked &&
-            csound->engineState.instrtxtp[current->insno] ==
-              current->instr) {
-          inactive_instance_lock(csound);
-          current->nxtinactive =
-            csound->engineState.instrtxtp[current->insno]->act_instance;
-          csound->engineState.instrtxtp[current->insno]->act_instance =
-            current;
-          inactive_instance_unlock(csound);
+        if (current->linked) {
+          INSTRTXT *tp = current->instr;
+          instance_list_lock(csound);
+          unlink_live_instance_locked(current);
+          if (csound->engineState.instrtxtp[current->insno] == tp) {
+            current->nxtinactive = tp->act_instance;
+            tp->act_instance = current;
+          }
+          instance_list_unlock(csound);
         }
       }
 
@@ -3370,7 +3462,7 @@ void free_inactive_instances(CSOUND *csound)
       dag_load_active_snapshot(csound) != NULL)
     return;
 #endif
-  inactive_instance_lock(csound);
+  instance_list_lock(csound);
   for (txtp = &(csound->engineState.instxtanchor);
        txtp != NULL;  txtp = txtp->nxtinstxt) {
     pending = NULL;
@@ -3379,7 +3471,7 @@ void free_inactive_instances(CSOUND *csound)
       prvip = NULL;
       prvnxtloc = &txtp->instance;
       do {
-        if (instance_is_reclaimable(csound, ip)) {
+        if (instance_is_reclaimable_locked(csound, ip)) {
           cnt++;
           if ((nxtip = ip->nxtinstance) != NULL)
             nxtip->prvinstance = prvip;
@@ -3396,7 +3488,9 @@ void free_inactive_instances(CSOUND *csound)
           reclaim_tail = ip;
         }
         else {
-          if (!ip->actflg && ip->linked) {
+          /* A pause or queued reinit can clear actflg on a live note. */
+          if (!ATOMIC_GET8(ip->actflg) && ip->linked &&
+              ip->private_data->prev_live == NULL) {
             ip->nxtinactive = pending;
             pending = ip;
           }
@@ -3418,7 +3512,7 @@ void free_inactive_instances(CSOUND *csound)
 
     txtp->act_instance = pending;
   }
-  inactive_instance_unlock(csound);
+  instance_list_unlock(csound);
 
   while (reclaim != NULL) {
     ip = reclaim;
@@ -3990,12 +4084,14 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
     return NULL;  // Abort the instantiation path
   }
 
-  ip =
-    (INSDS*) csound->Calloc(csound,
-                            (size_t) pextent + varPoolSize +
-                            (varPoolCount *
-                             CS_FLOAT_ALIGN(CS_VAR_TYPE_OFFSET)) +
-                            tp->opdstot);
+  /* Keep the private links after the opcode storage in the same allocation.
+     A single-precision pool may end on a four-byte boundary. */
+  size_t private_offset = (size_t)pextent + varPoolSize +
+    varPoolCount * CS_FLOAT_ALIGN(CS_VAR_TYPE_OFFSET) + tp->opdstot;
+  private_offset = (private_offset + sizeof(uint64_t) - 1) &
+                   ~(sizeof(uint64_t) - 1);
+  ip = (INSDS *)csound->Calloc(csound, private_offset +
+                               sizeof(struct insds_private));
   if (UNLIKELY(ip == NULL))
     return NULL;
   ip->csound = csound;
@@ -4013,6 +4109,7 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
 
   /* gbloffbas = csound->globalVarPool; */
   lcloffbas = (CS_VAR_MEM*)&ip->p0;
+  ip->private_data = (struct insds_private *) ((char *)ip + private_offset);
   lclbas = (cs_float*) ((char*) ip + pextent);   /* split local space */
   csoundInitializeVarPool((void *)csound, lclbas, tp->varPool);
 
@@ -4126,24 +4223,18 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
 #ifdef USE_JIT
   /* This can discard code of the instrument, which another thread could be
      checking for an instance of its own. */
-  inactive_instance_lock(csound);
+  instance_list_lock(csound);
   jit_instr_check(ip);
-  inactive_instance_unlock(csound);
+  instance_list_unlock(csound);
 #endif
 
   if (link) {
     /* Publish only after the instance and its opcode graph are complete. */
-    inactive_instance_lock(csound);
-    ip->prvinstance = tp->lst_instance;
-    if (tp->lst_instance != NULL)
-      tp->lst_instance->nxtinstance = ip;
-    else
-      tp->instance = ip;
-    tp->lst_instance = ip;
+    instance_list_lock(csound);
+    append_instance_locked(tp, ip);
     ip->nxtinactive = tp->act_instance;
     tp->act_instance = ip;
-    ip->linked = 1;
-    inactive_instance_unlock(csound);
+    instance_list_unlock(csound);
     if (csoundGetDebug(csound) & DEBUG_RUNTIME)
       csoundMessage(csound, "instance(): tp->act_instance = %p\n",
                     tp->act_instance);

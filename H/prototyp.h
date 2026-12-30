@@ -103,8 +103,11 @@ extern "C" {
   INSDS *instance(CSOUND *, int32_t);
   INSDS *allocate_or_take_instance(CSOUND *, INSTRTXT *, int32_t);
   void recycle_inactive_instance(CSOUND *, INSDS *);
+  void link_live_instance(CSOUND *, INSDS *);
+  INSDS *find_held_instance(CSOUND *, const INSTRTXT *, int32_t insno,
+                            cs_float p1, int32_t *defer);
   int32_t instance_has_async_refs(const INSDS *);
-  int32_t instance_is_reclaimable(const CSOUND *, const INSDS *);
+  int32_t instance_is_reclaimable(CSOUND *, const INSDS *);
   typedef enum {
     INSTANCE_INIT_DEFERRED = 0,
     INSTANCE_INIT_COMPLETE,

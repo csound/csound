@@ -23,6 +23,7 @@
 #include <CoreFoundation/CFPlugInCOM.h>
 #include <CoreMIDI/CoreMIDI.h>
 
+#include "coremidi_server.h"
 #include "csound.h"
 
 #include <chrono>
@@ -81,6 +82,7 @@ class CoreMidiInputTests : public ::testing::Test {
     if (hadOpcodeDir64)
       priorOpcodeDir64 = value;
 #endif
+    ASSERT_TRUE(holdMidiServer()) << "MIDIServer does not start";
     ASSERT_EQ(MIDIClientCreate(CFSTR("csound input unittests"), nullptr,
                                nullptr, &client), noErr);
     ASSERT_EQ(MIDISourceCreate(client, CFSTR("csound unit test source A"),
