@@ -45,6 +45,8 @@ void *find_or_add_constant(CSOUND *csound, CS_HASH_TABLE *constantsPool,
 void free_instrtxt(CSOUND *csound, INSTRTXT *instrtxt);
 int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async);
 int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async);
+/* The global code of the last successful compile on this thread. */
+const INSTRTXT *last_compiled_global_code(void);
 uint8_t file_to_int(CSOUND *csound, const char *name);
 void named_instr_assign_numbers(CSOUND *csound, ENGINE_STATE *engineState);
 /* Give CSOUND_ERROR if the compilation cannot join what was merged since. */

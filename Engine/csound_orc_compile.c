@@ -2898,6 +2898,13 @@ static int32_t specialize_init_getters(CSOUND *csound,
  * ASSUMES: TREE has been validated prior to compilation
  */
 static void print_instr(CSOUND *csound, INSTRTXT *tp, ENGINE_STATE *e);
+
+/* The global code of the last compile on this thread. Another thread's may be
+   in csound->instr0 by the time that this one asks. */
+static ORC_THREAD_LOCAL INSTRTXT *compiled_global_code;
+
+const INSTRTXT *last_compiled_global_code(void) { return compiled_global_code; }
+
 int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
 {
   INSTRTXT    *instrtxt = NULL;
@@ -2910,7 +2917,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
   CS_VARIABLE* var;
   TYPE_TABLE* typeTable;
   CS_VAR_POOL *globalPool = csound->engineState.varPool;
-  INSTRTXT *previousInstr0 = csound->instr0;
+  INSTRTXT *globalCode;
   UDO_RATES firstRates = {0}, *rates = &firstRates;
 
   if (current == NULL) {
@@ -2931,7 +2938,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
   if (current && current->type == 0 && current->value == NULL) {
     current = current->next;
   }
-  if (csound->instr0 == NULL) {
+  if (is_first_compile(csound)) {
     CS_VAR_POOL *oldGlobalPool = globalPool;
     engineState = &csound->engineState;
 
@@ -2956,7 +2963,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       csound->Free(csound, oldGlobalPool);
     }
     globalPool = engineState->varPool;
-    csound->instr0 = create_instrument0(csound, current, engineState,
+    csound->instr0 = globalCode = create_instrument0(csound, current, engineState,
                                         typeTable->instr0LocalPool);
     cs_hash_table_put_key(csound, engineState->stringPool, "\"\"");
     prvinstxt = &(engineState->instxtanchor);
@@ -2968,7 +2975,6 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
     engineState->opcodeInfo = csound->opcodeInfo;
   }
   else {
-    INSTRTXT *newInstr0;
     engineState = &((LATER_COMPILE *)
                     csound->Calloc(csound, sizeof(LATER_COMPILE)))->state;
     rates = &((LATER_COMPILE *)engineState)->udoRates;
@@ -2987,12 +2993,12 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
                                    sizeof(INSTRTXT*));
     /* VL: allowing global code to be evaluated in
        subsequent compilations */
-    newInstr0 = create_global_instrument(csound, current, engineState,
+    globalCode = create_global_instrument(csound, current, engineState,
                                          typeTable->instr0LocalPool);
-    insert_instrtxt(csound, newInstr0, 0, engineState, 1);
+    insert_instrtxt(csound, globalCode, 0, engineState, 1);
     engineState->opcodeInfo = newest_udo(csound);
 
-    prvinstxt = prvinstxt->nxtinstxt = newInstr0;
+    prvinstxt = prvinstxt->nxtinstxt = globalCode;
   }
 
 
@@ -3304,6 +3310,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
     }
   }
   csound->Free(csound, firstRates.nodes);
+  compiled_global_code = globalCode;
   if (engineState == &csound->engineState) {
     csound_publish_latest_udos(csound, engineState->instxtanchor.nxtinstxt);
     commit_provisional_structs(csound, &typeTable->retainedStructs);
@@ -3319,17 +3326,15 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
     discard_compile_state(csound, engineState);
   } else {
     finish_instr_references(csound, engineState, 0);
-    csound->instr0 = previousInstr0;
-    if (previousInstr0 == NULL) {
-      discard_instr_chain(csound, engineState->instxtanchor.nxtinstxt);
-      engineState->instxtanchor.nxtinstxt = NULL;
-      discard_instrument_names(csound, engineState);
-      if (engineState->instrtxtp != NULL) {
-        csound->Free(csound, engineState->instrtxtp);
-        engineState->instrtxtp = NULL;
-      }
-      engineState->maxinsno = 0;
+    csound->instr0 = NULL;
+    discard_instr_chain(csound, engineState->instxtanchor.nxtinstxt);
+    engineState->instxtanchor.nxtinstxt = NULL;
+    discard_instrument_names(csound, engineState);
+    if (engineState->instrtxtp != NULL) {
+      csound->Free(csound, engineState->instrtxtp);
+      engineState->instrtxtp = NULL;
     }
+    engineState->maxinsno = 0;
   }
   /* Release only structs and instruments no other live parsed tree or committed compile owns. */
   release_provisional_structs(csound, &typeTable->retainedStructs);
@@ -3412,7 +3417,7 @@ static int32_t compile_orc_call(CSOUND *csound, const char *str,
     /* A first compilation writes directly to persistent engine state. Only
        live edits have private compiler state that can be discarded on error.
        Keep the owner on the heap so longjmp cannot invalidate its list. */
-    if (csound->instr0 != NULL) {
+    if (!is_first_compile(csound)) {
       scope = csound->Calloc(csound, sizeof(*scope));
       scope->csound = csound;
       previousScope = csoundWasiSwapAllocScope(scope);

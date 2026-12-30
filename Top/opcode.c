@@ -570,10 +570,21 @@ static void release_compile_jump(CSOUND *csound, int32_t state) {
 #endif
 }
 
+static void *compile_jump_of(CSOUND *csound) {
+#ifdef CSOUND_WASI_REALTIME
+  return csoundWasiCompileJumpContext(csound);
+#else
+  IGN(csound);
+  return NULL;
+#endif
+}
+
 static ORC_THREAD_LOCAL TABLES_HOLD *tables_hold; /* the innermost */
 
 void compile_tables_lock(CSOUND *csound, TABLES_HOLD *hold) {
   hold->csound = csound;
+  hold->first = 0;
+  hold->compile = compile_jump_of(csound);
   hold->state = hold_compile_jump(csound);
   hold->mutex = opcode_registry_mutex(csound);
   hold->call = api_call_of(csound);
@@ -591,9 +602,39 @@ void compile_tables_unlock(TABLES_HOLD *hold) {
 }
 
 void compile_tables_unwind(CSOUND *csound, const void *call) {
+  /* a WASI worker's compile takes its jumps itself */
+  const void *compile = compile_jump_of(csound);
   while (tables_hold != NULL && tables_hold->csound == csound &&
-         (call == NULL || tables_hold->call == call))
+         (call == NULL || tables_hold->call == call) &&
+         (compile == NULL || tables_hold->compile == compile))
     compile_tables_unlock(tables_hold);
+}
+
+int32_t first_compile_begin(CSOUND *csound, TABLES_HOLD *hold) {
+  if (ATOMIC_GET(csound->firstCompileDone))
+    return 0;
+  /* a message callback of the first one compiles too */
+  for (TABLES_HOLD *outer = tables_hold; outer != NULL; outer = outer->outer) {
+    if (outer->first && outer->csound == csound)
+      return 0;
+  }
+  compile_tables_lock(csound, hold);
+  if (ATOMIC_GET(csound->firstCompileDone)) {
+    compile_tables_unlock(hold);
+    return 0;
+  }
+  hold->first = 1;
+  return 1;
+}
+
+int32_t is_first_compile(CSOUND *csound) {
+  return !ATOMIC_GET(csound->firstCompileDone) && csound->instr0 == NULL;
+}
+
+void first_compile_end(CSOUND *csound, TABLES_HOLD *hold) {
+  if (csound->instr0 != NULL)
+    ATOMIC_SET(csound->firstCompileDone, 1);
+  compile_tables_unlock(hold);
 }
 
 static ORC_THREAD_LOCAL CSOUND *live_tables_holder;

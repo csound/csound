@@ -127,6 +127,7 @@ int32_t *orc_error_count(void);
 int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async);
 int32_t csound_compile_orc(CSOUND *csound, const char *str,
                                  int32_t async);
+const INSTRTXT *last_compiled_global_code(void);
 int32_t csoundReadScore(CSOUND *csound, const char *message);
 void score_read_unwind(CSOUND *csound);
 void csoundDefaultMessageCallback(CSOUND *, int32_t, const char *,
@@ -1700,11 +1701,7 @@ static CS_NOINLINE cs_float eval_code_body(CSOUND *csound, const char *str)
     return FL(0.0);
   /* The block evaluated: before the start its global code runs below, and
      a compilestr in it puts another global instrument in instr 0's place. */
-  if (csound->API_lock != NULL)
-    csoundLockMutex(csound->API_lock);
-  INSTRTXT *evaluated = csound->instr0;
-  if (csound->API_lock != NULL)
-    csoundUnlockMutex(csound->API_lock);
+  const INSTRTXT *evaluated = last_compiled_global_code();
   if (!(csound->engineStatus & CS_STATE_COMP)) {
     init0_pending(csound);
   }

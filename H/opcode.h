@@ -87,8 +87,10 @@ typedef struct tables_hold {
   CSOUND *csound;
   void *mutex;
   const void *call;            /* the innermost API_CALL when this was taken */
+  const void *compile;         /* the WASI worker's jump context then */
   struct tables_hold *outer;
   int32_t state;
+  int32_t first;               /* held for a whole first compile */
 } TABLES_HOLD;
 void compile_tables_lock(CSOUND *csound, TABLES_HOLD *hold);
 void compile_tables_unlock(TABLES_HOLD *hold);
@@ -100,6 +102,9 @@ void compile_tables_unwind(CSOUND *csound, const void *call);
    performance runs yet that could wait for it. begin gives whether end is due. */
 int32_t first_compile_begin(CSOUND *csound, TABLES_HOLD *hold);
 void first_compile_end(CSOUND *csound, TABLES_HOLD *hold);
+/* For what runs between these. A message callback of the first compile can
+   compile as well: that one finds instr 0 there. */
+int32_t is_first_compile(CSOUND *csound);
 
 /* Around one access to the opcode table or to csound->engineState's variable,
    constant, or string pool. Compiles read these for every name, and add to the

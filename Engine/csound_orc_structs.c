@@ -1090,23 +1090,6 @@ static void drop_unowned_structs_locked(CSOUND *csound) {
   }
 }
 
-int32_t first_compile_begin(CSOUND *csound, TABLES_HOLD *hold) {
-  if (ATOMIC_GET(csound->firstCompileDone))
-    return 0;
-  compile_tables_lock(csound, hold);
-  if (ATOMIC_GET(csound->firstCompileDone)) {
-    compile_tables_unlock(hold);
-    return 0;
-  }
-  return 1;
-}
-
-void first_compile_end(CSOUND *csound, TABLES_HOLD *hold) {
-  if (csound->instr0 != NULL)
-    ATOMIC_SET(csound->firstCompileDone, 1);
-  compile_tables_unlock(hold);
-}
-
 void open_compile_locked(CSOUND *csound) {
   ATOMIC_INCR(csound->openCompiles);
 }
