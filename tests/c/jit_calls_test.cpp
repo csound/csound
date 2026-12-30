@@ -1,5 +1,6 @@
 // Calls into and out of the JIT's code: the registers that must outlast them, and how
 // Windows undoes them. See docs/jit-compiler.md.
+#ifdef USE_JIT // not in the Intel half of a universal macOS build
 #define __BUILDING_LIBCSOUND
 #define NOMINMAX // for windows.h
 #include "csoundCore.h"
@@ -448,3 +449,4 @@ TEST(JitCalls, NotesTogetherKeepRegistersAndCanBeUndone) {
 #endif
 }
 } // namespace
+#endif
