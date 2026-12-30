@@ -194,7 +194,9 @@ int32_t delete_instr(CSOUND *csound, DELETEIN *p)
     csound->Free(csound, active);
     active = nxt;
   }
+  instance_list_lock(csound);
   csound->engineState.instrtxtp[n] = NULL;
+  instance_list_unlock(csound);
   /* Now patch it out */
   for (txtp = &(csound->engineState.instxtanchor);
        txtp != NULL;
@@ -259,7 +261,9 @@ int32_t delete_instrdef_opcode(CSOUND *csound, DELETE_INSTRDEF *p)
     csound->Free(csound, active);
     active = nxt;
   }
+  instance_list_lock(csound);
   csound->engineState.instrtxtp[n] = NULL;
+  instance_list_unlock(csound);
   /* Now patch it out */
   for (txtp = &(csound->engineState.instxtanchor);
        txtp != NULL;
@@ -490,7 +494,7 @@ int32_t play_instr(CSOUND *csound, LINEVENT2 *p) {
         ((INSTANCEREF *) p->inst)->instance = ip;
         const OPARMS* O = csound->GetOParms(csound);
         if (UNLIKELY(O->msglevel & CS_RNGEMSG)) {
-          char *name = csound->engineState.instrtxtp[ip->insno]->insname;
+          char *name = ip->instr->insname;
           if(csound->GetDebug(csound) & DEBUG_OPCODES) {
             if (UNLIKELY(name))
               csound->ErrorMsg(csound,
@@ -585,7 +589,7 @@ int32_t perf_instance_opcode(CSOUND *csound, PERF_INSTR *p) {
     if(instr_context_check(csound, ip, p->h.insdshead) == OK){
         if(p->INOCOUNT > 1) {
          int32_t argn = p->INOCOUNT - 1, n;
-         INSTRTXT *tp = csound->engineState.instrtxtp[ip->insno];
+         INSTRTXT *tp = ip->instr;
           int32_t pmax = tp->pmax - 4;
           CS_VAR_MEM* pfield = ((CS_VAR_MEM*) &ip->p0) + 4;
 
@@ -664,7 +668,7 @@ int32_t set_instance_parameter(CSOUND *csound, PARM_INSTR *p){
   INSDS *ip = p->in->instance;
   if(ip != NULL) {
     cs_float n = *p->par;
-    INSTRTXT *tp = csound->engineState.instrtxtp[ip->insno];
+    INSTRTXT *tp = ip->instr;
     // checked before it is converted, which truncates: an index that
     // truncates to p0 to pmax, which no NaN does
     if(n > -1 && n < tp->pmax + 1) {

@@ -431,8 +431,7 @@ int32_t csoundKillInstance(CSOUND *csound, cs_float instr, char *instrName,
     insno = (int32_t) instr;
   } else insno = instr;
 
-  if (UNLIKELY(insno < 1 || insno > (int32_t) csound->engineState.maxinsno ||
-               csound->engineState.instrtxtp[insno] == NULL)) {
+  if (UNLIKELY(insno < 1 || !instr_is_defined(csound, insno))) {
     return CSOUND_ERROR;
   }
 

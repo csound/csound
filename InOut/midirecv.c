@@ -226,9 +226,8 @@ void m_chanmsg(CSOUND *csound, MEVENT *mep)
       if (chn->insno <= 0)              /* ignore if channel is muted */
         break;
       n = (int16_t) chn->pgm2ins[mep->dat1];      /* program change -> INSTR  */
-      if (n > 0 &&
-          n <= csound->engineState.maxinsno &&  /* if corresp instr exists  */
-          csound->engineState.instrtxtp[n] != NULL) {   /* assign as insno  */
+      if (n > 0 &&                      /* if corresp instr exists  */
+          instr_is_defined(csound, n)) {        /* assign as insno  */
         chn->insno = n;                         /* else ignore prog. change */
         csound->Message(csound, Str("midi channel %d now using instr %d\n"),
                         mep->chan + 1, chn->insno);

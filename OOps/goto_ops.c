@@ -228,8 +228,7 @@ int32_t turnoff2(CSOUND *csound, TURNOFF2 *p, int32_t isStringArg)
     return OK;    /* not triggered */
 
   insno = (int32_t) p1;
-  if (UNLIKELY(insno < 1 || insno > (int32_t) csound->engineState.maxinsno ||
-               csound->engineState.instrtxtp[insno] == NULL)) {
+  if (UNLIKELY(insno < 1 || !instr_is_defined(csound, insno))) {
     if(p->h.init == NULL)
       return csoundPerfError(csound, &(p->h),
                              Str("turnoff2: invalid instrument number\n"));
@@ -332,8 +331,7 @@ int32_t turnoff3(CSOUND *csound, TURNOFF2 *p, int32_t isStringArg)
 
   insno = (int32_t) p1;
   //printf("*** turnoff3: insno = %d, p1 = %f\n", insno, p1);
-  if (UNLIKELY(insno < 1 || insno > (int32_t) csound->engineState.maxinsno ||
-               csound->engineState.instrtxtp[insno] == NULL)) {
+  if (UNLIKELY(insno < 1 || !instr_is_defined(csound, insno))) {
     return csoundPerfError(csound, &(p->h),
                            Str("turnoff3: invalid instrument number\n"));
   }

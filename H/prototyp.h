@@ -104,6 +104,9 @@ extern "C" {
   void instance_list_lock(CSOUND *);
   void instance_list_unlock(CSOUND *);
   INSDS *take_first_note_end(CSOUND *);
+  int32_t instr_is_defined(CSOUND *, cs_double insno);
+  void instr_set_muted(CSOUND *, int32_t insno, int16 muted);
+  void instr_copy_name(CSOUND *, int32_t insno, char *name, size_t size);
   INSDS *allocate_or_take_instance(CSOUND *, INSTRTXT *, int32_t);
   void recycle_inactive_instance(CSOUND *, INSDS *);
   void link_live_instance(CSOUND *, INSDS *);

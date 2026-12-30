@@ -1754,18 +1754,55 @@ static size_t instrtxtp_alloc_size(const ENGINE_STATE *state) {
   return ((size_t)last + 1) * sizeof(INSTRTXT *);
 }
 
+/* What performs may be reading the table, under the instance lock: the new
+   one is filled in before it takes the old one's place. */
+static void resize_instrtxtp(CSOUND *csound, ENGINE_STATE *state,
+                             int32_t maxinsno, int32_t maxopcno) {
+  ENGINE_STATE sizes = {.maxinsno = maxinsno, .maxopcno = maxopcno};
+  size_t size = instrtxtp_alloc_size(&sizes);
+  size_t used = instrtxtp_alloc_size(state);
+  INSTRTXT **old = state->instrtxtp;
+  INSTRTXT **table = (INSTRTXT **) csound->Calloc(csound, size);
+  if (old != NULL)
+    memcpy(table, old, used < size ? used : size);
+  /* these were UDOs, which get other numbers */
+  for (int32_t i = state->maxinsno + 1; i <= maxinsno; i++)
+    table[i] = NULL;
+  instance_list_lock(csound);
+  state->instrtxtp = table;
+  state->maxinsno = maxinsno;
+  state->maxopcno = maxopcno;
+  instance_list_unlock(csound);
+  csound->Free(csound, old);
+}
+
 static void ensure_instrtxtp_capacity(CSOUND *csound, ENGINE_STATE *state,
                                       int32_t insno) {
-  if (insno <= state->maxinsno) return;
-  int32_t oldMax = state->maxinsno;
-  while (insno > state->maxinsno) {
-    state->maxinsno += MAXINSNO;
-  }
-  state->instrtxtp = (INSTRTXT **)
-    csound->ReAlloc(csound, state->instrtxtp, instrtxtp_alloc_size(state));
-  for (int32_t i = oldMax + 1; i <= state->maxinsno; i++) {
-    state->instrtxtp[i] = NULL;
-  }
+  int32_t maxinsno = state->maxinsno;
+  if (insno <= maxinsno) return;
+  while (insno > maxinsno)
+    maxinsno += MAXINSNO;
+  resize_instrtxtp(csound, state, maxinsno, state->maxopcno);
+}
+
+static void set_definition(CSOUND *csound, ENGINE_STATE *state, int32_t insno,
+                           INSTRTXT *definition) {
+  instance_list_lock(csound);
+  state->instrtxtp[insno] = definition;
+  instance_list_unlock(csound);
+}
+
+/* The notes of the old definition count as the new one's from here on, and
+   leave its count when they end. */
+static void replace_definition(CSOUND *csound, ENGINE_STATE *state,
+                               int32_t insno, INSTRTXT *definition) {
+  INSTRTXT *old;
+  instance_list_lock(csound);
+  old = state->instrtxtp[insno];
+  definition->active = PERF_ATOMIC_GET(old->active);
+  definition->pending_release = PERF_ATOMIC_GET(old->pending_release);
+  state->instrtxtp[insno] = definition;
+  instance_list_unlock(csound);
 }
 
 static int32_t named_instr_alloc(CSOUND *csound, char *s, INSTRTXT *ip,
@@ -1842,18 +1879,18 @@ static int32_t named_instr_alloc(CSOUND *csound, char *s, INSTRTXT *ip,
             if (csound->GetDebug(csound) > 99)
               csound->Message(csound, "duplicate %d %d\n", i, oldNo);
             // so fill this with the new instrument pointer
-            engineState->instrtxtp[i] = ip;
+            set_definition(csound, engineState, i, ip);
             duplicated = 1;
             break;
           }
         }
         if (!duplicated) {
-          INSDS *active = engineState->instrtxtp[oldNo]->instance;
+          INSTRTXT *old = engineState->instrtxtp[oldNo];
+          INSDS *active = old->instance;
+          replace_definition(csound, engineState, oldNo, ip);
           while (active != NULL) {
             if (!instance_is_reclaimable(csound, active)) {
-              /* this marks the instrument number ready for replacement */
-              add_to_deadpool(csound, engineState->instrtxtp[oldNo]);
-              engineState->instrtxtp[oldNo] = NULL;
+              add_to_deadpool(csound, old);
               break;
             }
             active = active->nxtinstance;
@@ -1862,8 +1899,7 @@ static int32_t named_instr_alloc(CSOUND *csound, char *s, INSTRTXT *ip,
           if (active == NULL) {
             if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
               csound->Message(csound, Str("no active instances\n"));
-            free_instrtxt(csound, engineState->instrtxtp[oldNo]);
-            engineState->instrtxtp[oldNo] = NULL;
+            free_instrtxt(csound, old);
           }
         }
       }
@@ -2004,21 +2040,17 @@ static void unlink_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,ENGINE_STATE  *en
 static void insert_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,
                             int32 instrNum, ENGINE_STATE *engineState,
                             int32_t merge) {
+  INSTRTXT *retired = NULL;
+
+  instrtxt->instance = instrtxt->act_instance = instrtxt->lst_instance = NULL;
+  ((COMPILED_INSTR *)instrtxt)->live_instances = NULL;
 
   if (UNLIKELY(instrNum >= engineState->maxinsno)) {
-    int32_t i;
-    int32_t old_maxinsno = engineState->maxinsno;
+    int32_t maxinsno = engineState->maxinsno;
     /* expand */
-    while (instrNum >= engineState->maxinsno) {
-      engineState->maxinsno += MAXINSNO;
-    }
-    engineState->instrtxtp = (INSTRTXT **)
-      csound->ReAlloc(csound, engineState->instrtxtp,
-                      instrtxtp_alloc_size(engineState));
-    /* Array expected to be nulled so.... */
-    for (i = old_maxinsno + 1; i <= engineState->maxinsno; i++) {
-      engineState->instrtxtp[i] = NULL;
-    }
+    while (instrNum >= maxinsno)
+      maxinsno += MAXINSNO;
+    resize_instrtxtp(csound, engineState, maxinsno, engineState->maxopcno);
   }
 
   if (!csound->oparms->redef && !merge &&
@@ -2046,8 +2078,7 @@ static void insert_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,
       if(csoundGetDebug(csound) & DEBUG_COMPILER)
         csoundMessage(csound, Str("instr %" PRIi32 " redefined, "
                                   "replacing previous definition\n"), instrNum);
-      /* inherit active & maxalloc flags */
-      instrtxt->active = PERF_ATOMIC_GET(engineState->instrtxtp[instrNum]->active);
+      /* inherit maxalloc flag */
       instrtxt->maxalloc = engineState->instrtxtp[instrNum]->maxalloc;
 
       /* here we should move the old instrument definition into a deadpool
@@ -2060,7 +2091,7 @@ static void insert_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,
             engineState->instrtxtp[i] == engineState->instrtxtp[instrNum]) {
           csound->Message(csound, "duplicate %d %d\n", i, instrNum);
           // so fill this with the new instrument pointer
-          engineState->instrtxtp[i] = instrtxt;
+          set_definition(csound, engineState, i, instrtxt);
           goto end;
         }
       }
@@ -2078,14 +2109,17 @@ static void insert_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,
         if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
           csound->Message(csound, Str("no active instances of instr %d\n"),
                           instrNum);
-        free_instrtxt(csound, engineState->instrtxtp[instrNum]);
+        retired = engineState->instrtxtp[instrNum];
       }
     }
   }
  end:
-  instrtxt->instance = instrtxt->act_instance = instrtxt->lst_instance = NULL;
-  ((COMPILED_INSTR *)instrtxt)->live_instances = NULL;
-  engineState->instrtxtp[instrNum] = instrtxt;
+  if (engineState->instrtxtp[instrNum] != NULL)
+    replace_definition(csound, engineState, instrNum, instrtxt);
+  else
+    set_definition(csound, engineState, instrNum, instrtxt);
+  if (retired != NULL)
+    free_instrtxt(csound, retired);
   if(csound->GetDebug(csound) & DEBUG_COMPILER)
     csound->Message(csound, "instrument %d of %d: %p \n",
                     instrNum, engineState->maxinsno, instrtxt);
@@ -2099,17 +2133,11 @@ static void insert_opcodes(CSOUND *csound, OPCODINFO *opcodeInfo,
     while (inm) {
       /* we may need to expand the instrument array */
       if (UNLIKELY(++num > engineState->maxopcno)) {
-        int32_t i;
         /* Numbered instruments may have grown past the old UDO capacity. */
-        i = (engineState->maxopcno > engineState->maxinsno
-             ? engineState->maxopcno : engineState->maxinsno);
-        engineState->maxopcno = i + MAXINSNO;
-        engineState->instrtxtp = (INSTRTXT **)
-          csound->ReAlloc(csound, engineState->instrtxtp,
-                          instrtxtp_alloc_size(engineState));
-        /* Array expected to be nulled so.... */
-        while (++i <= engineState->maxopcno)
-          engineState->instrtxtp[i] = NULL;
+        int32_t last = engineState->maxopcno > engineState->maxinsno
+                         ? engineState->maxopcno : engineState->maxinsno;
+        resize_instrtxtp(csound, engineState, engineState->maxinsno,
+                         last + MAXINSNO);
       }
       /* A live compile can relocate UDOs. Active and reusable frames must
          follow their template so deactivation and p-field lookup stay valid. */
@@ -2120,7 +2148,7 @@ static void insert_opcodes(CSOUND *csound, OPCODINFO *opcodeInfo,
       inm->instno = num;
       if(csound->GetDebug(csound) & DEBUG_COMPILER)
         csound->Message(csound, Str("UDO INSTR NUM: %d\n"), num);
-      engineState->instrtxtp[num] = inm->ip;
+      set_definition(csound, engineState, num, inm->ip);
       inm = inm->prv;
     }
   }
@@ -2431,7 +2459,7 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
                             current_state, 1);
           ensure_instrtxtp_capacity(csound, current_state, i);
           /* place it in the corresponding slot */
-          current_state->instrtxtp[i] = current;
+          set_definition(csound, current_state, i, current);
         } else if (i > current_state->maxinsno ||
                    current_state->instrtxtp[i] != current) {
           insert_instrtxt(csound, current, i, current_state, 1);

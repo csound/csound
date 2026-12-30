@@ -220,6 +220,53 @@ void instance_list_unlock(CSOUND *csound)
     csoundSpinUnLock(&csound->instance_spinlock);
 }
 
+/* A merge on another thread can move the table of definitions, renumber the
+   UDOs and free a definition that has no notes. It does so under the instance
+   lock. What renders holds none of the merge's locks, so it takes this one to
+   read the table and what an entry points to. */
+int32_t instr_is_defined(CSOUND *csound, cs_double insno)
+{
+  const ENGINE_STATE *state = &csound->engineState;
+  int32_t defined;
+  instance_list_lock(csound);
+  defined = state->instrtxtp != NULL && insno >= 0.0 &&
+    insno < (cs_double) state->maxinsno + 1.0 &&
+    state->instrtxtp[(int32_t) insno] != NULL;
+  instance_list_unlock(csound);
+  return defined;
+}
+
+void instr_set_muted(CSOUND *csound, int32_t insno, int16 muted)
+{
+  instance_list_lock(csound);
+  if (csound->engineState.instrtxtp[insno] != NULL)
+    csound->engineState.instrtxtp[insno]->muted = muted;
+  instance_list_unlock(csound);
+}
+
+/* An instrument's name, cut to fit; empty if it has none. */
+void instr_copy_name(CSOUND *csound, int32_t insno, char *name, size_t size)
+{
+  const INSTRTXT *tp;
+  instance_list_lock(csound);
+  tp = csound->engineState.instrtxtp[insno];
+  snprintf(name, size, "%s", tp != NULL && tp->insname != NULL ?
+                               tp->insname : "");
+  instance_list_unlock(csound);
+}
+
+/* The definition that counts a note: the one in service, which takes over the
+   count when it replaces the note's own. A merge can change a UDO's number,
+   but never makes another definition count its instances. */
+static INSTRTXT *counting_definition_locked(CSOUND *csound, const INSDS *ip)
+{
+  INSTRTXT *tp = ip->instr;
+  if (tp->opcode_info == NULL &&
+      csound->engineState.instrtxtp[ip->insno] != NULL)
+    tp = csound->engineState.instrtxtp[ip->insno];
+  return tp;
+}
+
 static int32_t instance_is_reclaimable_locked(const CSOUND *csound,
                                               const INSDS *ip)
 {
@@ -2166,6 +2213,7 @@ static int32_t print_opcall(CSOUND *csound, TEXT *tp)
   return 1;
 }
 
+/* with the instance lock */
 static void set_xtratim(CSOUND *csound, INSDS *ip)
 {
   if (UNLIKELY(ip->relesing))
@@ -2173,8 +2221,8 @@ static void set_xtratim(CSOUND *csound, INSDS *ip)
   ip->offtim = (engine_time_samples(csound) +
                 ip->ksmps * (cs_double) ip->xtratim)/csound->esr;
   ip->offbet = engine_beat(csound) + (csound->curBeat_inc * (cs_double) ip->xtratim);
-  ip->relesing = 1;
-  PERF_ATOMIC_ADD(csound->engineState.instrtxtp[ip->insno]->pending_release, 1);
+  ATOMIC_SET8(ip->relesing, 1);
+  PERF_ATOMIC_ADD(counting_definition_locked(csound, ip)->pending_release, 1);
 }
 
 static int32_t reserve_cpu_power(CSOUND *csound, const INSTRTXT *tp)
@@ -3202,14 +3250,19 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
     switch (frame->stage) {
     case DEACT_ENTER: {
       UOPCODE *udo;
+      INSTRTXT *counting;
+      cs_float load;
 
       opcode_native_creator_end(csound, current);
       deinit_pass(csound, current);
-      PERF_ATOMIC_ADD(csound->engineState.instrtxtp[current->insno]->active, -1);
+      instance_list_lock(csound);
+      counting = counting_definition_locked(csound, current);
+      PERF_ATOMIC_ADD(counting->active, -1);
       if (current->xtratim > 0)
-        PERF_ATOMIC_ADD(csound->engineState.instrtxtp[current->insno]->pending_release, -1);
-      subtract_cpu_power(csound,
-        csound->engineState.instrtxtp[current->insno]->cpuload);
+        PERF_ATOMIC_ADD(counting->pending_release, -1);
+      load = counting->cpuload;
+      instance_list_unlock(csound);
+      subtract_cpu_power(csound, load);
 
       frame->stage = DEACT_AFTER_UDO;
       if (current->opcod_deact == NULL)
@@ -3280,8 +3333,7 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
       }
 
       if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME)) {
-        char *name =
-          csound->engineState.instrtxtp[current->insno]->insname;
+        char *name = current->instr->insname;
         if (UNLIKELY(name))
           csound->Message(csound, Str("removed instance of instr %s\n"),
                           name);
@@ -3319,7 +3371,8 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
           INSTRTXT *tp = current->instr;
           instance_list_lock(csound);
           unlink_live_instance_locked(current);
-          if (csound->engineState.instrtxtp[current->insno] == tp) {
+          if (tp->opcode_info != NULL ||
+              csound->engineState.instrtxtp[current->insno] == tp) {
             current->nxtinactive = tp->act_instance;
             tp->act_instance = current;
           }
@@ -3444,10 +3497,12 @@ static void xturnoff_now_internal(CSOUND *csound, INSDS *ip, int32_t force)
   if (!force && instance_turnoff_claim(csound, ip, 0) !=
                   TURNOFF_DEACTIVATE)
     return;
+  instance_list_lock(csound);
   if (ip->xtratim > 0 && ip->relesing)
-    PERF_ATOMIC_ADD(csound->engineState.instrtxtp[ip->insno]->pending_release, -1);
+    PERF_ATOMIC_ADD(counting_definition_locked(csound, ip)->pending_release, -1);
   ip->xtratim = 0;
-  ip->relesing = 0;
+  ATOMIC_SET8(ip->relesing, 0);
+  instance_list_unlock(csound);
   xturnoff_internal(csound, ip, TURNOFF_FORCE_DEACTIVATE);
   if (!force)
     instance_turnoff_complete(csound, ip, 1);
@@ -4340,7 +4395,7 @@ INSDS *create_instance(CSOUND *csound, int32_t insno)
     ip->instance_id = csound->instance_count;
     const OPARMS* O = csound->GetOParms(csound);
     if (UNLIKELY(O->msglevel & CS_RNGEMSG)) {
-      char *name = csound->engineState.instrtxtp[ip->insno]->insname;
+      char *name = ip->instr->insname;
       if (UNLIKELY(name))
         csound->ErrorMsg(csound,
                          Str("new free alloc for instr %s:\n"), name);
@@ -4393,7 +4448,7 @@ static void free_unlinked_instance(CSOUND *csound, INSDS *ip)
   free_instr_var_memory(csound, ip);
   const OPARMS* O = csound->GetOParms(csound);
   if (UNLIKELY(O->msglevel & CS_RNGEMSG)) {
-    char *name = csound->engineState.instrtxtp[ip->insno]->insname;
+    char *name = ip->instr->insname;
     if (UNLIKELY(name))
       csound->ErrorMsg(csound, Str("instance %llu (instr %s) deleted\n"),
                        (unsigned long long) ip->instance_id, name);
@@ -4433,7 +4488,7 @@ void free_instance(CSOUND *csound, INSDS *ip) {
 int32_t init_instance(CSOUND *csound, INSDS *ip,
                       EVTBLK *newevtp){
   EVTBLK *initevt = csound->init_event;
-  INSTRTXT *tp = csound->engineState.instrtxtp[ip->insno];
+  INSTRTXT *tp = ip->instr;
   CS_VAR_MEM *pfields = NULL;
   int32_t   i, n, error = CSOUND_SUCCESS;
   INSTANCE_INIT_RESULT initResult;

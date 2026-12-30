@@ -136,13 +136,8 @@ static int32_t is_turnoff(const EVTBLK *evt)
 static int32_t named_insno(CSOUND *csound, cs_float n)
 {
   cs_float a = FABS(n);
-  int32_t  insno;
 
-  if (UNLIKELY(!(a >= FL(1.0) &&
-                 a < (cs_float) csound->engineState.maxinsno + FL(1.0))))
-    return 0;
-  insno = (int32_t) a;
-  return csound->engineState.instrtxtp[insno] != NULL ? insno : 0;
+  return a >= FL(1.0) && instr_is_defined(csound, a) ? (int32_t) a : 0;
 }
 
 /* Under --realtime a note is inserted, and a reinit run, on the allocation
@@ -1178,13 +1173,11 @@ static int32_t process_score_event(CSOUND *csound, EVTBLK *evt, int32_t rtEvt)
       evt->p[1] = n;
       csound->ErrorMsg(csound, Str("Setting instrument %s %s\n"),
                       evt->strarg, (evt->p[3] == 0 ? Str("off") : Str("on")));
-      csound->engineState.instrtxtp[insno]->muted = (int16) evt->p[3];
+      instr_set_muted(csound, insno, (int16) evt->p[3]);
     }
     else {                                        /* IV - Oct 31 2002 */
       insno = abs((int32_t) evt->p[1]);
-      if (UNLIKELY((unsigned int) insno >
-                   (uint32_t) csound->engineState.maxinsno ||
-                   csound->engineState.instrtxtp[insno] == NULL)) {
+      if (UNLIKELY(!instr_is_defined(csound, insno))) {
         print_score_error(csound, rtEvt,
                         Str(" - note deleted. instr %d(%d) undefined\n"),
                         insno, csound->engineState.maxinsno);
@@ -1192,7 +1185,7 @@ static int32_t process_score_event(CSOUND *csound, EVTBLK *evt, int32_t rtEvt)
       }
       csound->ErrorMsg(csound, Str("Setting instrument %d %s\n"),
                       insno, (evt->p[3] == 0 ? Str("off") : (Str("on"))));
-      csound->engineState.instrtxtp[insno]->muted = (int16) evt->p[3];
+      instr_set_muted(csound, insno, (int16) evt->p[3]);
     }
     break;
   case 'i':
@@ -1248,9 +1241,7 @@ static int32_t process_score_event(CSOUND *csound, EVTBLK *evt, int32_t rtEvt)
     }
     else {                                        /* IV - Oct 31 2002 */
       insno = abs((int32_t) evt->p[1]);
-      if (UNLIKELY((unsigned int) insno >
-                   (unsigned int)csound->engineState.maxinsno ||
-                   csound->engineState.instrtxtp[insno] == NULL)) {
+      if (UNLIKELY(!instr_is_defined(csound, insno))) {
         print_score_error(csound, rtEvt,
                         Str(" - note deleted. instr %d(%d) undefined\n"),
                         insno, csound->engineState.maxinsno);
@@ -1331,13 +1322,14 @@ static int32_t process_midi_event(CSOUND *csound, MEVENT *mep, MCHNBLK *chn,
       if (n == CSOUND_ERROR && csound->oparms->realtime && retry_full)
         return n;
       /* alloc,init,activ */
-      char *name = csound->engineState.instrtxtp[insno]->insname;
+      char name[256];
+      instr_copy_name(csound, insno, name, sizeof(name));
       csound->ErrorMsg(csound,
                       Str("\t\t   T%7.3f - note deleted. "), csound->curp2);
       if (n < 0) {
         const char *reason = realtime_event_error_reason(n);
         if (reason != NULL) {
-          if (name)
+          if (name[0])
             csound->ErrorMsg(csound,
                              Str("\nINIT ERROR in instr %s: note deleted "
                                  "(%s)\n"),
@@ -1349,7 +1341,7 @@ static int32_t process_midi_event(CSOUND *csound, MEVENT *mep, MCHNBLK *chn,
                              insno, reason);
         }
         else {
-          if (name)
+          if (name[0])
             csound->ErrorMsg(csound,
                              Str("\nINIT ERROR in instr %s: note deleted "
                                  "(realtime event failed with status %d)\n"),
@@ -1362,7 +1354,7 @@ static int32_t process_midi_event(CSOUND *csound, MEVENT *mep, MCHNBLK *chn,
         }
       }
       else {
-        if (name)
+        if (name[0])
           csound->ErrorMsg(csound, Str("\nINIT ERROR in instr %s: note deleted (%d init errors)\n"),
                           name, n);
         else
