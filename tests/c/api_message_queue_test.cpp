@@ -967,6 +967,121 @@ TEST(PublicationTests, SeveralThreadsEvaluateBeforeTheStart)
     }
 }
 
+// The global code of an earlier compile ends in a jump. What waits after it is
+// still run one thread at a time, and the caller's own hold on the lock stays.
+TEST(PublicationTests, GlobalCodeThatExitsBeforeTheStartKeepsTheLock)
+{
+    for (int round = 0; round < 12; ++round) {
+        CSOUND *csound = csoundCreate(nullptr, nullptr);
+        ASSERT_NE(csound, nullptr);
+        csoundCreateMessageBuffer(csound, 0);
+        csoundSetOption(csound, "-n -m0 -d");
+        ASSERT_EQ(csoundCompileOrc(csound, "gi0 = 1\n", 0), CSOUND_SUCCESS);
+        ASSERT_EQ(csoundCompileOrc(csound, "exitnow 3\n", 0), CSOUND_SUCCESS);
+        for (int i = 1; i <= 200; ++i)
+            ASSERT_EQ(csoundCompileOrc(csound, ("gi" + std::to_string(i) +
+                                                " = 1\n").c_str(), 0),
+                      CSOUND_SUCCESS);
+        std::atomic<bool> stop{false};
+        std::atomic<int> ready{0};
+        std::vector<std::thread> compilers;
+        for (int thread = 0; thread < 3; ++thread)
+            compilers.emplace_back([&, thread] {
+                for (int i = 0; !stop; ++i) {
+                    const std::string code = "gk" + std::to_string(thread) +
+                        "_" + std::to_string(i) + " = 1\n";
+                    csoundCompileOrc(csound, code.c_str(), 0);
+                    if (i == 0)
+                        ++ready;
+                }
+            });
+        while (ready < 3)
+            std::this_thread::yield();
+        csoundEvalCode(csound, "return 5\n");
+        stop = true;
+        for (auto &compiler : compilers)
+            compiler.join();
+        csoundLockMutex(csound->API_lock);
+        csoundEvalCode(csound, "exitnow 3\n");
+        bool taken = false;
+        std::thread([&] {
+            taken = csoundLockMutexNoWait(csound->API_lock) == 0;
+            if (taken)
+                csoundUnlockMutex(csound->API_lock);
+        }).join();
+        EXPECT_FALSE(taken);
+        csoundUnlockMutex(csound->API_lock);
+        csoundDestroy(csound);
+    }
+}
+
+// A body that was parsed first, but is merged last, has no performance pass.
+TEST(PublicationTests, HeldNoteKeepsPerformingItsUdoInATie)
+{
+    for (const char *mode : {"-d", "--realtime"}) {
+        CSOUND *csound = csoundCreate(nullptr, nullptr);
+        ASSERT_NE(csound, nullptr);
+        csoundCreateMessageBuffer(csound, 0);
+        csoundSetOption(csound, "-n -m0 -d");
+        csoundSetOption(csound, mode);
+        ASSERT_EQ(csoundCompileOrc(csound, "ksmps = 48\n", 0), CSOUND_SUCCESS);
+        ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+        TREE *silent = csoundParseOrc(csound, R"(
+            opcode Count, i, i
+              ix xin
+              xout ix
+            endop
+        )");
+        TREE *counting = csoundParseOrc(csound, R"(
+            opcode Count, i, i
+              ix xin
+              chnset chnget:k("count") + 1, "count"
+              xout ix
+            endop
+            instr 1
+              ix Count 1
+              chnset chnget:i("started") + 1, "started"
+            endin
+        )");
+        ASSERT_NE(silent, nullptr);
+        ASSERT_NE(counting, nullptr);
+        ASSERT_EQ(csoundCompileTree(csound, counting, 0), CSOUND_SUCCESS);
+        csoundDeleteTree(csound, counting);
+        const auto channel = [&](const char *name) {
+            return csoundGetControlChannel(csound, name, nullptr);
+        };
+        const auto counts = [&](int started) {
+            for (int i = 0; i < 2000 && channel("started") < started; ++i) {
+                EXPECT_EQ(csoundPerformKsmps(csound), 0);
+                std::this_thread::sleep_for(500us);
+            }
+            EXPECT_EQ(channel("started"), started) << mode;
+            const auto before = channel("count");
+            for (int i = 0; i < 20; ++i) {
+                EXPECT_EQ(csoundPerformKsmps(csound), 0);
+                std::this_thread::sleep_for(500us);
+            }
+            return channel("count") > before;
+        };
+        csoundEventString(csound, "i1 0 -1", 0);
+        EXPECT_TRUE(counts(1)) << mode;
+        ASSERT_EQ(csoundCompileTree(csound, silent, 0), CSOUND_SUCCESS);
+        csoundDeleteTree(csound, silent);
+        EXPECT_TRUE(counts(1)) << mode;
+        csoundEventString(csound, "i1 0 -1", 0);
+        EXPECT_TRUE(counts(2)) << mode;
+        // a new note runs the body merged last
+        csoundEventString(csound, "i-1 0 0", 0);
+        for (int i = 0; i < 2000 && csound->actanchor.nxtact != nullptr; ++i) {
+            ASSERT_EQ(csoundPerformKsmps(csound), 0);
+            std::this_thread::sleep_for(500us);
+        }
+        csoundEventString(csound, "i1 0 -1", 0);
+        EXPECT_FALSE(counts(3)) << mode;
+        csoundDestroy(csound);
+    }
+}
+
 TEST(PublicationTests, EvaluatedCodeReturnsItsOwnValue)
 {
     CSOUND *csound = csoundCreate(nullptr, nullptr);
