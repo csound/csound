@@ -3299,7 +3299,9 @@ static TURNOFF_DECISION instance_turnoff_claim(CSOUND *csound, INSDS *ip,
     }
   }
   else if (state == INSTANCE_TURNOFF_NONE) {
-    if (ATOMIC_GET(ip->init_running) > 0) {
+    if (!instance_is_on(ip))
+      decision = TURNOFF_NONE;          /* another thread has just ended it */
+    else if (ATOMIC_GET(ip->init_running) > 0) {
       ATOMIC_SET8(ip->turnoff_allow_release, allowRelease);
       ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_REQUESTED);
     }
