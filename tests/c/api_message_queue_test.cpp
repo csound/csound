@@ -297,6 +297,132 @@ TEST_F(AsyncMergeTests, RedefinitionLeavesTheRunningNoteAlone)
     EXPECT_GT(channel("old"), before);
 }
 
+// The parser registers a definition before it is compiled, let alone merged.
+// Until then a new note runs the one in service, also if the compile never
+// comes. A UDO without outputs shares one opcode entry with its redefinition.
+TEST_F(AsyncMergeTests, NoteRunsTheMergedUdoUntilTheNextIsMerged)
+{
+    auto orc = [](int value) {
+        const std::string number = std::to_string(value);
+        return "opcode twoWay,i,i\n ix xin\n xout ix + " + number +
+            "\nendop\nopcode twoWay,0,k\n kx xin\n chnset kx + " + number +
+            ", \"void\"\nendop\ninstr 60\n ix twoWay p4\n"
+            " chnset k(ix), \"value\"\n kx init 0\n twoWay kx\nendin\n";
+    };
+    auto note = [this](int value) {
+        csoundSetControlChannel(csound, "value", 0);
+        csoundSetControlChannel(csound, "void", 0);
+        ASSERT_NO_FATAL_FAILURE(perform("i 60 0 0.001 1"));
+        EXPECT_EQ(channel("value"), value + 1);
+        EXPECT_EQ(channel("void"), value);
+    };
+    ASSERT_EQ(csoundCompileOrc(csound, orc(10).c_str(), 1), CSOUND_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(note(10));
+    TREE *abandoned = csoundParseOrc(csound, orc(20).c_str());
+    ASSERT_NE(abandoned, nullptr);
+    ASSERT_NO_FATAL_FAILURE(note(10));
+    TREE *next = csoundParseOrc(csound, orc(30).c_str());
+    ASSERT_NE(next, nullptr);
+    ASSERT_NO_FATAL_FAILURE(note(10));
+    ASSERT_EQ(csoundCompileTree(csound, next, 1), CSOUND_SUCCESS);
+    csoundDeleteTree(csound, next);
+    ASSERT_NO_FATAL_FAILURE(note(30));
+    csoundDeleteTree(csound, abandoned);
+}
+
+// Each parse of a definition is compiled into its own: a second one, still to
+// be merged, must not change the body that notes are running.
+TEST_F(AsyncMergeTests, OverlappingCompilesKeepTheirOwnUdoBodies)
+{
+    auto orc = [](int number, int value) {
+        std::string body = "opcode overlap(kx):(k)\n ky = kx\n";
+        for (int i = 0; i < value; ++i) // bodies of different sizes
+            body += " kz" + std::to_string(i) + " = ky + 1\n ky = kz" +
+                std::to_string(i) + "\n";
+        const std::string n = std::to_string(number);
+        return body + " xout ky\nendop\ninstr " + n + "\n ka init 100\n"
+            " if chnget:k(\"again\") == 1 then\n reinit again\n endif\n"
+            "again:\n kout = overlap(ka)\n rireturn\n"
+            " chnset kout, \"out" + n + "\"\nendin\n";
+    };
+    TREE *first = csoundParseOrc(csound, orc(61, 3).c_str());
+    TREE *second = csoundParseOrc(csound, orc(62, 9).c_str());
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    ASSERT_EQ(csoundCompileTree(csound, first, 1), CSOUND_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(perform("i 61 0 -1"));
+    EXPECT_EQ(channel("out61"), 103);
+    ASSERT_EQ(csoundCompileTree(csound, second, 1), CSOUND_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(perform("i 62 0 0.1"));
+    EXPECT_EQ(channel("out62"), 109);
+    // a reinit wires the running body to its caller again
+    csoundSetControlChannel(csound, "out61", 0);
+    csoundSetControlChannel(csound, "again", 1);
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    EXPECT_EQ(channel("out61"), 103);
+    csoundDeleteTree(csound, first);
+    csoundDeleteTree(csound, second);
+}
+
+// Notes start while two hosts' threads take turns to redefine a UDO. A merge
+// must not put the body that the next compile is working on into service.
+TEST(AsyncCompileTests, NotesStartWhileUdosAreRedefined)
+{
+    for (const char *options : {"-n -m0 -d", "-n -m0 -d --realtime"}) {
+        std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
+            csoundCreate(nullptr, nullptr), csoundDestroy);
+        CSOUND *csound = engine.get();
+        ASSERT_NE(csound, nullptr);
+        csoundCreateMessageBuffer(csound, 0);
+        ASSERT_EQ(csoundSetOption(csound, options), CSOUND_SUCCESS);
+        ASSERT_EQ(csoundCompileOrc(csound, "ksmps = 16\n0dbfs = 1\n", 0),
+                  CSOUND_SUCCESS);
+        ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+
+        std::mutex turn;
+        std::atomic<int> working{2}, failed{0};
+        auto redefine = [&](int thread) {
+            for (int i = 0; i < 40; ++i) {
+                const std::string orc =
+                    "opcode raceUdo,k,k\n kx xin\n ky init 1\n" +
+                    std::string(i % 2 ? " ky += kx\n" : "") +
+                    " xout ky\nendop\ninstr " + std::to_string(70 + thread) +
+                    "\n kx init 0.5\n ky raceUdo kx\n out a(ky)\nendin\n";
+                int tries = 0;
+                for (; tries < 1000; ++tries) { // the queue can be full
+                    {
+                        std::lock_guard<std::mutex> lock(turn);
+                        if (csoundCompileOrc(csound, orc.c_str(), 1) ==
+                            CSOUND_SUCCESS)
+                            break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                if (tries == 1000)
+                    ++failed;
+            }
+            --working;
+        };
+        std::thread first(redefine, 0), second(redefine, 1);
+        for (int i = 0; working > 0 || i < 20; ++i) {
+            if (i % 10 == 0)
+                csoundEventString(csound, i % 20 ? "i 70 0 0.01" : "i 71 0 0.01",
+                                  1);
+            csoundPerformKsmps(csound);
+        }
+        first.join();
+        second.join();
+        EXPECT_EQ(failed, 0);
+        for (; csoundGetMessageCnt(csound) > 0; csoundPopFirstMessage(csound)) {
+            const std::string message = csoundGetFirstMessage(csound);
+            // this loop can start notes faster than the init thread takes them
+            if (message.find("queue is full") == std::string::npos)
+                EXPECT_EQ(message.find("INIT ERROR"), std::string::npos)
+                    << message;
+        }
+    }
+}
+
 // A refused compile gives back what it prepared.
 TEST_F(AsyncMergeTests, RefusedCompileKeepsNoPreparedArguments)
 {

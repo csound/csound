@@ -56,7 +56,8 @@ static int32_t index_is_krate(CSOUND* csound, TREE* indices,
 char *csound_orcget_text ( void *scanner );
 uint64_t csound_orcget_locn(void *);
 int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
-                           char *outtypes, char *intypes, int32_t flags);
+                           char *outtypes, char *intypes, int32_t flags,
+                           const void *typeTable);
 
 const char* SYNTHESIZED_ARG = "_synthesized";
 
@@ -4215,7 +4216,7 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
                            top->value->lexeme,
                            top->left->value->lexeme,
                            top->right->value->lexeme,
-                           0x0000);
+                           0x0000, typeTable);
         udo_name = top->value->lexeme;
       } else {
         if(UNLIKELY(csoundGetDebug(csound) & DEBUG_SEMANTICS))
@@ -4249,7 +4250,7 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
                            current->left->value->lexeme,
                            outArgString,
                            inArgString,
-                           0x0000);
+                           0x0000, typeTable);
         udo_name = current->left->value->lexeme;
       }
       current->markup = typeTable->localPool;
@@ -4308,7 +4309,8 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
         goto cleanup;
       }
       add_udo_definition(csound, false, current->value->lexeme,
-                         outArgStringDecl, inArgStringDecl, UNDEFINED);
+                         outArgStringDecl, inArgStringDecl, UNDEFINED,
+                         typeTable);
       if (UNLIKELY(csoundGetDebug(csound) & DEBUG_SEMANTICS))
 	csound->Message(csound, "UDO declared\n");
 

@@ -210,6 +210,13 @@ because the argument says `async`. See
 [csound_orc_compile.c](../Engine/csound_orc_compile.c) and
 [PR #2590](https://github.com/csound/csound/pull/2590).
 
+Until its merge, a compile must not change what notes can reach. The parser
+registers a UDO definition at once, but the merge alone sets its body
+(`OPCODINFO.ip`), its rate (`OENTRY.perf`), and its rewire plan, in
+`publish_udos()`. A definition with no body is not in service: calls go through
+`OPCODINFO.latest`, the newest merged one. The parser itself keeps state in
+`CSOUND`, so compiles from different host threads must take turns.
+
 The init worker takes `init_pass_threadlock` before `alloc_spinlock` where
 both are needed. It releases the allocation lock around user init code,
 which may acquire that lock itself. Preserve this order and the scope of

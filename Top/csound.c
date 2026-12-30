@@ -1886,6 +1886,10 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
 
   if (udo != NULL) {
     if (shared != NULL) {
+      /* Notes call through this entry already. Until the new body is merged
+         they need the one that is in service. */
+      if (shared->useropinfo != NULL)
+        udo->latest = ((OPCODINFO *)shared->useropinfo)->latest;
       shared->useropinfo = udo;
       shared->dsblksiz = ep->dsblksiz;
       shared->outypes = ep->outypes;

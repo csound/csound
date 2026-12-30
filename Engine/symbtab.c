@@ -272,7 +272,7 @@ static void free_udo_arg_pool(CSOUND *csound, CS_VAR_POOL *pool)
  */
 int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
                        char *outtypes, char *intypes,
-                       int32_t flags) {
+                       int32_t flags, const void *typeTable) {
 
     OENTRY    tmpEntry, *opc;
     OPCODINFO *inm;
@@ -328,6 +328,7 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
           opc->outypes = parsedEntry.outypes;
           opc->dsblksiz = parsedEntry.dsblksiz;
           declInfo->newStyle = newStyle;
+          declInfo->typeTable = typeTable;
         }
         if (defined) {
           opc->flags &= ~UNDEFINED;
@@ -362,6 +363,7 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
     inm->name = csoundStrdup(csound, opname);
     inm->newStyle = newStyle;
     inm->latest = inm;
+    inm->typeTable = typeTable;
     /* Duplicate strings to avoid dangling pointers to parser-allocated memory */
     inm->intypes = csoundStrdup(csound, intypes);
     inm->outtypes = csoundStrdup(csound, outtypes);

@@ -2204,21 +2204,6 @@ int32_t user_opcode_rebind_args(CSOUND *csound, UOPCODE *p) {
 
 */
 
-static OPCODINFO *find_latest_useropinfo(CSOUND *csound, const char *name,
-                                         const char *outtypes,
-                                         const char *intypes) {
-  OPCODINFO *opinfo = csound->opcodeInfo;
-  while (opinfo != NULL) {
-    if (strcmp(opinfo->name, name) == 0 &&
-        strcmp(opinfo->outtypes, outtypes) == 0 &&
-        inargs_match(opinfo->intypes, intypes) == 0) {
-      return opinfo;
-    }
-    opinfo = opinfo->prv;
-  }
-  return NULL;
-}
-
 void csound_publish_latest_udos(CSOUND *csound) {
   OPCODINFO *cur;
   if (csound == NULL) {
@@ -2227,11 +2212,12 @@ void csound_publish_latest_udos(CSOUND *csound) {
   for (cur = csound->opcodeInfo; cur != NULL; cur = cur->prv) {
     OPCODINFO *head = cur;
     OPCODINFO *scan;
-    if (cur->ip == NULL) {
-      continue;
-    }
-    for (scan = csound->opcodeInfo;
-         scan != NULL && scan != cur; scan = scan->prv) {
+    /* One that is still compiling has no body. A call that shares its entry
+       runs the newest that has. */
+    for (scan = csound->opcodeInfo; scan != NULL; scan = scan->prv) {
+      if (scan == cur && cur->ip != NULL) {
+        break;
+      }
       if (scan->ip != NULL &&
           strcmp(scan->name, cur->name) == 0 &&
           strcmp(scan->outtypes, cur->outtypes) == 0 &&
@@ -2318,16 +2304,17 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
     inm = buf->opcode_info;
   } else if (inm != NULL) {
     /* Find the latest OPCODINFO for this UDO signature, in case it was
-       redefined after this instrument was compiled. */
-    OPCODINFO *latest = find_latest_useropinfo(csound, inm->name,
-                                               inm->outtypes, inm->intypes);
-    if (latest != NULL) {
-      inm = latest;
-    }
+       redefined after this instrument was compiled. A definition that
+       another thread is compiling does not count until it is merged. */
+#ifdef HAVE_ATOMIC_BUILTIN
+    inm = __atomic_load_n(&inm->latest, __ATOMIC_ACQUIRE);
+#else
+    inm = inm->latest;
+#endif
   }
   instno = inm->instno;
   tp = csound->engineState.instrtxtp[instno];
-  if (tp == NULL)
+  if (tp == NULL || inm->ip == NULL)
     return csound->InitError(csound, Str("Cannot find instr %d (UDO %s)\n"),
                              instno, inm->name);
 

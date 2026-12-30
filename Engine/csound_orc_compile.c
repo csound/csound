@@ -172,50 +172,107 @@ static int32_t udo_has_intrinsic_perf(CSOUND *csound,
   return 0;
 }
 
-static int32_t udo_calls_perf_definition(OPCODINFO *opinfo) {
-  OPTXT *optxt = opinfo != NULL ? (OPTXT *)opinfo->ip : NULL;
-
-  while (optxt != NULL && (optxt = optxt->nxtop) != NULL) {
-    OPCODINFO *called = udo_called_definition(optxt->t.oentry);
-    if (called == NULL || called == opinfo) {
-      continue;
-    }
-    if (called->oentry != NULL && called->oentry->perf != NULL) {
-      return 1;
-    }
-  }
-  return 0;
-}
-
 typedef struct {
   OENTRY *entry;
+  SUBR perf;
   size_t callers; /* First reverse edge, one-based. Zero ends the list. */
-} UDO_RATE_NODE;
+} UDO_RATE;
+
+/* The rates of the UDOs that a compilation defines, sorted by entry. An entry
+   can be in service already, in running notes too, so what a compilation finds
+   out stays here until it takes effect in publish_udos(). */
+typedef struct udo_rates {
+  UDO_RATE *nodes;
+  size_t count;
+} UDO_RATES;
 
 typedef struct {
   size_t caller;
   size_t next;
 } UDO_RATE_EDGE;
 
-static int compare_udo_rate_nodes(const void *left, const void *right) {
-  uintptr_t a = (uintptr_t)((const UDO_RATE_NODE *)left)->entry;
-  uintptr_t b = (uintptr_t)((const UDO_RATE_NODE *)right)->entry;
+static int compare_udo_rates(const void *left, const void *right) {
+  uintptr_t a = (uintptr_t)((const UDO_RATE *)left)->entry;
+  uintptr_t b = (uintptr_t)((const UDO_RATE *)right)->entry;
   return (a > b) - (a < b);
 }
 
-static void classify_udo_rates(CSOUND *csound, ENGINE_STATE *engineState) {
-  INSTRTXT *instrument;
-  size_t count = 0;
+static UDO_RATE *find_udo_rate(const UDO_RATES *rates, OENTRY *entry) {
+  UDO_RATE key = {entry, NULL, 0};
+  if (rates->count == 0) return NULL;
+  return bsearch(&key, rates->nodes, rates->count, sizeof(key),
+                 compare_udo_rates);
+}
 
+/* The entry as it will be once the compilation is in effect. */
+const OENTRY *entry_with_rate(const UDO_RATES *rates, OENTRY *entry,
+                              OENTRY *copy) {
+  UDO_RATE *rate =
+    udo_called_definition(entry) != NULL ? find_udo_rate(rates, entry) : NULL;
+  if (rate == NULL) return entry;
+  *copy = *entry;
+  copy->perf = rate->perf;
+  return copy;
+}
+
+static int32_t udo_calls_perf_definition(const UDO_RATES *rates,
+                                         INSTRTXT *body) {
+  OPTXT *optxt = (OPTXT *)body;
+
+  while ((optxt = optxt->nxtop) != NULL) {
+    OPCODINFO *called = udo_called_definition(optxt->t.oentry);
+    OENTRY copy;
+    if (called == NULL || called == body->opcode_info ||
+        called->oentry == NULL) {
+      continue;
+    }
+    if (entry_with_rate(rates, called->oentry, &copy)->perf != NULL) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static void collect_udo_rates(CSOUND *csound, ENGINE_STATE *engineState,
+                              UDO_RATES *rates) {
+  INSTRTXT *instrument;
+  size_t count = 0, used = 0;
+
+  for (instrument = engineState->instxtanchor.nxtinstxt;
+       instrument != NULL; instrument = instrument->nxtinstxt) {
+    if (instrument->opcode_info != NULL) count++;
+  }
+  if (count == 0) return;
+  rates->nodes = csound->Calloc(csound, count * sizeof(UDO_RATE));
+  for (instrument = engineState->instxtanchor.nxtinstxt;
+       instrument != NULL; instrument = instrument->nxtinstxt) {
+    if (instrument->opcode_info != NULL)
+      rates->nodes[used++].entry = instrument->opcode_info->oentry;
+  }
+  /* Use resolved definitions, never names. Some UDO overloads share an entry
+     and therefore a perf flag. Group that storage so a change reaches callers
+     of every such definition, including those compiled earlier. */
+  qsort(rates->nodes, count, sizeof(UDO_RATE), compare_udo_rates);
+  used = 0;
+  for (size_t i = 0; i < count; i++) {
+    if (used == 0 || rates->nodes[i].entry != rates->nodes[used-1].entry)
+      rates->nodes[used++] = rates->nodes[i];
+  }
+  rates->count = used;
+}
+
+static void classify_udo_rates(CSOUND *csound, ENGINE_STATE *engineState,
+                               UDO_RATES *rates) {
+  INSTRTXT *instrument;
+
+  if (rates->nodes == NULL) collect_udo_rates(csound, engineState, rates);
+  if (rates->count == 0) return;
   /* Start from intrinsic work on every invocation. Getter specialization can
      remove that work between invocations. Init-only recursive groups must not
      inherit a performance callback from an earlier classification. */
-  for (instrument = engineState->instxtanchor.nxtinstxt;
-       instrument != NULL; instrument = instrument->nxtinstxt) {
-    if (instrument->opcode_info != NULL) {
-      instrument->opcode_info->oentry->perf = NULL;
-      count++;
-    }
+  for (size_t i = 0; i < rates->count; i++) {
+    rates->nodes[i].perf = NULL;
+    rates->nodes[i].callers = 0;
   }
   /* Clear every flag before seeding. Definitions sharing an entry contribute
      together, so a later init-only body cannot erase earlier intrinsic work. */
@@ -224,7 +281,7 @@ static void classify_udo_rates(CSOUND *csound, ENGINE_STATE *engineState) {
     OPCODINFO *opinfo = instrument->opcode_info;
     if (opinfo != NULL &&
         udo_has_intrinsic_perf(csound, engineState, instrument, opinfo))
-      opinfo->oentry->perf = (SUBR)useropcd;
+      find_udo_rate(rates, opinfo->oentry)->perf = (SUBR)useropcd;
   }
   /* One scan often settles small or callee-first graphs. Avoid allocating a
      graph when no rate changes, or when every definition is already perf. */
@@ -232,10 +289,11 @@ static void classify_udo_rates(CSOUND *csound, ENGINE_STATE *engineState) {
   size_t unresolved = 0;
   for (instrument = engineState->instxtanchor.nxtinstxt;
        instrument != NULL; instrument = instrument->nxtinstxt) {
-    OPCODINFO *opinfo = instrument->opcode_info;
-    if (opinfo == NULL || opinfo->oentry->perf != NULL) continue;
-    if (udo_calls_perf_definition(opinfo)) {
-      opinfo->oentry->perf = (SUBR)useropcd;
+    if (instrument->opcode_info == NULL) continue;
+    UDO_RATE *rate = find_udo_rate(rates, instrument->opcode_info->oentry);
+    if (rate->perf != NULL) continue;
+    if (udo_calls_perf_definition(rates, instrument)) {
+      rate->perf = (SUBR)useropcd;
       changed = 1;
     } else {
       unresolved++;
@@ -243,47 +301,26 @@ static void classify_udo_rates(CSOUND *csound, ENGINE_STATE *engineState) {
   }
   if (!changed || unresolved == 0) return;
 
-  UDO_RATE_NODE *nodes = csound->Calloc(csound, count * sizeof(*nodes));
-  size_t used = 0;
-  for (instrument = engineState->instxtanchor.nxtinstxt;
-       instrument != NULL; instrument = instrument->nxtinstxt) {
-    if (instrument->opcode_info != NULL)
-      nodes[used++].entry = instrument->opcode_info->oentry;
-  }
-  /* Use resolved definitions, never names. Some UDO overloads share an entry
-     and therefore a perf flag. Group that storage so a change reaches callers
-     of every such definition, including those compiled earlier. */
-  qsort(nodes, count, sizeof(*nodes), compare_udo_rate_nodes);
-  used = 0;
-  for (size_t i = 0; i < count; i++) {
-    if (used == 0 || nodes[i].entry != nodes[used-1].entry)
-      nodes[used++] = nodes[i];
-  }
-  count = used;
-
-  size_t *queue = csound->Malloc(csound, count * sizeof(*queue));
-  size_t head = 0, tail = 0, edgeCount = 0, capacity = count;
+  UDO_RATE *nodes = rates->nodes;
+  size_t *queue = csound->Malloc(csound, rates->count * sizeof(*queue));
+  size_t head = 0, tail = 0, edgeCount = 0, capacity = rates->count;
   UDO_RATE_EDGE *edges = csound->Malloc(csound, capacity * sizeof(*edges));
-  for (size_t i = 0; i < count; i++) {
-    if (nodes[i].entry->perf != NULL) queue[tail++] = i;
+  for (size_t i = 0; i < rates->count; i++) {
+    if (nodes[i].perf != NULL) queue[tail++] = i;
   }
   for (instrument = engineState->instxtanchor.nxtinstxt;
        instrument != NULL; instrument = instrument->nxtinstxt) {
     OPCODINFO *opinfo = instrument->opcode_info;
-    if (opinfo == NULL || opinfo->oentry->perf != NULL) continue;
-    UDO_RATE_NODE key = {opinfo->oentry, 0};
-    UDO_RATE_NODE *caller = bsearch(&key, nodes, count, sizeof(*nodes),
-                                   compare_udo_rate_nodes);
-    if (caller == NULL) continue;
+    if (opinfo == NULL) continue;
+    UDO_RATE *caller = find_udo_rate(rates, opinfo->oentry);
+    if (caller->perf != NULL) continue;
     size_t i = (size_t)(caller - nodes);
-    OPTXT *op = (OPTXT *)opinfo->ip;
-    while (op != NULL && (op = op->nxtop) != NULL) {
+    OPTXT *op = (OPTXT *)instrument;
+    while ((op = op->nxtop) != NULL) {
       OPCODINFO *called = udo_called_definition(op->t.oentry);
       if (called == NULL || called->oentry == NULL ||
           called->oentry == opinfo->oentry) continue;
-      key.entry = called->oentry;
-      UDO_RATE_NODE *callee = bsearch(&key, nodes, count, sizeof(*nodes),
-                                     compare_udo_rate_nodes);
+      UDO_RATE *callee = find_udo_rate(rates, called->oentry);
       /* The initial scan already handled calls to earlier definitions. */
       if (callee == NULL) continue;
       if (edgeCount == capacity) {
@@ -303,9 +340,8 @@ static void classify_udo_rates(CSOUND *csound, ENGINE_STATE *engineState) {
     size_t edge = nodes[queue[head++]].callers;
     while (edge != 0) {
       UDO_RATE_EDGE *link = &edges[edge-1];
-      OENTRY *caller = nodes[link->caller].entry;
-      if (caller->perf == NULL) {
-        caller->perf = (SUBR)useropcd;
+      if (nodes[link->caller].perf == NULL) {
+        nodes[link->caller].perf = (SUBR)useropcd;
         queue[tail++] = link->caller;
       }
       edge = link->next;
@@ -313,7 +349,28 @@ static void classify_udo_rates(CSOUND *csound, ENGINE_STATE *engineState) {
   }
   csound->Free(csound, edges);
   csound->Free(csound, queue);
-  csound->Free(csound, nodes);
+}
+
+/* Puts a compilation's UDOs into service. Until then nothing that the engine
+   can reach refers to their bodies or shows their rates: a note may start on
+   another thread while they compile, and another compilation may merge. */
+static void publish_udos(CSOUND *csound, ENGINE_STATE *engineState,
+                         const UDO_RATES *rates) {
+  INSTRTXT *instrument;
+
+  for (instrument = engineState->instxtanchor.nxtinstxt;
+       instrument != NULL; instrument = instrument->nxtinstxt) {
+    if (instrument->opcode_info != NULL)
+      instrument->opcode_info->ip = instrument;
+  }
+  for (size_t i = 0; i < rates->count; i++)
+    rates->nodes[i].entry->perf = rates->nodes[i].perf;
+  /* A plan depends on the rates of the UDOs its body calls. */
+  for (instrument = engineState->instxtanchor.nxtinstxt;
+       instrument != NULL; instrument = instrument->nxtinstxt) {
+    if (instrument->opcode_info != NULL)
+      build_user_opcode_rewire_plan(csound, instrument->opcode_info);
+  }
 }
 
 /* Expression lowering sees provisional UDO callbacks. Once their rates are
@@ -325,7 +382,8 @@ static void classify_udo_rates(CSOUND *csound, ENGINE_STATE *engineState) {
    the array read. Only generated temporaries are tracked: user variables can
    have separate init and performance assignments. */
 static void verify_array_read_phases(CSOUND *csound,
-                                      ENGINE_STATE *engineState) {
+                                      ENGINE_STATE *engineState,
+                                      const UDO_RATES *rates) {
   INSTRTXT *instrument;
 
   for (instrument = engineState->instxtanchor.nxtinstxt;
@@ -335,12 +393,13 @@ static void verify_array_read_phases(CSOUND *csound,
 
     while ((optxt = optxt->nxtop) != NULL) {
       TEXT *text = &optxt->t;
-      OENTRY *entry = text->oentry;
+      OENTRY *entry = text->oentry, copy;
       TEXT *source = NULL;
       int32_t i;
 
       if (entry == NULL) continue;
-      if (opcode_is_init_only_value_consumer(entry) &&
+      if (opcode_is_init_only_value_consumer(
+            entry_with_rate(rates, entry, &copy)) &&
           perfReads != NULL && text->inlist != NULL) {
         for (i = 0; i < text->inlist->count; i++) {
           source = cs_hash_table_get(csound, perfReads,
@@ -1953,11 +2012,14 @@ static void insert_opcodes(CSOUND *csound, OPCODINFO *opcodeInfo,
 
 /**
  * Search a linked list of OPCODINFO for a UDO matching name and signature.
+ * Prefers one from the caller's own parse: another thread may have parsed the
+ * same definition since, to compile a body of its own.
  * Returns the matching OPCODINFO or NULL if not found.
  */
 static OPCODINFO *find_opcode_info(CSOUND *csound, OPCODINFO *infoList,
-                                   char *opname, char *outargs, char *inargs) {
-  OPCODINFO *opinfo = infoList;
+                                   const TYPE_TABLE *typeTable, char *opname,
+                                   char *outargs, char *inargs) {
+  OPCODINFO *opinfo = infoList, *newest = NULL;
   if (UNLIKELY(opinfo == NULL)) {
     csound->Message(csound, Str("!!! opcodeInfo is NULL !!!\n"));
     return NULL;
@@ -1967,12 +2029,13 @@ static OPCODINFO *find_opcode_info(CSOUND *csound, OPCODINFO *infoList,
     if (UNLIKELY(strcmp(opinfo->name, opname) == 0 &&
                  inargs_match(opinfo->intypes, inargs) == 0 &&
                  strcmp(opinfo->outtypes, outargs) == 0)) {
-      return opinfo;
+      if (opinfo->typeTable == typeTable) return opinfo;
+      if (newest == NULL) newest = opinfo;
     }
     opinfo = opinfo->prv; /* Move on: JPff suggestion */
   }
 
-  return NULL;
+  return newest;
 }
 
 static void varpool_merge(CSOUND *csound, ENGINE_STATE *current_state,
@@ -2069,6 +2132,7 @@ typedef struct {
   size_t preparedCount;
   LIVE_ARG *liveArgs;
   size_t liveArgCount;
+  UDO_RATES udoRates;
 } LATER_COMPILE;
 
 typedef struct instrument_reference {
@@ -2197,23 +2261,10 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   }
 
   {
-    int32_t hasUdo = 0;
-    for (current = engineState->instxtanchor.nxtinstxt;
-         current != NULL; current = current->nxtinstxt) {
-      if (current->opcode_info != NULL) {
-        current->opcode_info->ip = current;
-        hasUdo = 1;
-      }
-    }
-    if (hasUdo) {
-      classify_udo_rates(csound, engineState);
-      for (current = engineState->instxtanchor.nxtinstxt;
-           current != NULL; current = current->nxtinstxt) {
-        if (current->opcode_info != NULL) {
-          build_user_opcode_rewire_plan(csound, current->opcode_info);
-        }
-      }
-    }
+    /* again: a UDO that these call may have been redefined by a merge since */
+    UDO_RATES *rates = &((LATER_COMPILE *)engineState)->udoRates;
+    classify_udo_rates(csound, engineState, rates);
+    publish_udos(csound, engineState, rates);
   }
 
   /* inserts after all instruments are merged so
@@ -2294,43 +2345,6 @@ static void free_typetable(CSOUND *csound, TYPE_TABLE *typeTable) {
   }
   cs_cons_free_complete(csound, typeTable->labelList);
   csound->Free(csound, typeTable);
-}
-
-/* UDO compilation needs its temporary binding while checking opcode rates.
-   Restore that binding if validation rejects the new templates. */
-typedef struct compile_reference {
-  OPCODINFO *opcode;
-  INSTRTXT *oldOpcodeInstrument;
-  SUBR oldPerf;
-  struct compile_reference *next;
-} COMPILE_REFERENCE;
-
-static void save_compile_reference(CSOUND *csound, COMPILE_REFERENCE **head,
-                                    OPCODINFO *opcode) {
-  COMPILE_REFERENCE *reference = csound->Calloc(csound, sizeof(*reference));
-  reference->opcode = opcode;
-  if (opcode != NULL) {
-    reference->oldOpcodeInstrument = opcode->ip;
-    reference->oldPerf = opcode->oentry->perf;
-  }
-  reference->next = *head;
-  *head = reference;
-}
-
-static void finish_compile_references(CSOUND *csound, COMPILE_REFERENCE *head,
-                                      int32_t restore, int32_t rebuildPlans) {
-  while (head != NULL) {
-    COMPILE_REFERENCE *next = head->next;
-    if (restore) {
-      if (head->opcode != NULL) {
-        head->opcode->ip = head->oldOpcodeInstrument;
-        head->opcode->oentry->perf = head->oldPerf;
-        if (rebuildPlans) build_user_opcode_rewire_plan(csound, head->opcode);
-      }
-    }
-    csound->Free(csound, head);
-    head = next;
-  }
 }
 
 static void discard_compile_var_pool(CSOUND *csound, CS_VAR_POOL *pool) {
@@ -2508,7 +2522,8 @@ typedef struct init_getter_use {
    their existing schedules. Repeating this pass lets a final init-only array
    lookup establish the phase of preceding member getters. */
 static int32_t specialize_init_getters(CSOUND *csound,
-                                       ENGINE_STATE *engineState) {
+                                       ENGINE_STATE *engineState,
+                                       const UDO_RATES *rates) {
   INSTRTXT *instrument;
   int32_t changed = 0;
 
@@ -2558,7 +2573,7 @@ static int32_t specialize_init_getters(CSOUND *csound,
 
     for (op = instrument->nxtop; op != NULL; op = op->nxtop) {
       TEXT *text = &op->t;
-      OENTRY *entry = text->oentry;
+      OENTRY *entry = text->oentry, copy;
       int32_t unavailable;
       int32_t getter;
       int32_t i;
@@ -2572,7 +2587,8 @@ static int32_t specialize_init_getters(CSOUND *csound,
           use = cs_hash_table_get(csound, getters, name);
           if (use != NULL) {
             use->uses++;
-            if (!opcode_is_init_only_value_consumer(entry)) use->blocked = 1;
+            if (!opcode_is_init_only_value_consumer(
+                  entry_with_rate(rates, entry, &copy))) use->blocked = 1;
           }
           if (getter && perfValues != NULL &&
               cs_hash_table_get(csound, perfValues, name) != NULL) {
@@ -2651,8 +2667,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
   TYPE_TABLE* typeTable;
   CS_VAR_POOL *globalPool = csound->engineState.varPool;
   INSTRTXT *previousInstr0 = csound->instr0;
-  COMPILE_REFERENCE *references = NULL;
-  int32_t plansBuilt = 0;
+  UDO_RATES firstRates = {0}, *rates = &firstRates;
 
   if (current == NULL) {
     csound->Message(csound, Str("Error: root is NULL in csound_compile_tree\n"));
@@ -2712,6 +2727,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
     INSTRTXT *newInstr0;
     engineState = &((LATER_COMPILE *)
                     csound->Calloc(csound, sizeof(LATER_COMPILE)))->state;
+    rates = &((LATER_COMPILE *)engineState)->udoRates;
     engineState->stringPool = csound->engineState.stringPool;
     engineState->constantsPool = cs_hash_table_create(csound);
 
@@ -2866,7 +2882,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       prvinstxt = prvinstxt->nxtinstxt = instrtxt;
       opname = current->left->value->lexeme;
       OPCODINFO *opinfo =
-        find_opcode_info(csound, csound->opcodeInfo, opname,
+        find_opcode_info(csound, csound->opcodeInfo, typeTable, opname,
                          current->left->left->markup,
                          current->left->right->markup);
 
@@ -2875,9 +2891,6 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
                         Str("ERROR: Could not find OPCODINFO for opname: %s, line %d"),
                         opname, current->line);
       } else {
-        if (engineState != &csound->engineState)
-          save_compile_reference(csound, &references, opinfo);
-        opinfo->ip = instrtxt;
         instrtxt->insname = csoundStrdup(csound, opname);
         instrtxt->opcode_info = opinfo;
         // replace ip oentry by the UDO oentry
@@ -2906,12 +2919,12 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
     current = current->next;
   }
 
-  classify_udo_rates(csound, engineState);
-  while (specialize_init_getters(csound, engineState)) {
-    classify_udo_rates(csound, engineState);
+  classify_udo_rates(csound, engineState, rates);
+  while (specialize_init_getters(csound, engineState, rates)) {
+    classify_udo_rates(csound, engineState, rates);
   }
-  verify_array_read_phases(csound, engineState);
-  csound_orc_dump_templates(csound, engineState);
+  verify_array_read_phases(csound, engineState, rates);
+  csound_orc_dump_templates(csound, engineState, rates);
 
   if (UNLIKELY(csound->synterrcnt)) {
     print_opcodedir_warning(csound);
@@ -2920,13 +2933,6 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
                     csound->synterrcnt);
     goto invalid;
   }
-  for (ip = engineState->instxtanchor.nxtinstxt;
-       ip != NULL; ip = ip->nxtinstxt) {
-    if (ip->opcode_info != NULL) {
-      build_user_opcode_rewire_plan(csound, ip->opcode_info);
-    }
-  }
-  plansBuilt = 1;
 
   if (engineState != &csound->engineState) {
     OPDS *ids = csound->ids;
@@ -2963,9 +2969,6 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       CONS_CELL *retainedInstrs = typeTable->retainedInstrs;
       typeTable->retainedStructs = NULL;
       typeTable->retainedInstrs = NULL;
-      /* Defer UDO opcode table binding updates until async merge runs under lock. */
-      finish_compile_references(csound, references, 1, plansBuilt);
-      references = NULL;
       prepare_templates(csound, engineState);
       if (UNLIKELY(merge_state_enqueue(csound, engineState,
                                        typeTable, ids) != CSOUND_SUCCESS)) {
@@ -2982,6 +2985,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
     /* now add the instruments with names, assigning them fake instr numbers */
     named_instr_assign_numbers(csound, engineState);
     /* first compilation */
+    publish_udos(csound, engineState, rates);
     insert_opcodes(csound, csound->opcodeInfo, engineState);
     ip = engineState->instxtanchor.nxtinstxt;
     /* check for perf opcode in instr0 */
@@ -3065,7 +3069,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       csound->Message(csound, Str("Warning: Could not find or access 'A4' variable\n"));
     }
   }
-  finish_compile_references(csound, references, 0, 0);
+  csound->Free(csound, firstRates.nodes);
   if (engineState == &csound->engineState) {
     csound_publish_latest_udos(csound);
     commit_provisional_structs(csound, &typeTable->retainedStructs);
@@ -3076,7 +3080,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
 
  invalid:
   csound->synterrcnt = 0;
-  finish_compile_references(csound, references, 1, plansBuilt);
+  csound->Free(csound, firstRates.nodes);
   if (engineState != &csound->engineState) {
     discard_compile_state(csound, engineState);
   } else {
@@ -3479,6 +3483,8 @@ static void discard_prepared(CSOUND *csound, ENGINE_STATE *engineState) {
   later->prepared = NULL;
   later->liveArgs = NULL;
   later->preparedCount = later->liveArgCount = 0;
+  csound->Free(csound, later->udoRates.nodes);
+  later->udoRates = (UDO_RATES){0};
 }
 
 /* build pool of floating const values  */

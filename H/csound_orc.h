@@ -95,7 +95,10 @@ ORCTOKEN *make_token(CSOUND *csound, char *s, void *);
 TREE* copy_node(CSOUND*, TREE*);
 
 /* Diagnostic only; called after execution-rate resolution. */
-void csound_orc_dump_templates(CSOUND *, ENGINE_STATE *);
+struct udo_rates;
+const OENTRY *entry_with_rate(const struct udo_rates *, OENTRY *, OENTRY *);
+void csound_orc_dump_templates(CSOUND *, ENGINE_STATE *,
+                               const struct udo_rates *);
 
 
 #endif

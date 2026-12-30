@@ -680,7 +680,7 @@ static void dump_name(CSOUND *csound, ORC_DUMP *dump, char *name)
     else csound->Message(csound, "%s", name);
 }
 
-static void dump_entry(CSOUND *csound, ORC_DUMP *dump, OENTRY *entry)
+static void dump_entry(CSOUND *csound, ORC_DUMP *dump, const OENTRY *entry)
 {
     dump->operations++;
     dump->init += entry->init != NULL;
@@ -806,7 +806,8 @@ static void dump_args(CSOUND *csound, ORC_DUMP *dump, ARGLST *args)
     csound->Message(csound, "]");
 }
 
-void csound_orc_dump_templates(CSOUND *csound, ENGINE_STATE *state)
+void csound_orc_dump_templates(CSOUND *csound, ENGINE_STATE *state,
+                               const struct udo_rates *rates)
 {
     if (!(csoundGetDebug(csound) & DEBUG_OPTIMIZER)) return;
     csound->Message(csound, "ORC-OPT templates phase=resolved\n");
@@ -824,7 +825,8 @@ void csound_orc_dump_templates(CSOUND *csound, ENGINE_STATE *state)
           csound->Message(csound, "\n");
           continue;
         }
-        dump_entry(csound, &dump, op->t.oentry);
+        OENTRY copy;
+        dump_entry(csound, &dump, entry_with_rate(rates, op->t.oentry, &copy));
         dump_args(csound, &dump, op->t.outlist);
         csound->Message(csound, " <- ");
         dump_args(csound, &dump, op->t.inlist);
