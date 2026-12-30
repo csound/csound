@@ -446,8 +446,9 @@ static void restore_perf_getters(CSOUND *csound, INSTRTXT *instrument) {
 /* Puts a compilation's UDOs into service. Until then nothing that the engine
    can reach refers to their bodies or shows their rates: a note may start on
    another thread while they compile, and another compilation may merge. */
-static void publish_udos(CSOUND *csound, ENGINE_STATE *engineState,
-                         const UDO_RATES *rates) {
+static int32_t publish_udos(CSOUND *csound, ENGINE_STATE *engineState,
+                            const UDO_RATES *rates) {
+  int32_t raised = 0;
   INSTRTXT *instrument;
 
   for (instrument = engineState->instxtanchor.nxtinstxt;
@@ -456,13 +457,14 @@ static void publish_udos(CSOUND *csound, ENGINE_STATE *engineState,
       instrument->opcode_info->ip = instrument;
   }
   for (size_t i = 0; i < rates->count; i++)
-    set_udo_perf(csound, rates->nodes[i].entry, rates->nodes[i].perf);
+    raised |= set_udo_perf(csound, rates->nodes[i].entry, rates->nodes[i].perf);
   /* A plan depends on the rates of the UDOs its body calls. */
   for (instrument = engineState->instxtanchor.nxtinstxt;
        instrument != NULL; instrument = instrument->nxtinstxt) {
     if (instrument->opcode_info != NULL)
       build_user_opcode_rewire_plan(csound, instrument->opcode_info);
   }
+  return raised;
 }
 
 /* Expression lowering sees provisional UDO callbacks. Once their rates are
@@ -2420,7 +2422,7 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   int32_t i, end = engineState->maxinsno;
   ENGINE_STATE *current_state = &csound->engineState;
   INSTRTXT *current;
-  long changes;
+  int32_t raised;
   int32_t tables = live_tables_lock(csound);
   cs_hash_table_merge(csound, current_state->constantsPool,
                       engineState->constantsPool);
@@ -2469,11 +2471,10 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   }
 
   {
-    changes = ATOMIC_GET(csound->udoPerfChanges);
     /* again: a UDO that these call may have been redefined by a merge since */
     UDO_RATES *rates = &((LATER_COMPILE *)engineState)->udoRates;
     classify_udo_rates(csound, engineState, rates);
-    publish_udos(csound, engineState, rates);
+    raised = publish_udos(csound, engineState, rates);
   }
 
   /* inserts after all instruments are merged so
@@ -2482,10 +2483,11 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   /* connect the ARGs prepare_templates() made before the merge */
   finish_templates(csound, engineState, current_state);
   /* The chain still contains just this merge's definitions. */
-  csound_publish_latest_udos(csound, engineState->instxtanchor.nxtinstxt);
+  raised |= csound_publish_latest_udos(csound,
+                                       engineState->instxtanchor.nxtinstxt);
   end = current_state->maxinsno;
   end = end < current_state->maxopcno ? current_state->maxopcno : end;
-  if (ATOMIC_GET(csound->udoPerfChanges) != changes) {
+  if (raised) {
     raise_udo_callers(csound);
     for (i = 0; i <= end; i++) {
       if (current_state->instrtxtp[i] != NULL)

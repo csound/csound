@@ -2215,18 +2215,19 @@ int32_t user_opcode_rebind_args(CSOUND *csound, UOPCODE *p) {
 
 */
 
-/* Settles whether calls of a UDO have a performance pass. An instance whose
-   call had none has to be linked again before it is reused. */
-void set_udo_perf(CSOUND *csound, OENTRY *entry, SUBR perf) {
+/* Settles whether calls of a UDO have a performance pass, and says whether they
+   got one. An instance that calls it has to be linked again before it is
+   reused. */
+int32_t set_udo_perf(CSOUND *csound, OENTRY *entry, SUBR perf) {
   SUBR old = entry_perf(entry);
-  if (old == perf) return;
+  if (old == perf) return 0;
 #ifdef HAVE_ATOMIC_BUILTIN
   __atomic_store_n(&entry->perf, perf, __ATOMIC_RELAXED);
 #else
   entry->perf = perf;
 #endif
-  if (old == NULL)
-    ATOMIC_INCR(csound->udoPerfChanges);
+  ATOMIC_INCR(csound->udoPerfChanges);
+  return old == NULL;
 }
 
 /* Registrations are in parse order. Only the bodies in this merge supersede
@@ -2235,7 +2236,8 @@ void set_udo_perf(CSOUND *csound, OENTRY *entry, SUBR perf) {
    body takes that body's rate too. One that has not been merged yet runs at
    both rates until it is. Callers compiled against an older entry call the
    new body too, so that one gets a performance pass if the body has any. */
-void csound_publish_latest_udos(CSOUND *csound, const INSTRTXT *body) {
+int32_t csound_publish_latest_udos(CSOUND *csound, const INSTRTXT *body) {
+  int32_t raised = 0;
   for (; body != NULL; body = body->nxtinstxt) {
     OPCODINFO *head = body->opcode_info;
     int32_t newer = 1;
@@ -2251,14 +2253,11 @@ void csound_publish_latest_udos(CSOUND *csound, const INSTRTXT *body) {
 #else
       cur->latest = head;
 #endif
-      if (cur->ip != NULL && (newer || entry_perf(head->oentry) != NULL)) {
-        /* notes that play go on performing the call */
-        if (entry_perf(head->oentry) == NULL && entry_perf(cur->oentry) != NULL)
-          ATOMIC_INCR(csound->udoPerfChanges);
-        set_udo_perf(csound, cur->oentry, entry_perf(head->oentry));
-      }
+      if (cur->ip != NULL && (newer || entry_perf(head->oentry) != NULL))
+        raised |= set_udo_perf(csound, cur->oentry, entry_perf(head->oentry));
     }
   }
+  return raised;
 }
 
 typedef struct {
