@@ -6,9 +6,8 @@ order. A vector of length 6 and a 2 × 3 matrix both hold six elements, but
 they take different indices.
 
 The **declared rank** is the number of bracket pairs in a declaration.
-The **runtime rank** describes the current value. The compiler can use the
-declared rank to choose an opcode. Indexing uses the runtime shape.
-These ranks can differ, even on the first line that creates the array.
+The **runtime rank** describes the current value. Indexing uses the runtime
+shape. The two ranks can differ as soon as the array takes a value.
 
 ## Arrays in an orchestra
 
@@ -86,20 +85,21 @@ count into `ARRAYDAT.dimensions` when it sets up the variable.
   reports a mismatch. Initializing `dst:i[] = init(2, 3)` first makes
   `dst = m` work. The [annotation tests](../tests/commandline/arrays/test_annotation_rank.csd)
   exercise direct copies for this reason.
-- **Overloads.** `resolve_opcode` first looks for an exact match of input
-  and output types. Failing that, `check_array_arg_in` and `check_array_arg`
-  skip the rank when checking element types. The [signature tests](../tests/c/opcode_signature_test.cpp)
-  cover this rule for both inputs and outputs.
 
-Here the compiler chooses an overload by the declared rank.
+## Choosing an overload
+
+[PR #3840][overloads] implements the [rule proposed in #3411][rule].
+The compiler distinguishes a scalar from an array and checks the element
+type and rate. It ignores rank for both input and output arrays, including
+when it infers the result of a nested call.
 
 ```csound
-opcode Which(x:i[]):i
-  xout 1
+opcode Which(x:k[]):i
+  xout 2
 endop
 
-opcode Which(x:i[][]):i
-  xout 2
+opcode Which(x:i[]):i
+  xout 1
 endop
 
 instr 1
@@ -109,10 +109,21 @@ instr 1
 endin
 ```
 
-This prints `overloads 1 and 2` even though both arrays have shape 2 × 3.
-A call with an `i[][][]` variable matches neither signature exactly.
-Then definition order can affect which overload runs. To choose by runtime
-rank, query the shape inside a single UDO.
+With this rule the example prints `overloads 1 and 1` in either definition
+order. Both arrays have i-rate elements. Csound can pass either array to
+the k-rate overload, but the i-rate overload needs no conversion.
+
+Before this change the compiler counted brackets when it looked for an
+exact match, then ignored them when it tried conversions. That gave
+`overloads 1 and 2` in the order above. Reversing the definitions gave
+`overloads 1 and 1`.
+
+Two UDOs with the same name cannot differ only in the rank of an input
+or output. For example, defining both `Which(x:i[]):i` and
+`Which(x:i[][]):i` gives a compile error. Use distinct names or check
+`lenarray(x, 0)` inside one UDO. Keep the original bracket count when
+you define a UDO after `declare` or replace its body during a performance.
+An exact lookup in the opcode registry still requires the full signature.
 
 ## Storage and indexing
 
@@ -238,6 +249,8 @@ separate questions.
 [reshape-nd]: https://github.com/csound/csound/commit/5c9e9cb685cbf6d282d8cc0f8e297809754c473d
 [parser]: https://github.com/csound/csound/pull/3420
 [issue]: https://github.com/csound/csound/issues/3411
+[rule]: https://github.com/csound/csound/issues/3411#issuecomment-8218798682
+[overloads]: https://github.com/csound/csound/pull/3840
 [policy]: https://github.com/csound/csound/issues/3411#issuecomment-6153287181
 [proposal]: https://github.com/csound/csound/pull/3421
 [separate]: https://github.com/csound/csound/pull/3421#issuecomment-6198912031
