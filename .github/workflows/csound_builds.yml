@@ -1,6 +1,10 @@
 name: csound_builds
 
 on:
+  # Scheduled and manual runs only request the Apple jobs.
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
   push:
     branches:
       - main
@@ -13,7 +17,7 @@ on:
 
 concurrency:
   # A retry of an older run must not cancel CI for a newer PR commit.
-  group: ${{ github.workflow }}-${{ github.run_attempt > 1 && format('rerun-{0}', github.run_id) || github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.run_attempt > 1 && format('rerun-{0}', github.run_id) || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -24,6 +28,10 @@ jobs:
       version: ${{ steps.package_version.outputs.version }}
       release_version: ${{ steps.package_version.outputs.release_version }}
       release: ${{ steps.check_pr.outputs.has_label }}
+      macos_tests: ${{ steps.apple.outputs.tests }}
+      changed_csds: ${{ steps.apple.outputs.csds }}
+      installer: ${{ steps.apple.outputs.installer }}
+      ios: ${{ steps.apple.outputs.ios }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
@@ -39,11 +47,24 @@ jobs:
           DRY_RUN: true
 
       - name: Check for release label
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
         id: check_pr
         uses: ./.github/actions/check-pr-label
         with:
           label: release
           github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check Apple job selection and retry rules
+        run: |
+          python3 tests/test_apple_ci.py
+          python3 tests/test_retry_macos_job.py
+
+      - name: Select Apple jobs
+        id: apple
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ steps.check_pr.outputs.has_label }}
+        run: python3 .github/scripts/apple-ci.py
 
       - name: Select package version
         id: package_version
@@ -72,6 +93,7 @@ jobs:
           diff -u platform/android/CsoundAndroid/jni/version.h "$RUNNER_TEMP/csound-version.h"
 
   linux_ubuntu_build:
+    if: &regular_build github.event_name == 'push' || github.event_name == 'pull_request'
     name: Linux/Ubuntu - build
     runs-on: ubuntu-latest
     outputs:
@@ -213,7 +235,7 @@ jobs:
 
   linux_build:
     name: Linux/Ubuntu build (apt-get)
-    if: always()
+    if: always() && (github.event_name == 'push' || github.event_name == 'pull_request')
     needs: [linux_ubuntu_build, linux_ubuntu_tests]
     runs-on: ubuntu-latest
     permissions:
@@ -245,6 +267,7 @@ jobs:
           key: ubuntu-test-timings-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
   linux_sanitizer_build:
+    if: *regular_build
     name: Linux ASan + UBSan - build
     runs-on: ubuntu-latest
     env:
@@ -324,7 +347,7 @@ jobs:
 
   linux_sanitizer:
     name: Linux/Ubuntu full tests (ASan + UBSan)
-    if: always()
+    if: always() && (github.event_name == 'push' || github.event_name == 'pull_request')
     needs: [linux_sanitizer_build, linux_sanitizer_tests]
     runs-on: ubuntu-latest
     permissions:
@@ -343,6 +366,7 @@ jobs:
           test-result: ${{ needs.linux_sanitizer_tests.result }}
 
   linux64_float_ubsan:
+    if: *regular_build
     name: 64-bit Linux / USE_FLOAT=${{ matrix.use_float }} (UBSan)
     strategy:
       fail-fast: false
@@ -405,6 +429,7 @@ jobs:
           --no-tests=error
 
   linux_build_vcpkg:
+    if: *regular_build
     name: Linux/Ubuntu build (vcpkg)
     runs-on: ubuntu-latest
     steps:
@@ -461,6 +486,7 @@ jobs:
   # Debian 13+, Fedora 40+, RHEL 10+ and newer distributions.
   # ---------------------------------------------------------------------------
   linux_portable_build:
+    if: *regular_build
     name: Linux – portable (ALSA + JACK + PipeWire + PortAudio + PortMidi)
     runs-on: ubuntu-24.04
     needs: update_version
@@ -928,8 +954,13 @@ jobs:
 
   iOS_build:
     name: Csound for iOS
-    runs-on: macos-latest
     needs: update_version
+    if: needs.update_version.outputs.ios == 'true'
+    runs-on: &apple_runner ${{ needs.update_version.outputs.release == 'true' && 'macos-latest' || 'macos-15' }}
+    # Share one packaging slot across PRs without replacing pending jobs.
+    concurrency: &apple_packages
+      group: apple-packages-${{ needs.update_version.outputs.release == 'true' && github.run_id || 'checks' }}
+      queue: max
     env:
       CSOUND_VERSION: ${{ needs.update_version.outputs.version }}
     steps:
@@ -956,12 +987,12 @@ jobs:
           ./build.sh
 
       - uses: actions/upload-artifact@v7.0.1
-        if: github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main'
         with:
           name: Csound-For-iOS-${{env.CSOUND_VERSION}}
           path: platform/ios/Csound-For-iOS
 
   ios_build_ioscross:
+    if: *regular_build
     name: iOS build (ioscross/vcpkg)
     runs-on: ubuntu-latest
     env:
@@ -1016,9 +1047,11 @@ jobs:
               cmake --build build/arm64 --config Release
             '
 
-  macos_build_brew_build:
-    name: macOS ASan - build
-    runs-on: macos-latest
+  macos_build_brew:
+    name: MacOS build (brew)
+    needs: update_version
+    if: needs.update_version.outputs.macos_tests != 'skip'
+    runs-on: macos-15
     steps:
       - name: Checkout source code
         uses: actions/checkout@v7.0.1
@@ -1057,135 +1090,51 @@ jobs:
           cmake --install "$RUNNER_TEMP/googletest-build"
 
       - name: Configure build
+        # A runner may also have another version of gtest in Homebrew's include path.
         run: >
           cmake -B build -DCUSTOM_CMAKE="./platform/osx/custom-osx.cmake"
+          -DCMAKE_CXX_FLAGS="-I$PWD/.ci/googletest/googletest/include"
           -DGTest_DIR="$RUNNER_TEMP/googletest/lib/cmake/GTest"
       - name: Build Csound
         run: cmake --build build --config Debug
 
-      - name: Publish test build
-        uses: ./.github/actions/publish-test-build
-        with:
-          build: build
-          name: macos-brew
-
-  macos_build_brew_tests:
-    # The retry workflow uses this name to identify runs with isolated retry concurrency.
-    name: macOS ASan - test shard ${{ matrix.part }} of 4
-    needs: macos_build_brew_build
-    runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - shard: 0
-            part: 1
-          - shard: 1
-            part: 2
-          - shard: 2
-            part: 3
-          - shard: 3
-            part: 4
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: ./.github/actions/native-test-deps
-      - uses: ./.github/actions/run-test-shard
-        with:
-          build: build
-          name: macos-brew
-          shard: ${{ matrix.shard }}
-
-  # A workflow_run retry cannot start until its file lands on the default branch.
-  # Recover unassigned test groups here so this PR can pass its own CI.
-  macos_build_brew_recovery_check:
-    name: macOS ASan - check unassigned groups
-    if: ${{ !cancelled() && needs.macos_build_brew_build.result == 'success' && needs.macos_build_brew_tests.result != 'success' }}
-    needs: [macos_build_brew_build, macos_build_brew_tests]
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      checks: read
-      contents: read
-    outputs:
-      shards: ${{ steps.select.outputs.shards }}
-      recoverable: ${{ steps.select.outputs.recoverable }}
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - name: Find groups GitHub could not schedule
-        id: select
-        shell: bash
+      - name: Plan native tests
         env:
-          GH_TOKEN: ${{ github.token }}
+          TEST_MODE: ${{ needs.update_version.outputs.macos_tests }}
+          CHANGED_CSDS: ${{ needs.update_version.outputs.changed_csds }}
         run: |
-          shards=$(gh api --paginate \
-            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
-            --jq '.jobs[] | @json' | python3 .github/scripts/recover-macos-shards.py)
-          echo "shards=$shards" >> "$GITHUB_OUTPUT"
-          if [[ "$shards" != '[]' ]]; then
-            echo 'recoverable=true' >> "$GITHUB_OUTPUT"
-            echo "Recovering test groups $shards on one macOS runner."
+          python3 tests/test_ci_test_shards.py
+          cmake --build build --target csdtest-harness-tests
+          args=()
+          if [[ "$TEST_MODE" == smoke ]]; then
+            printf '%s\n' "$CHANGED_CSDS" > "$RUNNER_TEMP/changed-csds.json"
+            args+=(--macos-smoke "$RUNNER_TEMP/changed-csds.json")
           fi
+          python3 .github/scripts/ci-test-shards.py plan --count 1 --build build \
+            --plan .ci-test-plans/macos-brew.json "${args[@]}"
 
-  macos_build_brew_recovered_tests:
-    name: macOS ASan - recover unassigned groups
-    if: ${{ !cancelled() && needs.macos_build_brew_recovery_check.outputs.recoverable == 'true' }}
-    needs: [macos_build_brew_build, macos_build_brew_recovery_check]
-    runs-on: macos-latest
-    steps:
-      - id: source
-        uses: actions/checkout@v7.0.1
-      - id: deps
-        uses: ./.github/actions/native-test-deps
-      - uses: ./.github/actions/run-test-shard
-        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.deps.outcome == 'success' && contains(fromJSON(needs.macos_build_brew_recovery_check.outputs.shards), 0) }}
-        with:
-          build: build
-          name: macos-brew
-          shard: 0
-      - uses: ./.github/actions/run-test-shard
-        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.deps.outcome == 'success' && contains(fromJSON(needs.macos_build_brew_recovery_check.outputs.shards), 1) }}
-        with:
-          build: build
-          name: macos-brew
-          shard: 1
-      - uses: ./.github/actions/run-test-shard
-        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.deps.outcome == 'success' && contains(fromJSON(needs.macos_build_brew_recovery_check.outputs.shards), 2) }}
-        with:
-          build: build
-          name: macos-brew
-          shard: 2
-      - uses: ./.github/actions/run-test-shard
-        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.deps.outcome == 'success' && contains(fromJSON(needs.macos_build_brew_recovery_check.outputs.shards), 3) }}
-        with:
-          build: build
-          name: macos-brew
-          shard: 3
+      - name: Run and audit native tests
+        run: |
+          python3 .github/scripts/ci-test-shards.py run --build build --shard 0 \
+            --plan .ci-test-plans/macos-brew.json --results .ci-test-results
+          python3 .github/scripts/ci-test-shards.py audit \
+            --plan .ci-test-plans/macos-brew.json --results .ci-test-results
 
-  macos_build_brew:
-    name: MacOS build (brew)
-    if: always()
-    needs: [macos_build_brew_build, macos_build_brew_tests, macos_build_brew_recovery_check, macos_build_brew_recovered_tests]
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - uses: actions/checkout@v7.0.1
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7.0.1
         with:
-          persist-credentials: false
-      - uses: ./.github/actions/audit-test-shards
-        with:
-          name: macos-brew
-          build-job: macOS ASan - build
-          build-result: ${{ needs.macos_build_brew_build.result }}
-          test-job-prefix: 'macOS ASan - '
-          test-result: ${{ (needs.macos_build_brew_tests.result == 'success' || (needs.macos_build_brew_recovery_check.outputs.recoverable == 'true' && needs.macos_build_brew_recovered_tests.result == 'success')) && 'success' || needs.macos_build_brew_tests.result }}
+          name: native-results-macos-brew
+          path: |
+            .ci-test-plans
+            .ci-test-results
+          include-hidden-files: true
+          retention-days: 7
 
-  bare_arm_brew:
-    name: ARM baremetal build (brew)
-    runs-on: macos-latest
+  bare_arm:
+    if: *regular_build
+    name: ARM bare metal build (Daisy)
+    runs-on: ubuntu-24.04
     needs: update_version
     env:
       CSOUND_VERSION: ${{ needs.update_version.outputs.version }}
@@ -1194,25 +1143,29 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 1
-          submodules: true
 
       - name: Set up build reuse
         uses: ./.github/actions/setup-build
 
-      - name: Install dependencies
-        run: |
-          brew update
-          brew install bison flex ninja
+      - name: Install build tools
+        uses: ./.github/actions/install-apt
+        with:
+          packages: bison flex ninja-build
 
-      - name: Install Arm GNU Toolchain (arm-none-eabi) without Homebrew cask
+      - name: Download Arm GNU Toolchain
+        id: arm-toolchain
+        uses: ./.github/actions/fetch-archive
+        with:
+          url: https://developer.arm.com/-/media/Files/downloads/gnu/15.2.rel1/binrel/arm-gnu-toolchain-15.2.rel1-x86_64-arm-none-eabi.tar.xz
+          sha256: 597893282ac8c6ab1a4073977f2362990184599643b4c5ee34870a8215783a16
+
+      - name: Install Arm GNU Toolchain
+        env:
+          ARCHIVE_PATH: ${{ steps.arm-toolchain.outputs.path }}
         run: |
-          set -euo pipefail
-          TOOLCHAIN_VER="15.2.rel1"
-          URL="https://developer.arm.com/-/media/Files/downloads/gnu/${TOOLCHAIN_VER}/binrel/arm-gnu-toolchain-${TOOLCHAIN_VER}-darwin-arm64-arm-none-eabi.tar.xz"
-          mkdir -p "$HOME/arm-toolchains"
-          curl -L "$URL" -o "$HOME/arm-toolchains/arm-none-eabi.tar.xz"
-          tar -xJf "$HOME/arm-toolchains/arm-none-eabi.tar.xz" -C "$HOME/arm-toolchains"
-          echo "$HOME/arm-toolchains/arm-gnu-toolchain-${TOOLCHAIN_VER}-darwin-arm64-arm-none-eabi/bin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/arm-toolchain"
+          tar -xJf "$ARCHIVE_PATH" --strip-components=1 -C "$RUNNER_TEMP/arm-toolchain"
+          echo "$RUNNER_TEMP/arm-toolchain/bin" >> "$GITHUB_PATH"
 
       - name: Configure build
         run: cmake -B build -DCMAKE_INSTALL_PREFIX="$PWD/platform/daisy" -DCUSTOM_CMAKE="$PWD/platform/daisy/Custom.cmake" -DCMAKE_TOOLCHAIN_FILE="$PWD/platform/daisy/crosscompile.cmake"
@@ -1226,6 +1179,8 @@ jobs:
           cp -r platform/daisy/DaisyCsoundExamples arm-cortex-m7
           cp -r platform/daisy/lib arm-cortex-m7
           cp -r platform/daisy/include arm-cortex-m7
+          test -s arm-cortex-m7/lib/libcsound.a
+          test -s arm-cortex-m7/include/csound/csound.h
 
       - name: Upload zip
         uses: actions/upload-artifact@v7.0.1
@@ -1234,6 +1189,7 @@ jobs:
           path: arm-cortex-m7
 
   esp32_float_csd_tests:
+    if: *regular_build
     name: ESP32 float CSD tests (Linux host)
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -1312,6 +1268,7 @@ jobs:
           if-no-files-found: warn
 
   bare_esp32:
+    if: *regular_build
     name: ESP32 ${{ matrix.chip }} build
     runs-on: ubuntu-latest
     needs: update_version
@@ -1380,8 +1337,10 @@ jobs:
 
   macos_build_installer:
     name: MacOS build (installer)
-    runs-on: macos-latest
     needs: update_version
+    if: needs.update_version.outputs.installer == 'true'
+    runs-on: *apple_runner
+    concurrency: *apple_packages
     env:
       CSOUND_VERSION: ${{ needs.update_version.outputs.version }}
       CSOUND_RELEASE_VERSION: ${{ needs.update_version.outputs.release_version }}
@@ -1733,7 +1692,7 @@ jobs:
 
   macos_build_vcpkg:
     name: MacOS build (vcpkg)
-    runs-on: macos-latest
+    runs-on: macos-15
     if: false
     steps:
       - name: Checkout source code
@@ -1769,7 +1728,7 @@ jobs:
 
   macos_build_vcpkg_arm64:
     name: MacOS build (vcpkg arm64)
-    runs-on: macos-latest
+    runs-on: macos-15
     if: false
     steps:
       - name: Checkout source code
@@ -1804,6 +1763,7 @@ jobs:
         run: cmake --build build --target csdtests
 
   macos_build_osxcross:
+    if: *regular_build
     name: MacOS build (osxcross/vcpkg)
     #if: github.ref == 'refs/heads/develop' || vars.ENABLE_CROSS_COMPILERS == 'true'
     runs-on: ubuntu-latest
@@ -1863,6 +1823,7 @@ jobs:
             '
 
   windows_build:
+    if: *regular_build
     name: Windows build (vcpkg)
     runs-on: windows-latest
     needs: update_version
@@ -1958,6 +1919,7 @@ jobs:
           if-no-files-found: error
 
   windows_build_arm64:
+    if: *regular_build
     name: Windows ARM64 build (vcpkg)
     runs-on: windows-11-arm
     needs: update_version
@@ -2060,6 +2022,7 @@ jobs:
           if-no-files-found: error
 
   windows_build_i386:
+    if: *regular_build
     name: Windows 32-bit build (vcpkg)
     runs-on: windows-latest
     needs: update_version
@@ -2154,6 +2117,7 @@ jobs:
           if-no-files-found: error
 
   windows_build_mingw:
+    if: *regular_build
     name: Windows build (mingw/vcpkg)
     #if: github.ref == 'refs/heads/develop' || vars.ENABLE_CROSS_COMPILERS == 'true'
     runs-on: ubuntu-22.04
@@ -2199,6 +2163,7 @@ jobs:
       #  run: cmake --build build --target csdtests
 
   windows_build_32bit:
+    if: *regular_build
     name: Windows 32-bit build (mingw/vcpkg)
     runs-on: ubuntu-22.04
     needs: update_version
@@ -2269,6 +2234,7 @@ jobs:
           if-no-files-found: warn
 
   android_build_vcpkg:
+    if: *regular_build
     name: Android build (vcpkg)
     runs-on: ubuntu-latest
     env:
@@ -2332,6 +2298,7 @@ jobs:
           done
 
   wasm_build:
+    if: *regular_build
     name: Wasm build (emscripten/vcpkg)
     runs-on: ubuntu-latest
     steps:
@@ -2371,15 +2338,15 @@ jobs:
       #  run: cmake --build build --target csdtests
 
   android-release:
+    if: *regular_build
     name: Csound for Android
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
     needs: update_version
     env:
       CSOUND_VERSION: ${{ needs.update_version.outputs.version }}
+      NDK_VERSION: 28.0.13004108
+      NDK_MODULE_PATH: ${{ github.workspace }}/platform/android/modules
     steps:
-      - name: Install dependencies
-        run: brew install swig bison flex
-
       - name: Checkout Source Code
         uses: actions/checkout@v7.0.1
         with:
@@ -2388,45 +2355,43 @@ jobs:
       - name: Set up build reuse
         uses: ./.github/actions/setup-build
 
-      - name: Download NDK
-        working-directory: platform/android
-        run: sh downloadNDK.sh
+      - name: Install build tools
+        uses: ./.github/actions/install-apt
+        with:
+          packages: swig bison flex
 
-      - name: Download Dependencies
+      - name: Install Android NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Download dependencies
+        working-directory: platform/android
+        run: sh -e downloadDependencies.sh
+
+      - name: Build CsoundAndroid
+        working-directory: platform/android/CsoundAndroid
+        run: sh build.sh
+
+      - name: Create and verify release package
         working-directory: platform/android
         run: |
-          export NDK_MODULE_PATH=$PWD/modules
-          sh downloadDependencies.sh
-
-      - name: build CsoundAndroid
-        working-directory: platform/android
-        run: |
-          export PATH="/opt/homebrew/opt/bison/bin:$PATH"
-          export NDK_MODULE_PATH=$PWD/modules
-          export ANDROID_NDK_ROOT="$PWD/AndroidNDK.app/Contents/NDK"
-          cd CsoundAndroid
-          sh build.sh
-
-      - name: Verify readline Android binding
-        working-directory: platform/android
-        run: |
-          grep -R -F 'ReadlinePushText' CsoundAndroid/src/csnd7 > /dev/null
-
-      - name: create release package
-        working-directory: platform/android
-        run: |
-          sh update.sh
-          sh release.sh
+          sh -e update.sh
+          sh -e release.sh
+          package="csound-android-$CSOUND_VERSION/CsoundForAndroid/CsoundAndroid/src/main"
+          grep -R -F 'ReadlinePushText' "$package/java/csnd7" > /dev/null
+          for abi in armeabi-v7a arm64-v8a x86 x86_64; do
+            test -s "$package/jniLibs/$abi/libcsoundandroid.so"
+          done
 
       - uses: actions/upload-artifact@v7.0.1
-        #if: github.ref == 'refs/heads/develop'
         with:
           name: CsoundForAndroid-${{env.CSOUND_VERSION}}
           path: platform/android/csound-android-${{env.CSOUND_VERSION}}
+          if-no-files-found: error
 
   publish_artifacts:
-    #
-    if: ${{ (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') && needs.update_version.outputs.release == 'true' }}
+    if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') && needs.update_version.outputs.release == 'true' }}
     name: Publish Artifacts
     runs-on: ubuntu-latest
     needs:
@@ -2435,10 +2400,11 @@ jobs:
         windows_build,
         windows_build_i386,
         windows_build_arm64,
+        macos_build_brew,
         macos_build_installer,
         iOS_build,
         android-release,
-        bare_arm_brew,
+        bare_arm,
         bare_esp32,
         linux_portable_build,
       ]

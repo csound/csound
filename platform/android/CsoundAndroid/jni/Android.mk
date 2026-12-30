@@ -221,7 +221,7 @@ $(CSOUND_SRC_ROOT)/Opcodes/grain.c \
 $(CSOUND_SRC_ROOT)/Opcodes/locsig.c         \
 $(CSOUND_SRC_ROOT)/Opcodes/lowpassr.c       \
 $(CSOUND_SRC_ROOT)/Opcodes/metro.c \
-$(CSOUND_SRC_ROOT)/Oops/midiops2.c       \
+$(CSOUND_SRC_ROOT)/OOps/midiops2.c       \
 $(CSOUND_SRC_ROOT)/Opcodes/midiops3.c       \
 $(CSOUND_SRC_ROOT)/Opcodes/newfils.c \
 $(CSOUND_SRC_ROOT)/Opcodes/nlfilt.c         \

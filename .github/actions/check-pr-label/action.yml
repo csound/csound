@@ -14,9 +14,6 @@ outputs:
 runs:
   using: "composite"
   steps:
-    - name: Checkout code
-      uses: actions/checkout@v7.0.1
-
     - name: Install dependencies
       shell: bash
       run: |

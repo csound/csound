@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Split native CI tests and check the results against the full test inventory."""
+"""Split native CI tests and check the results against the planned inventory."""
 
 import argparse
 from collections import Counter
+from fnmatch import fnmatchcase
 import json
 import math
 import os
@@ -15,6 +16,24 @@ import xml.etree.ElementTree as ET
 
 
 SOURCE = Path(__file__).resolve().parents[2]
+
+# Keep native Apple backends and shared tests that exercise the Mac build.
+MACOS_CTEST_PREFIXES = (
+    "CoreMidi", "CpuMeterTests", "Backends/DctTests", "Backends/FftBackendTests",
+    "Thread", "PerfThreads", "ParallelEvent", "Realtime", "Atomic", "ApiMessageQueue",
+    "EngineTests", "StartFailureTests", "Plugin", "LongPluginSearchPath",
+    "plugin_precision_compatibility", "IOTests", "Diskin2", "Soundin", "Sndfile",
+    "PortMidi", "RtAudio", "GlobalEnv", "AlignedAllocation", "CsdCompile",
+    "OrcCompile", "RmsTests", "float_conversion_fallback", "numeric_type_compatibility",
+)
+MACOS_CSDS = {
+    "fft_array_test.csd", "rfft_array_test.csd", "test_cross2_fft_state.csd",
+    "test_pffft_precision.csd", "test_csound_object_audio.csd", "test_csd_midifileb.csd",
+    "test_connect_gain.csd", "test_async_diskin2_crossfade.csd", "test_diskin2_nested_reuse.csd",
+    "test_fout_array_state.csd", "test_gen01.csd", "test_sliceview_multithread_realtime.csd",
+    "test_schedule.csd", "test_compilestr_at_sign.csd", "test_osc_server.csd",
+    "test_ftsave_text_roundtrip.csd",
+}
 
 
 def require_same(actual, expected, label):
@@ -51,7 +70,24 @@ def assign_groups(groups, weights, shards, suite):
         totals[index] += cost
 
 
-def partition(ctest, csd, count, timings=None):
+def macos_smoke(groups, csd, changed):
+    """Keep whole fixture groups, plus new and changed native CSD tests."""
+    groups = [group for group in groups
+              if any(name.startswith(MACOS_CTEST_PREFIXES) for name in group)]
+    # Backend 2 is vDSP. Linux also runs the other FFT and DCT backends.
+    for pattern in ("Backends/DctTests.*/2", "Backends/FftBackendTests.*/2",
+                    "CoreMidiInputTests.*", "CoreMidiOutputTests.*",
+                    "CoreMidiErrorTests.*", "CpuMeterTests.Mach*"):
+        if not any(fnmatchcase(name, pattern) for group in groups for name in group):
+            raise ValueError(f"No macOS tests matching {pattern}")
+    missing = MACOS_CSDS.difference(csd)
+    if missing:
+        raise ValueError(f"Missing native macOS smoke tests: {sorted(missing)}")
+    return groups, [name for name in csd if name in MACOS_CSDS
+                    or f"tests/commandline/{name}" in changed]
+
+
+def partition(ctest, csd, count, timings=None, macos_changes=None):
     """Assign every test once, keeping linked CTest fixtures on the same shard."""
     if count < 1:
         raise ValueError("Shard count must be positive")
@@ -71,6 +107,12 @@ def partition(ctest, csd, count, timings=None):
         linked = [group for group in groups if group & members]
         groups = [group for group in groups if not group & members]
         groups.append(set().union(*linked))
+    plan = {}
+    if macos_changes is not None:
+        # CTest indices refer to the full build, even for the short Mac run.
+        plan["inventory"] = {"ctest": sorted(names), "csd": sorted(csd)}
+        groups, csd = macos_smoke(groups, csd, macos_changes)
+        names = [name for group in groups for name in group]
     shards = [{"ctest": [], "csd": []} for _ in range(count)]
     timings = timings or {}
     assign_groups(groups, timings.get("ctest", {}), shards, "ctest")
@@ -78,7 +120,7 @@ def partition(ctest, csd, count, timings=None):
     for shard in shards:
         if not shard["ctest"] or not shard["csd"]:
             raise ValueError("Each shard must contain both CTest and CSD tests")
-    plan = {"ctest": sorted(names), "csd": sorted(csd), "shards": shards}
+    plan.update(ctest=sorted(names), csd=sorted(csd), shards=shards)
     validate_plan(plan)
     return plan
 
@@ -120,7 +162,15 @@ def make_plan(args):
     """Save test assignments with the build paths and source commit they need."""
     ctest, csd = inventory(args.build)
     timings = load_timings(Path(args.timings)) if args.timings else None
-    plan = partition(ctest, csd, args.count, timings)
+    changed = None
+    if args.macos_smoke is not None:
+        paths = json.loads(args.macos_smoke.read_text())
+        if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+            raise ValueError("Expected a JSON array of changed paths")
+        changed = set(paths)
+    plan = partition(ctest, csd, args.count, timings, changed)
+    print(f"Selected {len(plan['ctest'])}/{len(ctest)} CTest cases and "
+          f"{len(plan['csd'])}/{len(csd)} CSD tests.")
     # CTest files and linked libraries can hold absolute build paths. Fail
     # explicitly if another runner uses a different workspace or build path.
     plan["source"] = str(SOURCE)
@@ -153,8 +203,9 @@ def run_shard(args):
     if commit != plan["commit"]:
         raise ValueError("Build and test runners checked out different commits")
     ctest, csd = inventory(args.build)
-    require_same([test["name"] for test in ctest], plan["ctest"], "CTest inventory")
-    require_same(csd, plan["csd"], "CSD inventory")
+    expected = plan.get("inventory", plan)
+    require_same([test["name"] for test in ctest], expected["ctest"], "CTest inventory")
+    require_same(csd, expected["csd"], "CSD inventory")
     selected = plan["shards"][args.shard]
     results = args.results.resolve()
     results.mkdir(parents=True, exist_ok=True)
@@ -258,6 +309,8 @@ def main():
     plan.add_argument("--plan", required=True, type=Path)
     plan.add_argument("--count", type=int, default=4)
     plan.add_argument("--timings", help="JSON file of relative test costs")
+    plan.add_argument("--macos-smoke", type=Path, metavar="CHANGED_FILES",
+                      help="Add native CSDs from this JSON array of changed paths to the Mac subset")
     plan.set_defaults(function=make_plan)
     run = commands.add_parser("run")
     run.add_argument("--build", required=True, type=Path)

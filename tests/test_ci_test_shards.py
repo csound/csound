@@ -143,6 +143,46 @@ class ShardCoverageTests(unittest.TestCase):
                     self.audit(reports)
 
 
+class MacOSSmokeTests(unittest.TestCase):
+    def setUp(self):
+        self.ctest = [{"name": name} for name in (
+            "OtherTests.Slow", "Backends/DctTests.RoundTrip/0", "Backends/DctTests.RoundTrip/2",
+            "Backends/FftBackendTests.Scale/2", "CpuMeterTests.MachCounters",
+            "CoreMidiErrorTests.Client", "CoreMidiOutputTests.Send", "CoreMidiInputTests.Map",
+        )]
+        self.csd = sorted(shards.MACOS_CSDS) + ["arrays/new.csd", "untouched.csd"]
+
+    def test_selected_tests_keep_fixtures_and_full_inventory(self):
+        self.ctest += [
+            {"name": "setup", "properties": [{"name": "FIXTURES_SETUP", "value": ["plugin"]}]},
+            {"name": "PluginTests.Load",
+             "properties": [{"name": "FIXTURES_REQUIRED", "value": ["plugin"]}]},
+        ]
+        changed = {"tests/commandline/arrays/new.csd", "tests/commandline/test_gen01.csd",
+                   "tests/commandline/skipped.csd", "examples/untouched.csd"}
+        plan = shards.partition(self.ctest, self.csd, 1, macos_changes=changed)
+        self.assertCountEqual(plan["inventory"]["ctest"], [t["name"] for t in self.ctest])
+        self.assertCountEqual(plan["inventory"]["csd"], self.csd)
+        self.assertCountEqual(plan["shards"][0]["ctest"], [t["name"] for t in self.ctest[1:]])
+        self.assertCountEqual(plan["shards"][0]["csd"], self.csd[:-1])
+
+    def test_no_changes_still_selects_smoke_suite(self):
+        plan = shards.partition(self.ctest, self.csd, 1, macos_changes=set())
+        self.assertCountEqual(plan["csd"], shards.MACOS_CSDS)
+        self.assertNotIn("OtherTests.Slow", plan["ctest"])
+        full = shards.partition(self.ctest, self.csd, 1)
+        self.assertCountEqual(full["csd"], self.csd)
+        self.assertCountEqual(full["ctest"], [t["name"] for t in self.ctest])
+
+    def test_missing_apple_backend_or_csd_is_an_error(self):
+        for test in self.ctest[2:]:
+            with self.subTest(test=test["name"]), self.assertRaisesRegex(ValueError, "No macOS"):
+                shards.partition([t for t in self.ctest if t != test], self.csd, 1,
+                                 macos_changes=set())
+        with self.assertRaisesRegex(ValueError, "Missing native macOS"):
+            shards.partition(self.ctest, self.csd[1:], 1, macos_changes=set())
+
+
 class TimingTests(unittest.TestCase):
     def test_invalid_cost_entries_leave_other_costs_usable(self):
         with tempfile.TemporaryDirectory() as directory:
