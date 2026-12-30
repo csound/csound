@@ -2121,10 +2121,11 @@ static void varpool_merge(CSOUND *csound, ENGINE_STATE *current_state,
                       gVar->varName, gVar->varType->varTypeName);
     var = csoundFindVariableWithName(csound, current_state->varPool,
                                      gVar->varName);
-    if (gVar->varType == &CS_VAR_TYPE_INSTR && var != NULL &&
+    if (gVar->varType != &CS_VAR_TYPE_OPCODEREF && var != NULL &&
         var->varType == &CS_VAR_TYPE_OPCODEREF) {
-      /* An instrument shadows the OpcodeDef the parser created for the same
-         name. Add the InstrDef so the hash publishes it instead of the opcode. */
+      /* An instrument or a variable shadows the OpcodeDef a parser created for
+         the same name: this one, or another since. Add it so that the hash
+         publishes it instead of the opcode. */
       ARRAY_VAR_INIT varInit;
       varInit.dimensions = gVar->dimensions;
       varInit.type = gVar->subType;
@@ -2139,9 +2140,9 @@ static void varpool_merge(CSOUND *csound, ENGINE_STATE *current_state,
                         gVar->varName, gVar->varType->varTypeName);
       gVar = gVar->next;
     } else if (gVar->varType == &CS_VAR_TYPE_OPCODEREF && var != NULL &&
-               var->varType == &CS_VAR_TYPE_INSTR) {
+               var->varType != &CS_VAR_TYPE_OPCODEREF) {
       /* The parser's OpcodeDef is still in the linked list, but the hash now
-         holds the InstrDef created for an instrument with the same name.
+         holds an instrument or a variable with the same name.
          Publish the current definition instead of the stale OpcodeDef. */
       opcode_def_namespace_changed(csound, gVar->varName);
       if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
@@ -2202,7 +2203,7 @@ static int32_t globals_conflict(CSOUND *csound, const ENGINE_STATE *state,
        var = var->next) {
     const CS_VARIABLE *live = csoundFindVariableWithName(
       csound, csound->engineState.varPool, var->varName);
-    /* varpool_merge() has an instrument shadow an opcode */
+    /* varpool_merge() has the variable shadow an opcode */
     if (live == NULL || live->varType == &CS_VAR_TYPE_OPCODEREF ||
         var->varType == &CS_VAR_TYPE_OPCODEREF ||
         (live->varType == var->varType && live->subType == var->subType &&
