@@ -3192,6 +3192,15 @@ TEST(JitInline, VariablesFarFromTheStart) {
                   "a1 oscili 0.5, 330\nout Test(a1)", "i1 0.0005 0.02\n", "--sample-accurate"});
 }
 
+TEST(JitInline, VariablesBeyond16MiB) {
+    // one audio variable takes 4 MiB, and the state of the opcodes comes after them all
+    Program program{"opcode Far,a,a\n ain xin\n a1 = ain*0.5\n a2 = a1 + ain\n a3 = a2*a1\n a4 = a3 + a2\n"
+                    " k1 downsamp a4\n k2 limit k1, 0.1, 0.5\n kArr[] init 2\n kArr[1] = k2\n"
+                    " xout a4*kArr[1]\nendop\nopcode Test,a,a\n ain xin\n a1 Far ain\n xout a1\nendop\n",
+                    "a1 oscili 0.5, 330\nout Test(a1)", "i1 0 20\n", "--ksmps=524288", 524288, 2};
+    checkInlined(program);
+}
+
 TEST(JitInline, MoreValuesThanThereAreRegisters) {
     // each stage keeps values from its start to its end
     std::ostringstream stage;

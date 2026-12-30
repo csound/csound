@@ -327,7 +327,7 @@ static inline int32_t finish_code(CODE *out, size_t end, JIT_BYTES *code) {
     csound->Free(csound, out->code);
     return 0;
   }
-  *code = (JIT_BYTES){.instructions = (int32_t)out->count};
+  *code = (JIT_BYTES){.instructions = (int32_t)end};
   if (FRAMED)
     put_unwind(out, end, code);
   code->bytes = (uint8_t *)out->code;

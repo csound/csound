@@ -54,6 +54,11 @@ static void put_base(CODE *out, int32_t reg, int32_t number) {
 
 /* reg = from + offset, by way of reg */
 static void put_offset(CODE *out, int32_t reg, int32_t from, int32_t offset) {
+  while (offset >= 1 << 24) { /* two instructions reach no further */
+    put(out, A64_ADD_IMM_LSL12(reg, from, 4095));
+    from = reg;
+    offset -= 4095 << 12;
+  }
   if (offset >= 4096)
     put(out, A64_ADD_IMM_LSL12(reg, from, offset >> 12));
   if (offset % 4096 != 0 || offset == 0)
@@ -83,10 +88,8 @@ static void put_address(CODE *out, int32_t reg, const JIR_VALUE *value) {
   int32_t base = LOCALS - out->shift;
   if (value->base > 0) {
     put_base(out, reg, value->base);
-    if (value->offset >= 4096)
-      put(out, A64_ADD_IMM_LSL12(reg, reg, value->offset >> 12));
-    if (value->offset % 4096 != 0)
-      put(out, A64_ADD_IMM(reg, reg, value->offset % 4096));
+    if (value->offset != 0)
+      put_offset(out, reg, reg, value->offset);
   } else if (value->slot >= 0) {
     put_slot(out, reg, 0, value->slot);
   } else if (value->offset < 4096) {
@@ -839,7 +842,7 @@ static size_t put_code(CODE *out, const int32_t *pointers) {
   if (exits) { /* they meet with the status in SCRATCH_Z */
     int32_t frame = FRAME - out->shift;
     put(out, A64_MOVZ(SCRATCH_Z, JIT_DONE, 0));
-    put(out, A64_B(5));
+    put(out, A64_B(6)); /* past the store, as on x86-64 */
     out->labels[jit_error_exit(out->ir)] = out->count;
     put(out, A64_STR_W(0, frame, offsetof(JIT_FRAME, error)));
     out->labels[jit_failed_exit(out->ir)] = out->count;
