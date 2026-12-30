@@ -4457,6 +4457,8 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
       ip->p1.value = (cs_float) insno;
       continue;
     }
+    if (UNLIKELY(strcmp(ep->opname, "declare") == 0))
+      continue;                               /* it has no space of its own */
 
     if (UNLIKELY(odebug))
       csound->Message(csound, Str("op (%s) allocated at %p for instr %d nxt %p\n"),
