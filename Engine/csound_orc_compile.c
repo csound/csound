@@ -67,8 +67,7 @@ static int32_t named_instr_alloc(CSOUND *csound, char *s, INSTRTXT *ip, int32 in
                                  ENGINE_STATE *engineState, int32_t merge);
 
 cs_float initialise_io(CSOUND *csound);
-int32_t merge_state_enqueue(CSOUND *csound, ENGINE_STATE *e, TYPE_TABLE *t,
-                            OPDS *ids);
+int32_t merge_state_enqueue(CSOUND *csound, ENGINE_STATE *e, TYPE_TABLE *t);
 OENTRY* find_opcode(CSOUND*, char*);
 
 static int32_t udo_entry_is_init_control(CSOUND *csound,
@@ -471,11 +470,13 @@ static void verify_array_read_phases(CSOUND *csound,
 
 static char *strsav_string(CSOUND *csound, ENGINE_STATE *engineState,
                            char *key) {
+  int32_t state = live_tables_lock(csound); /* every compile adds to it */
   char *retVal =
     cs_hash_table_get_key(csound, csound->engineState.stringPool, key);
   if (retVal == NULL) {
     retVal = cs_hash_table_put_key(csound, engineState->stringPool, key);
   }
+  live_tables_unlock(csound, state);
   return retVal;
 }
 
@@ -814,7 +815,7 @@ static OPTXT *create_opcode(CSOUND *csound, TREE *root, INSTRTXT *ip,
     /* INITIAL SETUP */
     tp->oentry = (OENTRY *)root->markup;
     if (UNLIKELY(tp->oentry == NULL)) {
-      csound->synterrcnt++;
+      ++*orc_error_count();
       csound->Free(csound, optxt);
       return NULL;
     }
@@ -957,6 +958,7 @@ CS_VARIABLE *add_global_variable(CSOUND *csound, ENGINE_STATE *engineState,
 
 void *find_or_add_constant(CSOUND *csound, CS_HASH_TABLE *constantsPool,
                            const char *name, cs_float value) {
+  int32_t state = live_tables_lock(csound); /* it may be the live pool */
   void *retVal = cs_hash_table_get(csound, constantsPool, (char *)name);
   if (retVal == NULL) {
     CS_VAR_MEM *memValue = csound->Calloc(csound, sizeof(CS_VAR_MEM));
@@ -965,7 +967,16 @@ void *find_or_add_constant(CSOUND *csound, CS_HASH_TABLE *constantsPool,
     cs_hash_table_put(csound, constantsPool, (char *)name, memValue);
     retVal = cs_hash_table_get(csound, constantsPool, (char *)name);
   }
+  live_tables_unlock(csound, state);
   return retVal;
+}
+
+static void *find_live_constant(CSOUND *csound, const char *name) {
+  int32_t state = live_tables_lock(csound);
+  void *value = cs_hash_table_get(csound, csound->engineState.constantsPool,
+                                  (char *)name);
+  live_tables_unlock(csound, state);
+  return value;
 }
 
 /**
@@ -2010,6 +2021,14 @@ static void insert_opcodes(CSOUND *csound, OPCODINFO *opcodeInfo,
   }
 }
 
+/* The list only grows, at this end, as other threads parse. */
+static OPCODINFO *newest_udo(CSOUND *csound) {
+  int32_t state = live_tables_lock(csound);
+  OPCODINFO *info = csound->opcodeInfo;
+  live_tables_unlock(csound, state);
+  return info;
+}
+
 /**
  * Search a linked list of OPCODINFO for a UDO matching name and signature.
  * Prefers one from the caller's own parse: another thread may have parsed the
@@ -2215,8 +2234,10 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   int32_t i, end = engineState->maxinsno;
   ENGINE_STATE *current_state = &csound->engineState;
   INSTRTXT *current;
+  int32_t tables = live_tables_lock(csound);
   cs_hash_table_merge(csound, current_state->constantsPool,
                       engineState->constantsPool);
+  live_tables_unlock(csound, tables);
   varpool_merge(csound, current_state, engineState->varPool);
   /* An instr 0 replaced before it ran - a compilation's before the start -
      waits for the start, which runs every compilation's global code in
@@ -2343,6 +2364,8 @@ static void free_typetable(CSOUND *csound, TYPE_TABLE *typeTable) {
     cs_cons_free(csound, typeTable->retainedInstrs);
     typeTable->retainedInstrs = NULL;
   }
+  if (typeTable->foundInstrs != NULL)
+    csoundFreeParserVarPool(csound, typeTable->foundInstrs);
   cs_cons_free_complete(csound, typeTable->labelList);
   csound->Free(csound, typeTable);
 }
@@ -2432,7 +2455,8 @@ static void merge_engine_state(CSOUND *csound, ENGINE_STATE *engineState,
   free_typetable(csound, typetable);
 }
 
-static void run_merged_global_init(CSOUND *csound, OPDS *ids) {
+static void run_merged_global_init(CSOUND *csound) {
+  OPDS *ids = csound->ids; /* a note may be compiling this */
   /* run global i-time code, which before the start waits for it */
   if (csound->engineStatus & CS_STATE_COMP)
     init0(csound);
@@ -2443,7 +2467,7 @@ static void run_merged_global_init(CSOUND *csound, OPDS *ids) {
     and run global i-time code
 */
 void merge_state(CSOUND *csound, ENGINE_STATE *engineState,
-                 TYPE_TABLE *typetable, OPDS *ids) {
+                 TYPE_TABLE *typetable) {
   INIT_LANDING landing;
   int32_t landed = init_landing_push(csound, &landing);
   if (csound->init_pass_threadlock)
@@ -2454,7 +2478,7 @@ void merge_state(CSOUND *csound, ENGINE_STATE *engineState,
       (void)dag_publish_active_snapshot_locked(csound);
 #endif
     merge_engine_state(csound, engineState, typetable);
-    run_merged_global_init(csound, ids);
+    run_merged_global_init(csound);
   }
   if (csound->init_pass_threadlock)
     csoundUnlockMutex(csound->init_pass_threadlock);
@@ -2463,7 +2487,7 @@ void merge_state(CSOUND *csound, ENGINE_STATE *engineState,
 }
 
 void merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
-                          TYPE_TABLE *typetable, OPDS *ids) {
+                          TYPE_TABLE *typetable) {
   INIT_LANDING landing;
   int32_t landed;
   volatile int32_t allocLocked = 0;
@@ -2496,7 +2520,7 @@ void merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
     csoundSpinUnLock(&csound->alloc_spinlock);
     allocLocked = 0;
     /* Global i-time opcodes may acquire the allocation lock themselves. */
-    run_merged_global_init(csound, ids);
+    run_merged_global_init(csound);
   }
   if (csound->init_pass_threadlock)
     csoundUnlockMutex(csound->init_pass_threadlock);
@@ -2746,7 +2770,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
     newInstr0 = create_global_instrument(csound, current, engineState,
                                          typeTable->instr0LocalPool);
     insert_instrtxt(csound, newInstr0, 0, engineState, 1);
-    engineState->opcodeInfo = csound->opcodeInfo;
+    engineState->opcodeInfo = newest_udo(csound);
 
     prvinstxt = prvinstxt->nxtinstxt = newInstr0;
   }
@@ -2882,7 +2906,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       prvinstxt = prvinstxt->nxtinstxt = instrtxt;
       opname = current->left->value->lexeme;
       OPCODINFO *opinfo =
-        find_opcode_info(csound, csound->opcodeInfo, typeTable, opname,
+        find_opcode_info(csound, newest_udo(csound), typeTable, opname,
                          current->left->left->markup,
                          current->left->right->markup);
 
@@ -2926,16 +2950,15 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
   verify_array_read_phases(csound, engineState, rates);
   csound_orc_dump_templates(csound, engineState, rates);
 
-  if (UNLIKELY(csound->synterrcnt)) {
+  if (UNLIKELY(*orc_error_count())) {
     print_opcodedir_warning(csound);
     csound->Warning(csound, Str("%d syntax errors in orchestra.  "
                                 "compilation invalid\n"),
-                    csound->synterrcnt);
+                    *orc_error_count());
     goto invalid;
   }
 
   if (engineState != &csound->engineState) {
-    OPDS *ids = csound->ids;
     /* any compilation other than the first one */
     /* merge ENGINE_STATE */
     /* lock to ensure thread-safety */
@@ -2948,7 +2971,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       if (csound->oparms->realtime && csound->realtime_locks_initialized) {
         /* A synchronous background caller needs the same publication lock
            as the realtime init queue. Rendering only tries this spinlock. */
-        merge_state_realtime(csound, engineState, typeTable, ids);
+        merge_state_realtime(csound, engineState, typeTable);
       } else {
         /* now add the instruments with names, assigning them fake instr numbers */
         named_instr_assign_numbers(csound, engineState);
@@ -2957,7 +2980,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
           int32_t apiLanded = init_landing_push(csound, &apiLanding);
           csoundLockMutex(csound->API_lock);
           if (!apiLanded || setjmp(apiLanding.target) == 0) {
-            merge_state(csound, engineState, typeTable, ids);
+            merge_state(csound, engineState, typeTable);
           }
           csoundUnlockMutex(csound->API_lock);
           if (apiLanded)
@@ -2971,7 +2994,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       typeTable->retainedInstrs = NULL;
       prepare_templates(csound, engineState);
       if (UNLIKELY(merge_state_enqueue(csound, engineState,
-                                       typeTable, ids) != CSOUND_SUCCESS)) {
+                                       typeTable) != CSOUND_SUCCESS)) {
         typeTable->retainedStructs = retained;
         typeTable->retainedInstrs = retainedInstrs;
         csound->ErrorMsg(csound, "%s", Str("cannot merge compiled orchestra: "
@@ -3079,7 +3102,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
   return CSOUND_SUCCESS;
 
  invalid:
-  csound->synterrcnt = 0;
+  *orc_error_count() = 0;
   csound->Free(csound, firstRates.nodes);
   if (engineState != &csound->engineState) {
     discard_compile_state(csound, engineState);
@@ -3180,7 +3203,7 @@ int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async) {
     /* Never borrow the render caller's jump buffer. Only parser failures
        recover here; compilation disables the target before publishing state. */
     if (setjmp(context.target)) {
-      csound->synterrcnt = 0;
+      *orc_error_count() = 0;
       retVal = CSOUND_ERROR;
     } else {
       retVal = compile_orc(csound, str, async);
@@ -3501,8 +3524,7 @@ static void build_const_pool(CSOUND *csound, INSTRTXT *ip, char *s,
   /* must trap 0dbfs as name starts with a digit! */
   if ((c >= '1' && c <= '9') || c == '.' || c == '-' || c == '+' ||
       (c == '0' && strcmp(s, "0dbfs") != 0)) {
-    if (cs_hash_table_get(csound, csound->engineState.constantsPool, s) ==
-        NULL) {
+    if (find_live_constant(csound, s) == NULL) {
       find_or_add_constant(csound, engineState->constantsPool, s,
                            csoundStrtod(s, NULL));
     }
@@ -3511,7 +3533,9 @@ static void build_const_pool(CSOUND *csound, INSTRTXT *ip, char *s,
     if(csound->GetDebug(csound) & DEBUG_COMPILER)
       csound->Message(csound, "string const: %s\n", s);
     unquote_string(temp, s);
+    int32_t state = live_tables_lock(csound);
     cs_hash_table_put_key(csound, engineState->stringPool, temp);
+    live_tables_unlock(csound, state);
     csound->Free(csound, temp);
   }
 }
@@ -3597,11 +3621,8 @@ static void set_arg(CSOUND *csound, INSTRTXT *ip, ARG *arg, char *s,
     arg->type = ARG_CONSTANT;
     /* Always use the global constants pool to ensure constants persist
      * across instrument compilations and UDO instantiations */
-    arg->argPtr = cs_hash_table_get(csound, csound->engineState.constantsPool, s);
-    if (arg->argPtr == NULL) {
-      arg->argPtr = find_or_add_constant(csound, csound->engineState.constantsPool, s,
-                                         csoundStrtod(s, NULL));
-    }
+    arg->argPtr = find_or_add_constant(csound, csound->engineState.constantsPool, s,
+                                       csoundStrtod(s, NULL));
   } else if (c == '"') {
     size_t memSize = CS_VAR_TYPE_OFFSET + sizeof(STRINGDAT);
     CS_VAR_MEM *varMem = csound->Calloc(csound, memSize);
@@ -3640,7 +3661,7 @@ static void set_arg(CSOUND *csound, INSTRTXT *ip, ARG *arg, char *s,
     for (const char* p = t; *p; ++p) { if (*p < '0' || *p > '9') { allDigits = 0; break; } }
     if (allDigits) {
       arg->type = ARG_CONSTANT;
-      arg->argPtr = cs_hash_table_get(csound, csound->engineState.constantsPool, (char*)t);
+      arg->argPtr = find_live_constant(csound, t);
       if (arg->argPtr == NULL) {
         arg->argPtr = find_or_add_constant(csound, engineState->constantsPool, (char*)t,
                                            csoundStrtod((char*)t, NULL));
@@ -3709,7 +3730,7 @@ static int32_t set_local_arg(CSOUND *csound, INSTRTXT *ip, ARG *arg, char *name)
 }
 
 /* For diagnostics map file name or macro name to an index */
-uint8_t file_to_int(CSOUND *csound, const char *name) {
+static uint8_t file_to_int_locked(CSOUND *csound, const char *name) {
   uint8_t n = 0;
   char **filedir = csound->filedir;
   while (n < 254 && filedir[n] != NULL) { /* Do we have it already? */
@@ -3730,11 +3751,20 @@ uint8_t file_to_int(CSOUND *csound, const char *name) {
   return n;
 }
 
+uint8_t file_to_int(CSOUND *csound, const char *name) {
+  int32_t state = compile_tables_lock(csound);
+  uint8_t n = file_to_int_locked(csound, name);
+  compile_tables_unlock(csound, state);
+  return n;
+}
+
 static void debug_print(CSOUND *csound) {
   INSTRTXT *current;
+  int32_t state = live_tables_lock(csound);
   CONS_CELL *val = cs_hash_table_keys(csound, csound->engineState.stringPool);
   CONS_CELL *const_val =
     cs_hash_table_values(csound, csound->engineState.constantsPool);
+  live_tables_unlock(csound, state);
   CONS_CELL *valHead = val;
   CONS_CELL *constHead = const_val;
   int32_t count = 0;

@@ -45,6 +45,7 @@ typedef struct type_table {
     int32_t udoHasXout; /* and whether its body has an xout */
     CONS_CELL* retainedStructs; /* provisional CS_TYPE* entries retained by this tree */
     CONS_CELL* retainedInstrs; /* provisional named-instr entries retained by this tree */
+    CS_VAR_POOL* foundInstrs; /* its own variables for other trees' provisional instrs */
 } TYPE_TABLE;
 
 /* Parser nodes can be detached or share children during rewriting. Track
@@ -93,6 +94,21 @@ ORCTOKEN* make_int(CSOUND *,char *, void*);
 ORCTOKEN* make_num(CSOUND *,char *, void *);
 ORCTOKEN *make_token(CSOUND *csound, char *s, void *);
 TREE* copy_node(CSOUND*, TREE*);
+
+/* The errors found by the parse or compile that this thread is in. */
+int32_t *orc_error_count(void);
+
+/* A number for a generated name, once per instance. */
+static inline int32_t next_label(CSOUND *csound)
+{
+#if defined(MSVC)
+    return InterlockedExchangeAdd((volatile LONG *)&csound->genlabs, 1);
+#elif defined(HAVE_ATOMIC_BUILTIN)
+    return __atomic_fetch_add(&csound->genlabs, 1, __ATOMIC_RELAXED);
+#else
+    return csound->genlabs++;
+#endif
+}
 
 /* Diagnostic only; called after execution-rate resolution. */
 struct udo_rates;

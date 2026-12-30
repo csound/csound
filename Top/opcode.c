@@ -538,6 +538,69 @@ CS_VARIABLE *add_global_variable(CSOUND *csound, ENGINE_STATE *engineState,
                                  const CS_TYPE *type, char *name,
                                  const void *typeArg);
 
+/* Never unwind past a held lock on a WASI worker. */
+static int32_t hold_compile_jump(CSOUND *csound) {
+#ifdef CSOUND_WASI_REALTIME
+  CSOUND_WASI_COMPILE_JUMP *compile = csoundWasiCompileJumpContext(csound);
+  if (compile != NULL) {
+    int32_t state = compile->enabled;
+    compile->enabled = 0;
+    return state;
+  }
+#else
+  IGN(csound);
+#endif
+  return 0;
+}
+
+static void release_compile_jump(CSOUND *csound, int32_t state) {
+#ifdef CSOUND_WASI_REALTIME
+  CSOUND_WASI_COMPILE_JUMP *compile = csoundWasiCompileJumpContext(csound);
+  if (compile != NULL)
+    compile->enabled = state;
+#else
+  IGN(csound);
+  IGN(state);
+#endif
+}
+
+int32_t compile_tables_lock(CSOUND *csound) {
+  int32_t state = hold_compile_jump(csound);
+  void *mutex = opcode_registry_mutex(csound);
+  if (mutex != NULL)
+    csoundLockMutex(mutex);
+  return state;
+}
+
+void compile_tables_unlock(CSOUND *csound, int32_t state) {
+  void *mutex = opcode_registry_mutex(csound);
+  if (mutex != NULL)
+    csoundUnlockMutex(mutex);
+  release_compile_jump(csound, state);
+}
+
+static ORC_THREAD_LOCAL CSOUND *live_tables_holder;
+
+int32_t live_tables_lock(CSOUND *csound) {
+  int32_t state = hold_compile_jump(csound);
+  csoundSpinLock(&csound->spinlock1);
+  live_tables_holder = csound;
+  return state;
+}
+
+void live_tables_unlock(CSOUND *csound, int32_t state) {
+  live_tables_holder = NULL;
+  csoundSpinUnLock(&csound->spinlock1);
+  release_compile_jump(csound, state);
+}
+
+void live_tables_unwind(CSOUND *csound) {
+  if (live_tables_holder == csound) {
+    live_tables_holder = NULL;
+    csoundSpinUnLock(&csound->spinlock1);
+  }
+}
+
 int32_t with_opcode_registry_lock(CSOUND *csound,
                                   int32_t (*work)(CSOUND *, void *), void *data) {
   void *mutex = opcode_registry_mutex(csound);
@@ -578,9 +641,13 @@ void opcode_def_namespace_changed(CSOUND *csound, char *name) {
   if (*name == '_')
     name++;
   if (isalpha((unsigned char)*name) && name[1] != '\0' &&
-      check_name(name) == OK &&
-      cs_hash_table_get(csound, csound->opcodes, name) != NULL)
-    ATOMIC_INCR(csound->opcode_def_generation);
+      check_name(name) == OK) {
+    int32_t state = live_tables_lock(csound);
+    void *entries = cs_hash_table_get(csound, csound->opcodes, name);
+    live_tables_unlock(csound, state);
+    if (entries != NULL)
+      ATOMIC_INCR(csound->opcode_def_generation);
+  }
 }
 
 static void publish_opcode_entries(CSOUND *csound, const char *name,
@@ -624,7 +691,7 @@ int32_t add_opcode_def(CSOUND *csound, OENTRY *ep) {
     if (var != NULL && var->varType == type) {
       OPCODEREF *dest = (OPCODEREF *) &var->memBlock->value;
       if (dest->readonly) {
-        OENTRIES *entries = find_opcode_entries_locked(csound, name);
+        OENTRIES *entries = find_opcode_entries(csound, name);
         if (dest->entries == NULL || dest->entries->count != entries->count ||
             memcmp(dest->entries->entries, entries->entries,
                    entries->count * sizeof(OENTRY *)) != 0) {
@@ -689,7 +756,7 @@ static int32_t lookup_opcode_ref(CSOUND *csound, void *data) {
   ASSIGN *p = data;
   STRINGDAT *str = (STRINGDAT *) p->a;
   char *name = get_opcode_short_name(csound, str->data);
-  OENTRIES *entries = find_opcode_entries_locked(csound, name);
+  OENTRIES *entries = find_opcode_entries(csound, name);
   int32_t found = entries->count != 0;
   if (found)
     publish_opcode_entries(csound, name, (OPCODEREF *)p->r, entries);

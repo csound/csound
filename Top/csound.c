@@ -1170,6 +1170,7 @@ static int32_t set_output_wait(CSOUND *csound, int32_t waiting)
 void csoundLongJmp(CSOUND *csound, int32_t retval) {
   set_output_wait(csound, 0);
   score_read_unwind(csound);
+  live_tables_unwind(csound);
 #ifdef CSOUND_WASI_REALTIME
   CSOUND_WASI_COMPILE_JUMP *compile = csoundWasiCompileJumpContext(csound);
   if (compile != NULL && compile->enabled) {
@@ -1865,6 +1866,7 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
   entryCopy->opname = ep->opname;
   entryCopy->useropinfo = shared == NULL ? udo : NULL;
 
+  int32_t state = live_tables_lock(csound);
   if (head != NULL) {
     if (prepend) {
       /* Prepend new entry so redefinitions are found first */
@@ -1878,6 +1880,7 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
     head = cs_cons(csound, entryCopy, NULL);
     cs_hash_table_put(csound, csound->opcodes, shortName, head);
   }
+  live_tables_unlock(csound, state);
 
   ATOMIC_INCR(csound->opcode_def_generation);
   if (shortName != ep->opname) {
@@ -1898,8 +1901,10 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
     }
     OENTRY *entry = shared != NULL ? shared : entryCopy;
     udo->oentry = entry;
+    state = live_tables_lock(csound);
     udo->prv = csound->opcodeInfo;
     csound->opcodeInfo = udo;
+    live_tables_unlock(csound, state);
     /* UDO definitions are already visible while this parse is verified. */
     return add_opcode_def(csound, entry);
   }

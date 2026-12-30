@@ -63,14 +63,41 @@ extern "C" {
 #endif
 
 #ifdef __BUILDING_LIBCSOUND
+#if defined(_MSC_VER)
+#define ORC_THREAD_LOCAL __declspec(thread)
+#elif defined(BARE_METAL)
+#define ORC_THREAD_LOCAL
+#else
+#define ORC_THREAD_LOCAL _Thread_local
+#endif
+
 static inline void *opcode_registry_mutex(CSOUND *csound) {
   return csound->init_pass_threadlock != NULL ? csound->init_pass_threadlock
                                              : csound->API_lock;
 }
 
+/* The registry mutex again, around a short step on what parses and compiles
+   share: the macros, the file names, the types. A note that compiles holds it
+   already, so nothing longer may run under it and no other lock may come
+   between. In plain mode it is the one a performance holds for each block, so
+   a compile that asks for it waits long: only a few times in each, please.
+   Give the result of the first to the second. */
+int32_t compile_tables_lock(CSOUND *csound);
+void compile_tables_unlock(CSOUND *csound, int32_t state);
+
+/* Around one access to the opcode table or to csound->engineState's variable,
+   constant, or string pool. Compiles read these for every name, and add to the
+   last two, while a merge adds to them all. Take it last, and call nothing
+   under it but the table and the allocator: it does not nest. Whoever changes
+   the opcodes or the variables holds the registry mutex as well. */
+int32_t live_tables_lock(CSOUND *csound);
+void live_tables_unlock(CSOUND *csound, int32_t state);
+/* For csoundLongJmp(): an allocation may fail under the lock. */
+void live_tables_unwind(CSOUND *csound);
+
 int32_t with_opcode_registry_lock(CSOUND *csound,
                                  int32_t (*work)(CSOUND *, void *), void *data);
-OENTRIES *find_opcode_entries_locked(CSOUND *csound, char *shortName);
+OENTRIES *find_opcode_entries(CSOUND *csound, char *shortName);
 int32_t add_opcode_defs(CSOUND *csound);
 int32_t add_opcode_def(CSOUND *csound, OENTRY *entry);
 void opcode_def_namespace_changed(CSOUND *csound, char *name);

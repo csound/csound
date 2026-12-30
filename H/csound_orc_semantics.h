@@ -107,7 +107,8 @@ OENTRY* resolve_index_set_entry(CSOUND* csound, const CS_TYPE* type, const char*
                                 char** valueType);
 TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable);
 void stage_instr_variables(CSOUND *csound, TREE *astTree, TYPE_TABLE *typeTable);
-CS_VARIABLE *find_provisional_instr_var(CSOUND *csound, const char *name);
+CS_VARIABLE *find_provisional_instr_var(CSOUND *csound, TYPE_TABLE *typeTable,
+                                        const char *name);
 void retain_parsed_provisional_instrs(CSOUND *csound, TREE *astTree,
                                       TYPE_TABLE *typeTable);
 void release_provisional_instrs(CSOUND *csound, CONS_CELL **retainedInstrs);

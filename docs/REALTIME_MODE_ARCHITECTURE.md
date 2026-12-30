@@ -214,8 +214,21 @@ Until its merge, a compile must not change what notes can reach. The parser
 registers a UDO definition at once, but the merge alone sets its body
 (`OPCODINFO.ip`), its rate (`OENTRY.perf`), and its rewire plan, in
 `publish_udos()`. A definition with no body is not in service: calls go through
-`OPCODINFO.latest`, the newest merged one. The parser itself keeps state in
-`CSOUND`, so compiles from different host threads must take turns.
+`OPCODINFO.latest`, the newest merged one.
+
+Host threads may compile on one instance at the same time. Each parse keeps its
+text, its macros, and its error count to itself; the macros it defines or
+removes reach later parses when it is over. What they share has two locks:
+
+- `live_tables_lock()` guards one access to the opcode table or to the live
+  variable, constant, or string pool. It is a spinlock, taken last. Under it,
+  call only the table and the allocator.
+- `compile_tables_lock()` guards the few longer steps: macros, file names, and
+  struct types. It is the mutex that merges and note inits hold, and in plain
+  mode the one a performance holds for each block. Never hold it for a whole
+  compile, since the performing thread would wait. Do not take it for each
+  name either, since a compile beside a busy performance would then wait for
+  most of a second.
 
 The init worker takes `init_pass_threadlock` before `alloc_spinlock` where
 both are needed. It releases the allocation lock around user init code,

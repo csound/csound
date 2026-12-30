@@ -32,6 +32,7 @@
 #include "aops.h"
 #include "entry.h"
 #include "opcode.h"
+#include "csound_data_structures_internal.h"
 
 static int find_struct_member_entry(CONS_CELL* members, const char* memberName,
                                     CS_VARIABLE** outMember) {
@@ -660,11 +661,13 @@ static void prune_varpool_by_type(CSOUND *csound, CS_VAR_POOL *pool,
       *link = v->next;
       if (pool->table != NULL && v->varName != NULL &&
           cs_hash_table_get(csound, pool->table, v->varName) == v) {
-        char *key = cs_hash_table_get_key(csound, pool->table, v->varName);
-        cs_hash_table_remove(csound, pool->table, v->varName);
-        if (pool == csound->engineState.varPool)
+        if (pool == csound->engineState.varPool) {
+          int32_t state = live_tables_lock(csound);
+          cs_hash_table_remove_owned(csound, pool->table, v->varName);
+          live_tables_unlock(csound, state);
           opcode_def_namespace_changed(csound, v->varName);
-        csound->Free(csound, key);
+        }
+        else cs_hash_table_remove_owned(csound, pool->table, v->varName);
       }
       if (v->memBlock != NULL) {
         if (v->varType != NULL && v->varType->freeVariableMemory != NULL) {
@@ -711,8 +714,10 @@ static void unregister_struct_opcodes(CSOUND *csound, const CS_TYPE *type) {
   if (nameLen < 3) {
     return;
   }
+  int32_t state = live_tables_lock(csound);
   origHead = cs_hash_table_get(csound, csound->opcodes, (char *)"init");
   if (origHead == NULL) {
+    live_tables_unlock(csound, state);
     return;
   }
   head = origHead;
@@ -753,6 +758,7 @@ static void unregister_struct_opcodes(CSOUND *csound, const CS_TYPE *type) {
       cs_hash_table_put(csound, csound->opcodes, (char *)"init", head);
     }
   }
+  live_tables_unlock(csound, state);
 }
 
 typedef struct provisional_struct_entry {
@@ -1029,7 +1035,7 @@ void rollback_struct_definitions(CSOUND *csound, CONS_CELL **newTypes) {
                             newTypes);
 }
 
-void retain_parsed_provisional_structs(CSOUND *csound, TREE *astTree,
+static void retain_parsed_provisional_structs_locked(CSOUND *csound, TREE *astTree,
                                        TYPE_TABLE *typeTable,
                                        CONS_CELL **newTypes) {
   PROVISIONAL_STRUCT_ENTRY *stackEntries[64];
@@ -1161,6 +1167,16 @@ void retain_parsed_provisional_structs(CSOUND *csound, TREE *astTree,
   }
 }
 
+void retain_parsed_provisional_structs(CSOUND *csound, TREE *astTree,
+                                       TYPE_TABLE *typeTable,
+                                       CONS_CELL **newTypes) {
+  if (csound == NULL)
+    return;
+  int32_t state = compile_tables_lock(csound);
+  retain_parsed_provisional_structs_locked(csound, astTree, typeTable, newTypes);
+  compile_tables_unlock(csound, state);
+}
+
 static void commit_single_provisional_type(CSOUND *csound, const CS_TYPE *type) {
   PROVISIONAL_STRUCT_ENTRY **link;
   int32_t removed = 0;
@@ -1190,7 +1206,7 @@ static void commit_single_provisional_type(CSOUND *csound, const CS_TYPE *type) 
   }
 }
 
-void commit_provisional_structs(CSOUND *csound, CONS_CELL **retainedTypes) {
+static void commit_provisional_structs_locked(CSOUND *csound, CONS_CELL **retainedTypes) {
   if (retainedTypes == NULL || *retainedTypes == NULL) {
     return;
   }
@@ -1203,7 +1219,15 @@ void commit_provisional_structs(CSOUND *csound, CONS_CELL **retainedTypes) {
   *retainedTypes = NULL;
 }
 
-void release_provisional_structs(CSOUND *csound, CONS_CELL **retainedTypes) {
+void commit_provisional_structs(CSOUND *csound, CONS_CELL **retainedTypes) {
+  if (csound == NULL)
+    return;
+  int32_t state = compile_tables_lock(csound);
+  commit_provisional_structs_locked(csound, retainedTypes);
+  compile_tables_unlock(csound, state);
+}
+
+static void release_provisional_structs_locked(CSOUND *csound, CONS_CELL **retainedTypes) {
   CONS_CELL *deadTypes = NULL;
   if (csound == NULL || retainedTypes == NULL || *retainedTypes == NULL) {
     return;
@@ -1230,6 +1254,14 @@ void release_provisional_structs(CSOUND *csound, CONS_CELL **retainedTypes) {
   if (deadTypes != NULL) {
     rollback_struct_definitions(csound, &deadTypes);
   }
+}
+
+void release_provisional_structs(CSOUND *csound, CONS_CELL **retainedTypes) {
+  if (csound == NULL)
+    return;
+  int32_t state = compile_tables_lock(csound);
+  release_provisional_structs_locked(csound, retainedTypes);
+  compile_tables_unlock(csound, state);
 }
 
 // Phase 1: Register struct name as placeholder type (for recursive references)

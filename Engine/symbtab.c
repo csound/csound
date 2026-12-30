@@ -322,10 +322,17 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
         if (mutex != NULL)
           csoundLockMutex(mutex);
         if (declInfo != NULL) {
-          csound->Free(csound, opc->intypes);
-          csound->Free(csound, opc->outypes);
-          opc->intypes = parsedEntry.intypes;
-          opc->outypes = parsedEntry.outypes;
+          /* Keep equal strings: another compile may be reading them. */
+          if (strcmp(opc->intypes, parsedEntry.intypes) == 0 &&
+              strcmp(opc->outypes, parsedEntry.outypes) == 0) {
+            csound->Free(csound, parsedEntry.intypes);
+            csound->Free(csound, parsedEntry.outypes);
+          } else {
+            csound->Free(csound, opc->intypes);
+            csound->Free(csound, opc->outypes);
+            opc->intypes = parsedEntry.intypes;
+            opc->outypes = parsedEntry.outypes;
+          }
           opc->dsblksiz = parsedEntry.dsblksiz;
           declInfo->newStyle = newStyle;
           declInfo->typeTable = typeTable;
@@ -416,6 +423,14 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
     return 0;
 }
 
+/* A parse and its compile stay on one thread, and count the errors they find
+   from zero. */
+int32_t *orc_error_count(void)
+{
+    static ORC_THREAD_LOCAL int32_t errors;
+    return &errors;
+}
+
 void synterr(CSOUND *csound, const char *s, ...)
 {
     va_list args;
@@ -434,5 +449,5 @@ void synterr(CSOUND *csound, const char *s, ...)
     va_end(args_copy);
 #endif
     va_end(args);
-    csound->synterrcnt++;
+    ++*orc_error_count();
 }

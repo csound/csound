@@ -33,7 +33,7 @@
 int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async);
 int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async);
 void merge_state(CSOUND *csound, ENGINE_STATE *engineState,
-                 TYPE_TABLE* typetable, OPDS *ids);
+                 TYPE_TABLE* typetable);
 void xturnoff_instance(CSOUND *csound, cs_float instr, int32_t insno, INSDS *ip,
                   int32_t mode, int32_t allow_release);
 void csoundInputMessage(CSOUND *csound, const char *message);
@@ -221,14 +221,11 @@ void message_dequeue(CSOUND *csound) {
         {
           ENGINE_STATE *e;
           TYPE_TABLE *t;
-          OPDS *ids;
           memcpy(&e, msg->args, sizeof(ENGINE_STATE *));
           memcpy(&t, msg->args + ARG_ALIGN,
                  sizeof(TYPE_TABLE *));
-          memcpy(&ids, msg->args + 2*ARG_ALIGN,
-                 sizeof(OPDS *));
           named_instr_assign_numbers(csound, e);
-          merge_state(csound, e, t, ids);
+          merge_state(csound, e, t);
         }
         break;
       case KILL_INSTANCE:
@@ -358,23 +355,21 @@ static int32_t kill_instance_enqueue(CSOUND *csound, cs_float instr, int32_t ins
    csound_compile_tree() in csound_orc_compile.c
 */
 int32_t merge_state_enqueue(CSOUND *csound, ENGINE_STATE *e,
-                            TYPE_TABLE *t, OPDS *ids) {
+                            TYPE_TABLE *t) {
   /* The queue keeps ownership through shutdown; its admission check must
      reject stopped work instead of sending it to the audio-side API queue. */
   if (csound->oparms->realtime && csound->alloc_queue != NULL) {
     ALLOC_DATA data = { 0 };
     data.engine_state = e;
     data.type_table = t;
-    data.ids = ids;
     data.type = ALLOC_DATA_MERGE_STATE;
     return alloc_queue_enqueue(csound, &data);
   }
 
-  const int32_t argsize = ARG_ALIGN*3;
-  char args[ARG_ALIGN*3] = { 0 };
+  const int32_t argsize = ARG_ALIGN*2;
+  char args[ARG_ALIGN*2] = { 0 };
   memcpy(args, &e, sizeof(ENGINE_STATE *));
   memcpy(args+ARG_ALIGN, &t, sizeof(TYPE_TABLE *));
-  memcpy(args+2*ARG_ALIGN, &ids, sizeof(OPDS *));
   return message_enqueue(csound, MERGE_STATE, args, argsize);
 }
 

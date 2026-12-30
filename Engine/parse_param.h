@@ -32,12 +32,18 @@ typedef struct pre_parm_s {
     struct CSOUND_  *csound;
     void            *yyscanner;
     SCANNER_BUFFERS buffers;
-  //MACRO           *macros;
+    CORFIL          *source;    /* the text to preprocess */
+    CORFIL          *expanded;  /* and the result */
+    /* This parse's macros: a copy of csound->orc_macros under its own. What
+       it defines and undefines reaches the others when it is over. */
+    MACRO           *macros;
+    MACRO           *inherited; /* the first of the copies in it */
+    CONS_CELL       *undefined; /* names of copies it took out */
     MACRON          *alt_stack; //[MAX_INCLUDE_DEPTH];
     unsigned int macro_stack_ptr;
     unsigned int macro_stack_size;
     IFDEFSTACK      *ifdefStack;
-    MACRO           *pending_macro; /* definition not yet linked to orc_macros */
+    MACRO           *pending_macro; /* definition not yet linked to macros */
     char            *macro_name_buffer; /* temporary argument-name storage */
     MACRO           *pending_arguments; /* argument group not yet stacked */
     int32_t         pending_argument_count;
@@ -56,6 +62,7 @@ typedef struct pre_parm_s {
 
 typedef struct parse_parm_s {
     void            *yyscanner;
+    CORFIL          *expanded;  /* what the preprocessor made */
     uint64_t        locn;
     char            *xstrbuff;
     int             xstrptr,xstrmax;
@@ -72,7 +79,8 @@ typedef struct parse_parm_s {
     int             xsubstr;    /* count for substr */
 } PARSE_PARM;
 
-void    csound_pre_free_macro_args(CSOUND*, MACRO*, int32_t);
+void    csound_pre_free_macro_args(CSOUND*, MACRO**, MACRO*, int32_t);
+int32_t *orc_error_count(void);
 void    cs_init_math_constants_macros(CSOUND*);
 void    cs_init_omacros(CSOUND*, NAMES*);
 

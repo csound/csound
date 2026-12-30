@@ -23,6 +23,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "csound_type_system.h"
+#include "opcode.h"
 #include "csound_standard_types.h"
 #include "csound_orc_semantics.h"
 #include "csound_orc_structs.h"
@@ -267,7 +268,14 @@ CS_VARIABLE* csoundFindVariableWithName(CSOUND* csound, CS_VAR_POOL* pool,
       return NULL;
     }
 
-    CS_VARIABLE* returnValue = cs_hash_table_get(csound, pool->table, (char*)name);
+    CS_VARIABLE* returnValue;
+    if (pool == csound->engineState.varPool) {
+      /* a merge or another compile may be adding to the live pool */
+      int32_t state = live_tables_lock(csound);
+      returnValue = cs_hash_table_get(csound, pool->table, (char*)name);
+      live_tables_unlock(csound, state);
+    }
+    else returnValue = cs_hash_table_get(csound, pool->table, (char*)name);
 
     if (returnValue == NULL && pool->parent != NULL) {
       returnValue = csoundFindVariableWithName(csound, pool->parent, name);
@@ -300,7 +308,12 @@ int32_t csoundAddVariable(CSOUND* csound, CS_VAR_POOL* pool, CS_VARIABLE* var) {
       pool->tail->next = var;
       pool->tail = var;
     }
-    cs_hash_table_put(csound, pool->table, var->varName, var);
+    if (pool == csound->engineState.varPool) {
+      int32_t state = live_tables_lock(csound);
+      cs_hash_table_put(csound, pool->table, var->varName, var);
+      live_tables_unlock(csound, state);
+    }
+    else cs_hash_table_put(csound, pool->table, var->varName, var);
     var->memBlockIndex = (pool->poolSize / sizeof(cs_float)) +
       ((pool->varCount + 1) * (CS_FLOAT_ALIGN(CS_VAR_TYPE_OFFSET) / sizeof(cs_float)));
     pool->poolSize += VAR_POOL_ALIGN(var->memBlockSize);

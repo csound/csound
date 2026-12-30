@@ -238,7 +238,7 @@ CS_VARIABLE* find_var_from_pools(CSOUND* csound, const char* varName,
                                      varBaseName);
   // plus uncommitted named instruments retained by earlier parsed ASTs
   if(var == NULL)
-    var = find_provisional_instr_var(csound, varBaseName);
+    var = find_provisional_instr_var(csound, typeTable, varBaseName);
 
   return var;
 }
@@ -1118,7 +1118,8 @@ static char* get_arg_type2_impl(CSOUND* csound, TREE* tree, TYPE_TABLE* typeTabl
         // found it, return type.
         return csoundStrdup(csound, var->varType->varTypeName);
     }
-    if ((var = find_provisional_instr_var(csound, tree->value->lexeme)) != NULL) {
+    if ((var = find_provisional_instr_var(csound, typeTable,
+                                          tree->value->lexeme)) != NULL) {
       return csoundStrdup(csound, var->varType->varTypeName);
     }
 
@@ -1242,9 +1243,10 @@ OENTRY* find_opcode(CSOUND *csound, char *opname)
 
   shortName = get_opcode_short_name(csound, opname);
 
+  int32_t state = live_tables_lock(csound);
   head = cs_hash_table_get(csound, csound->opcodes, shortName);
-
   retVal = (head != NULL) ? head->value : NULL;
+  live_tables_unlock(csound, state);
   if (shortName != opname) csound->Free(csound, shortName);
 
   return retVal;
@@ -1260,12 +1262,15 @@ static OENTRIES* get_entries(CSOUND* csound, int32_t count)
   return x;
 }
 
-OENTRIES *find_opcode_entries_locked(CSOUND *csound, char *shortName)
+OENTRIES *find_opcode_entries(CSOUND *csound, char *shortName)
 {
+  /* a merge, or another parse's UDO, may be adding to the same list */
+  int32_t state = live_tables_lock(csound);
   CONS_CELL *head = cs_hash_table_get(csound, csound->opcodes, shortName);
   OENTRIES *entries = get_entries(csound, cs_cons_length(head));
   for (int32_t i = 0; head != NULL; i++, head = head->next)
     entries->entries[i] = head->value;
+  live_tables_unlock(csound, state);
   return entries;
 }
 
@@ -1276,10 +1281,6 @@ OENTRIES* find_opcode2(CSOUND* csound, char* opname)
 {
   char *shortName;
   OENTRIES* retVal;
-#ifdef CSOUND_WASI_REALTIME
-  CSOUND_WASI_COMPILE_JUMP *compile = csoundWasiCompileJumpContext(csound);
-  int32_t canRecover = compile != NULL ? compile->enabled : 0;
-#endif
 
   if (UNLIKELY(opname == NULL)) {
     return NULL;
@@ -1287,23 +1288,7 @@ OENTRIES* find_opcode2(CSOUND* csound, char* opname)
 
   shortName = get_opcode_short_name(csound, opname);
 
-  /* Lock to protect hash table read during concurrent compilations */
-#ifdef CSOUND_WASI_REALTIME
-  /* Allocation failure must not unwind past a held recursive mutex. */
-  if (compile != NULL)
-    compile->enabled = 0;
-#endif
-  if (csound->init_pass_threadlock)
-    csoundLockMutex(csound->init_pass_threadlock);
-
-  retVal = find_opcode_entries_locked(csound, shortName);
-
-  if (csound->init_pass_threadlock)
-    csoundUnlockMutex(csound->init_pass_threadlock);
-#ifdef CSOUND_WASI_REALTIME
-  if (compile != NULL)
-    compile->enabled = canRecover;
-#endif
+  retVal = find_opcode_entries(csound, shortName);
 
   if (shortName != opname) {
     csound->Free(csound, shortName);
@@ -2460,10 +2445,10 @@ static char *build_arg_type_string(CSOUND *csound, TREE *tree,
         return NULL;
       }
     } else {
-      int32_t prevErrCnt = csound->synterrcnt;
+      int32_t prevErrCnt = *orc_error_count();
       char *rawType = get_arg_type2(csound, current, typeTable);
       if (rawType == NULL) {
-        if (csound->synterrcnt == prevErrCnt) {
+        if (*orc_error_count() == prevErrCnt) {
           synterr(csound, Str("Could not parse type for argument\n"));
         }
         free_arg_type_parts(csound, parts, index);
@@ -2669,7 +2654,9 @@ static void remove_var_binding(CSOUND *csound, CS_VAR_POOL *pool, char *name) {
   void *mutex = opcode_registry_mutex(csound);
   if (mutex != NULL)
     csoundLockMutex(mutex);
+  int32_t state = live_tables_lock(csound);
   cs_hash_table_remove_owned(csound, pool->table, name);
+  live_tables_unlock(csound, state);
   opcode_def_namespace_changed(csound, name);
   if (mutex != NULL)
     csoundUnlockMutex(mutex);
@@ -2928,7 +2915,7 @@ int32_t add_arg(CSOUND* csound, char* varName, char* annotation,
 	var = csoundFindVariableWithName(csound, csound->engineState.varPool,
 	                                  varName);
       if(var == NULL)
-        var = find_provisional_instr_var(csound, varName);
+        var = find_provisional_instr_var(csound, typeTable, varName);
       // we are only concerned with opcoderef and instr vars
       // added by the compiler as global read-only, internally
       if(var && (var->varType == &CS_VAR_TYPE_OPCODEREF ||
@@ -3194,12 +3181,7 @@ static int32_t can_use_legacy_output_call(CSOUND *csound, const TREE *outputs,
                                           const TREE *opcode)
 {
   /* The grammar marks only bare identifiers followed by a separator. */
-  if (csound->init_pass_threadlock)
-    csoundLockMutex(csound->init_pass_threadlock);
-  int32_t known = find_opcode(csound, opcode->value->lexeme) != NULL;
-  if (csound->init_pass_threadlock)
-    csoundUnlockMutex(csound->init_pass_threadlock);
-  if (!known)
+  if (find_opcode(csound, opcode->value->lexeme) == NULL)
     return 0;
 
   /* Multiple outputs cannot represent a Csound 7 no-output call. */
@@ -5022,6 +5004,8 @@ void csoundDeleteTree(CSOUND *csound, TREE *tree)
       release_provisional_instrs(csound, &types->retainedInstrs);
       csoundFreeParserVarPool(csound, types->globalPool);
       csoundFreeParserVarPool(csound, types->instr0LocalPool);
+      if (types->foundInstrs != NULL)
+        csoundFreeParserVarPool(csound, types->foundInstrs);
       cs_cons_free_complete(csound, types->labelList);
       csound->Free(csound, types);
     }
@@ -5314,24 +5298,43 @@ void handle_optional_args(CSOUND *csound, TREE *l)
 }
 
 
+/* A named instrument of a tree that is parsed but not yet compiled. The list is
+   under live_tables_lock(): each name a parse does not know is looked up. */
 typedef struct provisional_instr_entry {
   char *name;
-  CS_VARIABLE *var;
   int32_t refCount;
   struct provisional_instr_entry *next;
 } PROVISIONAL_INSTR_ENTRY;
 
-CS_VARIABLE *find_provisional_instr_var(CSOUND *csound, const char *name) {
-  PROVISIONAL_INSTR_ENTRY *entry;
-  if (csound == NULL || name == NULL) {
+static PROVISIONAL_INSTR_ENTRY *find_provisional_instr(CSOUND *csound,
+                                                       const char *name) {
+  PROVISIONAL_INSTR_ENTRY *entry = csound->provisionalInstrs;
+  while (entry != NULL && strcmp(entry->name, name) != 0)
+    entry = entry->next;
+  return entry;
+}
+
+/* The variable is this type table's own. The tree that has the instrument may
+   belong to another thread, and go while this one is in use. */
+CS_VARIABLE *find_provisional_instr_var(CSOUND *csound, TYPE_TABLE *typeTable,
+                                        const char *name) {
+  CS_VARIABLE *var;
+  if (name == NULL || typeTable == NULL)
     return NULL;
+  int32_t state = live_tables_lock(csound);
+  int32_t found = find_provisional_instr(csound, name) != NULL;
+  live_tables_unlock(csound, state);
+  if (!found)
+    return NULL;
+  if (typeTable->foundInstrs == NULL)
+    typeTable->foundInstrs = csoundParserCreateVarPool(csound);
+  var = csoundFindVariableWithName(csound, typeTable->foundInstrs, name);
+  if (var == NULL) {
+    var = csoundCreateVariable(csound, csound->typePool, &CS_VAR_TYPE_INSTR,
+                               (char *)name, NULL);
+    csoundAddVariable(csound, typeTable->foundInstrs, var);
   }
-  for (entry = csound->provisionalInstrs; entry != NULL; entry = entry->next) {
-    if (entry->name != NULL && strcmp(entry->name, name) == 0) {
-      return entry->var;
-    }
-  }
-  return NULL;
+  return var;
 }
 
 void retain_parsed_provisional_instrs(CSOUND *csound, TREE *astTree,
@@ -5347,10 +5350,9 @@ void retain_parsed_provisional_instrs(CSOUND *csound, TREE *astTree,
     }
     for (id = node->left; id != NULL; id = id->next) {
       TREE *target = (id->left != NULL) ? id->left : id;
-      const char *varname;
+      char *varname;
       CS_VARIABLE *staged;
-      PROVISIONAL_INSTR_ENTRY *entry = NULL;
-      int32_t alreadyRetained = 0;
+      PROVISIONAL_INSTR_ENTRY *entry;
       CONS_CELL *cell;
 
       if (target->type != T_IDENT || target->value == NULL ||
@@ -5363,44 +5365,23 @@ void retain_parsed_provisional_instrs(CSOUND *csound, TREE *astTree,
       if (staged == NULL || staged->varType != &CS_VAR_TYPE_INSTR) {
         continue;
       }
-      for (entry = csound->provisionalInstrs; entry != NULL; entry = entry->next) {
-        if (entry->name != NULL && strcmp(entry->name, varname) == 0) {
-          break;
-        }
-      }
-      if (entry != NULL) {
-        for (cell = typeTable->retainedInstrs; cell != NULL; cell = cell->next) {
-          if (cell->value == entry) {
-            alreadyRetained = 1;
-            break;
-          }
-        }
-        if (alreadyRetained) {
-          continue;
-        }
-      } else {
-        entry = (PROVISIONAL_INSTR_ENTRY *)csound->Calloc(csound, sizeof(*entry));
-        if (entry == NULL) {
-          continue;
-        }
-        entry->name = csoundStrdup(csound, (char *)varname);
-        entry->var = csoundCreateVariable(csound, csound->typePool,
-                                          &CS_VAR_TYPE_INSTR,
-                                          (char *)varname, NULL);
-        if (entry->name == NULL || entry->var == NULL) {
-          if (entry->var != NULL) {
-            csound->Free(csound, entry->var->varName);
-            csound->Free(csound, entry->var);
-          }
-          csound->Free(csound, entry->name);
-          csound->Free(csound, entry);
-          continue;
-        }
+      int32_t state = live_tables_lock(csound);
+      entry = find_provisional_instr(csound, varname);
+      if (entry == NULL) {
+        entry = csound->Calloc(csound, sizeof(*entry));
+        entry->name = csoundStrdup(csound, varname);
         entry->next = csound->provisionalInstrs;
         csound->provisionalInstrs = entry;
       }
-      entry->refCount++;
-      typeTable->retainedInstrs = cs_cons(csound, entry, typeTable->retainedInstrs);
+      cell = typeTable->retainedInstrs;
+      while (cell != NULL && cell->value != entry)
+        cell = cell->next;
+      if (cell == NULL) {
+        entry->refCount++;
+        typeTable->retainedInstrs =
+          cs_cons(csound, entry, typeTable->retainedInstrs);
+      }
+      live_tables_unlock(csound, state);
     }
   }
 }
@@ -5410,27 +5391,19 @@ void release_provisional_instrs(CSOUND *csound, CONS_CELL **retainedInstrs) {
   if (csound == NULL || retainedInstrs == NULL || *retainedInstrs == NULL) {
     return;
   }
+  int32_t state = live_tables_lock(csound);
   for (cell = *retainedInstrs; cell != NULL; cell = cell->next) {
-    PROVISIONAL_INSTR_ENTRY *target = (PROVISIONAL_INSTR_ENTRY *)cell->value;
-    PROVISIONAL_INSTR_ENTRY **link = &csound->provisionalInstrs;
-    while (*link != NULL) {
-      PROVISIONAL_INSTR_ENTRY *entry = *link;
-      if (entry == target) {
-        entry->refCount--;
-        if (entry->refCount <= 0) {
-          *link = entry->next;
-          if (entry->var != NULL) {
-            csound->Free(csound, entry->var->varName);
-            csound->Free(csound, entry->var);
-          }
-          csound->Free(csound, entry->name);
-          csound->Free(csound, entry);
-        }
-        break;
-      }
-      link = &entry->next;
+    PROVISIONAL_INSTR_ENTRY *entry = cell->value;
+    if (--entry->refCount == 0) {
+      PROVISIONAL_INSTR_ENTRY **link = &csound->provisionalInstrs;
+      while (*link != entry)
+        link = &(*link)->next;
+      *link = entry->next;
+      csound->Free(csound, entry->name);
+      csound->Free(csound, entry);
     }
   }
+  live_tables_unlock(csound, state);
   cs_cons_free(csound, *retainedInstrs);
   *retainedInstrs = NULL;
 }

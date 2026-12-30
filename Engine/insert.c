@@ -1738,8 +1738,7 @@ uintptr_t event_insert_thread(void *p) {
         case ALLOC_DATA_MERGE_STATE: {
           ENGINE_STATE *engine_state = data.engine_state;
           TYPE_TABLE *type_table = data.type_table;
-          OPDS *ids = data.ids;
-          merge_state_realtime(csound, engine_state, type_table, ids);
+          merge_state_realtime(csound, engine_state, type_table);
           break;
         }
 

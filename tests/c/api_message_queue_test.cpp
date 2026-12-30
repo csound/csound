@@ -423,6 +423,131 @@ TEST(AsyncCompileTests, NotesStartWhileUdosAreRedefined)
     }
 }
 
+// Threads compile at the same moment on one instance. Each parse has its own
+// text, macros and error count, so none may see another's.
+TEST(AsyncCompileTests, ThreadsCompileAtTheSameTime)
+{
+    constexpr int threads = 3, rounds = 15;
+    for (const char *options : {"-n -m0 -d", "-n -m0 -d --realtime"}) {
+        std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
+            csoundCreate(nullptr, nullptr), csoundDestroy);
+        CSOUND *csound = engine.get();
+        ASSERT_NE(csound, nullptr);
+        csoundCreateMessageBuffer(csound, 0);
+        ASSERT_EQ(csoundSetOption(csound, options), CSOUND_SUCCESS);
+        ASSERT_EQ(csoundCompileOrc(csound,
+                                   "ksmps = 16\n0dbfs = 1\n#define BASE #7#\n",
+                                   0),
+                  CSOUND_SUCCESS);
+        ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+
+        std::atomic<int> working{threads + 1}, refused{0}, accepted{0};
+        auto compile = [&](int thread) {
+            const std::string t = std::to_string(thread);
+            for (int i = 0; i < rounds; ++i) {
+                const std::string r = std::to_string(i), id = t + "_" + r;
+                // LOCAL has another value in every parse
+                const std::string orc =
+                    "#define LOCAL #" + t + r + "#\n"
+                    "#define ADD(A'B) #($A+$B)#\n"
+                    "struct Pair" + id + " one:i, two:i\n"
+                    "giNew" + id + " init $LOCAL\n"
+                    "gSname" + id + " = \"text" + id + "\"\n"
+                    "opcode sameTime(kin, ifac:i):(k)\n"
+                    " kout = kin * ifac\n"
+                    " if kout > 100000 then\n  kout = 0\n"
+                    " else\n  kout += 1\n endif\n xout kout\nendop\n"
+                    "instr Named" + id + "\n"
+                    " P:Pair" + id + " init $BASE, " + t + r + "\n"
+                    " iSum = $ADD(3'4) + P.one\n"
+                    " iSame strcmp gSname" + id + ", \"text" + id + "\"\n"
+                    " if iSum != 14 || iSame != 0 || P.two != $LOCAL || "
+                    "giNew" + id + " != P.two then\n"
+                    "  prints \"WRONG " + id + "\\n\"\n endif\n"
+                    " k1 = sameTime($LOCAL, 2)\n"
+                    " if k1 != 2 * " + t + r + " + 1 then\n"
+                    "  printks \"WRONG k " + id + "\\n\", 0\n endif\n"
+                    "endin\n"
+                    "schedule \"Named" + id + "\", 0, 0.002\n"
+                    "chnset " + r + ", \"done" + t + "\"\n";
+                int tries = 0;
+                while (tries < 1000 && csoundCompileOrc(csound, orc.c_str(), 1) !=
+                                           CSOUND_SUCCESS) {
+                    ++tries; // the queue can be full
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                if (tries == 1000)
+                    ++refused;
+            }
+            --working;
+        };
+        // its errors are its own
+        auto fail = [&] {
+            for (int i = 0; i < rounds; ++i) {
+                if (csoundCompileOrc(csound, "instr Broken\n k1 = = 2\nendin\n",
+                                     1) == CSOUND_SUCCESS)
+                    ++accepted;
+            }
+            --working;
+        };
+        std::vector<std::thread> hosts;
+        for (int t = 1; t <= threads; ++t)
+            hosts.emplace_back(compile, t);
+        hosts.emplace_back(fail);
+        auto finished = [&] {
+            for (int t = 1; t <= threads; ++t) {
+                const std::string name = "done" + std::to_string(t);
+                if (csoundGetControlChannel(csound, name.c_str(), nullptr) !=
+                    rounds - 1)
+                    return false;
+            }
+            return true;
+        };
+        while (working > 0)
+            csoundPerformKsmps(csound);
+        for (auto &host : hosts)
+            host.join();
+        for (int i = 0; i < 5000 && !finished(); ++i) {
+            csoundPerformKsmps(csound);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        for (int i = 0; i < 50; ++i)
+            csoundPerformKsmps(csound);
+        EXPECT_TRUE(finished());
+        EXPECT_EQ(refused, 0);
+        EXPECT_EQ(accepted, 0);
+        for (; csoundGetMessageCnt(csound) > 0; csoundPopFirstMessage(csound)) {
+            const std::string message = csoundGetFirstMessage(csound);
+            EXPECT_EQ(message.find("WRONG"), std::string::npos) << message;
+            EXPECT_EQ(message.find("INIT ERROR"), std::string::npos) << message;
+        }
+    }
+}
+
+// A parse works on its own macros, but what it defines and undefines lasts.
+TEST(AsyncCompileTests, MacrosLastFromOneCompileToTheNext)
+{
+    std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
+        csoundCreate(nullptr, nullptr), csoundDestroy);
+    CSOUND *csound = engine.get();
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    ASSERT_EQ(csoundSetOption(csound, "-n -m0 -d"), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundCompileOrc(csound,
+                               "#define KEEP #3#\n#define TWICE(N) #(2*$N)#\n",
+                               0),
+              CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    EXPECT_EQ(csoundEvalCode(csound, "return $KEEP + $TWICE(5)\n"), 13);
+    EXPECT_EQ(csoundEvalCode(csound, "#define KEEP #4#\nreturn $KEEP\n"), 4);
+    EXPECT_EQ(csoundEvalCode(csound, "return $KEEP\n"), 4);
+    EXPECT_EQ(csoundCompileOrc(csound, "#undef KEEP\n#define NEXT #6#\n", 0),
+              CSOUND_SUCCESS);
+    EXPECT_NE(csoundCompileOrc(csound, "giKeep init $KEEP\n", 0),
+              CSOUND_SUCCESS);
+    EXPECT_EQ(csoundEvalCode(csound, "return $NEXT + $TWICE(1)\n"), 8);
+}
+
 // A refused compile gives back what it prepared.
 TEST_F(AsyncMergeTests, RefusedCompileKeepsNoPreparedArguments)
 {
