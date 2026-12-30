@@ -53,7 +53,7 @@ static void xturnoff_now_internal(CSOUND *, INSDS *, int32_t);
 static void free_unlinked_instance(CSOUND *, INSDS *);
 static int32_t link_note_end_locked(CSOUND *, INSDS *);
 static void unlink_note_end_locked(CSOUND *, INSDS *);
-static void expire_if_due(CSOUND *, const INSDS *);
+static void expire_notes(CSOUND *, cs_double end, int32_t beats);
 static int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn,
                            MEVENT *mep);
 static int32_t insert(CSOUND *csound, int32_t insno, EVTBLK *newevtp);
@@ -2337,7 +2337,7 @@ static void schedule_note_end(CSOUND *csound, INSDS *ip, int32_t tie)
     first = link_note_end_locked(csound, ip);    /*   put in turnoff list */
     instance_list_unlock(csound);
     if (first)
-      expire_if_due(csound, ip);
+      expire_due_notes(csound);
   }
   else {
     ip->offbet = -1.0;
@@ -2522,10 +2522,13 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
 
   if (O->Beatmode)
     ip->p2.value     = (cs_float) (engine_time_samples(csound)/csound->esr - csound->timeOffs);
+  /* a tied note is in the active chain already */
+  instance_list_lock(csound);
   ip->offtim       = (cs_double) ip->p3.value;         /* & duplicate p3 for now */
   ip->m_chnbp      = (MCHNBLK*) NULL;
   ip->xtratim      = 0;
-  ip->relesing     = 0;
+  ATOMIC_SET8(ip->relesing, 0);
+  instance_list_unlock(csound);
   ip->m_sust       = 0;
   ip->nxtolap      = NULL;
   ip->opcod_iobufs = NULL;
@@ -3057,18 +3060,30 @@ INSDS *take_first_note_end(CSOUND *csound)
   return ip;
 }
 
+/* When the first note to end does so, if there is one. */
+int32_t first_note_end(CSOUND *csound, cs_double *time, cs_double *beat)
+{
+  int32_t found;
+
+  instance_list_lock(csound);
+  found = csound->frstoff != NULL;
+  if (found) {
+    *time = csound->frstoff->offtim;
+    *beat = csound->frstoff->offbet;
+  }
+  instance_list_unlock(csound);
+  return found;
+}
+
 /* IV - Feb 24 2006: check if this note already needs to be turned off */
 /* the following comparisons must match those in sense_events() */
-static void expire_if_due(CSOUND *csound, const INSDS *ip)
+void expire_due_notes(CSOUND *csound)
 {
-  if (csound->oparms_.Beatmode) {
-    cs_double  tval = engine_beat(csound) + (0.505 * csound->curBeat_inc);
-    if (ip->offbet <= tval) beat_expire(csound, tval);
-  }
-  else {
-    cs_double  tval = (engine_time_samples(csound) + (0.505 * csound->ksmps))/csound->esr;
-    if (ip->offtim <= tval) time_expire(csound, tval);
-  }
+  if (csound->oparms_.Beatmode)
+    expire_notes(csound, engine_beat(csound) + (0.505 * csound->curBeat_inc), 1);
+  else
+    expire_notes(csound, (engine_time_samples(csound) +
+                          (0.505 * csound->ksmps))/csound->esr, 0);
 }
 
 void deinit_pass(CSOUND *csound, INSDS *ip) {
@@ -3125,7 +3140,7 @@ static TURNOFF_DECISION instance_turnoff_claim(CSOUND *csound, INSDS *ip,
       ATOMIC_SET8(ip->turnoff_allow_release, allowRelease);
       ATOMIC_SET(ip->turnoff_pending, INSTANCE_TURNOFF_REQUESTED);
     }
-    else if (allowRelease && ip->relesing)
+    else if (allowRelease && ATOMIC_GET8(ip->relesing))
       decision = TURNOFF_ALREADY_RELEASING;
     else if (allowRelease && ip->xtratim > 0)
       decision = TURNOFF_RELEASE;
@@ -3431,9 +3446,16 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
   if (decision == TURNOFF_NONE)
     return;
   if (decision == TURNOFF_ALREADY_RELEASING) {
+    /* Nothing to do, but its end may have come while this had the claim, and
+       could not end it: it is tried again. */
+    instance_list_lock(csound);
+    if (ip->prvact != NULL && ip->private_data != NULL &&
+        !ip->private_data->end_linked)
+      link_note_end_locked(csound, ip);
     if (completeClaim)
       instance_turnoff_complete(csound, ip, 0);
-    return;                             /* already releasing: nothing to do */
+    instance_list_unlock(csound);
+    return;
   }
 
   /* The init thread may be linking a new note into either chain. */
@@ -3447,12 +3469,12 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
     ip->m_sust = 0;                     /* force turnoff even if sustaining */
     if (prvip != NULL) {
       if (prvip == ip)
-        chn->kinsptr[ip->m_pitch] = ip->nxtolap;
+        PUBLISH(chn->kinsptr[ip->m_pitch], ip->nxtolap);
       else {
         while (prvip != NULL && prvip->nxtolap != ip)
           prvip = prvip->nxtolap;
         if (prvip != NULL)
-          prvip->nxtolap = ip->nxtolap;
+          PUBLISH(prvip->nxtolap, ip->nxtolap);
       }
     }
   }
@@ -3462,15 +3484,15 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
   if (decision == TURNOFF_RELEASE) {
     set_xtratim(csound, ip);
     first = link_note_end_locked(csound, ip);
+    /* This note can expire at once. Release ownership, before another thread
+       finds it in the chain, so that its deactivation can claim it. */
+    if (completeClaim)
+      instance_turnoff_complete(csound, ip, 0);
   }
   instance_list_unlock(csound);
   if (decision == TURNOFF_RELEASE) {
-    /* This note can expire at once. Release ownership so the nested
-       deactivation can claim and finish the turnoff. */
-    if (completeClaim)
-      instance_turnoff_complete(csound, ip, 0);
     if (first)
-      expire_if_due(csound, ip);
+      expire_due_notes(csound);
   }
   else {
     /* no extra time needed: deactivate immediately */
@@ -3513,15 +3535,27 @@ void xturnoff_now(CSOUND *csound, INSDS *ip)
   xturnoff_now_internal(csound, ip, 0);
 }
 
+/* Whether the modes of turnoff2 pick a note. Its init may still be setting
+   its end on another thread. */
+int32_t turnoff_selects(CSOUND *csound, const INSDS *ip, cs_float p1,
+                        int32_t mode, int32_t allow_release)
+{
+  int32_t selects;
+  instance_list_lock(csound);
+  selects = !((mode & 8) && ip->offtim >= 0.0) &&
+    !((mode & 4) && ip->p1.value != p1) &&
+    !(allow_release && ip->relesing);
+  instance_list_unlock(csound);
+  return selects;
+}
+
 void xturnoff_instance(CSOUND *csound, cs_float instr, int32_t insno, INSDS *ip,
                   int32_t mode, int32_t allow_release) {
   INSDS *ip2 = NULL, *nip;
   do {
     /* This loop does not terminate in mode=0 */
     nip = LOAD_LINK(ip->nxtact);
-    if (((mode & 8) && ip->offtim >= 0.0) ||
-        ((mode & 4) && ip->p1.value != instr) ||
-        (allow_release && ip->relesing)) {
+    if (!turnoff_selects(csound, ip, instr, mode, allow_release)) {
       ip = nip;
       continue;
     }
@@ -3822,7 +3856,7 @@ static void expire_notes(CSOUND *csound, cs_double end, int32_t beats)
 
   for (;;) {
     INSDS *ip;
-    int32_t release;
+    int32_t ends = 0;
 
     instance_list_lock(csound);
     ip = csound->frstoff;
@@ -3833,31 +3867,27 @@ static void expire_notes(CSOUND *csound, cs_double end, int32_t beats)
     unlink_note_end_locked(csound, ip);
     /* IV - Nov 30 2002: */
     /*   allow extra time for finite length (p3 > 0) score notes */
-    release = !ip->relesing && ip->xtratim;
-    if (release) {
+    if (!ip->relesing && ip->xtratim) {
       set_xtratim(csound, ip);          /* enter release stage */
       link_note_end_locked(csound, ip);
     }
+    /* If another thread has claimed the note, that one ends it, or puts it back
+       in the chain. */
+    else
+      ends = ATOMIC_GET8(ip->actflg) != 0 &&
+        instance_turnoff_claim(csound, ip, 0) == TURNOFF_DEACTIVATE;
     instance_list_unlock(csound);
-    if (!release)
-      deact(csound, ip);    /* IV - Sep 5 2002: use deact() as it also */
-    expired = 1;            /* deactivates subinstrument instances */
+    if (ends) {     /* IV - Sep 5 2002: also deactivates subinstrument instances */
+      deact_internal(csound, ip);
+      instance_turnoff_complete(csound, ip, 1);
+    }
+    expired = 1;
   }
   if (UNLIKELY(expired && (csoundGetDebug(csound) & DEBUG_RUNTIME))) {
     csound->Message(csound, beats ? "deactivated all notes to beat %7.3f\n" :
                                     "deactivated all notes to time %7.3f\n", end);
     csound->Message(csound, "frstoff = %p\n", (void*) csound->frstoff);
   }
-}
-
-void beat_expire(CSOUND *csound, cs_double beat)
-{
-  expire_notes(csound, beat, 1);
-}
-
-void time_expire(CSOUND *csound, cs_double time)
-{
-  expire_notes(csound, time, 0);
 }
 
 static int32_t find_label_mem_offset(CSOUND* csound, INSTRTXT* ip, char* labelName) {

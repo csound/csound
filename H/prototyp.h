@@ -107,6 +107,8 @@ extern "C" {
   int32_t instr_is_defined(CSOUND *, cs_double insno);
   void instr_set_muted(CSOUND *, int32_t insno, int16 muted);
   void instr_copy_name(CSOUND *, int32_t insno, char *name, size_t size);
+  int32_t turnoff_selects(CSOUND *, const INSDS *, cs_float p1, int32_t mode,
+                          int32_t allow_release);
   INSDS *allocate_or_take_instance(CSOUND *, INSTRTXT *, int32_t);
   void recycle_inactive_instance(CSOUND *, INSDS *);
   void link_live_instance(CSOUND *, INSDS *);
@@ -177,8 +179,8 @@ extern "C" {
   int32_t insert_midi_event(CSOUND *, int32_t,  MCHNBLK*, MEVENT*);
   int32_t insert_event(CSOUND *, int32_t,  EVTBLK*);
   void free_inactive_instances(CSOUND*);
-  void beat_expire(CSOUND *, cs_double);
-  void time_expire(CSOUND *, cs_double);
+  void expire_due_notes(CSOUND *);
+  int32_t first_note_end(CSOUND *, cs_double *time, cs_double *beat);
   int32_t insert_event_at_sample(CSOUND *, const EVTBLK *, const cs_float *, int64_t);
   MEMFIL *csoundLoadMemoryfile(CSOUND *csound, const char *filnam, int32_t csFileType,
                                int32_t (*callback)(CSOUND*, MEMFIL*));

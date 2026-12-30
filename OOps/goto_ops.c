@@ -174,10 +174,11 @@ int32_t tival(CSOUND *csound, EVAL *p)      /* I-time only, NOP at reinit */
 
 int32_t ihold(CSOUND *csound, LINK *p)  /* make this note indefinit duration */
 {                                       /* called by ihold statmnt at Itime  */
-  IGN(csound);
   if (!p->h.insdshead->reinitflag) {  /* no-op at reinit                   */
+    instance_list_lock(csound);
     p->h.insdshead->offbet = -1.0;
     p->h.insdshead->offtim = -1.0;
+    instance_list_unlock(csound);
   }
   return OK;
 }
@@ -256,9 +257,7 @@ int32_t turnoff2(CSOUND *csound, TURNOFF2 *p, int32_t isStringArg)
     return OK;
   do {                        /* This loop does not terminate in mode=0 */
     nip = LOAD_LINK(ip->nxtact);
-    if (((mode & 8) && ip->offtim >= 0.0) ||
-        ((mode & 4) && ip->p1.value != p1) ||
-        (allow_release && ip->relesing)) {
+    if (!turnoff_selects(csound, ip, p1, mode, allow_release)) {
       ip = nip;
       continue;
     }

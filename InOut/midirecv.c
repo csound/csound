@@ -103,6 +103,7 @@
 */
 
 #include "csoundCore.h"
+#include "engine_clock.h"
 #include "midiops.h"
 #include "midifile.h"
 
@@ -167,11 +168,12 @@ static void sustsoff(CSOUND *csound, MCHNBLK *chn)
       return;
     }
     for (nn = 0; nn < 128; nn++) {
-      ip = chn->kinsptr[nn];
+      ip = LOAD_LINK(chn->kinsptr[nn]);
       while (ip != NULL) {
+        INSDS *nxt = LOAD_LINK(ip->nxtolap);
         if (ip->m_sust)
           xturnoff(csound, ip);
-        ip = ip->nxtolap;
+        ip = nxt;
       }
     }
     if (chn->ksuscnt)
@@ -480,10 +482,11 @@ void AllNotesOff(CSOUND *csound, MCHNBLK *chn)
     int32_t     nn;
 
     for (nn = 0; nn < 128; nn++) {
-      ip = chn->kinsptr[nn];
+      ip = LOAD_LINK(chn->kinsptr[nn]);
       while (ip != NULL) {
+        INSDS *nxt = LOAD_LINK(ip->nxtolap);
         xturnoff(csound, ip);   /* allow release - is this correct ? */
-        ip = ip->nxtolap;
+        ip = nxt;
       }
     }
 }

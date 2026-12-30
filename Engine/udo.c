@@ -2253,21 +2253,20 @@ typedef struct {
   int32_t scheduled;
 } NESTED_NOTE_TIMING;
 
-/* A queued reinit runs its callbacks outside the scheduler's allocation lock. */
+/* What performs can turn the note off, or read when it ends, meanwhile: the
+   timing is read and written under the instance lock. */
 static NESTED_NOTE_TIMING inherit_note_timing(CSOUND *csound, INSDS *child,
                                               const INSDS *parent)
 {
   NESTED_NOTE_TIMING timing;
   timing.scheduled = csound->realtime_locks_initialized &&
                      parent->reinitflag && init_item_runs(csound);
-  if (timing.scheduled)
-    csoundSpinLock(&csound->alloc_spinlock);
+  instance_list_lock(csound);
   timing.offbet = child->offbet = parent->offbet;
   timing.offtim = child->offtim = parent->offtim;
   timing.releasing = child->relesing = parent->relesing;
   child->xtratim = parent->xtratim;
-  if (timing.scheduled)
-    csoundSpinUnLock(&csound->alloc_spinlock);
+  instance_list_unlock(csound);
   return timing;
 }
 
@@ -2276,20 +2275,18 @@ static void publish_note_timing(CSOUND *csound, INSDS *parent,
                                 const NESTED_NOTE_TIMING *inherited,
                                 int32_t release, int32_t keep_longer)
 {
-  if (inherited->scheduled)
-    csoundSpinLock(&csound->alloc_spinlock);
+  instance_list_lock(csound);
   /* A parent may have entered release since the child inherited its timing. */
   if (!inherited->scheduled || child->offbet != inherited->offbet)
     parent->offbet = child->offbet;
   if (!inherited->scheduled || child->offtim != inherited->offtim)
     parent->offtim = child->offtim;
   if (!inherited->scheduled || child->relesing != inherited->releasing)
-    parent->relesing = child->relesing;
+    ATOMIC_SET8(parent->relesing, child->relesing);
   parent->p3 = child->p3;
   if (!keep_longer || parent->xtratim < release)
     parent->xtratim = release;
-  if (inherited->scheduled)
-    csoundSpinUnLock(&csound->alloc_spinlock);
+  instance_list_unlock(csound);
 }
 
 int32_t useropcdset(CSOUND *csound, UOPCODE *p)

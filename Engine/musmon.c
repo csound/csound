@@ -1366,18 +1366,22 @@ static int32_t process_midi_event(CSOUND *csound, MEVENT *mep, MCHNBLK *chn,
   }
   else {                                          /* else midi note OFF:    */
 
-    INSDS *ip = chn->kinsptr[mep->dat1];
-    if (ip == NULL)                               /*  if already off, done  */
-      csound->Mxtroffs++;
-    else if (chn->sustaining) {                   /*  if sustain pedal on   */
+    INSDS *ip;
+    instance_list_lock(csound);
+    ip = chn->kinsptr[mep->dat1];
+    if (chn->sustaining) {                        /*  if sustain pedal on   */
       while (ip != NULL && ip->m_sust)
         ip = ip->nxtolap;
       if (ip != NULL) {
         ip->m_sust = 1;                           /*    let the note ring   */
         chn->ksuscnt++;
-      } else csound->Mxtroffs++;
+      }
     }
-    else xturnoff(csound, ip);                    /*  else some kind of off */
+    instance_list_unlock(csound);
+    if (ip == NULL)                               /*  if already off, done  */
+      csound->Mxtroffs++;
+    else if (!chn->sustaining)
+      xturnoff(csound, ip);                       /*  else some kind of off */
   }
   return 0;
 }
@@ -1483,19 +1487,7 @@ int32_t sense_events(CSOUND *csound)
   instance_process_pending_turnoffs(csound);
   /* if turnoffs pending, remove any expired instrs */
   RT_SPIN_TRYLOCK
-  if (UNLIKELY(csound->frstoff != NULL)) {
-    cs_double  tval;
-    /* the following comparisons must match those in schedofftim() */
-    if (O->Beatmode) {
-      tval = csound->curBeat + (0.505 * csound->curBeat_inc);
-      if (csound->frstoff->offbet <= tval) beat_expire(csound, tval);
-    }
-    else {
-      tval = ((cs_double)engine_time_samples(csound) + csound->ksmps * 0.505)/csound->esr;
-      if (csound->frstoff->offtim <= tval)
-        time_expire(csound, tval);
-    }
-  }
+  expire_due_notes(csound);
   RT_SPIN_UNLOCK
 
   e = &(csound->evt);
@@ -1532,14 +1524,11 @@ int32_t sense_events(CSOUND *csound)
                             ATOMIC_GET(csound->score_rewind_request) !=
                             ATOMIC_GET(csound->score_rewind_served)))
           goto wait_realtime;
-        if (csound->frstoff != NULL) {    /* if still have notes
+        if (first_note_end(csound, &csound->nxtim, &csound->nxtbt)) {
+                                          /* if still have notes
                                              with finite length, wait
                                              until all are turned off */
           waiting_for_realtime_work = 1;
-          RT_SPIN_TRYLOCK
-          csound->nxtim = csound->frstoff->offtim;
-          csound->nxtbt = csound->frstoff->offbet;
-          RT_SPIN_UNLOCK
           break;
         }
         /* end of: 1: section, 2: score, 3: lplay list */
