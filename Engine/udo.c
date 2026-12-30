@@ -2259,8 +2259,11 @@ static NESTED_NOTE_TIMING inherit_note_timing(CSOUND *csound, INSDS *child,
                                               const INSDS *parent)
 {
   NESTED_NOTE_TIMING timing;
-  timing.scheduled = csound->realtime_locks_initialized &&
-                     parent->reinitflag && init_item_runs(csound);
+  /* the init thread runs a reinit, or with -j alone the thread that performs
+     the note, and another may turn it off */
+  timing.scheduled = parent->reinitflag &&
+    (csound->realtime_locks_initialized ? init_item_runs(csound) :
+                                          csound->parcs_instance_lock);
   instance_list_lock(csound);
   timing.offbet = child->offbet = parent->offbet;
   timing.offtim = child->offtim = parent->offtim;
