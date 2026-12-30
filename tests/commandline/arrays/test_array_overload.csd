@@ -3,7 +3,7 @@ description = "Array overloads prefer the element rate regardless of rank and de
 
 [expect]
 exit = 0
-stderr = ["Total assertions: 12", "Failed: 0"]
+stderr = ["Total assertions: 17", "Failed: 0"]
 </CsTest>
 <CsoundSynthesizer>
 <CsOptions>
@@ -44,6 +44,22 @@ opcode Result(x:i[]):i
   xout lenarray(x, 0)
 endop
 
+opcode Pick(x:k[]):i
+  xout 7
+endop
+
+opcode Pick(x:i[]):void
+  assert(lenarray(x, 0) == 2)
+endop
+
+opcode Pick(x:k[], scale:i):i
+  xout scale
+endop
+
+opcode Pick(x:i[], scale:i):(i,i)
+  xout 2, 3
+endop
+
 instr 1
   grid:i[] = init(2, 3)
   matrix:i[][] = init(2, 3)
@@ -65,6 +81,15 @@ instr 1
   assert(strcmp(typeof(Result(controls)), "S") == 0)
   assert(Result:i(matrix) == 2)
   assert(strcmp(Result:S(matrix), "control") == 0)
+
+  ; Nested calls need one result, even if another overload matches the
+  ; input rate. A statement can still ask for zero or two results.
+  assert(Pick(matrix) == 7)
+  assert(Pick(matrix, 5) == 5)
+  Pick matrix
+  first:i, second:i Pick matrix, 5
+  assert(first == 2)
+  assert(second == 3)
 endin
 </CsInstruments>
 <CsScore>

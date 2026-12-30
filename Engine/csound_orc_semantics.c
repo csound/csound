@@ -1742,7 +1742,7 @@ OENTRY* resolve_opcode_exact(CSOUND* csound, OENTRIES* entries,
   return NULL;
 }
 
-/* A NULL output list asks for the result type of a nested expression.
+/* A NULL output list asks for the single result of a nested expression.
    Prefer exact element rates even when another argument is a literal.
    Preserve registration order on ties. Native entries such as ##array_set
    rely on that order to choose their init and performance callbacks. */
@@ -1756,7 +1756,7 @@ static OENTRY *resolve_array_opcode(CSOUND *csound, OENTRIES *entries,
     OENTRY *entry = entries->entries[i];
     if (same_overload_args(inputs, entry->intypes) &&
         (outputs ? same_overload_args(outputs, entry->outypes)
-                 : args_required(entry->outypes) >= 0))
+                 : args_required(entry->outypes) == 1))
       return entry;
   }
   for (int32_t i = 0; i < entries->count; i++) {
@@ -1765,7 +1765,7 @@ static OENTRY *resolve_array_opcode(CSOUND *csound, OENTRIES *entries,
     if (match_in_args(csound, inputs, entry->intypes, &conversions) <= 0 ||
         conversions >= bestConversions) continue;
     if (outputs ? !check_out_args(csound, outputs, entry->outypes)
-                : args_required(entry->outypes) < 0) continue;
+                : args_required(entry->outypes) != 1) continue;
     if (conversions == 0) return entry;
     bestConversions = conversions;
     best = entry;
