@@ -44,6 +44,7 @@
 
 #include "ugen_internal.h"
 #include "engine_clock.h"
+#include "opcode.h"
 #include "csound_standard_types.h"
 #include "csound_orc.h"
 #include "csound_orc_semantics.h"
@@ -740,8 +741,9 @@ int32_t csoundUgenInit(UGEN* ugen) {
 int32_t csoundUgenPerform(UGEN* ugen) {
     if (ugen == NULL) return CSOUND_ERROR;
     OENTRY* oentry = ugen->oentry;
-    if (oentry->perf != NULL) {
-        return ugen_invoke(ugen, oentry->perf, OPCODE_PERF);
+    SUBR perf = entry_perf(oentry);
+    if (perf != NULL) {
+        return ugen_invoke(ugen, perf, OPCODE_PERF);
     }
     return CSOUND_SUCCESS;
 }
@@ -767,6 +769,7 @@ int32_t csoundUgenListOpcodes(UGEN_FACTORY* factory,
         return CSOUND_SUCCESS;
     }
 
+    int32_t state = live_tables_lock(csound); /* a parse may add some */
     CONS_CELL* head = cs_hash_table_values(csound, csound->opcodes);
 
     /* First pass: count all opcode entries */
@@ -790,6 +793,7 @@ int32_t csoundUgenListOpcodes(UGEN_FACTORY* factory,
                                             totalCount * sizeof(UGEN_OPCODE_INFO));
     if (info == NULL) {
         cs_cons_free(csound, head);
+        live_tables_unlock(csound, state);
         *list = NULL;
         *count = 0;
         return CSOUND_MEMORY;
@@ -818,6 +822,7 @@ int32_t csoundUgenListOpcodes(UGEN_FACTORY* factory,
     }
 
     cs_cons_free(csound, head);
+    live_tables_unlock(csound, state);
     *list = info;
     *count = idx;
     return CSOUND_SUCCESS;

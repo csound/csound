@@ -30,7 +30,6 @@
 #include "arrays_internal.h"
 #include "csoundCore.h"
 #include "aops.h"
-#include "opcode.h"
 #include "engine_clock.h"
 #include "arrays.h"
 

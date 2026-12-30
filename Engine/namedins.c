@@ -24,6 +24,7 @@
 #include "csound_data_structures_internal.h"
 #include "namedins.h"
 #include "csound_orc_semantics.h"
+#include "opcode.h"
 #include <ctype.h>
 
 typedef struct named_instr_number {
@@ -243,7 +244,9 @@ int32 string_arg_to_opcno(CSOUND *csound, void *p, int32_t is_string, int32_t fo
       }
     }
     if (!insno && is_string) {              /* if no instrument was found, */
+      int32_t state = live_tables_lock(csound);
       OPCODINFO *inm = csound->opcodeInfo;  /* search for user opcode */
+      live_tables_unlock(csound, state);
       while (inm && (inm->ip == NULL || sCmp(inm->name, (char*) p)))
         inm = inm->prv;
       if (inm) insno = (int32) inm->instno;

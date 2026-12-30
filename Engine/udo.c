@@ -411,7 +411,7 @@ static int32_t udo_call_is_init_only(const UOPCODE *opcode)
 {
   return opcode != NULL && opcode->h.optext != NULL &&
          opcode->h.optext->t.oentry != NULL &&
-         opcode->h.optext->t.oentry->perf == NULL;
+         entry_perf(opcode->h.optext->t.oentry) == NULL;
 }
 
 static int32_t insds_owns_deactivation_head(const INSDS *instance)

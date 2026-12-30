@@ -286,6 +286,7 @@ static int opcode_cmp_func(const void *a, const void *b) {
   if (UNLIKELY(csound->opcodes == NULL))
     return -1;
 
+  int32_t state = live_tables_lock(csound); /* a parse may add some */
   head = items = cs_hash_table_values(csound, csound->opcodes);
 
   /* count the number of opcodes, and bytes to allocate */
@@ -320,8 +321,10 @@ static int opcode_cmp_func(const void *a, const void *b) {
   nBytes += sizeof(opcodeListEntry);
   /* allocate memory for opcode list */
   lst = csound->Malloc(csound, nBytes);
-  if (UNLIKELY(lst == NULL))
+  if (UNLIKELY(lst == NULL)) {
+    live_tables_unlock(csound, state);
     return CSOUND_MEMORY;
+  }
   (*lstp) = (opcodeListEntry *)lst;
   /* store opcodes in list */
   items = head;
@@ -366,6 +369,7 @@ static int opcode_cmp_func(const void *a, const void *b) {
   ((opcodeListEntry *)lst)[cnt].deprecated = 0;
 
   cs_cons_free(csound, head);
+  live_tables_unlock(csound, state);
 
   /* sort list */
   qsort(lst, (size_t)cnt, sizeof(opcodeListEntry), opcode_cmp_func);
@@ -593,11 +597,13 @@ void compile_tables_unwind(CSOUND *csound, const void *call) {
 }
 
 static ORC_THREAD_LOCAL CSOUND *live_tables_holder;
+static ORC_THREAD_LOCAL int32_t live_tables_state; /* what its unlock restores */
 
 int32_t live_tables_lock(CSOUND *csound) {
   int32_t state = hold_compile_jump(csound);
   csoundSpinLock(&csound->spinlock1);
   live_tables_holder = csound;
+  live_tables_state = state;
   return state;
 }
 
@@ -608,10 +614,8 @@ void live_tables_unlock(CSOUND *csound, int32_t state) {
 }
 
 void live_tables_unwind(CSOUND *csound) {
-  if (live_tables_holder == csound) {
-    live_tables_holder = NULL;
-    csoundSpinUnLock(&csound->spinlock1);
-  }
+  if (live_tables_holder == csound)
+    live_tables_unlock(csound, live_tables_state);
 }
 
 int32_t with_opcode_registry_lock(CSOUND *csound,
@@ -2760,7 +2764,7 @@ static int32_t opcode_dataspace_mark_initialized(CSOUND *csound,
     OPCODE_DATASPACE_HEADER *header = opcode_dataspace_header(dataspace);
     if(header->isUdo && caller != NULL && dataspace->optext != NULL &&
        dataspace->optext->t.oentry != NULL &&
-       dataspace->optext->t.oentry->perf == NULL) {
+       entry_perf(dataspace->optext->t.oentry) == NULL) {
       uint64_t *noteToken;
       /* Init owns this caller while it creates the marker. Allocation may
          jump on failure, so keep it outside the async spin lock. */
@@ -3243,7 +3247,7 @@ static OPDS *opcode_dataspace_new(CSOUND *csound, OENTRY *entry, OPDS *h) {
         csound->Calloc(csound, sizeof(ARGLST));
     }
     dataspace->init = entry->init;
-    dataspace->perf = entry->perf;
+    dataspace->perf = entry_perf(entry);
     dataspace->deinit = entry->deinit;
     return dataspace;
 }
@@ -5396,7 +5400,7 @@ static int32_t copy_opcode_output(CSOUND *csound, AOP *p,
     OENTRY *entry = dataspace->optext != NULL
       ? dataspace->optext->t.oentry : NULL;
     if (initializing && entry != NULL && entry->init == NULL &&
-        entry->perf != NULL) {
+        entry_perf(entry) != NULL) {
       result = OK;
       goto done;
     }
