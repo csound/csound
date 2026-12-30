@@ -298,8 +298,8 @@ the other way round.
 
 An event can continue a held note (a tie). Its init must not run while a block
 still renders that note. The init worker takes the note out of performance,
-lets go of its locks, and waits for the block to end. The note then starts anew
-instead if it is being turned off by now.
+lets go of its locks, and waits for the block to end. If the note has been
+turned off by then, it goes on with its release, and the event starts a new one.
 
 A queued reinit clears `actflg`, but the note is not over. A turnoff or the
 note's end in the meantime is kept in `turnoff_pending` until the reinit ends.
