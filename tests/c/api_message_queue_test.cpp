@@ -255,6 +255,148 @@ TEST_F(AsyncMergeTests, ReusedCallersPerformARedefinedUdo)
     EXPECT_GT(channel("leafCount"), 0);
 }
 
+// Compiled for a UDO that needed its argument at init only.
+TEST_F(AsyncMergeTests, CallersPassARedefinedUdoTheCurrentString)
+{
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        gSnames[] init 1
+        gSnames[0] = "a"
+        opcode namedLeaf(Sname:S):void
+          prints Sname
+        endop
+        opcode namedMiddle():void
+          namedLeaf gSnames[0]
+        endop
+        instr 1
+          namedLeaf gSnames[0]
+        endin
+        instr 2
+          namedMiddle
+        endin
+        instr 3
+          kLength init 1
+          kLength += 1
+          gSnames[0] = sprintfk("%d", 10 ^ kLength)
+        endin
+    )", 0), CSOUND_SUCCESS);
+    perform("i1 0 0.001");
+    perform("i2 0 0.001");
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        opcode namedLeaf(Sname:S):void
+          chnset strlenk(Sname), "length"
+        endop
+    )", 1), CSOUND_SUCCESS);
+    // a note that adds a digit to the string in each cycle, beside each caller
+    for (const char *note : {"i1 0 0.005", "i2 0 0.005"}) {
+        csoundEventString(csound, "i3 0 0.005", 1);
+        perform(note);
+        const cs_float length = channel("length");
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        EXPECT_EQ(channel("length"), length + 1) << note;
+        for (int i = 0; i < 10; ++i)
+            ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    }
+}
+
+// The notes of the old definition count as the new one's until they end.
+TEST_F(AsyncMergeTests, RedefinitionKeepsTheCountsOfItsNotes)
+{
+    for (const std::string name : {"4", "counted"}) {
+        const std::string id = name == "4" ? name : "\"" + name + "\"";
+        const std::string orc = "instr " + name + "\n xtratim 0.01\nendin\n";
+        ASSERT_EQ(csoundCompileOrc(csound, orc.c_str(), 0), CSOUND_SUCCESS);
+        std::string lookup = name;
+        const int number = name == "4"
+            ? 4 : csound->StringArg2Insno(csound, lookup.data(), 1);
+        const auto counts = [&] {
+            const INSTRTXT *tp = csound->engineState.instrtxtp[number];
+            return std::make_pair(static_cast<int>(tp->active),
+                                  static_cast<int>(tp->pending_release));
+        };
+        ASSERT_GT(number, 0);
+        csoundEventString(csound, ("i" + id + " 0 0.002\ni" + id +
+                                   " 0 0.02").c_str(), 0);
+        for (int i = 0; i < 6; ++i)
+            ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        ASSERT_EQ(counts(), std::make_pair(2, 1)) << name;
+        ASSERT_EQ(csoundCompileOrc(csound, orc.c_str(), 1), CSOUND_SUCCESS);
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        EXPECT_EQ(counts(), std::make_pair(2, 1)) << name;
+        for (int i = 0; i < 100; ++i)
+            ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        EXPECT_EQ(counts(), std::make_pair(0, 0)) << name;
+    }
+}
+
+// The parse of the UDO puts a reference to it into the live globals, and that
+// is smaller than the memory the global needs.
+TEST_F(AsyncMergeTests, GlobalTakesTheNameOfAUdoParsedMeanwhile)
+{
+    const struct { const char *type, *init, *before, *after; } kinds[] = {
+        {"a", "init 0", " ", " = a(3)\n kValue downsamp "},
+        {"k[]", "init 40", " ", "[39] = 3\n kValue = 0 + "},
+        {"S", "init \"\"", " ", " = \"abc\"\n kValue strlenk "},
+    };
+    int number = 20;
+    for (const auto &kind : kinds) {
+        const std::string insno = std::to_string(++number);
+        const std::string name = "shadowed" + insno;
+        const std::string element = kind.type[0] == 'k' ? "[39]" : "";
+        TREE *tree = csoundParseOrc(csound, (name + "@global:" + kind.type +
+            " " + kind.init + "\ninstr " + insno + "\n" + kind.before + name +
+            kind.after + name + element +
+            "\n chnset kValue, \"shadowed\"\nendin\n").c_str());
+        ASSERT_NE(tree, nullptr);
+        ASSERT_EQ(csoundCompileOrc(csound, ("opcode " + name +
+            ", i, i\n iIn xin\n xout iIn\nendop\n").c_str(), 0),
+            CSOUND_SUCCESS);
+        ASSERT_EQ(csoundCompileTree(csound, tree, 0), CSOUND_SUCCESS);
+        csoundDeleteTree(csound, tree);
+        const CS_VARIABLE *live = csoundFindVariableWithName(
+            csound, csound->engineState.varPool, name.c_str());
+        ASSERT_NE(live, nullptr);
+        ASSERT_STRNE(live->varType->varTypeName, "OpcodeDef") << kind.type;
+        csoundSetControlChannel(csound, "shadowed", 0);
+        perform(("i" + insno + " 0 0.01").c_str());
+        EXPECT_EQ(channel("shadowed"), 3) << kind.type;
+    }
+}
+
+TEST_F(AsyncMergeTests, OverloadLeavesCallersOfAUdoWithoutArgumentsAlone)
+{
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        opcode overloaded, 0, 0
+          chnset k(1), "plain"
+        endop
+        instr 1
+          overloaded
+        endin
+    )", 0), CSOUND_SUCCESS);
+    perform("i1 0 0.001");
+    ASSERT_EQ(channel("plain"), 1);
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        opcode overloaded, 0, iiiiiiii
+          i1, i2, i3, i4, i5, i6, i7, i8 xin
+          chnset k(i8), "full"
+        endop
+    )", 1), CSOUND_SUCCESS);
+    // two at once, so that one of them needs a new instance
+    csoundSetControlChannel(csound, "plain", 0);
+    csoundEventString(csound, "i1 0 0.001", 1);
+    perform("i1 0 0.001");
+    EXPECT_EQ(channel("plain"), 1);
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        instr 2
+          overloaded
+          overloaded 1, 2, 3, 4, 5, 6, 7, 8
+        endin
+    )", 1), CSOUND_SUCCESS);
+    csoundSetControlChannel(csound, "plain", 0);
+    perform("i2 0 0.001");
+    EXPECT_EQ(channel("plain"), 1);
+    EXPECT_EQ(channel("full"), 8);
+}
+
 // The rule that a sequential compile applies.
 TEST_F(AsyncMergeTests, QueuedArrayKeepsTheDeclaredDimensions)
 {
@@ -435,6 +577,98 @@ TEST(PublicationTests, NotesTurnedOffAsTheyStartLeaveTheEndList)
     EXPECT_EQ(started(), notes);
     // a note left there would be linked again when its instance is reused
     EXPECT_EQ(csound->frstoff, nullptr);
+    csoundDestroy(csound);
+}
+
+TEST(PublicationTests, HeldNotesStartAgainAsTheyAreTurnedOff)
+{
+    CSOUND *csound = csoundCreate(nullptr, nullptr);
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -m0 -d --realtime");
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        ksmps = 16
+        instr 1
+          chnset chnget:i("started") + 1, "started"
+        endin
+        instr 2
+          turnoff2 1, 0, 0
+        endin
+    )", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    const auto deadline = std::chrono::steady_clock::now() + 20s;
+    const auto started = [&] {
+        return static_cast<int>(csoundGetControlChannel(csound, "started", nullptr));
+    };
+    csoundEventString(csound, "i2 0 -1", 0);
+    constexpr int notes = 6000;
+    for (int i = 0; i < notes; ++i) {
+        csoundEventString(csound, "i1 0 -1", 0);
+        do {
+            ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        } while (started() < i - 20 &&
+                 std::chrono::steady_clock::now() < deadline);
+    }
+    while (started() < notes && std::chrono::steady_clock::now() < deadline)
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    EXPECT_EQ(started(), notes);
+    csoundDestroy(csound);
+}
+
+// turnoff2 and active look up instruments that merges are moving.
+TEST(PublicationTests, NotesEndBesideMergesThatGrowTheInstrumentTable)
+{
+    CSOUND *csound = csoundCreate(nullptr, nullptr);
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -m0 -d --realtime");
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        ksmps = 16
+        opcode called, 0, 0
+          kCount init 0
+        endop
+        instr 1
+          called
+        endin
+        instr 2
+          kActive active 1
+          turnoff2 1, 0, 0
+        endin
+    )", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    csoundEventString(csound, "i2 0 -1", 0);
+    std::atomic<bool> compiling{true};
+    std::atomic<int> refused{0};
+    std::thread compiler([&] {
+        for (int i = 1; i <= 150; ++i) {
+            const std::string number = std::to_string(i * 200);
+            refused += csoundCompileOrc(csound, ("opcode called" + number +
+                ", 0, 0\nendop\ninstr " + number + "\nendin\ninstr 1\n called\n"
+                "endin\n").c_str(), 0) != CSOUND_SUCCESS;
+        }
+        compiling = false;
+    });
+    while (compiling) {
+        csoundEventString(csound, "i1 0 1000", 0);
+        EXPECT_EQ(csoundPerformKsmps(csound), 0);
+    }
+    compiler.join();
+    EXPECT_EQ(refused, 0);
+    const auto deadline = std::chrono::steady_clock::now() + 20s;
+    const auto notes = [&] {
+        int linked = 0;
+        for (INSDS *ip = csound->actanchor.nxtact; ip != nullptr; ip = ip->nxtact)
+            linked += ip->insno == 1;
+        return linked + csound->engineState.instrtxtp[1]->active;
+    };
+    // the notes that are still in the queue as well
+    int quiet = 0;
+    while (quiet < 200 && std::chrono::steady_clock::now() < deadline) {
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        std::this_thread::sleep_for(100us);
+        quiet = notes() == 0 ? quiet + 1 : 0;
+    }
+    EXPECT_EQ(notes(), 0);
     csoundDestroy(csound);
 }
 
