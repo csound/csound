@@ -1628,6 +1628,231 @@ TEST_F(ApiMessageQueueTests, PositionCountersWrapWithoutLosingMessages)
     EXPECT_EQ(csound->msg_queue_write, 4);
     EXPECT_EQ(csound->msg_queue_read, 4);
 }
+// Instruments can share a definition, before or after the redefinition.
+TEST(PublicationTests, RedefinitionCountsNotesOfSeveralNumbers)
+{
+    CSOUND *csound = csoundCreate(nullptr, nullptr);
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -m0 -d");
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        instr one, two, three
+        endin
+        instr 11, 12, 13
+        endin
+        instr 14
+        endin
+        instr 15
+        endin
+    )", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    const auto active = [&](std::string name) {
+        const int number = name[0] == '1'
+            ? std::stoi(name) : csound->StringArg2Insno(csound, name.data(), 1);
+        return static_cast<int>(csound->engineState.instrtxtp[number]->active);
+    };
+    csoundEventString(csound, R"(
+        i"one" 0 0.05
+        i"three" 0 0.05
+        i11 0 0.05
+        i13 0 0.05
+        i14 0 0.05
+        i14 0 0.05
+        i15 0 0.05
+    )", 0);
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    for (const char *name : {"one", "11", "14"})
+        ASSERT_EQ(active(name), 2) << name;
+    // each name of a shared definition gets the new one; 14 and 15 join
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        instr one
+        endin
+        instr 11
+        endin
+        instr 14, 15
+        endin
+    )", 1), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    for (const char *name : {"one", "two", "three", "11", "12", "13"})
+        EXPECT_EQ(active(name), 2) << name;
+    EXPECT_EQ(active("14"), 3);
+    EXPECT_EQ(active("15"), 3);
+    for (int i = 0; i < 300; ++i)
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    for (const char *name : {"one", "two", "three", "11", "12", "13", "14", "15"})
+        EXPECT_EQ(active(name), 0) << name;
+    csoundDestroy(csound);
+}
+
+// The first compile works on the engine's own state, not on a copy.
+TEST(PublicationTests, FirstCompilesOfSeveralThreads)
+{
+    for (int round = 0; round < 40; ++round) {
+        CSOUND *csound = csoundCreate(nullptr, nullptr);
+        ASSERT_NE(csound, nullptr);
+        csoundCreateMessageBuffer(csound, 0);
+        csoundSetOption(csound, "-n -m0 -d");
+        std::atomic<int> ready{0};
+        std::array<int32_t, 4> results{};
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 4; ++i)
+            threads.emplace_back([&, i] {
+                const std::string n = std::to_string(i + 1);
+                const std::string orc = "giValue" + n + " init " + n +
+                    "\ninstr " + n + "\n iValue = giValue" + n +
+                    "\nendin\ninstr named" + n + "\nendin\n";
+                ++ready;
+                while (ready < 4)
+                    std::this_thread::yield();
+                results[i] = csoundCompileOrc(csound, orc.c_str(), 0);
+            });
+        for (auto &thread : threads)
+            thread.join();
+        for (int32_t result : results)
+            EXPECT_EQ(result, CSOUND_SUCCESS);
+        EXPECT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+        for (int i = 1; i <= 4; ++i) {
+            std::string name = "named" + std::to_string(i);
+            EXPECT_NE(csound->engineState.instrtxtp[i], nullptr);
+            EXPECT_GT(csound->StringArg2Insno(csound, name.data(), 1), 0);
+        }
+        csoundDestroy(csound);
+    }
+}
+
+// The init thread cannot start the reinit while the test holds its mutex.
+TEST(PublicationTests, NotesEndAfterTheirReinit)
+{
+    CSOUND *csound = csoundCreate(nullptr, nullptr);
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -m0 -d --realtime");
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        ksmps = 48
+        kr = 1000
+        instr 1
+          kReinit chnget "reinit"
+          kDone init 0
+          if kReinit > 0 && kDone == 0 then
+            kDone = 1
+            reinit again
+          endif
+          again:
+          chnset p4, "pass"
+          rireturn
+          chnset chnget:k("blocks") + 1, "blocks"
+        endin
+        instr 2
+          xtratim 0.02
+          kReinit chnget "reinit"
+          kDone init 0
+          if kReinit > 0 && kDone == 0 then
+            kDone = 1
+            reinit again
+          endif
+          again:
+          chnset p4, "pass"
+          rireturn
+          chnset chnget:k("blocks") + 1, "blocks"
+          chnset chnget:k("released") + release(), "released"
+        endin
+        instr 3
+          if chnget:k("off") > 0 then
+            turnoff2 1, 0, 0
+            turnoff2 2, 0, 1
+          endif
+        endin
+    )", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    csoundEventString(csound, "i3 0 -1", 0);
+    const auto channel = [&](const char *name) {
+        return static_cast<int>(csoundGetControlChannel(csound, name, nullptr));
+    };
+    // its end comes; it is turned off; it is turned off and has a release
+    for (const char *note : {"i1 0 0.03", "i1 0 -1", "i2 0 -1"}) {
+        const int number = note[1] - '0';
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        const auto waiting = [&] {
+            return std::chrono::steady_clock::now() < deadline;
+        };
+        const auto active = [&] {
+            const INSTRTXT *tp = csound->engineState.instrtxtp[number];
+            return static_cast<int>(tp->active);
+        };
+        for (const char *name : {"reinit", "off", "blocks", "released"})
+            csoundSetControlChannel(csound, name, 0);
+        csoundEventString(csound, note, 0);
+        while (channel("blocks") < 3 && waiting())
+            ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        ASSERT_EQ(active(), 1) << note;
+        csoundLockMutex(csound->init_pass_threadlock);
+        csoundSetControlChannel(csound, "reinit", 1);
+        for (int i = 0; i < 3; ++i)
+            EXPECT_EQ(csoundPerformKsmps(csound), 0);
+        const int blocks = channel("blocks");
+        csoundSetControlChannel(csound, "off", note[5] == '-');
+        for (int i = 0; i < 40; ++i)
+            EXPECT_EQ(csoundPerformKsmps(csound), 0);
+        EXPECT_EQ(channel("blocks"), blocks) << note;   // in reinit
+        csoundUnlockMutex(csound->init_pass_threadlock);
+        while (active() > 0 && waiting())
+            ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        EXPECT_EQ(active(), 0) << note;
+        if (number == 2)
+            EXPECT_GT(channel("released"), 10);
+        else
+            EXPECT_LE(channel("blocks"), blocks + 1) << note;
+    }
+    csoundDestroy(csound);
+}
+
+TEST(PublicationTests, NotesEndDuringTheReinitOfAUdo)
+{
+    CSOUND *csound = csoundCreate(nullptr, nullptr);
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -m0 -d --realtime");
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        ksmps = 48
+        kr = 1000
+        opcode restarted, 0, k
+          kReinit xin
+          kDone init 0
+          if kReinit > 0 && kDone == 0 then
+            kDone = 1
+            reinit again
+          endif
+          again:
+          iPass = 1
+          rireturn
+        endop
+        instr 1
+          restarted chnget:k("reinit")
+          chnset chnget:k("blocks") + 1, "blocks"
+        endin
+    )", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    INSTRTXT *udo = csound->opcodeInfo->ip;
+    ASSERT_NE(udo, nullptr);
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    const auto waiting = [&] {
+        return std::chrono::steady_clock::now() < deadline;
+    };
+    csoundEventString(csound, "i1 0 0.02", 0);
+    while (csoundGetControlChannel(csound, "blocks", nullptr) < 3 && waiting())
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    ASSERT_EQ(udo->active, 1);
+    csoundLockMutex(csound->init_pass_threadlock);
+    csoundSetControlChannel(csound, "reinit", 1);
+    for (int i = 0; i < 40; ++i)
+        EXPECT_EQ(csoundPerformKsmps(csound), 0);
+    EXPECT_EQ(csound->engineState.instrtxtp[1]->active, 0);
+    csoundUnlockMutex(csound->init_pass_threadlock);
+    while (udo->active > 0 && waiting())
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    EXPECT_EQ(udo->active, 0);
+    csoundDestroy(csound);
+}
 
 TEST_F(ApiMessageQueueTests, AsyncKillPreservesFractionalInstrumentNumber)
 {
