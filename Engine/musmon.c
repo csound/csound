@@ -1150,6 +1150,7 @@ static const char *realtime_event_error_reason(int32_t status)
 static int32_t process_score_event(CSOUND *csound, EVTBLK *evt, int32_t rtEvt)
 {
   EVTBLK  *saved_currevent;
+  INSDS   *ending;
   int32_t     insno, rfd, n;
 
   saved_currevent = csound->currevent;
@@ -1161,11 +1162,8 @@ static int32_t process_score_event(CSOUND *csound, EVTBLK *evt, int32_t rtEvt)
     /* fall through */
   case 'l':
   case 's':
-    while (csound->frstoff != NULL) {
-      INSDS *nxt = csound->frstoff->nxtoff;
-      xturnoff_now(csound, csound->frstoff);
-      csound->frstoff = nxt;
-    }
+    while ((ending = take_first_note_end(csound)) != NULL)
+      xturnoff_now(csound, ending);
     csound->currevent = saved_currevent;
     return (evt->opcod == 'l' ? 3 : (evt->opcod == 's' ? 1 : 2));
   case 'q':

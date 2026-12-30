@@ -448,6 +448,7 @@ int32_t play_instr(CSOUND *csound, LINEVENT2 *p) {
           locked = 1;
         }
 #endif
+        instance_list_lock(csound);
         nxtp = &(csound->actanchor);
         // splice at end of chain
         while ((prvp = nxtp) &&
@@ -456,12 +457,17 @@ int32_t play_instr(CSOUND *csound, LINEVENT2 *p) {
         PUBLISH(ip->nxtact, nxtp);
         ip->prvact = prvp;
         PUBLISH(prvp->nxtact, ip);
+        instance_list_unlock(csound);
 #ifdef PARCS
         if (csound->oparms->numThreads > 1 &&
             dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS) {
-          PUBLISH(prvp->nxtact, nxtp);
+          instance_list_lock(csound);
+          PUBLISH(ip->prvact->nxtact, ip->nxtact);
+          if (ip->nxtact != NULL)
+            ip->nxtact->prvact = ip->prvact;
           PUBLISH(ip->nxtact, NULL);
           ip->prvact = NULL;
+          instance_list_unlock(csound);
           ATOMIC_SET(ip->init_done, 0);
           ATOMIC_SET8(ip->actflg, 0);
 #if CSOUND_SPINLOCK_AVAILABLE
@@ -762,6 +768,7 @@ int32_t splice_instance(CSOUND *csound, SPLICE_INSTR *p) {
       locked = 1;
     }
 #endif
+    instance_list_lock(csound);
     old_prv = ip->prvact;
     old_nxt = ip->nxtact;
     res = ((int32_t) *p->mode == 0) ?
@@ -769,9 +776,11 @@ int32_t splice_instance(CSOUND *csound, SPLICE_INSTR *p) {
                              p->nxt->instance) :
       splice_after_instance(csound, ip,
                             p->nxt->instance);
+    instance_list_unlock(csound);
 #ifdef PARCS
     if (res == CSOUND_SUCCESS && csound->oparms->numThreads > 1 &&
         dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS) {
+      instance_list_lock(csound);
       if (ip->prvact != old_prv || ip->nxtact != old_nxt) {
         if (ip->prvact != NULL)
           PUBLISH(ip->prvact->nxtact, ip->nxtact);
@@ -785,6 +794,7 @@ int32_t splice_instance(CSOUND *csound, SPLICE_INSTR *p) {
             old_nxt->prvact = ip;
         }
       }
+      instance_list_unlock(csound);
       res = CSOUND_MEMORY;
     }
 #endif

@@ -101,6 +101,9 @@ extern "C" {
   void  deinit_pass(CSOUND *, INSDS *);
   int32_t reinit_pass(CSOUND *, INSDS *, OPDS *);
   INSDS *instance(CSOUND *, int32_t);
+  void instance_list_lock(CSOUND *);
+  void instance_list_unlock(CSOUND *);
+  INSDS *take_first_note_end(CSOUND *);
   INSDS *allocate_or_take_instance(CSOUND *, INSTRTXT *, int32_t);
   void recycle_inactive_instance(CSOUND *, INSDS *);
   void link_live_instance(CSOUND *, INSDS *);

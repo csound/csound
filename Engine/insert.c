@@ -51,7 +51,9 @@ typedef enum {
 static void xturnoff_internal(CSOUND *, INSDS *, TURNOFF_MODE);
 static void xturnoff_now_internal(CSOUND *, INSDS *, int32_t);
 static void free_unlinked_instance(CSOUND *, INSDS *);
-static void sched_off_time(CSOUND *, INSDS *);
+static int32_t link_note_end_locked(CSOUND *, INSDS *);
+static void unlink_note_end_locked(CSOUND *, INSDS *);
+static void expire_if_due(CSOUND *, const INSDS *);
 static int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn,
                            MEVENT *mep);
 static int32_t insert(CSOUND *csound, int32_t insno, EVTBLK *newevtp);
@@ -193,23 +195,26 @@ static int32_t instance_has_perf_refs(const CSOUND *csound, const INSDS *ip)
   return (retired & 1L) && retired == current;
 }
 
-/* The allocation, reuse and live lists share the instance lock. The live
-   links are independent of performance order and of the retired successor
-   a render callback may still be following. */
+/* The allocation, reuse and live lists share the instance lock. Whoever links
+   or unlinks an active note takes it as well: a note's opcode can turn off
+   another while the init thread, or one of -j's, changes the links beside it.
+   Following them needs no lock. The live links are independent of performance
+   order and of the retired successor a render callback may still be following. */
 struct insds_private {
   INSDS *next_live;
   INSDS **prev_live;  /* link pointing here, including the definition's head */
   uint64_t allocation_order;
   long udo_perf_raises;  /* csound->udoPerfRaises when nxtp was linked */
+  int32_t end_linked;    /* in the csound->frstoff chain */
 };
 
-static void instance_list_lock(CSOUND *csound)
+void instance_list_lock(CSOUND *csound)
 {
   if (csound->realtime_locks_initialized || csound->parcs_instance_lock)
     csoundSpinLock(&csound->instance_spinlock);
 }
 
-static void instance_list_unlock(CSOUND *csound)
+void instance_list_unlock(CSOUND *csound)
 {
   if (csound->realtime_locks_initialized || csound->parcs_instance_lock)
     csoundSpinUnLock(&csound->instance_spinlock);
@@ -2231,11 +2236,11 @@ void maxalloc_turnoff(CSOUND *csound, int32_t insno) {
     INSDS *ip, *ip2, *nip;
     ip = &(csound->actanchor);
     ip2 = NULL;
-    while ((ip = ip->nxtact) != NULL && (int32_t) ip->insno != insno);
+    while ((ip = LOAD_LINK(ip->nxtact)) != NULL && (int32_t) ip->insno != insno);
 
     if (ip != NULL) {
       do {
-        nip = ip->nxtact;
+        nip = LOAD_LINK(ip->nxtact);
         ip2 = ip;
         if (tp->turnoff_mode == 1) //turnoff oldest
           break;
@@ -2252,6 +2257,46 @@ void maxalloc_turnoff(CSOUND *csound, int32_t insno) {
   }
 }
 
+
+/* Sets when a note ends, once its init is done. The performance may have
+   turned it off since, or put it in release with an end of its own. */
+static void schedule_note_end(CSOUND *csound, INSDS *ip, int32_t tie)
+{
+  const OPARMS *O = csound->oparms;
+  int32_t first;
+
+  instance_list_lock(csound);
+  if (ip->prvact == NULL || ip->relesing) {
+    instance_list_unlock(csound);
+    return;
+  }
+  if (ip->p3.value > FL(0.0) && ip->offtim > 0.0) { /* if still finite time, */
+    cs_double p2 = (cs_double) ip->p2.value + csound->timeOffs;
+    ip->offtim = p2 + (cs_double) ip->p3.value;
+    if (O->sampleAccurate && !tie && ip->xtratim == 0)
+      /* ceil for sample-accurate ending */
+      ip->offtim = CEIL(ip->offtim*csound->ekr) / csound->ekr;
+    else /* normal : round */
+      ip->offtim = FLOOR(ip->offtim * csound->ekr +0.5)/csound->ekr;
+    if (O->Beatmode) {
+      cs_double beats = ((p2*csound->esr - engine_time_samples(csound)) /
+                         csound->ibeatTime) + engine_beat(csound);
+      ip->offbet = beats + ((cs_double) ip->p3.value*csound->esr /
+                            csound->ibeatTime);
+    }
+    if (O->realtime) // compensate for possible late starts
+      ip->offtim += (engine_time_samples(csound)/csound->esr - p2);
+    first = link_note_end_locked(csound, ip);    /*   put in turnoff list */
+    instance_list_unlock(csound);
+    if (first)
+      expire_if_due(csound, ip);
+  }
+  else {
+    ip->offbet = -1.0;
+    ip->offtim = -1.0;                        /*   else mark indef     */
+    instance_list_unlock(csound);
+  }
+}
 
 /* insert new event with different instance orderings
    order = 0 - standard order
@@ -2373,50 +2418,6 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
     if (csound->oparms->numThreads > 1) {
       PERF_ATOMIC_ADD(csound->dag_changed, 1);
     }
-    if(order == 1) { // MODE 1 = add to end
-      INSDS *prvp, *nxtp;
-      nxtp = &(csound->actanchor);
-      // splice at end of chain
-      while ((prvp = nxtp) &&
-             (nxtp = prvp->nxtact) != NULL)
-        ;
-      ip->nxtact = nxtp;
-      ip->prvact = prvp;
-      PUBLISH(prvp->nxtact, ip);
-    }
-    if(order == 2) { // MODE 2 = add to start
-      INSDS *nxtp;
-      nxtp = &(csound->actanchor);
-      // splice at the top of chaing
-      ip->nxtact = nxtp->nxtact;
-      nxtp->nxtact->prvact = ip;
-      if (nxtp->nxtact) nxtp->nxtact->prvact = ip;
-      ip->prvact = nxtp;
-    }
-    else {  // default order
-      INSDS *prvp, *nxtp;
-      nxtp = &(csound->actanchor);
-      // standard splice: instrument number and p1 ascending order
-      while ((prvp = nxtp) && (nxtp = prvp->nxtact) != NULL) {
-        if (nxtp->insno > insno ||
-            (nxtp->insno == insno && nxtp->p1.value > newevtp->p[1])) {
-          nxtp->prvact = ip;
-          break;
-        }
-      }
-      ip->nxtact = nxtp;
-      ip->prvact = prvp;
-      PUBLISH(prvp->nxtact, ip);
-    }
-
-    ip->tieflag = 0;
-    ip->actflg++;                   /*    and mark the instr active */
-    if(ip->instance_id == 0)
-      ip->instance_id = csound->instance_count;
-#ifdef PARCS
-    if (csound->oparms->numThreads > 1)
-      (void)dag_publish_active_snapshot_locked(csound);
-#endif
   }
 
 
@@ -2506,6 +2507,56 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
     ip->no_end = 0;
   }
 
+  if (!tie) {
+    /* Last: the performance follows these links with no lock, and an opcode
+       such as turnoff2 reads the fields set above. */
+    ip->tieflag = 0;
+    ip->actflg++;                   /*    and mark the instr active */
+    if(ip->instance_id == 0)
+      ip->instance_id = csound->instance_count;
+    instance_list_lock(csound);
+    if(order == 1) { // MODE 1 = add to end
+      INSDS *prvp, *nxtp;
+      nxtp = &(csound->actanchor);
+      // splice at end of chain
+      while ((prvp = nxtp) &&
+             (nxtp = prvp->nxtact) != NULL)
+        ;
+      ip->nxtact = nxtp;
+      ip->prvact = prvp;
+      PUBLISH(prvp->nxtact, ip);
+    }
+    if(order == 2) { // MODE 2 = add to start
+      INSDS *nxtp;
+      nxtp = &(csound->actanchor);
+      // splice at the top of chaing
+      ip->nxtact = nxtp->nxtact;
+      nxtp->nxtact->prvact = ip;
+      if (nxtp->nxtact) nxtp->nxtact->prvact = ip;
+      ip->prvact = nxtp;
+    }
+    else {  // default order
+      INSDS *prvp, *nxtp;
+      nxtp = &(csound->actanchor);
+      // standard splice: instrument number and p1 ascending order
+      while ((prvp = nxtp) && (nxtp = prvp->nxtact) != NULL) {
+        if (nxtp->insno > insno ||
+            (nxtp->insno == insno && nxtp->p1.value > newevtp->p[1])) {
+          nxtp->prvact = ip;
+          break;
+        }
+      }
+      ip->nxtact = nxtp;
+      ip->prvact = prvp;
+      PUBLISH(prvp->nxtact, ip);
+    }
+    instance_list_unlock(csound);
+#ifdef PARCS
+    if (csound->oparms->numThreads > 1)
+      (void)dag_publish_active_snapshot_locked(csound);
+#endif
+  }
+
   // current event needs to be reset here
   csound->init_event = newevtp;
   if (!tie)
@@ -2532,37 +2583,7 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
     csound->Message(csound, "In insert:  %d %lf %lf\n",
                     __LINE__, ip->p3.value, ip->offtim); /* *********** */
 #endif
-  if (ip->p3.value > FL(0.0) && ip->offtim > 0.0) { /* if still finite time, */
-    cs_double p2 = (cs_double) ip->p2.value + csound->timeOffs;
-    ip->offtim = p2 + (cs_double) ip->p3.value;
-    if (O->sampleAccurate && !tie  &&
-        ip->p3.value > 0 &&
-        ip->xtratim == 0) /* ceil for sample-accurate ending */
-      ip->offtim = CEIL(ip->offtim*csound->ekr) / csound->ekr;
-    else /* normal : round */
-      ip->offtim = FLOOR(ip->offtim * csound->ekr +0.5)/csound->ekr;
-    if (O->Beatmode) {
-      p2 = ((p2*csound->esr - engine_time_samples(csound)) / csound->ibeatTime)
-        + engine_beat(csound);
-      ip->offbet = p2 + ((cs_double) ip->p3.value*csound->esr / csound->ibeatTime);
-    }
-#ifdef BETA
-    if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
-      csound->Message(csound,
-                      "Calling sched_off_time line %d; offtime= %lf (%lf)\n",
-                      __LINE__, ip->offtim, ip->offtim*csound->ekr);
-#endif
-    if(csound->oparms->realtime) // compensate for possible late starts
-      {
-        cs_double p2 = (cs_double) ip->p2.value + csound->timeOffs;
-        ip->offtim += (engine_time_samples(csound)/csound->esr - p2);
-      }
-    sched_off_time(csound, ip);                  /*   put in turnoff list */
-  }
-  else {
-    ip->offbet = -1.0;
-    ip->offtim = -1.0;                        /*   else mark indef     */
-  }
+  schedule_note_end(csound, ip, tie);
 
   if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME)) {
     char *name = csound->engineState.instrtxtp[insno]->insname;
@@ -2700,36 +2721,6 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
 
   if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
     csound->Message(csound, "Now %d active instr %d\n", PERF_ATOMIC_GET(tp->active), insno);
-  if (UNLIKELY((prvp = *ipp) != NULL)) {          /*   if key currently activ */
-    if(O->msglevel & 0x400)
-    csoundWarning(csound,
-                  Str("MIDI note overlaps with key %d on same channel\n"),
-                  (int32_t) mep->dat1);
-    while (prvp->nxtolap != NULL)       /*   append to overlap list */
-      prvp = prvp->nxtolap;
-    prvp->nxtolap = ip;
-  }
-  else
-    *ipp = ip;
-  /* of overlapping notes, the one that was turned on first will be */
-  /* turned off first as well */
-  ip->nxtolap = NULL;
-
-  nxtp = &(csound->actanchor);          /* now splice into activ lst */
-  while ((prvp = nxtp) && (nxtp = prvp->nxtact) != NULL) {
-    if (nxtp->insno > insno) {
-      nxtp->prvact = ip;
-      break;
-    }
-  }
-  ip->nxtact       = nxtp;
-  ip->prvact       = prvp;
-  PUBLISH(prvp->nxtact, ip);
-  ip->actflg++;                         /* and mark the instr active */
-#ifdef PARCS
-  if (csound->oparms->numThreads > 1)
-    (void)dag_publish_active_snapshot_locked(csound);
-#endif
   ip->m_chnbp      = chn;               /* rec address of chnl ctrl blk */
   ip->m_pitch      = (unsigned char) mep->dat1;    /* rec MIDI data   */
   ip->m_veloc      = (unsigned char) mep->dat2;
@@ -2850,6 +2841,40 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
     if (pmax < pfield_index) pmax = pfield_index;
   }
 
+  /* Last, as in insert_new(). Of overlapping notes, the one that was turned
+     on first will be turned off first as well. */
+  ip->nxtolap = NULL;
+  ip->actflg++;                         /* and mark the instr active */
+  if (UNLIKELY(LOAD_LINK(*ipp) != NULL) && (O->msglevel & 0x400))
+    csoundWarning(csound,
+                  Str("MIDI note overlaps with key %d on same channel\n"),
+                  (int32_t) mep->dat1);
+
+  instance_list_lock(csound);
+  if (UNLIKELY((prvp = *ipp) != NULL)) {          /*   if key currently activ */
+    while (prvp->nxtolap != NULL)       /*   append to overlap list */
+      prvp = prvp->nxtolap;
+    PUBLISH(prvp->nxtolap, ip);
+  }
+  else
+    PUBLISH(*ipp, ip);
+
+  nxtp = &(csound->actanchor);          /* now splice into activ lst */
+  while ((prvp = nxtp) && (nxtp = prvp->nxtact) != NULL) {
+    if (nxtp->insno > insno) {
+      nxtp->prvact = ip;
+      break;
+    }
+  }
+  ip->nxtact       = nxtp;
+  ip->prvact       = prvp;
+  PUBLISH(prvp->nxtact, ip);
+  instance_list_unlock(csound);
+#ifdef PARCS
+  if (csound->oparms->numThreads > 1)
+    (void)dag_publish_active_snapshot_locked(csound);
+#endif
+
   EVTBLK evt = {0};
   if (pmax > 0) {
     int32_t i;
@@ -2937,45 +2962,64 @@ static void show_allocs(CSOUND *csound)      /* debugging aid */
     }
 }
 
-static void sched_off_time(CSOUND *csound, INSDS *ip)
-{                               /* put an active instr into offtime list  */
-  INSDS *prvp, *nxtp;         /* called by insert() & midioff + xtratim */
+/* The chain of notes by the time they end. The init thread schedules a note
+   while an opcode turns off another, or the same one, so the chain changes
+   under the instance lock. A note is in it once at most, and leaves it when it
+   is deactivated: it may be reused at once. */
+static void unlink_note_end_locked(CSOUND *csound, INSDS *ip)
+{
+  INSDS **link = &csound->frstoff;
 
-  if ((nxtp = csound->frstoff) == NULL ||
-      nxtp->offtim > ip->offtim) {            /*   set into       */
-    csound->frstoff = ip;                     /*   firstoff chain */
-    ip->nxtoff = nxtp;
-    /* IV - Feb 24 2006: check if this note already needs to be turned off */
-    /* the following comparisons must match those in sense_events() */
-#ifdef BETA
-    if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
-      csound->Message(csound,"sched_off_time: %lf %lf %f\n",
-                      ip->offtim, engine_time_samples(csound)/csound->esr,
-                      csound->curTime_inc);
+  /* an instance of the ugen API has no private data and does not end */
+  if (ip->private_data == NULL || !ip->private_data->end_linked)
+    return;
+  while (*link != NULL && *link != ip)
+    link = &(*link)->nxtoff;
+  if (*link != NULL)
+    *link = ip->nxtoff;
+  ip->nxtoff = NULL;
+  ip->private_data->end_linked = 0;
+}
 
-#endif
-    if (csound->oparms_.Beatmode) {
-      cs_double  tval = engine_beat(csound) + (0.505 * csound->curBeat_inc);
-      if (ip->offbet <= tval) beat_expire(csound, tval);
-    }
-    else {
-      cs_double  tval = (engine_time_samples(csound) + (0.505 * csound->ksmps))/csound->esr;
-      if (ip->offtim <= tval) time_expire(csound, tval);
-    }
-#ifdef BETA
-    if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
-      csound->Message(csound,"sched_off_time: %lf %lf %lf\n", ip->offtim,
-                      (engine_time_samples(csound) + (0.505 * csound->ksmps))/csound->esr,
-                      csound->ekr*((engine_time_samples(csound) +
-                                    (0.505 * csound->ksmps))/csound->esr));
-#endif
+/* True if no other note ends before this one. */
+static int32_t link_note_end_locked(CSOUND *csound, INSDS *ip)
+{
+  INSDS **link = &csound->frstoff;
+
+  if (UNLIKELY(ip->private_data == NULL))
+    return 0;
+  unlink_note_end_locked(csound, ip);
+  while (*link != NULL && (*link)->offtim <= ip->offtim)
+    link = &(*link)->nxtoff;
+  ip->nxtoff = *link;
+  *link = ip;
+  ip->private_data->end_linked = 1;
+  return link == &csound->frstoff;
+}
+
+INSDS *take_first_note_end(CSOUND *csound)
+{
+  INSDS *ip;
+
+  instance_list_lock(csound);
+  ip = csound->frstoff;
+  if (ip != NULL)
+    unlink_note_end_locked(csound, ip);
+  instance_list_unlock(csound);
+  return ip;
+}
+
+/* IV - Feb 24 2006: check if this note already needs to be turned off */
+/* the following comparisons must match those in sense_events() */
+static void expire_if_due(CSOUND *csound, const INSDS *ip)
+{
+  if (csound->oparms_.Beatmode) {
+    cs_double  tval = engine_beat(csound) + (0.505 * csound->curBeat_inc);
+    if (ip->offbet <= tval) beat_expire(csound, tval);
   }
   else {
-    while ((prvp = nxtp)
-           && (nxtp = nxtp->nxtoff) != NULL
-           && ip->offtim >= nxtp->offtim);
-    prvp->nxtoff = ip;
-    ip->nxtoff = nxtp;
+    cs_double  tval = (engine_time_samples(csound) + (0.505 * csound->ksmps))/csound->esr;
+    if (ip->offtim <= tval) time_expire(csound, tval);
   }
 }
 
@@ -3247,11 +3291,16 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
       }
 
       if (ATOMIC_GET8(current->actflg) != 0) {
-        if (current->prvact &&
-            (nxtp = current->prvact->nxtact = current->nxtact) != NULL) {
-          nxtp->prvact = current->prvact;
+        instance_list_lock(csound);
+        if (current->prvact) {
+          nxtp = current->nxtact;
+          PUBLISH(current->prvact->nxtact, nxtp);
+          if (nxtp != NULL)
+            nxtp->prvact = current->prvact;
         }
         current->prvact = NULL;
+        unlink_note_end_locked(csound, current);
+        instance_list_unlock(csound);
         /* A render callback may have retained this successor before turnoff.
            Keep it until the node can be reused in a later render interval. */
         ATOMIC_SET(current->retired_epoch,
@@ -3314,6 +3363,7 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
   MCHNBLK *chn;
   TURNOFF_DECISION decision;
   int32_t completeClaim = mode != TURNOFF_FORCE_DEACTIVATE;
+  int32_t first = 0;
 
   if (mode == TURNOFF_CLAIM && ATOMIC_GET8(ip->actflg) == 0)
     return;
@@ -3333,6 +3383,8 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
     return;                             /* already releasing: nothing to do */
   }
 
+  /* The init thread may be linking a new note into either chain. */
+  instance_list_lock(csound);
   chn = ip->m_chnbp;
   if (chn != NULL) {                    /* if this was a MIDI note */
     INSDS *prvip;
@@ -3352,30 +3404,20 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
     }
   }
   /* remove from schedoff chain first if finite duration */
-  if (csound->frstoff != NULL && ip->offtim >= 0.0) {
-    INSDS *prvip;
-    prvip = csound->frstoff;
-    if (prvip == ip)
-      csound->frstoff = ip->nxtoff;
-    else {
-      while (prvip != NULL && prvip->nxtoff != ip)
-        prvip = prvip->nxtoff;
-      if (prvip != NULL)
-        prvip->nxtoff = ip->nxtoff;
-    }
-  }
+  unlink_note_end_locked(csound, ip);
   /* if extra time needed: schedoff at new time */
   if (decision == TURNOFF_RELEASE) {
     set_xtratim(csound, ip);
-    /* sched_off_time can expire this note synchronously. Release ownership so
-       the nested deactivation can claim and finish the turnoff. */
+    first = link_note_end_locked(csound, ip);
+  }
+  instance_list_unlock(csound);
+  if (decision == TURNOFF_RELEASE) {
+    /* This note can expire at once. Release ownership so the nested
+       deactivation can claim and finish the turnoff. */
     if (completeClaim)
       instance_turnoff_complete(csound, ip, 0);
-#ifdef BETA
-    if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
-      csound->Message(csound, "Calling sched_off_time line %d\n", __LINE__);
-#endif
-    sched_off_time(csound, ip);
+    if (first)
+      expire_if_due(csound, ip);
   }
   else {
     /* no extra time needed: deactivate immediately */
@@ -3719,70 +3761,48 @@ int32_t csoundPerfError(CSOUND *csound, OPDS *h, const char *s, ...)
 /* unlink expired notes from activ chain */
 /*      and mark them inactive           */
 /*    close any files in each fdchain    */
-void beat_expire(CSOUND *csound, cs_double beat)
+static void expire_notes(CSOUND *csound, cs_double end, int32_t beats)
 {
-  INSDS  *ip;
- strt:
-  if ((ip = csound->frstoff) != NULL && ip->offbet <= beat) {
-    do {
-      if (!ip->relesing && ip->xtratim) {
-        /* IV - Nov 30 2002: */
-        /*   allow extra time for finite length (p3 > 0) score notes */
-        set_xtratim(csound, ip);      /* enter release stage */
-        csound->frstoff = ip->nxtoff; /* update turnoff list */
-#ifdef BETA
-        if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
-          csound->Message(csound, "Calling sched_off_time line %d\n", __LINE__);
-#endif
-        sched_off_time(csound, ip);
-        goto strt;                    /* and start again */
-      }
-      else
-        deact(csound, ip);    /* IV - Sep 5 2002: use deact() as it also */
-    }                         /* deactivates subinstrument instances */
-    while ((ip = ip->nxtoff) != NULL && ip->offbet <= beat);
-    csound->frstoff = ip;
-    if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME)) {
-      csound->Message(csound, "deactivated all notes to beat %7.3f\n", beat);
-      csound->Message(csound, "frstoff = %p\n", (void*) csound->frstoff);
+  int32_t expired = 0;
+
+  for (;;) {
+    INSDS *ip;
+    int32_t release;
+
+    instance_list_lock(csound);
+    ip = csound->frstoff;
+    if (ip == NULL || (beats ? ip->offbet : ip->offtim) > end) {
+      instance_list_unlock(csound);
+      break;
     }
+    unlink_note_end_locked(csound, ip);
+    /* IV - Nov 30 2002: */
+    /*   allow extra time for finite length (p3 > 0) score notes */
+    release = !ip->relesing && ip->xtratim;
+    if (release) {
+      set_xtratim(csound, ip);          /* enter release stage */
+      link_note_end_locked(csound, ip);
+    }
+    instance_list_unlock(csound);
+    if (!release)
+      deact(csound, ip);    /* IV - Sep 5 2002: use deact() as it also */
+    expired = 1;            /* deactivates subinstrument instances */
+  }
+  if (UNLIKELY(expired && (csoundGetDebug(csound) & DEBUG_RUNTIME))) {
+    csound->Message(csound, beats ? "deactivated all notes to beat %7.3f\n" :
+                                    "deactivated all notes to time %7.3f\n", end);
+    csound->Message(csound, "frstoff = %p\n", (void*) csound->frstoff);
   }
 }
 
-/* unlink expired notes from activ chain */
-/*      and mark them inactive           */
-/*    close any files in each fdchain    */
+void beat_expire(CSOUND *csound, cs_double beat)
+{
+  expire_notes(csound, beat, 1);
+}
+
 void time_expire(CSOUND *csound, cs_double time)
 {
-  INSDS  *ip;
-
- strt:
-  if ((ip = csound->frstoff) != NULL && ip->offtim <= time) {
-    do {
-      if (!ip->relesing && ip->xtratim) {
-        /* IV - Nov 30 2002: */
-        /*   allow extra time for finite length (p3 > 0) score notes */
-        set_xtratim(csound, ip);      /* enter release stage */
-        csound->frstoff = ip->nxtoff; /* update turnoff list */
-#ifdef BETA
-        if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
-          csound->Message(csound, "Calling sched_off_time line %d\n", __LINE__);
-#endif
-        sched_off_time(csound, ip);
-
-        goto strt;                    /* and start again */
-      }
-      else {
-        deact(csound, ip);    /* IV - Sep 5 2002: use deact() as it also */
-      }
-    }                         /* deactivates subinstrument instances */
-    while ((ip = ip->nxtoff) != NULL && ip->offtim <= time);
-    csound->frstoff = ip;
-    if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME)) {
-      csound->Message(csound, "deactivated all notes to time %7.3f\n", time);
-      csound->Message(csound, "frstoff = %p\n", (void*) csound->frstoff);
-    }
-  }
+  expire_notes(csound, time, 0);
 }
 
 static int32_t find_label_mem_offset(CSOUND* csound, INSTRTXT* ip, char* labelName) {
