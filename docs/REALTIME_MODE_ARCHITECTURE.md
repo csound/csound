@@ -302,9 +302,11 @@ claim, under the lock. It makes the claim under the lock as well, so a `reinit`
 on another thread of `-j` finds the note before its release or in it. `async_instance_lock` may be taken inside this lock, never
 the other way round.
 
-An event can continue a held note (a tie). Its init must not run while a block
-still renders that note. The init worker takes the note out of performance,
-lets go of its locks, and waits for the block to end. If the note has been
+An event can continue a held note (a tie). Its init must not run while a thread
+still renders that note. Each performing thread therefore shows the note it
+renders (`csound->renderedNotes`). The init worker takes the note out of
+performance and, if it is one of those, lets go of its locks and waits until it
+no longer is. If the note has been
 turned off by then, it goes on with its release, and the event starts a new one.
 
 A queued reinit clears `actflg`, but the note is not over. A turnoff or the

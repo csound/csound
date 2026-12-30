@@ -22,6 +22,7 @@
 
 #include "csoundCore.h"
 #include "engine_clock.h"
+#include "rendered_note.h"
 #include "cs_par_base.h"
 #include "opcode.h"
 
@@ -48,7 +49,7 @@ static inline int32_t node_perf_instance(CSOUND *csound, INSDS *insds,
                                         int32_t index, cs_double time_end,
                                         OPCODE_EXECUTION *execution)
 {
-  if (!PERF_ATOMIC_GET(insds->init_done))
+  if (!note_render_begin(csound, insds, index))
     return 0;
   execution->instrument = insds;
   if (insds->offtim > 0 && time_end > insds->offtim) {
@@ -106,6 +107,7 @@ static inline int32_t node_perf_instance(CSOUND *csound, INSDS *insds,
   }
   insds->ksmps_offset = 0; /* reset sample-accuracy offset */
   insds->ksmps_no_end = 0; /* reset end of loop samples */
+  note_render_end(csound, index);
   return error;
 }
 
@@ -271,8 +273,7 @@ unsigned long kperf_thread(void *cs) {
 static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
                                       cs_double time_end,
                                       OPCODE_EXECUTION *execution) {
-  int32_t done = ATOMIC_GET(ip->init_done);
-  if (done == 1) { /* if init-pass has been done */
+  if (note_render_begin(csound, ip, 0)) { /* if init-pass has been done */
     execution->instrument = ip;
     if (UNLIKELY(csound->oparms->sampleAccurate && ip->offtim > 0 &&
                  time_end > ip->offtim)) {
@@ -335,6 +336,7 @@ static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
     }
     ip->ksmps_offset = 0; /* reset sample-accuracy offset */
     ip->ksmps_no_end = 0; /* reset end of loop samples */
+    note_render_end(csound, 0);
   }
 }
 
@@ -513,6 +515,8 @@ static int32_t performance_jumped(CSOUND *csound, int32_t returnValue,
   if (epoch & 1L)
     ATOMIC_SET(csound->performance_epoch,
                (long) ((unsigned long) epoch + 1UL));
+  for (int32_t i = 0; i < rendered_note_slots(csound); i++)
+    note_render_end(csound, i);
   /* the jump left the k-cycles below, which hold API_lock */
   if (!csound->oparms->realtime)
     csoundUnlockMutex(csound->API_lock);

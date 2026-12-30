@@ -25,6 +25,7 @@
 
 #include "csoundCore.h" /*  INSERT.C */
 #include "engine_clock.h"
+#include "rendered_note.h"
 #include "csound_message_callbacks.h"
 #include "oload.h"
 #include "udo.h"
@@ -54,8 +55,8 @@ static void free_unlinked_instance(CSOUND *, INSDS *);
 static int32_t link_note_end_locked(CSOUND *, INSDS *);
 static void unlink_note_end_locked(CSOUND *, INSDS *);
 static void expire_notes(CSOUND *, cs_double end, int32_t beats);
-/* A held note that waits for the block that may render it to end, before the
-   init thread continues it for another event. */
+/* A held note that is being rendered. The init thread waits for that to end
+   before it continues the note for another event. */
 typedef struct {
   INSDS *volatile note;
   volatile uint64_t allocation_order;
@@ -1869,16 +1870,34 @@ static int32_t realtime_reinit_pass(CSOUND *csound, const ALLOC_DATA *request)
   return error;
 }
 
-/* Lets the performance end the block that it is in. It may be waiting for a
-   lock that this thread holds for the item, so this gives them up. */
-static void wait_for_block(CSOUND *csound)
+/* Whether a thread renders the note now. It compares only: the note may be over,
+   and gone. */
+static int32_t note_is_rendered(CSOUND *csound, const INSDS *ip)
+{
+  if (csound->renderedNotes == NULL ||
+      !(ATOMIC_GET(csound->performance_epoch) & 1L))
+    return 0;
+  for (int32_t i = 0; i < rendered_note_slots(csound); i++) {
+    if (rendered_note_get(csound, i) == ip)
+      return 1;
+  }
+  return 0;
+}
+
+/* Lets the performance finish the note. It may be waiting for a lock that this
+   thread holds for the item, so this gives them up. The next block does not
+   render the note. */
+static void wait_for_note(CSOUND *csound, const INSDS *ip)
 {
   long epoch = ATOMIC_GET(csound->performance_epoch);
+  int32_t polls = 0;
   csoundSpinUnLock(&csound->alloc_spinlock);
   if (csound->init_pass_threadlock)
     csoundUnlockMutex(csound->init_pass_threadlock);
-  while ((epoch & 1L) && ATOMIC_GET(csound->performance_epoch) == epoch)
-    csoundSleep(1);
+  /* mostly a matter of microseconds */
+  while (note_is_rendered(csound, ip) &&
+         ATOMIC_GET(csound->performance_epoch) == epoch)
+    csoundSleep(++polls < 1000 ? 0 : 1);
   if (csound->init_pass_threadlock)
     csoundLockMutex(csound->init_pass_threadlock);
   csoundSpinLock(&csound->alloc_spinlock);
@@ -1923,7 +1942,7 @@ static int32_t insert_queued_note(CSOUND *csound, ALLOC_DATA *data)
       if (result != NOTE_IS_RENDERED)
         break;
       result = -1;
-      wait_for_block(csound);
+      wait_for_note(csound, paused.note);
     }
   }
   resume_paused_note(csound, &paused);
@@ -2491,8 +2510,8 @@ static int32_t hold_instance(CSOUND *csound, INSDS *ip)
 }
 
 /* insert new event
-   For a held note that a block may be rendering, on another thread, this stops
-   it, sets paused and gives NOTE_IS_RENDERED. Call again after the block.
+   For a held note that another thread renders right now, this stops it, sets
+   paused and gives NOTE_IS_RENDERED. Call again once that is over.
 */
 static int32_t insert_new(CSOUND *csound, int32_t insno,
                    EVTBLK *newevtp, PAUSED_NOTE *paused)
@@ -2554,8 +2573,7 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
     int32_t renders = ATOMIC_GET(ip->init_done);
     ATOMIC_SET(ip->init_done, 0);
     /* a block that starts from here on skips the note */
-    if (paused != NULL && renders &&
-        (ATOMIC_GET(csound->performance_epoch) & 1L)) {
+    if (paused != NULL && renders && note_is_rendered(csound, ip)) {
       paused->note = ip;
       paused->allocation_order = ip->private_data->allocation_order;
       (void)instance_init_finish(csound, ip);

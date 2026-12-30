@@ -23,6 +23,7 @@
 
 #include "csoundCore.h"         /*                         MUSMON.C     */
 #include "engine_clock.h"
+#include "rendered_note.h"
 #include "midiops.h"
 #include "midifile.h"
 #include "soundfile.h"
@@ -211,6 +212,9 @@ static int32_t realtime_engine_locks_init(CSOUND *csound)
     goto fail_async_ref;
   if (realtime_spin_lock_init(&csound->rt_event_spinlock) != OK)
     goto fail_rt_event;
+  csound->renderedNotes = (INSDS *volatile *)
+    csound->Calloc(csound, rendered_note_slots(csound) * RENDERED_NOTE_STRIDE *
+                           sizeof(INSDS *));
   csound->realtime_locks_initialized = 1;
   return CSOUND_SUCCESS;
 
@@ -231,6 +235,8 @@ static void realtime_engine_locks_destroy(CSOUND *csound)
   if (!csound->realtime_locks_initialized)
     return;
   csound->realtime_locks_initialized = 0;
+  csound->Free(csound, (void *) csound->renderedNotes);
+  csound->renderedNotes = NULL;
   realtime_spin_lock_destroy(&csound->rt_event_spinlock);
   realtime_spin_lock_destroy(&csound->async_ref_spinlock);
   realtime_spin_lock_destroy(&csound->instance_spinlock);

@@ -1,0 +1,65 @@
+#ifndef CSOUND_RENDERED_NOTE_H
+#define CSOUND_RENDERED_NOTE_H
+
+#include "csoundCore.h"
+#include "prototyp.h"
+
+/* Under --realtime, each thread that performs shows the note that it renders. The
+   init thread clears a note's init_done and then looks here, and the performing
+   thread sets this and then reads init_done: one of them sees the other. Each
+   thread has a cache line of its own. */
+#define RENDERED_NOTE_STRIDE 16
+
+/* The option takes 0 threads too, for one. */
+static inline int32_t rendered_note_slots(CSOUND *csound)
+{
+  return csound->oparms->numThreads > 1 ? csound->oparms->numThreads : 1;
+}
+
+static inline void rendered_note_set(CSOUND *csound, int32_t thread, INSDS *ip)
+{
+  INSDS *volatile *slot = &csound->renderedNotes[thread * RENDERED_NOTE_STRIDE];
+#if defined(MSVC)
+  _InterlockedExchangePointer((void *volatile *) slot, ip);
+#elif defined(HAVE_ATOMIC_BUILTIN)
+  __atomic_store_n(slot, ip, __ATOMIC_SEQ_CST);
+#else
+  *slot = ip;
+#endif
+}
+
+static inline INSDS *rendered_note_get(CSOUND *csound, int32_t thread)
+{
+  INSDS *volatile *slot = &csound->renderedNotes[thread * RENDERED_NOTE_STRIDE];
+#if defined(MSVC)
+  return (INSDS *) _InterlockedCompareExchangePointer((void *volatile *) slot,
+                                                      NULL, NULL);
+#elif defined(HAVE_ATOMIC_BUILTIN)
+  return __atomic_load_n(slot, __ATOMIC_SEQ_CST);
+#else
+  return *slot;
+#endif
+}
+
+/* Whether a note is ready to be rendered. Call note_render_end() after it. */
+static inline int32_t note_render_begin(CSOUND *csound, INSDS *ip,
+                                        int32_t thread)
+{
+  if (PERF_ATOMIC_GET(ip->init_done) == 0)
+    return 0;
+  if (csound->renderedNotes == NULL)
+    return 1;
+  rendered_note_set(csound, thread, ip);
+  if (PERF_ATOMIC_GET(ip->init_done) != 0)
+    return 1;
+  rendered_note_set(csound, thread, NULL);
+  return 0;
+}
+
+static inline void note_render_end(CSOUND *csound, int32_t thread)
+{
+  if (csound->renderedNotes != NULL)
+    rendered_note_set(csound, thread, NULL);
+}
+
+#endif
