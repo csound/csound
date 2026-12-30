@@ -1137,6 +1137,7 @@ static const CSOUND cenviron_ = {
     .openCompiles = 0,
     .unownedStructs = 0,
     .udoPerfRaises = 0,
+    .firstCompileDone = 0,
 
 };
 
@@ -1670,7 +1671,8 @@ static CS_NOINLINE int32_t compile_tree_own_jumps(CSOUND *csound,
 
 int32_t csoundCompileTree(CSOUND *csound, TREE *root, int32_t async) {
   API_CALL call;
-  int32_t retVal;
+  TABLES_HOLD hold;
+  int32_t retVal, first = first_compile_begin(csound, &hold);
   /* A standalone tree can come from another thread, or precede a failed
      parse on this one. Preserve any enclosing compiler's diagnostics. */
   int32_t savedErrors = *orc_error_count();
@@ -1680,6 +1682,8 @@ int32_t csoundCompileTree(CSOUND *csound, TREE *root, int32_t async) {
   retVal = compile_tree_own_jumps(csound, &call, root, async);
   api_call_end(&call);
   close_compile(csound);
+  if (first)
+    first_compile_end(csound, &hold);
   *orc_error_count() = savedErrors;
   /* the first jump that an init pass of the global code took */
   return call.jumped ? call.jumped : retVal;

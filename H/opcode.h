@@ -95,6 +95,12 @@ void compile_tables_unlock(TABLES_HOLD *hold);
 /* For the jump: call is the one it lands in, or NULL for exitjmp. */
 void compile_tables_unwind(CSOUND *csound, const void *call);
 
+/* The first compile builds the engine's own state in place. Until it is done,
+   each call that parses or compiles runs alone, with the registry mutex: no
+   performance runs yet that could wait for it. begin gives whether end is due. */
+int32_t first_compile_begin(CSOUND *csound, TABLES_HOLD *hold);
+void first_compile_end(CSOUND *csound, TABLES_HOLD *hold);
+
 /* Around one access to the opcode table or to csound->engineState's variable,
    constant, or string pool. Compiles read these for every name, and add to the
    last two, while a merge adds to them all. Take it last, and call nothing

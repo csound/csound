@@ -601,8 +601,12 @@ TREE *open_parse_orc(CSOUND *csound, const char *str)
 
 TREE *csoundParseOrc(CSOUND *csound, const char *str)
 {
+    TABLES_HOLD hold;
+    int32_t first = first_compile_begin(csound, &hold);
     TREE *tree = open_parse_orc(csound, str);
     if (tree != NULL)
       close_compile(csound);
+    if (first)
+      first_compile_end(csound, &hold);
     return tree;
 }

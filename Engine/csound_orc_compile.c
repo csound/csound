@@ -3398,7 +3398,8 @@ static CS_NOINLINE int32_t compile_orc_own_jumps(CSOUND *csound,
   return compile_orc(csound, str, async, open);
 }
 
-int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async) {
+static int32_t compile_orc_call(CSOUND *csound, const char *str,
+                                int32_t async) {
   int32_t retVal;
   volatile int32_t open = 0;
   /* A message callback may compile, for this instance or another, while a
@@ -3451,6 +3452,15 @@ int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async) {
   /* the first jump that an init pass of the global code took, as exitjmp
      would give it */
   return call.jumped ? call.jumped : retVal;
+}
+
+int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async) {
+  TABLES_HOLD hold;
+  int32_t first = first_compile_begin(csound, &hold);
+  int32_t retVal = compile_orc_call(csound, str, async);
+  if (first)
+    first_compile_end(csound, &hold);
+  return retVal;
 }
 
 static void print_instr(CSOUND *csound, INSTRTXT *tp, ENGINE_STATE *e) {
