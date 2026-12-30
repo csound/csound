@@ -96,7 +96,11 @@ void jit_code_free(void *code, size_t mapped) {
 /* Under the hardened runtime, the app needs one of these. Without them, macOS
    ends the process in pthread_jit_write_protect_np or when the code runs. mmap
    can't tell us: it works once a library without the hardened runtime is
-   loaded. */
+   loaded.
+
+   An app with jit-write-allowlist may only write code from functions that it
+   lists itself, which this isn't. There pthread_jit_write_protect_np ends the
+   process too, whatever else the app has, and without the hardened runtime. */
 static int32_t allowed;
 
 static int32_t has_entitlement(SecTaskRef task, CFStringRef name) {
@@ -130,6 +134,11 @@ static int32_t is_hardened(void) {
 static void find_allowed(void) {
   SecTaskRef task = SecTaskCreateFromSelf(NULL);
   if (task != NULL) {
+    if (has_entitlement(task, CFSTR("com.apple.security.cs."
+                                    "jit-write-allowlist"))) {
+      CFRelease(task);
+      return;
+    }
     allowed =
         has_entitlement(task, CFSTR("com.apple.security.cs.allow-jit")) ||
         has_entitlement(task, CFSTR("com.apple.security.cs."

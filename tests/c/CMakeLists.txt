@@ -671,6 +671,18 @@ if(BUILD_TESTS)
                     -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/jit-hardened-${allowed}
                     -P ${CMAKE_CURRENT_SOURCE_DIR}/jit_hardened_test.cmake)
         endforeach()
+        # An app that may only write code in a way that we don't.
+        foreach(hardened IN ITEMS ON OFF)
+            add_test(NAME JitHardenedRuntime.write_allowlist_${hardened}
+                COMMAND ${CMAKE_COMMAND}
+                    -DCSOUND=$<TARGET_FILE:csound-bin>
+                    -DENTITLEMENTS=${CMAKE_BINARY_DIR}/csound.entitlements
+                    -DALLOWED=ON
+                    -DALLOWLIST=ON
+                    -DHARDENED=${hardened}
+                    -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/jit-allowlist-${hardened}
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/jit_hardened_test.cmake)
+        endforeach()
     endif()
 
     set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES

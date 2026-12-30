@@ -1222,6 +1222,11 @@ library that doesn't use the hardened runtime. macOS then ends the process when 
 code is written. `allow-unsigned-executable-memory` and
 `disable-executable-page-protection` also allow it.
 
+An app with `com.apple.security.cs.jit-write-allowlist` always interprets. It may only write
+code from callbacks that it lists, and macOS ends the process if it calls
+`pthread_jit_write_protect_np`, even without the hardened runtime. Using callbacks isn't
+supported yet.
+
 When another app loads the library, that app's entitlements count, not Csound's. For the
 `csound` command, CMake writes `csound.entitlements` in the build directory, with
 `allow-jit` only if `USE_JIT` is on, and the installer is signed with that file.

@@ -1,16 +1,31 @@
 # Sign a copy of the csound command with the hardened runtime and use the JIT.
 # If ALLOWED is OFF the entitlement is taken out, so it has to interpret: macOS
-# ends a process that tries to make code without being allowed to.
+# ends a process that tries to make code without being allowed to. If ALLOWLIST is
+# ON it also gets jit-write-allowlist, which rules out the way that we write code,
+# with the hardened runtime (HARDENED) or without.
 
 file(REMOVE_RECURSE "${OUTPUT}")
 file(MAKE_DIRECTORY "${OUTPUT}")
 file(READ "${ENTITLEMENTS}" entitlements)
-if(ALLOWED)
-    set(expected "JIT filt compiled for")
-else()
+if(NOT ALLOWED)
     string(REGEX REPLACE "<key>com.apple.security.cs.allow-jit</key>[ \t\n]*<true/>"
         "" entitlements "${entitlements}")
+endif()
+if(ALLOWLIST)
+    string(REPLACE "</dict>"
+        "<key>com.apple.security.cs.jit-write-allowlist</key><true/></dict>"
+        entitlements "${entitlements}")
+endif()
+if(ALLOWED AND NOT ALLOWLIST)
+    set(compiles ON)
+    set(expected "JIT filt compiled for")
+else()
+    set(compiles OFF)
     set(expected "JIT filt interpreted: executable memory is not available")
+endif()
+set(runtime --options runtime)
+if(DEFINED HARDENED AND NOT HARDENED)
+    set(runtime "")
 endif()
 file(WRITE "${OUTPUT}/entitlements" "${entitlements}")
 file(WRITE "${OUTPUT}/test.csd" "<CsoundSynthesizer>
@@ -38,7 +53,7 @@ i1 0 0.1
 ")
 configure_file("${CSOUND}" "${OUTPUT}/csound" COPYONLY)
 execute_process(
-    COMMAND codesign --force --sign - --options runtime
+    COMMAND codesign --force --sign - ${runtime}
         --entitlements "${OUTPUT}/entitlements" "${OUTPUT}/csound"
     RESULT_VARIABLE result ERROR_VARIABLE log)
 if(NOT result EQUAL 0)
@@ -55,6 +70,6 @@ if(found EQUAL -1)
     message(FATAL_ERROR "No '${expected}' in: ${log}")
 endif()
 # It says "compiled" before it asks for executable memory.
-if(ALLOWED AND log MATCHES "JIT filt interpreted")
+if(compiles AND log MATCHES "JIT filt interpreted")
     message(FATAL_ERROR "Interpreted, but it should be compiled: ${log}")
 endif()
