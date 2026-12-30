@@ -274,6 +274,18 @@ static void mark_branches(PLACED_OP *ops, int32_t count) {
   }
 }
 
+/* Whether calls of a UDO copy a global in or out. xin and xout have no perf
+   function, since the call does that for them. */
+static int32_t passes_global(const PLACED_OP *ops, int32_t count) {
+  for (int32_t i = 0; i < count; i++)
+    if ((!strcmp(ops[i].op->oentry->opname, "xin") &&
+         names_global(ops[i].op->outArgs)) ||
+        (!strcmp(ops[i].op->oentry->opname, "xout") &&
+         names_global(ops[i].op->inArgs)))
+      return 1;
+  return 0;
+}
+
 /* The code of a UDO for several voices, or NULL. */
 static const JIT_CODE *voices_code(const JIT_TEMPLATE *jit) {
   const JIT_CODE *code = &jit->shapes[JIT_SAMPLE_LOOP];
@@ -287,7 +299,7 @@ static int32_t can_join(const PLACED_OP *op) {
   if (op->reach != LOCAL_UDO || op->spanned > 0)
     return 0;
   const INSTRTXT *body = udo_of(op->op)->ip;
-  return body != NULL && body->jit != NULL &&
+  return body != NULL && body->jit != NULL && body->jit->local &&
          voices_code(body->jit) != NULL;
 }
 
@@ -366,9 +378,11 @@ void jit_voices_plan(CSOUND *csound, JIT_TEMPLATE *jit) {
       local = 0; /* a UDO in another is not looked into */
   }
   if (jit->instr->opcode_info != NULL) {
-    /* what has code for several voices is local whatever its opcodes */
+    /* What has code for several voices is local whatever its opcodes. But that
+       code only copies to and from the caller what isn't a global. */
     const JIT_CODE *code = voices_code(jit);
-    jit->local = local || code == &jit->shapes[JIT_SAMPLE_LOOP] ? 1
+    jit->local = passes_global(ops, count) ? 0
+                 : local || code == &jit->shapes[JIT_SAMPLE_LOOP] ? 1
                  : code != NULL ? JIT_LOCAL_INLINED : 0;
     csound->Free(csound, ops);
     return;
@@ -444,10 +458,15 @@ void jit_voices_explain(CSOUND *csound, const INSTRTXT *instr,
       jit_list_add(counts->why, size, text);
     }
     if (!can_join(&ops[i]) && ops[i].spanned == 0) {
-      const JIT_COUNTS *body = jit_counts_find(csound, udo_of(ops[i].op)->ip);
-      snprintf(text, sizeof(text), "%s cannot be shared (%s)", name,
-               body != NULL && body->code[0] != '\0' ? body->code
-                                                     : "no code");
+      const INSTRTXT *udo = udo_of(ops[i].op)->ip;
+      const JIT_COUNTS *body = jit_counts_find(csound, udo);
+      const char *why = "no code";
+      if (udo != NULL && udo->jit != NULL && !udo->jit->local &&
+          voices_code(udo->jit) != NULL)
+        why = "its xin or xout has a global";
+      else if (body != NULL && body->code[0] != '\0')
+        why = body->code;
+      snprintf(text, sizeof(text), "%s cannot be shared (%s)", name, why);
       jit_list_add(counts->why, size, text);
     }
   }

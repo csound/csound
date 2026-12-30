@@ -4050,6 +4050,42 @@ TEST(JitVoices, SharedVariablesAndTables) {
                                 "chnset k(a1) * 0.1, \"x\"\nout a1", score}, false);
 }
 
+// xin and xout copy globals when a UDO is called, though they have no perf function. Another
+// UDO is there that notes would share if they didn't.
+TEST(JitVoices, GlobalsInXinAndXout) {
+    const std::string start = std::string(svf) + "gkIn init 0\ngkOut init 0\ngkSum init 0\n"
+                              "gaIn init 0\ngaOut init 0\n";
+    const std::string tone = "a1 oscili 0.5, 330 + p4\nk1 = p5 + p4 * 0.01\n";
+    const std::string shared = "a2 Test a1, 0.2, p5\n";
+    const struct { std::string io, call, use; } cases[] = {
+        // a note's value is still there after the call
+        {"k,k\n gkIn xin\n kx = 2\n xout kx", "k2 Pass k1\n", "a2 = a2 * gkIn\n"},
+        {"k,k\n gkIn xin\n kx = 2\n xout kx", "k2 Pass k1\n", "gkSum += gkIn\na2 += a(gkSum) * 0.001\n"},
+        {"k,a\n gaIn xin\n kx = 2\n xout kx", "k2 Pass a1 * k1\n", "a2 = a2 * gaIn\n"},
+        {"k,k\n gkIn xin\n gkIn = gkIn * 0.5\n xout gkIn", "k2 Pass k1\n", "a2 = a2 * gkIn\n"},
+        // and the next note sees what it writes
+        {"k,k\n kx xin\n ky = kx\n xout gkOut", "k2 Pass k1\n", "gkOut += k1 * 0.01\na2 = a2 * k2\n"},
+        {"a,k\n kx xin\n ky = kx\n xout gaOut", "a3 Pass k1\n", "gaOut = a1 * k1\na2 += a3 * 0.3\n"}};
+    for (const char *local : {"", " setksmps 1\n"})
+        for (const auto &c : cases) {
+            // Csound allows no global audio variables with a local ksmps
+            if (*local && c.io.find("ga") != std::string::npos) continue;
+            std::string udo = "opcode Pass," + c.io + "\nendop\n";
+            udo.insert(udo.find('\n') + 1, local);
+            SCOPED_TRACE(udo + c.use);
+            checkVoices({start + udo, tone + c.call + shared + c.use + "out a2", notes(3)}, false);
+            // the call after the one that notes could share
+            checkVoices({start + udo, tone + "a2 = 0\nk3 = gkIn\na2 Test a1 * (1 + k3), 0.2, p5\n" +
+                                          c.call + c.use + "out a2", notes(3)}, false);
+        }
+    // the UDO that notes could share does it itself
+    const std::string reads = "gkOut init 0\nopcode Test,ak,a\n setksmps 1\n ain xin\n xout ain * 0.5, gkOut\nendop\n";
+    checkVoices({reads, tone + "a2, k2 Test a1\ngkOut += k1 * 0.01\nout a2 * k2", notes(3)}, false);
+    // new style
+    checkVoices({start + "opcode Pass(kx:k):k\n ky = kx\n xout gkOut\nendop\n",
+                 tone + "k2 Pass k1\n" + shared + "gkOut += k1 * 0.01\nout a2 * k2", notes(3)}, false);
+}
+
 TEST(JitVoices, OutputsBeforeTheCall) {
     checkVoices({svf, "a1 oscili 0.5, 330 + p4\nout a1\na1 Test a1, 0.2, p5\nout a1", notes(5)},
                 false);
@@ -4320,7 +4356,8 @@ TEST(JitCounts, WhyNotesRunAlone) {
     if (mostTogether == 1) GTEST_SKIP() << "notes run one at a time here";
     const std::string calls = "opcode Slow,a,a\n setksmps 1\n ain xin\n kx tonek k(ain), 900\n"
                               " ky portk kx, 0.1\n kx tonek ky, 9\n xout a(kx + ky)\nendop\n"
-                              "opcode Block,a,a\n ain xin\n xout ain * 0.5\nendop\n";
+                              "opcode Block,a,a\n ain xin\n xout ain * 0.5\nendop\n"
+                              "opcode Gives,ak,a\n setksmps 1\n ain xin\n xout ain * 0.5, gk1\nendop\n";
     auto why = [&](const std::string &body) {
         const Lines lines = countLines("gk1 init 0\n" + calls + svf + instrument(body), notes(3, 0, 1), 4);
         EXPECT_EQ(4u, lines.size());
@@ -4334,6 +4371,8 @@ TEST(JitCounts, WhyNotesRunAlone) {
               why("a1 oscili 0.1, 330\nout Slow(a1)"));
     EXPECT_EQ("Block cannot be shared (it has no setksmps 1)",
               why("a1 oscili 0.1, 330\nout Block(a1)"));
+    EXPECT_EQ("Gives cannot be shared (its xin or xout has a global)",
+              why("a1 oscili 0.1, 330\na1, k1 Gives a1\nout a1 * k1"));
     EXPECT_EQ("Test is in a branch",
               why("a1 oscili 0.1, 330\nif p4 > 5 then\n a1 Test a1, 0.2, 0.4\nendif\nout a1"));
     EXPECT_EQ("these can reach outside the note: chnget.k, tablew.aa",

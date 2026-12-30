@@ -639,6 +639,8 @@ This changes the order in which opcodes run, so the result must not depend on it
   in the usual order, and has the same bits.
 - A call inside a branch isn't shared, but the instrument can still have others that
   are.
+- A UDO whose `xin` or `xout` names a global counts as sharing it. Those two opcodes have no
+  perf function, but each call copies their arguments.
 
 If any opcode could do more, such as write a table, use a channel or a shared random
 sequence, or stop a note, the notes run one by one as before. The opcodes known to
