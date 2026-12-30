@@ -224,9 +224,15 @@ void message_dequeue(CSOUND *csound) {
           memcpy(&e, msg->args, sizeof(ENGINE_STATE *));
           memcpy(&t, msg->args + ARG_ALIGN,
                  sizeof(TYPE_TABLE *));
+          /* The global code may jump out of here. The merge is not made
+             again then. */
+          msg->message = 0;
+          ATOMIC_SET(msg->ready, 0);
+          read++;
+          ATOMIC_SET(csound->msg_queue_read, (long) read);
           merge_state(csound, e, t);
         }
-        break;
+        continue;
       case KILL_INSTANCE:
         {
           cs_float instr;
