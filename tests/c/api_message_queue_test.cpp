@@ -216,6 +216,228 @@ TEST_F(AsyncMergeTests, MergeWorkDoesNotGrowWithTheInstrument)
     EXPECT_EQ(small, large);
 }
 
+// A caller that already played was built when the call did nothing at k-rate.
+TEST_F(AsyncMergeTests, ReusedCallersPerformARedefinedUdo)
+{
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        opcode reusedLeaf, 0, 0
+          chnset 1, "leafInit"
+        endop
+        opcode reusedMiddle, 0, 0
+          reusedLeaf
+        endop
+        instr 1
+          reusedLeaf
+        endin
+        instr 2
+          reusedMiddle
+        endin
+    )", 0), CSOUND_SUCCESS);
+    perform("i1 0 0.001");
+    perform("i2 0 0.001");
+    ASSERT_EQ(channel("leafInit"), 1);
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        opcode reusedLeaf, 0, 0
+          kCount chnget "leafCount"
+          chnset kCount + 1, "leafCount"
+        endop
+    )", 1), CSOUND_SUCCESS);
+    for (const char *note : {"i1 0 0.001", "i2 0 0.001"}) {
+        csoundSetControlChannel(csound, "leafCount", 0);
+        perform(note);
+        EXPECT_GT(channel("leafCount"), 0) << note;
+    }
+    // compiled after the redefinition, but calling a body from before it
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "instr 3\n reusedMiddle\nendin\n", 1), CSOUND_SUCCESS);
+    csoundSetControlChannel(csound, "leafCount", 0);
+    perform("i3 0 0.001");
+    EXPECT_GT(channel("leafCount"), 0);
+}
+
+// The rule that a sequential compile applies.
+TEST_F(AsyncMergeTests, QueuedArrayKeepsTheDeclaredDimensions)
+{
+    for (int async : {0, 1}) {
+        const std::string name = "bus" + std::to_string(async);
+        const auto compile = [&](const char *type, const char *result) {
+            csoundCompileOrc(csound, (name + "@global:" + type +
+                "\nchnset 1, \"" + result + name + "\"\n").c_str(), async);
+        };
+        compile("i[] init 4", "first");
+        compile("i[][] init 2, 2", "other");
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        compile("i[] init 5", "same");
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        EXPECT_EQ(channel(("first" + name).c_str()), 1);
+        EXPECT_EQ(csoundGetControlChannel(csound, ("other" + name).c_str(),
+                                          nullptr), 0);
+        EXPECT_EQ(channel(("same" + name).c_str()), 1);
+    }
+    // with no declared type the number of dimensions may change
+    csoundCompileOrc(csound, "giGrid[] init 4\n", 1);
+    csoundCompileOrc(csound,
+        "giGrid[][] init 2, 3\nchnset lenarray(giGrid, 2), \"grid\"\n", 1);
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    EXPECT_EQ(channel("grid"), 3);
+}
+
+TEST_F(AsyncMergeTests, StructOfARefusedCompileCanBeDefinedAgain)
+{
+    for (int async : {0, 1}) {
+        const std::string name = "Refused" + std::to_string(async);
+        const std::string global = "gRefused" + std::to_string(async);
+        // both parsed before either is merged, so the merge finds the conflict
+        TREE *first = csoundParseOrc(csound, (global + "@global:a init 0\n").c_str());
+        TREE *second = csoundParseOrc(csound, ("struct " + name + " one:i\n" +
+            global + "@global:i init 1\ninstr 5\n value:" + name +
+            " init 1\nendin\n").c_str());
+        ASSERT_NE(first, nullptr);
+        ASSERT_NE(second, nullptr);
+        EXPECT_EQ(csoundCompileTree(csound, first, async), CSOUND_SUCCESS);
+        EXPECT_EQ(csoundCompileTree(csound, second, async),
+                  async ? CSOUND_SUCCESS : CSOUND_ERROR);
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        csoundDeleteTree(csound, first);
+        csoundDeleteTree(csound, second);
+        ASSERT_EQ(csoundCompileOrc(csound, ("struct " + name +
+            " one:i, two:i\ninstr 6\n value:" + name +
+            " init 3, 4\n chnset value.two, \"two\"\nendin\n").c_str(), 0),
+            CSOUND_SUCCESS);
+        csoundSetControlChannel(csound, "two", 0);
+        perform("i6 0 0.001");
+        EXPECT_EQ(channel("two"), 4);
+    }
+}
+
+// The callbacks run at a moment when another thread could look.
+TEST(PublicationTests, NotesAndStructsAreCompleteWhenFound)
+{
+    struct State {
+        int warnings = 0, incomplete = 0, errors = 0, halfDefined = 0;
+    } state;
+    CSOUND *csound = csoundCreate(&state, nullptr);
+    ASSERT_NE(csound, nullptr);
+    csoundSetMessageStringCallback(csound,
+        [](CSOUND *csound, int32_t, const char *text) {
+            auto *state = static_cast<State *>(csoundGetHostData(csound));
+            if (strstr(text, "p-fields") != nullptr) {
+                ++state->warnings;
+                for (INSDS *ip = csound->actanchor.nxtact; ip; ip = ip->nxtact)
+                    if (ip->insno == 1 && ip->p1.value != 1)
+                        ++state->incomplete;
+            }
+            if (strstr(text, "unknown type") != nullptr) {
+                ++state->errors;
+                if (csoundGetTypeWithVarTypeName(csound->typePool, ":Half;"))
+                    ++state->halfDefined;
+            }
+        });
+    csoundSetOption(csound, "-n -m135 -d");
+    ASSERT_EQ(csoundCompileOrc(csound, "instr 1\n iUnused = p5\nendin\n", 0),
+              CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    csoundEventString(csound, "i1 0 1", 0);
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    EXPECT_NE(csoundCompileOrc(csound,
+        "struct Half next:Half[], bad:NoSuchType\n", 0), CSOUND_SUCCESS);
+    EXPECT_GT(state.warnings, 0);
+    EXPECT_EQ(state.incomplete, 0);
+    EXPECT_GT(state.errors, 0);
+    EXPECT_EQ(state.halfDefined, 0);
+    EXPECT_EQ(csoundCompileOrc(csound, "struct Half one:i\n", 0),
+              CSOUND_SUCCESS);
+    csoundDestroy(csound);
+}
+
+// turnoff2 unlinks notes on the audio thread, beside those that the init
+// thread links. None of the others may leave the chain with them.
+TEST(PublicationTests, TurnoffsLoseNoNotesThatStartBesideThem)
+{
+    CSOUND *csound = csoundCreate(nullptr, nullptr);
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -m0 -d --realtime");
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        ksmps = 16
+        instr 1
+        endin
+        instr 2
+          chnset chnget:i("started") + 1, "started"
+        endin
+        instr 3
+          turnoff2 1, 0, 0
+        endin
+    )", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    const auto deadline = std::chrono::steady_clock::now() + 20s;
+    const auto started = [&] {
+        return static_cast<int>(csoundGetControlChannel(csound, "started", nullptr));
+    };
+    csoundEventString(csound, "i3 0 -1", 0);
+    constexpr int notes = 3000;
+    for (int i = 0; i < notes; ++i) {
+        // each goes before the last, so next to one that is turned off
+        const std::string fraction = std::to_string(9000 - i);
+        for (const char *note : {"i1.", "i2."})
+            csoundEventString(csound, (note + fraction + "1 0 -1").c_str(), 0);
+        // keep the queue of events short, and the two threads busy at once
+        do {
+            ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        } while (started() < i - 20 &&
+                 std::chrono::steady_clock::now() < deadline);
+    }
+    while (started() < notes && std::chrono::steady_clock::now() < deadline)
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    ASSERT_EQ(started(), notes);
+    int linked = 0;
+    for (INSDS *ip = csound->actanchor.nxtact; ip != nullptr; ip = ip->nxtact)
+        linked += ip->insno == 2;
+    EXPECT_EQ(linked, notes);
+    csoundDestroy(csound);
+}
+
+TEST(PublicationTests, NotesTurnedOffAsTheyStartLeaveTheEndList)
+{
+    CSOUND *csound = csoundCreate(nullptr, nullptr);
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -m0 -d --realtime");
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        ksmps = 16
+        instr 1
+          chnset chnget:i("started") + 1, "started"
+          xtratim p4
+        endin
+        instr 2
+          turnoff2 1, 0, 1
+        endin
+    )", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    const auto deadline = std::chrono::steady_clock::now() + 20s;
+    const auto started = [&] {
+        return static_cast<int>(csoundGetControlChannel(csound, "started", nullptr));
+    };
+    csoundEventString(csound, "i2 0 -1", 0);
+    constexpr int notes = 6000;
+    for (int i = 0; i < notes; ++i) {
+        // long enough that only the turnoff ends it; every other one releases
+        csoundEventString(csound, i % 2 ? "i1 0 1000 0" : "i1 0 1000 0.001", 0);
+        do {
+            ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        } while (started() < i - 20 &&
+                 std::chrono::steady_clock::now() < deadline);
+    }
+    while (csound->actanchor.nxtact != nullptr &&
+           (started() < notes || csound->actanchor.nxtact->nxtact != nullptr) &&
+           std::chrono::steady_clock::now() < deadline)
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    EXPECT_EQ(started(), notes);
+    // a note left there would be linked again when its instance is reused
+    EXPECT_EQ(csound->frstoff, nullptr);
+    csoundDestroy(csound);
+}
+
 // Every kind of argument, whichever thread connects it.
 TEST_F(AsyncMergeTests, PreparedArgumentsReachTheirValues)
 {
