@@ -58,6 +58,23 @@ jobs:
             ./platform/wasm-wasi/src/csound-tests.nix
             ./tests/commandline
 
+  jit-tests:
+    name: JIT tests in Node.js
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+      - uses: cachix/install-nix-action@v31.11.1
+        with:
+          nix_path: ${{ env.nix_path }}
+      - uses: cachix/cachix-action@v17
+        with:
+          name: csound
+          authToken: ${{ secrets.CACHIX_TOKEN }}
+      - name: Build Csound with its JIT compiler and run the tests
+        run: nix-build ./platform/wasm-wasi/src/csound-jit-tests.nix --no-out-link --show-trace --option log-lines 10000
+
   commandline-tests:
     needs: csound-wasm
     name: CSD tests with Wasmtime (WASI threads)

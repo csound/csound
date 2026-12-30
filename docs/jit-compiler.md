@@ -1311,8 +1311,9 @@ many. That is the most that running together could gain. Notes are not counted w
     Node.js. Those that need generated C, notes that run together or `csoundLongJmp` are
     skipped there. Programs with random gotos cover the blocks and loops. Of 21 bugs planted in
     the code, the tests catch 17. Two of the others make no difference in this build, and two are
-    guards against states that no test reaches. CI doesn't run these yet. The browser package has a unit
-    test for `jit-host.js`.
+    guards against states that no test reaches. The WASM workflow runs these through
+    `platform/wasm-wasi/src/csound-jit-tests.nix`. The browser package has a unit test for
+    `jit-host.js`.
 15. **Existing suites:** run them with the option on and off, and compare the
    samples that every test file renders.
 
