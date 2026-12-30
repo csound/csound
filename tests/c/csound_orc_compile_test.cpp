@@ -5875,8 +5875,10 @@ TEST_F(UdoRedefinitionTests, SameOpcodesOtherArguments)
 
 TEST_F(UdoRedefinitionTests, ArrayRankAloneCannotRedefineAnOpcode)
 {
+    // Completing a declaration may change rank. Later replacements must
+    // match the definition, even when the declaration used another rank.
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "declare Extent(x:i[][]):i\n"));
     ASSERT_NO_FATAL_FAILURE(start(R"(
-declare Extent(x:i[]):i
 opcode Extent(x:i[]):i
   xout lenarray(x, 1)
 endop

@@ -1,5 +1,5 @@
 <CsTest>
-description = "a UDO definition cannot change only the array rank of its declaration"
+description = "two forward declarations cannot introduce overloads by array rank alone"
 args = ["-nd", "--syntax-check-only"]
 
 [expect]
@@ -12,10 +12,7 @@ stderr = ["array rank alone"]
 </CsOptions>
 <CsInstruments>
 declare ReadCell(values:i[][]):i
-
-opcode ReadCell(values:i[]):i
-  xout values[0]
-endop
+declare ReadCell(values:i[]):i
 </CsInstruments>
 <CsScore>
 e
