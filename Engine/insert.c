@@ -2717,6 +2717,9 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
   initResult = instance_init_finish(csound, ip);
   ATOMIC_SET(ip->init_done, 0);
   if (initResult == INSTANCE_INIT_TURNOFF) {
+    /* a held note, which sounded before, still sounds in its release */
+    if (tie && error == 0 && csound->inerrcnt == 0 && ip->p3.value != FL(0.0))
+      instance_publish_ready(csound, ip);
     return error != 0 ? error : csound->inerrcnt;
   }
   if (UNLIKELY(csound->inerrcnt || ip->p3.value == FL(0.0))) {
