@@ -115,15 +115,6 @@ static inline SUBR entry_perf(const OENTRY *entry) {
 #endif
 }
 
-static inline void set_entry_perf(OENTRY *entry, SUBR perf) {
-  if (entry_perf(entry) == perf) return;
-#ifdef HAVE_ATOMIC_BUILTIN
-  __atomic_store_n(&entry->perf, perf, __ATOMIC_RELAXED);
-#else
-  entry->perf = perf;
-#endif
-}
-
 int32_t with_opcode_registry_lock(CSOUND *csound,
                                  int32_t (*work)(CSOUND *, void *), void *data);
 OENTRIES *find_opcode_entries(CSOUND *csound, char *shortName);

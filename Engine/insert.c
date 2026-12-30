@@ -200,6 +200,7 @@ struct insds_private {
   INSDS *next_live;
   INSDS **prev_live;  /* link pointing here, including the definition's head */
   uint64_t allocation_order;
+  long udo_perf_raises;  /* csound->udoPerfRaises when nxtp was linked */
 };
 
 static void instance_list_lock(CSOUND *csound)
@@ -548,6 +549,46 @@ void instance_process_pending_turnoffs(CSOUND *csound)
   }
 }
 
+/* Links the opcodes that have a performance pass. A UDO's can come with a
+   redefinition, and instances made before that call the new body too. */
+static void link_perf_chain(CSOUND *csound, INSDS *ip)
+{
+  const INSTRTXT *tp = ip->instr;
+  const OPTXT *optxt = (const OPTXT *) tp;
+  char *next = (char *) ip->lclbas + tp->varPool->poolSize +
+    tp->varPool->varCount * CS_FLOAT_ALIGN(CS_VAR_TYPE_OFFSET);
+  OPDS *last = (OPDS *) ip;
+
+  ip->private_data->udo_perf_raises = ATOMIC_GET(csound->udoPerfRaises);
+  while ((optxt = optxt->nxtop) != NULL) {
+    const OENTRY *ep = optxt->t.oentry;
+    OPDS *opds = (OPDS *) next;
+    SUBR perf;
+    if (ep == NULL || ep->opname == NULL)
+      continue;
+    if (strcmp(ep->opname, "endin") == 0 || strcmp(ep->opname, "endop") == 0)
+      break;
+    next += ep->dsblksiz;
+    if (strcmp(ep->opname, "$label") == 0)
+      ((LBLBLK *) opds)->prvp = last;
+    else if (strcmp(ep->opname, "pset") != 0 &&
+             (perf = entry_perf(ep)) != NULL) {
+      /* an init may have chosen another */
+      if (opds->perf == NULL)
+        opds->perf = perf;
+      last = last->nxtp = opds;
+    }
+  }
+  last->nxtp = NULL;
+}
+
+/* For an instance that starts again and does not perform now. */
+static void relink_perf_chain(CSOUND *csound, INSDS *ip)
+{
+  if (ip->private_data->udo_perf_raises != ATOMIC_GET(csound->udoPerfRaises))
+    link_perf_chain(csound, ip);
+}
+
 static INSDS *take_inactive_instance(CSOUND *csound, INSTRTXT *tp)
 {
   INSDS *current;
@@ -574,6 +615,7 @@ static INSDS *take_inactive_instance(CSOUND *csound, INSTRTXT *tp)
   if (current->fdchp != NULL)
     fdchclose(csound, current);
   reset_instance_variables(current);
+  relink_perf_chain(csound, current);
   return current;
 }
 
@@ -4033,7 +4075,7 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
 {
   INSDS     *ip;
   OPTXT     *optxt;
-  OPDS      *opds, *prvids, *prvpds, *prvpdd;
+  OPDS      *opds, *prvids, *prvpdd;
   const OENTRY  *ep;
   int32_t       i, n, pextent, pextra, pextrab;
   char      *nxtopds, *opdslim;
@@ -4109,7 +4151,7 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
                     Str("instr %d allocated at %p\n\tlclbas %p, opds %p\n"),
                     insno, ip, lclbas, nxtopds);
   optxt = (OPTXT*) tp;
-  prvids = prvpds = prvpdd = (OPDS*) ip;
+  prvids = prvpdd = (OPDS*) ip;
   //    prvids->insdshead = ip;
 
   /* initialize vars for CS_TYPE */
@@ -4155,7 +4197,6 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
     if (strcmp(ep->opname, "$label") == 0) {     /* LABEL:       */
       LBLBLK  *lblbp = (LBLBLK *) opds;
       lblbp->prvi = prvids;                   /*    save i/p links */
-      lblbp->prvp = prvpds;
       lblbp->prvd = prvpdd;
       continue;                               /*    for later refs */
     }
@@ -4166,13 +4207,6 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
       if (UNLIKELY(odebug))
         csound->Message(csound, "%s init = %p\n",
                         ep->opname,(void*) opds->init);
-    }
-    if (ep->perf != NULL) {  /* perf */
-      prvpds = prvpds->nxtp = opds; /* link into pchain */
-      opds->perf = ep->perf;  /*     perf   */
-      if (UNLIKELY(odebug))
-        csound->Message(csound, "%s perf = %p\n",
-                        ep->opname,(void*) opds->perf);
     }
     if(ep->deinit != NULL) {  /* deinit */
       prvpdd = prvpdd->nxtd = opds; /* link into dchain */
@@ -4204,7 +4238,7 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
 
   /* Unlinked instances reach this point before ip->insno is assigned. */
   initialize_instance_reserved_variables(csound, ip, lclbas, insno);
-
+  link_perf_chain(csound, ip);
 
   if (UNLIKELY(nxtopds > opdslim))
     csoundDie(csound, Str("inconsistent opds total\n"));
@@ -4422,6 +4456,8 @@ int32_t init_instance(CSOUND *csound, INSDS *ip,
                              Str("cannot initialize instrument %d while "
                                  "it is being turned off\n"), ip->insno);
   }
+  if (!ATOMIC_GET8(ip->actflg))
+    relink_perf_chain(csound, ip);
   error = init_pass(csound, ip);
   initResult = instance_init_finish(csound, ip);
   if (initResult == INSTANCE_INIT_COMPLETE && error == 0) {

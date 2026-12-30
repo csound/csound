@@ -2204,11 +2204,26 @@ int32_t user_opcode_rebind_args(CSOUND *csound, UOPCODE *p) {
 
 */
 
+/* Settles whether calls of a UDO have a performance pass. An instance whose
+   call had none has to be linked again before it is reused. */
+void set_udo_perf(CSOUND *csound, OENTRY *entry, SUBR perf) {
+  SUBR old = entry_perf(entry);
+  if (old == perf) return;
+#ifdef HAVE_ATOMIC_BUILTIN
+  __atomic_store_n(&entry->perf, perf, __ATOMIC_RELAXED);
+#else
+  entry->perf = perf;
+#endif
+  if (old == NULL)
+    ATOMIC_INCR(csound->udoPerfRaises);
+}
+
 /* Registrations are in parse order. Only the bodies in this merge supersede
    the definitions in service, even if their parses finished much earlier. A
    new caller binds to the entry registered last, so one that is newer than its
    body takes that body's rate too. One that has not been merged yet runs at
-   both rates until it is. */
+   both rates until it is. Callers compiled against an older entry call the
+   new body too, so that one gets a performance pass if the body has any. */
 void csound_publish_latest_udos(CSOUND *csound, const INSTRTXT *body) {
   for (; body != NULL; body = body->nxtinstxt) {
     OPCODINFO *head = body->opcode_info;
@@ -2225,8 +2240,8 @@ void csound_publish_latest_udos(CSOUND *csound, const INSTRTXT *body) {
 #else
       cur->latest = head;
 #endif
-      if (newer && cur->ip != NULL)
-        set_entry_perf(cur->oentry, entry_perf(head->oentry));
+      if (cur->ip != NULL && (newer || entry_perf(head->oentry) != NULL))
+        set_udo_perf(csound, cur->oentry, entry_perf(head->oentry));
     }
   }
 }

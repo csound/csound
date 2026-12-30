@@ -350,6 +350,34 @@ static void classify_udo_rates(CSOUND *csound, ENGINE_STATE *engineState,
   csound->Free(csound, queue);
 }
 
+static int32_t body_calls_perf_udo(const INSTRTXT *body) {
+  for (const OPTXT *op = body->nxtop; op != NULL; op = op->nxtop) {
+    if (udo_called_definition(op->t.oentry) != NULL &&
+        entry_perf(op->t.oentry) != NULL)
+      return 1;
+  }
+  return 0;
+}
+
+/* A redefinition can give an init-only UDO a performance pass. The bodies in
+   service that call it, directly or through others, need one then as well. */
+static void raise_udo_callers(CSOUND *csound) {
+  int32_t raised;
+  do {
+    raised = 0;
+    for (OPCODINFO *info = csound->opcodeInfo; info != NULL; info = info->prv) {
+      OPCODINFO *latest = info->latest; /* the body that calls of it run */
+      if (info->ip == NULL || entry_perf(info->oentry) != NULL)
+        continue;
+      if (latest == info ? body_calls_perf_udo(info->ip)
+                         : entry_perf(latest->oentry) != NULL) {
+        set_udo_perf(csound, info->oentry, (SUBR)useropcd);
+        raised = 1;
+      }
+    }
+  } while (raised);
+}
+
 /* Puts a compilation's UDOs into service. Until then nothing that the engine
    can reach refers to their bodies or shows their rates: a note may start on
    another thread while they compile, and another compilation may merge. */
@@ -363,7 +391,7 @@ static void publish_udos(CSOUND *csound, ENGINE_STATE *engineState,
       instrument->opcode_info->ip = instrument;
   }
   for (size_t i = 0; i < rates->count; i++)
-    set_entry_perf(rates->nodes[i].entry, rates->nodes[i].perf);
+    set_udo_perf(csound, rates->nodes[i].entry, rates->nodes[i].perf);
   /* A plan depends on the rates of the UDOs its body calls. */
   for (instrument = engineState->instxtanchor.nxtinstxt;
        instrument != NULL; instrument = instrument->nxtinstxt) {
@@ -2298,6 +2326,7 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   int32_t i, end = engineState->maxinsno;
   ENGINE_STATE *current_state = &csound->engineState;
   INSTRTXT *current;
+  long raises;
   int32_t tables = live_tables_lock(csound);
   cs_hash_table_merge(csound, current_state->constantsPool,
                       engineState->constantsPool);
@@ -2346,6 +2375,7 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   }
 
   {
+    raises = ATOMIC_GET(csound->udoPerfRaises);
     /* again: a UDO that these call may have been redefined by a merge since */
     UDO_RATES *rates = &((LATER_COMPILE *)engineState)->udoRates;
     classify_udo_rates(csound, engineState, rates);
@@ -2359,6 +2389,8 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   finish_templates(csound, engineState, current_state);
   /* The chain still contains just this merge's definitions. */
   csound_publish_latest_udos(csound, engineState->instxtanchor.nxtinstxt);
+  if (ATOMIC_GET(csound->udoPerfRaises) != raises)
+    raise_udo_callers(csound);
   /* now we need to patch up instr order */
   end = current_state->maxinsno;
   end = end < current_state->maxopcno ? current_state->maxopcno : end;
