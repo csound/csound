@@ -57,11 +57,18 @@ static void set_arg(CSOUND *csound, INSTRTXT *ip, ARG *arg, char *s,
                     ENGINE_STATE *engineState);
 static int32_t set_local_arg(CSOUND *csound, INSTRTXT *ip, ARG *arg,
                              char *name);
+static CS_VARIABLE *setup_arg_for_var_name(CSOUND *csound, ARG *arg,
+                                           CS_VAR_POOL *varPool, char *varName);
 static void instr_prep(CSOUND *, INSTRTXT *, ENGINE_STATE *engineState);
 static void prepare_templates(CSOUND *csound, ENGINE_STATE *engineState);
 static void finish_templates(CSOUND *csound, ENGINE_STATE *engineState,
                              ENGINE_STATE *live);
 static void discard_prepared(CSOUND *csound, ENGINE_STATE *engineState);
+#ifdef USE_JIT
+static void keep_udo_entries(CSOUND *csound, ENGINE_STATE *engineState);
+static void prepare_code(CSOUND *csound, ENGINE_STATE *engineState);
+static void adopt_code(CSOUND *csound, ENGINE_STATE *engineState);
+#endif
 static void build_const_pool(CSOUND *, INSTRTXT *, char *, int32_t inarg,
                              ENGINE_STATE *engineState);
 static void close_instrument(CSOUND *csound, ENGINE_STATE *engineState, INSTRTXT *ip);
@@ -206,7 +213,7 @@ static int compare_udo_rate_nodes(const void *left, const void *right) {
   return (a > b) - (a < b);
 }
 
-static void classify_udo_rates(CSOUND *csound, ENGINE_STATE *engineState) {
+static void find_udo_rates(CSOUND *csound, ENGINE_STATE *engineState) {
   INSTRTXT *instrument;
   size_t count = 0;
 
@@ -317,6 +324,16 @@ static void classify_udo_rates(CSOUND *csound, ENGINE_STATE *engineState) {
   csound->Free(csound, edges);
   csound->Free(csound, queue);
   csound->Free(csound, nodes);
+}
+
+static void classify_udo_rates(CSOUND *csound, ENGINE_STATE *engineState) {
+#ifdef USE_JIT
+  jit_rates_change(csound, 1);
+#endif
+  find_udo_rates(csound, engineState);
+#ifdef USE_JIT
+  jit_rates_change(csound, 0);
+#endif
 }
 
 /* Expression lowering sees provisional UDO callbacks. Once their rates are
@@ -2057,6 +2074,11 @@ typedef struct {
   INSTRTXT *instrument;
   ARG *arg;
   char *name;
+#ifdef USE_JIT
+  ARG expected;           /* what the JIT took it to be */
+  const CS_TYPE *type;    /* of a global in that */
+  CS_VAR_MEM number;      /* and of a constant, the value */
+#endif
 } LIVE_ARG;
 
 /* The argument lists of one opcode. */
@@ -2065,6 +2087,12 @@ typedef struct {
   TEXT *text;
   ARG *outArgs, *inArgs;
 } PREPARED_ARGS;
+
+#ifdef USE_JIT
+typedef struct {
+  OENTRY *entry, copy;
+} UDO_ENTRY;
+#endif
 
 /* The state of a compilation that will be merged into a live engine, which is
    any but the first. The merge can hold up the performance, so the work that
@@ -2075,6 +2103,12 @@ typedef struct {
   size_t preparedCount;
   LIVE_ARG *liveArgs;
   size_t liveArgCount;
+#ifdef USE_JIT
+  JIT_AHEAD **code; /* for each instrument, in the order of their list */
+  size_t codeCount;
+  UDO_ENTRY *entries; /* of the new UDOs, see keep_udo_entries() */
+  size_t entryCount;
+#endif
 } LATER_COMPILE;
 
 typedef struct instrument_reference {
@@ -2228,9 +2262,7 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   /* connect the ARGs prepare_templates() made before the merge */
   finish_templates(csound, engineState, current_state);
 #ifdef USE_JIT
-  for (current = engineState->instxtanchor.nxtinstxt; current != NULL;
-       current = current->nxtinstxt)
-    jit_compile(csound, current);
+  adopt_code(csound, engineState);
   jit_plan(csound, engineState->instxtanchor.nxtinstxt);
 #endif
   /* now we need to patch up instr order */
@@ -2975,6 +3007,9 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       CONS_CELL *retainedInstrs = typeTable->retainedInstrs;
       typeTable->retainedStructs = NULL;
       typeTable->retainedInstrs = NULL;
+#ifdef USE_JIT
+      keep_udo_entries(csound, engineState);
+#endif
       /* Defer UDO opcode table binding updates until async merge runs under lock. */
       finish_compile_references(csound, references, 1, plansBuilt);
       references = NULL;
@@ -3459,7 +3494,180 @@ static void prepare_templates(CSOUND *csound, ENGINE_STATE *engineState) {
     }
     csoundRecalculateVarPoolMemory(csound, tp->varPool);
   }
+#ifdef USE_JIT
+  prepare_code(csound, engineState);
+#endif
 }
+
+#ifdef USE_JIT
+typedef struct {
+  LIVE_ARG *live;
+  char *name;
+  ENGINE_STATE *engineState;
+} EXPECTED_NAME;
+
+/* What expect_arg() has to ask the live engine. A merge can add to its tables
+   on another thread. */
+static int32_t expect_name(CSOUND *csound, void *data) {
+  const EXPECTED_NAME *at = data;
+  ARG *arg = at->live->arg;
+  int32_t n = get_pfield(csound, at->engineState, at->live->instrument,
+                         at->name);
+  if (n >= 0) {
+    arg->type = ARG_PFIELD;
+    arg->index = n;
+    return 1;
+  }
+  if (setup_arg_for_var_name(csound, arg, at->engineState->varPool,
+                             at->name) == NULL &&
+      setup_arg_for_var_name(csound, arg, csound->engineState.varPool,
+                             at->name) == NULL)
+    return 0;
+  arg->type = ARG_GLOBAL;
+  at->live->type = ((CS_VARIABLE *)arg->argPtr)->varType;
+  return 1;
+}
+
+/* Set live->arg to what the merge will most likely make of it. The JIT needs
+   no more of a global than its type and name. Returns 0 if there is no
+   telling. */
+static int32_t expect_arg(CSOUND *csound, LIVE_ARG *live,
+                          ENGINE_STATE *engineState) {
+  ARG *arg = live->arg;
+  char *s = strip_global_annotation(csound, live->name);
+  char c = *s;
+  int32_t known = 1;
+  if ((c >= '1' && c <= '9') || c == '.' || c == '-' || c == '+' ||
+      (c == '0' && strcmp(s, "0dbfs") != 0)) {
+    live->number.varType = &CS_VAR_TYPE_C;
+    live->number.value = csoundStrtod(s, NULL);
+    arg->type = ARG_CONSTANT;
+    arg->argPtr = &live->number;
+  } else if (c == '"') {
+    arg->type = ARG_STRING;
+  } else {
+    EXPECTED_NAME name = {live, s, engineState};
+    known = c != '#' && with_opcode_registry_lock(csound, expect_name, &name);
+  }
+  if (s != live->name)
+    csound->Free(csound, s);
+  return known;
+}
+
+/* Whether set_arg() has made of it what expect_arg() did. */
+static int32_t is_expected(const LIVE_ARG *live) {
+  const ARG *arg = live->arg, *expected = &live->expected;
+  if (arg->type != expected->type || arg->index != expected->index ||
+      (arg->structPath == NULL) != (expected->structPath == NULL) ||
+      (arg->structPath != NULL &&
+       strcmp(arg->structPath, expected->structPath) != 0))
+    return 0;
+  if (arg->type == ARG_CONSTANT)
+    return memcmp(&((CS_VAR_MEM *)arg->argPtr)->value, &live->number.value,
+                  sizeof(cs_float)) == 0;
+  if (arg->type == ARG_GLOBAL)
+    return ((CS_VARIABLE *)arg->argPtr)->varType == live->type;
+  return 1;
+}
+
+/* An asynchronous compile gives the UDOs that it defines their old rates back,
+   as notes can start before the merge. Keep the entries with the new ones for
+   prepare_code(), which must not hold that up. */
+static void keep_udo_entries(CSOUND *csound, ENGINE_STATE *engineState) {
+  LATER_COMPILE *later = (LATER_COMPILE *)engineState;
+  size_t count = 0;
+  INSTRTXT *tp;
+  if (!jit_wants_ahead(csound))
+    return;
+  for (tp = engineState->instxtanchor.nxtinstxt; tp != NULL;
+       tp = tp->nxtinstxt)
+    count += tp->opcode_info != NULL;
+  later->entries = csound->Calloc(csound, (count + 1) * sizeof(UDO_ENTRY));
+  for (tp = engineState->instxtanchor.nxtinstxt; tp != NULL;
+       tp = tp->nxtinstxt)
+    if (tp->opcode_info != NULL) {
+      UDO_ENTRY *at = &later->entries[later->entryCount++];
+      at->entry = tp->opcode_info->oentry;
+      at->copy = *at->entry;
+    }
+}
+
+/* Have the opcodes that call new UDOs use these copies, or no longer. Nothing
+   else has the templates yet. */
+static void use_udo_entries(LATER_COMPILE *later, int32_t copies) {
+  for (size_t i = 0; i < later->preparedCount; i++) {
+    TEXT *text = later->prepared[i].text;
+    for (size_t j = 0; text->oentry->useropinfo != NULL &&
+                       j < later->entryCount; j++) {
+      UDO_ENTRY *at = &later->entries[j];
+      if (text->oentry == (copies ? at->entry : &at->copy)) {
+        text->oentry = copies ? &at->copy : at->entry;
+        break;
+      }
+    }
+  }
+}
+
+/* Have the JIT compile the templates before the merge. It wants the arguments
+   in place, so put them there for as long as that takes. */
+static void prepare_code(CSOUND *csound, ENGINE_STATE *engineState) {
+  LATER_COMPILE *later = (LATER_COMPILE *)engineState;
+  INSTRTXT *tp;
+  size_t i, count = 0, next = 0;
+  if (!jit_wants_ahead(csound))
+    return;
+  for (tp = engineState->instxtanchor.nxtinstxt; tp != NULL;
+       tp = tp->nxtinstxt)
+    count++;
+  later->code = csound->Calloc(csound, (count + 1) * sizeof(JIT_AHEAD *));
+  later->codeCount = count;
+  for (i = 0; i < later->preparedCount; i++) {
+    later->prepared[i].text->outArgs = later->prepared[i].outArgs;
+    later->prepared[i].text->inArgs = later->prepared[i].inArgs;
+  }
+  use_udo_entries(later, 1);
+  for (i = 0, tp = engineState->instxtanchor.nxtinstxt; i < count;
+       i++, tp = tp->nxtinstxt) {
+    int32_t known = 1;
+    for (; next < later->liveArgCount &&
+           later->liveArgs[next].instrument == tp; next++)
+      known &= expect_arg(csound, &later->liveArgs[next], engineState);
+    if (known)
+      later->code[i] = jit_compile_ahead(csound, tp);
+  }
+  use_udo_entries(later, 0);
+  for (i = 0; i < later->preparedCount; i++)
+    later->prepared[i].text->outArgs = later->prepared[i].text->inArgs = NULL;
+  for (i = 0; i < later->liveArgCount; i++) {
+    LIVE_ARG *live = &later->liveArgs[i];
+    ARG *following = live->arg->next;
+    live->expected = *live->arg;
+    live->expected.next = NULL;
+    memset(live->arg, 0, sizeof(ARG));
+    live->arg->next = following;
+  }
+}
+
+/* In the merge: use that code where it still holds, and compile the rest. */
+static void adopt_code(CSOUND *csound, ENGINE_STATE *engineState) {
+  LATER_COMPILE *later = (LATER_COMPILE *)engineState;
+  INSTRTXT *tp;
+  size_t i = 0, next = 0;
+  for (tp = engineState->instxtanchor.nxtinstxt; tp != NULL;
+       tp = tp->nxtinstxt, i++) {
+    int32_t holds = 1;
+    JIT_AHEAD *code = NULL;
+    if (i < later->codeCount) {
+      code = later->code[i];
+      later->code[i] = NULL;
+    }
+    for (; next < later->liveArgCount &&
+           later->liveArgs[next].instrument == tp; next++)
+      holds &= code != NULL && is_expected(&later->liveArgs[next]);
+    jit_adopt(csound, tp, code, holds);
+  }
+}
+#endif
 
 /* The rest of instr_prep(), in the merge. */
 static void finish_templates(CSOUND *csound, ENGINE_STATE *engineState,
@@ -3492,6 +3700,17 @@ static void discard_prepared(CSOUND *csound, ENGINE_STATE *engineState) {
     free_arg_list(csound, later->prepared[i].outArgs);
     free_arg_list(csound, later->prepared[i].inArgs);
   }
+#ifdef USE_JIT
+  for (size_t i = 0; i < later->codeCount; i++)
+    jit_ahead_free(csound, later->code[i]);
+  for (size_t i = 0; i < later->liveArgCount; i++)
+    csound->Free(csound, later->liveArgs[i].expected.structPath);
+  csound->Free(csound, later->code);
+  csound->Free(csound, later->entries);
+  later->code = NULL;
+  later->entries = NULL;
+  later->codeCount = later->entryCount = 0;
+#endif
   csound->Free(csound, later->prepared);
   csound->Free(csound, later->liveArgs);
   later->prepared = NULL;

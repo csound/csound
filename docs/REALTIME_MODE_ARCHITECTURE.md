@@ -203,6 +203,8 @@ live engine waits for the merge: another queued compile may add or replace it
 first. Keep new per-instrument work on the caller's side of that line if it
 needs only the new code. The merge still classifies UDO rates, builds their
 rewire plans, frees replaced definitions and runs the global init code.
+With `--enable-jit`, the caller also makes the machine code, and the merge checks
+that it still holds; see [jit-compiler.md](jit-compiler.md#which-thread-compiles).
 Outside `--realtime`, `compilestr`, `compileorc` and `evalstr` called from a
 note compile entirely on the performing thread. Check the call's return
 value for queue rejection. Do not move compilation into an audio callback

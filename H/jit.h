@@ -210,15 +210,23 @@ typedef struct {
   SUBR init, perf;
 } JIT_BUILTIN;
 
+struct jit_ahead; /* see jit_compile_ahead */
+
 /* The "__jit" engine variable. */
 typedef struct {
   int32_t mode;
   int32_t inlining; /* --enable-jit-udo-inline */
   uint64_t templates; /* how many there have been */
+  uint64_t adopted;   /* how often the merge used what was compiled before it,
+                         also where that is no code */
   JIT_TEMPLATE *all;
   JIT_BUILTIN *builtins; /* those that the compiler knows by name, sorted */
   size_t builtinCount;
   JIT_COUNTS *counts;
+  struct jit_ahead *ahead; /* all that wait for a merge */
+  spin_lock_t aheadLock;   /* threads can compile side by side */
+  int32_t ratesChanging;   /* how many threads are at it */
+  int32_t ratesChanged;    /* how often that has begun */
 } JIT_STATE;
 
 /* Create the engine variable. Call when all of Csound's own opcodes have been
@@ -304,6 +312,24 @@ void jit_counts_print(CSOUND *csound);
 /* Call once the template's variable offsets are final. Does nothing unless
    the option is on, and leaves what it cannot compile to the interpreter. */
 void jit_compile(CSOUND *csound, INSTRTXT *instr);
+
+/* What jit_compile does, before the template is merged into a running engine,
+   and on any thread. instr->jit stays as it is. The arguments must be connected,
+   but a global only needs a variable with the right type and name, and a
+   constant its value. Returns NULL if jit_compile has to do it all. */
+typedef struct jit_ahead JIT_AHEAD;
+int32_t jit_wants_ahead(CSOUND *csound); /* 0 if it does that for all */
+JIT_AHEAD *jit_compile_ahead(CSOUND *csound, INSTRTXT *instr);
+/* In the merge, in place of jit_compile. holds is 0 if an argument turned out
+   to be something else. If so, or if an opcode of the template has changed
+   since, this compiles it again. Frees ahead, which can be NULL. */
+void jit_adopt(CSOUND *csound, INSTRTXT *instr, JIT_AHEAD *ahead,
+               int32_t holds);
+/* Call around what sets the perf functions of UDOs, which can take one away for
+   a moment. Code made on another thread meanwhile is not used. */
+void jit_rates_change(CSOUND *csound, int32_t begins);
+/* For one that is not merged. The engine frees those it still has at the end. */
+void jit_ahead_free(CSOUND *csound, JIT_AHEAD *ahead);
 /* Call after that with the list of these templates, when all are compiled. */
 void jit_plan(CSOUND *csound, INSTRTXT *instr);
 void jit_free_template(CSOUND *csound, const INSTRTXT *instr);

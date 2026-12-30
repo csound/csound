@@ -99,6 +99,7 @@ void jit_create(CSOUND *csound) {
   JIT_STATE *state = csoundQueryGlobalVariable(csound, "__jit");
   if (state == NULL)
     return;
+  csoundSpinLockInit(&state->aheadLock);
   for (int32_t pass = 0; pass < 2; pass++) { /* count, then fill */
     if (pass > 0)
       state->builtins = csound->Calloc(

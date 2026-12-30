@@ -783,12 +783,35 @@ for that call.
 
 ### Which thread compiles
 
-Variable offsets are only final after `instr_prep` and
-`csoundRecalculateVarPoolMemory`, so compilation follows them. On a live recompile
-that is part of merging the new definitions, which can happen on the audio thread
-for an asynchronous compile. At about 17 microseconds for the filter this is small, but it
-includes a system call to map memory. Before this is more than an experiment, move
-it to the compiling thread, which means settling the offsets before the merge.
+Code needs the final variable offsets and the connected arguments. In the first
+compile, `jit_compile` follows `instr_prep`. When code is added to a running
+engine, an asynchronous compile leaves the merge to the performing thread, so as
+much as possible is done before it:
+
+- `prepare_code` runs at the end of `prepare_templates`, on the thread that
+  compiles. It puts the arguments in place for the moment, with what the merge
+  will most likely make of those that need the live engine. Then
+  `jit_compile_ahead` makes the code, with the memory for it, and notes the facts
+  it was made from: what each opcode's entry and definition say. An asynchronous
+  compile has given the UDOs that it defines their old rates back by then, for
+  notes that start before the merge. So it leaves copies of their entries with
+  the new rates (`keep_udo_entries`).
+- `adopt_code` runs in the merge, after `finish_templates`. If the arguments are
+  what was expected and the facts are the same, `jit_adopt` publishes the code.
+  Otherwise another compile has changed something, and it compiles the template
+  again there.
+- `jit_plan` runs in the merge. Inlining UDOs and sharing calls between notes
+  depend on the code of other templates, which the merge can change.
+
+`classify_udo_rates` clears the `perf` function of a UDO for a moment, so code made
+while that runs on another thread is not used. Code that is not merged is in a
+list, which the end of the engine frees. With `--verbose=0x200` it all happens in
+the merge, as the messages and the counts belong to the live engine.
+
+For 16 filter UDOs and 16 instruments on an Apple silicon Mac, the first block
+after an asynchronous compile spends about 0.26 ms in the merge, down from about
+1.05 ms. It is 0.07 to 0.13 ms without the JIT, and 0.46 ms, down from 1.2 to
+1.35 ms, with `--enable-jit-udo-inline`.
 
 ## What compiles
 

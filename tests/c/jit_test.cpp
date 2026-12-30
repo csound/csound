@@ -38,6 +38,10 @@ extern "C" {
 #include <dlfcn.h>
 #include <unistd.h>
 #endif
+#ifndef __wasm__
+#include <chrono>
+#include <thread>
+#endif
 
 namespace {
 // How many notes the code runs together at most.
@@ -4467,6 +4471,236 @@ TEST(JitCounts, LongListsEndInDots) {
     EXPECT_NE(std::string::npos, lines[3].find("(it calls tonek, atonek, resonk, portk, ")) << lines[3];
     EXPECT_EQ(", ...)", lines[3].substr(lines[3].size() - 6)) << lines[3];
 }
+
+// Code for a running engine is made before the merge, on the thread that
+// compiles.
+struct LateCode {
+    std::string first; // compiled before the start
+    // Each is one block's worth of compilations, which wait together, and then
+    // a score event.
+    std::vector<std::pair<std::vector<std::string>, std::string>> rounds;
+    std::string options;
+    bool async = true;
+};
+struct LateResult {
+    std::vector<uint64_t> samples;
+    uint64_t adopted = 0;
+};
+LateResult runLate(int mode, const LateCode &late) {
+    LateResult result;
+    Engine cs = engine(mode, late.options);
+    const auto *state = static_cast<const JIT_STATE *>(csoundQueryGlobalVariable(cs.get(), "__jit"));
+    EXPECT_EQ(0, csoundCompileOrc(cs.get(), ("sr = 48000\nksmps = 16\nnchnls = 1\n0dbfs = 1\n" +
+                                             late.first).c_str(), 0));
+    EXPECT_EQ(0, csoundStart(cs.get()));
+    for (const auto &round : late.rounds) {
+        for (const std::string &orc : round.first) {
+            const uint64_t before = state->templates;
+            EXPECT_EQ(0, csoundCompileOrc(cs.get(), orc.c_str(), late.async));
+            // None of it can be seen until then.
+            if (late.async) {
+                EXPECT_EQ(before, state->templates);
+            }
+        }
+        csoundEventString(cs.get(), round.second.c_str(), 1);
+        for (int i = 0; i < 8; ++i) {
+            EXPECT_EQ(0, csoundPerformKsmps(cs.get()));
+            for (int j = 0; j < 16; ++j) result.samples.push_back(bits(csoundGetSpout(cs.get())[j]));
+        }
+        EXPECT_EQ(nullptr, state->ahead);
+    }
+    result.adopted = state->adopted;
+    return result;
+}
+
+const char *const everyArgument = R"(
+struct LatePair one:k, two:k
+gkNew init 0.25
+giNew init 3
+opcode lateScale(kin, ifactor:i):(k)
+  kout = kin * ifactor
+  xout kout
+endop
+opcode lateInit,i,i
+  ix xin
+  iy = ix * 0.5 + 1
+  xout iy
+endop
+opcode lateFilter,a,ak
+  setksmps 1
+  ain, kg xin
+  aout init 0
+  aout = aout + kg * (ain - aout)
+  xout aout
+endop
+instr 20
+  pset 0, 0, 0, 0.5, 0.125
+  ifive = p5
+  iinit lateInit p4
+  kloc init 0.75
+  Pair:LatePair init 0.5, 0.25
+  kindex = 0
+again:
+  kindex += 1
+  if kindex < 4 kgoto again
+  klen strlenk gSlate
+  a1 vco2 p4, 330
+  a2 lateFilter a1 * lateScale(kloc, 0.5), gkNew
+  gkOld = gkOld * 0.5 + 0.1
+  out a2 * gkOld + kindex * 0.01 + klen * 0.001 + iinit * 1e-3 + Pair.two * ifive / giNew
+endin
+)";
+
+// Every kind of argument and UDO, defined for the first time and again.
+TEST(JitAhead, MergeUsesCodeMadeBefore) {
+    LateCode late{"gkOld init 0.5\ngSlate = \"abc\"\n", {}, "", true};
+    for (int i = 0; i < 3; ++i) late.rounds.push_back({{everyArgument}, "i 20 0 0.002 0.4"});
+    for (bool async : {true, false})
+        for (int mode : {int(JIT_ON), JIT_INLINING}) {
+            late.async = async;
+            const LateResult expected = runLate(JIT_OFF, late), actual = runLate(mode, late);
+            EXPECT_EQ(expected.samples, actual.samples);
+            EXPECT_EQ(0u, expected.adopted);
+            // instr 0, three UDOs and the instrument, all of them each time
+            EXPECT_EQ(15u, actual.adopted) << async << " " << mode;
+            EXPECT_NE(std::vector<uint64_t>(actual.samples.size()), actual.samples);
+        }
+}
+
+// Compilations that wait together: the first merge can change what the second
+// was compiled against.
+TEST(JitAhead, CompilesAgainWhatHasChanged) {
+    const std::string caller = "instr 30\n kx init 0.25\n ky lateChange kx\n out a(ky)\nendin\n",
+        perf = "opcode lateChange,k,k\n kx xin\n ky init 0\n ky += kx * 0.1\n xout ky\nendop\n",
+        init = "opcode lateChange,k,k\n kx xin\n ky init 0.375\n xout ky\nendop\n",
+        setksmps = "opcode lateChange,k,k\n setksmps 1\n kx xin\n ky init 0\n ky += kx * 0.1\n xout ky\nendop\n";
+    const std::string event = "i 30 0 0.002";
+    const std::vector<LateCode> all = {
+        // what a UDO is called for
+        {perf + caller, {{{init, caller}, event}, {{perf, caller}, event}, {{caller, init}, event}}, "", true},
+        {init + caller, {{{perf, caller}, event}, {{setksmps, caller}, event}, {{init, caller, perf}, event}}, "", true},
+        // the type of a global: the first to be merged decides
+        {"", {{{"gLate@global:i init 0.5\ninstr 31\n out a(k(gLate))\nendin\n",
+                "gLate@global:k init 0.25\ninstr 30\n kx = gLate + 0.125\n out a(kx)\nendin\n"}, event}}, "", true},
+        // and one that both have
+        {"", {{{"gkBoth init 0.5\ninstr 31\n gkBoth += 0.01\nendin\n",
+                "gkBoth init 0.5\ninstr 30\n gkBoth += 0.01\n out a(gkBoth)\nendin\n"}, event}}, "", true}};
+    for (const LateCode &late : all) {
+        const int i = int(&late - &all[0]);
+        const LateResult expected = runLate(JIT_OFF, late);
+        for (int mode : {int(JIT_ON), JIT_INLINING})
+            EXPECT_EQ(expected.samples, runLate(mode, late).samples) << i << " " << mode;
+    }
+}
+
+TEST(JitAhead, NoticesWhatHasChanged) {
+    const std::string udo = "opcode lateRate,i,i\n ix xin\n gkRate = gkRate + 0.01\n xout ix\nendop\n",
+        init = "opcode lateRate,i,i\n ix xin\n xout ix + 1\nendop\n",
+        caller = "instr 30\n kx init 0.25\n iy lateRate p2\n kx += iy + gkRate\n out a(kx)\nendin\n",
+        global = "gkRate init 0\n";
+    const LateCode same{global + udo, {{{udo, caller}, "i 30 0 0.001"}}, "", true},
+        changed{global + udo, {{{init, caller}, "i 30 0 0.001"}}, "", true};
+    // In each, one UDO, one instrument and two times instr 0.
+    EXPECT_EQ(4u, runLate(JIT_ON, same).adopted);
+    EXPECT_EQ(3u, runLate(JIT_ON, changed).adopted);
+    for (const LateCode &late : {same, changed})
+        for (int mode : {int(JIT_ON), JIT_INLINING})
+            EXPECT_EQ(runLate(JIT_OFF, late).samples, runLate(mode, late).samples) << mode;
+}
+
+TEST(JitAhead, FreedIfNeverMerged) {
+    const char *orc = "instr 40\n kx init 1\n kx += 1\n out a(kx)\nendin\n";
+    Engine cs = engine(JIT_ON);
+    ASSERT_EQ(0, csoundCompileOrc(cs.get(), "0dbfs = 1\n", 0));
+    ASSERT_EQ(0, csoundStart(cs.get()));
+    const auto *state = static_cast<const JIT_STATE *>(csoundQueryGlobalVariable(cs.get(), "__jit"));
+    // Fill the queue, so that it refuses the last.
+    int status = 0, waiting = 0;
+    while (status == 0 && waiting < 100000) {
+        const JIT_AHEAD *before = state->ahead;
+        status = csoundCompileOrc(cs.get(), orc, 1);
+        if (status != 0) {
+            EXPECT_EQ(before, state->ahead);
+        }
+        ++waiting;
+    }
+    EXPECT_NE(0, status);
+    EXPECT_NE(nullptr, state->ahead);
+    csoundReset(cs.get()); // with all the others still there
+    EXPECT_EQ(nullptr, static_cast<const JIT_STATE *>(csoundQueryGlobalVariable(cs.get(), "__jit"))->ahead);
+}
+
+TEST(JitAhead, MessagesComeFromTheMerge) {
+    Engine cs = engine(JIT_ON, "--verbose=0x200");
+    ASSERT_EQ(0, csoundCompileOrc(cs.get(), "0dbfs = 1\n", 0));
+    ASSERT_EQ(0, csoundStart(cs.get()));
+    messages(cs.get());
+    ASSERT_EQ(0, csoundCompileOrc(cs.get(), "instr 40\n kx init 1\n kx += 1\n out a(kx)\nendin\n", 1));
+    EXPECT_EQ(std::string::npos, messages(cs.get()).find("JIT instr 40"));
+    ASSERT_EQ(0, csoundPerformKsmps(cs.get()));
+    EXPECT_NE(std::string::npos, messages(cs.get()).find("JIT instr 40 compiled"));
+}
+
+#ifndef __wasm__ // no threads
+// Redefines a UDO and what calls it on one thread while another performs. Every
+// other time, the UDO has something to do as its caller performs. No note starts
+// meanwhile, as it could find a definition that is not merged yet.
+TEST(JitAhead, CompilingWhilePerforming) {
+    for (const char *options : {"", "--realtime"}) {
+        Engine cs = engine(JIT_INLINING, options);
+        ASSERT_EQ(0, csoundCompileOrc(cs.get(), "ksmps = 16\n0dbfs = 1\ngkOld init 0.5\n", 0));
+        ASSERT_EQ(0, csoundStart(cs.get()));
+        const auto define = [&](int i) {
+            const std::string global = "gkNew" + std::to_string(i);
+            const std::string orc = global + " init 1\n"
+                "opcode lateThread,i,i\n ix xin\n" + (i % 2 ? " gkOld = gkOld * 0.5\n" : "") +
+                " xout ix + 1\nendop\n"
+                "instr 50\n kx init 0.5\n ix lateThread p2\n kx = kx * 0.5 + " + global +
+                "\n gkOld = gkOld * 0.5 + kx * ix\n out a(gkOld)\nendin\n";
+            EXPECT_EQ(0, csoundCompileOrc(cs.get(), orc.c_str(), 1));
+        };
+        auto *state = static_cast<JIT_STATE *>(csoundQueryGlobalVariable(cs.get(), "__jit"));
+        const auto perform = [&] { // with pauses, as with a sound card
+            csoundPerformKsmps(cs.get());
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        };
+        // In realtime mode another thread merges what is compiled, and then
+        // starts the note. An event that comes before that is lost.
+        const auto plays = [&](const char *event, cs_float level) {
+            using clock = std::chrono::steady_clock;
+            const auto end = clock::now() + std::chrono::seconds(20);
+            for (bool waits = true; waits && clock::now() < end; perform()) {
+                csoundSpinLock(&state->aheadLock);
+                waits = state->ahead != nullptr;
+                csoundSpinUnLock(&state->aheadLock);
+            }
+            while (clock::now() < end) {
+                csoundEventString(cs.get(), event, 1);
+                const auto next = clock::now() + std::chrono::milliseconds(100);
+                while (clock::now() < next) {
+                    perform();
+                    if (csoundGetSpout(cs.get())[0] > level) return true;
+                }
+            }
+            return false;
+        };
+        define(0);
+        // It settles at x = 0.5 * x + 2.
+        ASSERT_TRUE(plays("i 50.1 0 -1", 3)) << options;
+        std::atomic<bool> working{true};
+        std::thread compiling([&] {
+            for (int i = 1; i <= 60; ++i) define(i);
+            working = false;
+        });
+        while (working) perform();
+        compiling.join();
+        // Another on top of that
+        EXPECT_TRUE(plays("i 50.2 0 -1", 5)) << options;
+        EXPECT_GT(state->adopted, 0u) << options;
+        messages(cs.get());
+    }
+}
+#endif
 
 class JitVoicesRandom : public testing::TestWithParam<int> {};
 TEST_P(JitVoicesRandom, SameSamples) {

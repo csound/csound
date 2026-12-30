@@ -145,11 +145,9 @@ static int32_t emit_voices(CSOUND *csound, JIR *ir, JIT_CODE *result,
 static const char *const shape_names[] = {"sample loop", "one sample",
                                           "any block"};
 
-void jit_compile(CSOUND *csound, INSTRTXT *instr) {
-  JIT_STATE *state = jit_state(csound);
-  if (state == NULL || state->mode == JIT_OFF ||
-      instr->varPool == NULL || instr->jit != NULL)
-    return;
+/* Code for a template, which nothing else knows of yet, or NULL. */
+static JIT_TEMPLATE *make_template(CSOUND *csound, const JIT_STATE *state,
+                                   INSTRTXT *instr) {
   int32_t dump = csoundGetDebug(csound) & DEBUG_OPTIMIZER;
   int32_t oneSample = jit_ir_sets_one_sample(instr);
   JIT_TEMPLATE *jit = csound->Calloc(csound, sizeof(JIT_TEMPLATE));
@@ -216,17 +214,178 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
     for (int32_t i = 0; i < JIT_SHAPES; i++)
       csound->Free(csound, jit->shapes[i].bindings);
     csound->Free(csound, jit);
-    return;
+    return NULL;
   }
   for (int32_t i = 0; i < JIT_SHAPES; i++)
     set_places(&jit->shapes[i], jit->code);
-  jit->serial = ++state->templates;
   jit->instr = instr;
   jit->counts = counts;
   jit->poolSize = instr->varPool->poolSize;
+  return jit;
+}
+
+static void publish_template(JIT_STATE *state, JIT_TEMPLATE *jit) {
+  if (jit == NULL)
+    return;
+  jit->serial = ++state->templates;
   jit->next = state->all;
   state->all = jit;
-  instr->jit = jit;
+  jit->instr->jit = jit;
+}
+
+void jit_compile(CSOUND *csound, INSTRTXT *instr) {
+  JIT_STATE *state = jit_state(csound);
+  if (state != NULL && state->mode != JIT_OFF && instr->varPool != NULL &&
+      instr->jit == NULL)
+    publish_template(state, make_template(csound, state, instr));
+}
+
+/* All that code without inlined UDOs is made from that another compilation can
+   change, besides the arguments: what the opcode table and a definition have. A
+   UDO that is defined again keeps its entry. */
+typedef struct {
+  const char *name;
+  SUBR init, perf;
+  uint32_t size, flags;
+  const OPCODINFO *udo;
+  int32_t newStyle;
+  const void *intypes, *outtypes, *inputs, *outputs;
+} OPCODE_FACTS;
+
+struct jit_ahead {
+  JIT_AHEAD *next, **link; /* link is what points here */
+  INSTRTXT *instr;
+  JIT_TEMPLATE *jit; /* NULL if there can be no code */
+  int32_t mode;      /* of the state */
+  int32_t count;
+  OPCODE_FACTS facts[]; /* the template's own definition, then its opcodes */
+};
+
+static OPCODE_FACTS facts_of(const OENTRY *entry, const OPCODINFO *udo) {
+  OPCODE_FACTS facts;
+  memset(&facts, 0, sizeof(facts)); /* the padding too, for memcmp */
+  if (entry != NULL) {
+    facts.name = entry->opname; /* the entry itself can be a copy */
+    facts.init = entry->init;
+    facts.perf = entry->perf;
+    facts.size = entry->dsblksiz;
+    facts.flags = entry->flags;
+    udo = entry->useropinfo;
+  }
+  if (udo != NULL) {
+    facts.udo = udo;
+    facts.newStyle = udo->newStyle;
+    facts.intypes = udo->intypes;
+    facts.outtypes = udo->outtypes;
+    facts.inputs = udo->in_arg_pool;
+    facts.outputs = udo->out_arg_pool;
+  }
+  return facts;
+}
+
+static int32_t facts_hold(const JIT_AHEAD *ahead) {
+  int32_t i = 1;
+  OPCODE_FACTS now = facts_of(NULL, ahead->instr->opcode_info);
+  if (memcmp(&now, &ahead->facts[0], sizeof(now)))
+    return 0;
+  for (const OPTXT *op = ahead->instr->nxtop; op != NULL; op = op->nxtop) {
+    now = facts_of(op->t.oentry, NULL);
+    if (i == ahead->count || memcmp(&now, &ahead->facts[i++], sizeof(now)))
+      return 0;
+  }
+  return i == ahead->count;
+}
+
+int32_t jit_wants_ahead(CSOUND *csound) {
+  const JIT_STATE *state = jit_state(csound);
+  /* Messages name the instrument by its place in the engine, and notes are
+     counted in a list that only the merge may add to. */
+  return state != NULL && state->mode != JIT_OFF &&
+         !(csoundGetDebug(csound) & DEBUG_OPTIMIZER);
+}
+
+void jit_rates_change(CSOUND *csound, int32_t begins) {
+  JIT_STATE *state = jit_state(csound);
+  if (state == NULL)
+    return;
+  if (begins) {
+    ATOMIC_INCR(state->ratesChanging);
+    ATOMIC_INCR(state->ratesChanged);
+  } else {
+    ATOMIC_DECR(state->ratesChanging);
+  }
+}
+
+JIT_AHEAD *jit_compile_ahead(CSOUND *csound, INSTRTXT *instr) {
+  JIT_STATE *state = jit_state(csound);
+  int32_t count = 1;
+  if (!jit_wants_ahead(csound) || instr->varPool == NULL)
+    return NULL;
+  const int32_t changed = ATOMIC_GET(state->ratesChanged);
+  if (ATOMIC_GET(state->ratesChanging) != 0)
+    return NULL;
+  for (const OPTXT *op = instr->nxtop; op != NULL; op = op->nxtop)
+    count++;
+  JIT_AHEAD *ahead = csound->Calloc(
+      csound, sizeof(JIT_AHEAD) + (size_t)count * sizeof(OPCODE_FACTS));
+  ahead->instr = instr;
+  ahead->mode = state->mode;
+  ahead->count = count;
+  ahead->facts[0] = facts_of(NULL, instr->opcode_info);
+  count = 1;
+  for (const OPTXT *op = instr->nxtop; op != NULL; op = op->nxtop)
+    ahead->facts[count++] = facts_of(op->t.oentry, NULL);
+  ahead->jit = make_template(csound, state, instr);
+  csoundSpinLock(&state->aheadLock);
+  ahead->next = state->ahead;
+  ahead->link = &state->ahead;
+  if (ahead->next != NULL)
+    ahead->next->link = &ahead->next;
+  state->ahead = ahead;
+  csoundSpinUnLock(&state->aheadLock);
+  /* The facts were read before the code was made. If they are the same after
+     it, and nothing came and went, the code was made from them. */
+  if (ATOMIC_GET(state->ratesChanged) != changed || !facts_hold(ahead)) {
+    jit_ahead_free(csound, ahead);
+    return NULL;
+  }
+  return ahead;
+}
+
+/* Free it and return the code, which is the caller's now. */
+static JIT_TEMPLATE *take_ahead(CSOUND *csound, JIT_STATE *state,
+                                JIT_AHEAD *ahead) {
+  JIT_TEMPLATE *jit = ahead->jit;
+  csoundSpinLock(&state->aheadLock);
+  *ahead->link = ahead->next;
+  if (ahead->next != NULL)
+    ahead->next->link = ahead->link;
+  csoundSpinUnLock(&state->aheadLock);
+  csound->Free(csound, ahead);
+  return jit;
+}
+
+void jit_ahead_free(CSOUND *csound, JIT_AHEAD *ahead) {
+  if (ahead == NULL)
+    return;
+  JIT_TEMPLATE *jit = take_ahead(csound, jit_state(csound), ahead);
+  if (jit != NULL)
+    free_template(csound, jit);
+}
+
+void jit_adopt(CSOUND *csound, INSTRTXT *instr, JIT_AHEAD *ahead,
+               int32_t holds) {
+  JIT_STATE *state = jit_state(csound);
+  /* The options can have changed too. With messages on, notes are counted. */
+  if (ahead != NULL && holds && ahead->instr == instr && instr->jit == NULL &&
+      ahead->mode == state->mode &&
+      !(csoundGetDebug(csound) & DEBUG_OPTIMIZER) && facts_hold(ahead)) {
+    publish_template(state, take_ahead(csound, state, ahead));
+    state->adopted++;
+    return;
+  }
+  jit_ahead_free(csound, ahead);
+  jit_compile(csound, instr);
 }
 
 /* Compile the code again with the bodies of the UDOs that it calls, for the
@@ -641,6 +800,8 @@ void jit_free_all(CSOUND *csound) {
       state->counts = next;
     }
   }
+  while (state != NULL && state->ahead != NULL)
+    jit_ahead_free(csound, state->ahead);
   while (state != NULL && state->all != NULL) {
     JIT_TEMPLATE *next = state->all->next;
     state->all->instr->jit = NULL;
