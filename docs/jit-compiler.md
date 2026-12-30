@@ -240,6 +240,23 @@ with Visual Studio 2026. Each range is from two runs, on what may be a shared ma
 | `comb` | 132 to 159 | 4 to 6 |
 | `mvclpf1` | 527 to 584 | 26 to 29 |
 
+### WebAssembly
+
+In the browser build, the compiler writes WebAssembly, which the browser turns into machine
+code. The figures are in ns per voice-sample at `ksmps` 64 for the whole of Csound, on an
+Apple M3 Pro. `loop` is the filter as a `while` loop over the samples of an a-rate variable.
+
+| `zdf2pole` | Notes | Interpreter, Chromium | Compiled, Chromium | Interpreter, Node.js | Compiled, Node.js |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `setksmps 1` | 1 | 140.6 | 15.6 | 123.2 | 17.0 |
+| | 8 | 139.6 | 12.7 | 120.7 | 13.4 |
+| `loop` | 1 | 117.2 | 15.6 | 104.8 | 18.4 |
+| | 8 | 115.2 | 14.6 | 94.1 | 14.9 |
+
+The Chromium figures are from an AudioWorklet. A worker and the page itself give about the
+same. For one note, that is close to what native code costs. Notes don't run together yet, so
+eight of them don't get cheaper in the way that they do there.
+
 ### x86-64 Linux
 
 An Intel N100 with Ubuntu 24.04 and GCC 13.3, one note, in CPU time. The figures are ns
@@ -401,6 +418,10 @@ On x86-64 Windows, 2,575 files gave the same samples and exit codes with the opt
 with UDOs compiled into their callers. Of these, 619 have audio that isn't silent.
 Another 18 vary by themselves, and 10 ran past the time limit.
 
+In WebAssembly, with Node.js, 2,567 files gave the same samples with the option off, on, and with
+UDOs compiled into their callers. 529 have audio that isn't silent. The host had no files for
+them and a clock that always starts at the same time. 12 more use `--realtime`, which that build can't run.
+
 ## Where this is going
 
 The finished compiler should accept any UDO or instrument, at any `ksmps`,
@@ -416,7 +437,8 @@ small. They are not requirements of the design.
 | Notes run one by one through code that uses arrays | Together, like the rest |
 | UDOs that take arrays or strings stay calls in the code that uses them, with `--enable-jit-udo-inline` | Inlined |
 | On x86-64, up to 4 notes run together, two in each register | Four in each, where the processor has AVX2 |
-| arm64 macOS, and arm64 and x86-64 Linux and Windows | Other platforms through new backends |
+| WebAssembly runs notes one by one, and only in builds without threads | Notes together with SIMD, and code for every thread |
+| arm64 macOS, arm64 and x86-64 Linux and Windows, and WebAssembly in browsers | Other platforms through new backends |
 
 The planned order is:
 
@@ -432,7 +454,7 @@ The planned order is:
 
 Per-sample versions of more opcodes, such as `limit`, tables and oscillators,
 are speed improvements that can come in any
-order. So can a WebAssembly backend, and x86-64 on macOS.
+order. So can x86-64 on macOS.
 
 Some limits are real. Most of Csound's roughly 1,300 opcode names will probably
 never need a per-sample version, because large opcodes spend their time inside
@@ -1056,8 +1078,9 @@ tests therefore compare against the same build on the same machine.
 | `jit_x64_voices.c` | The same for several notes |
 | `jit_x64_code.h` | Code buffer, prologue and calling conventions, shared by those two |
 | `jit_x64_encode.h` | Instruction encodings for x86-64 |
+| `jit_wasm.c` | IR to WebAssembly, for one note, and loading it |
 | `jit_c.c` | IR to C source, for tests only |
-| `jit_mem.c` | Executable memory |
+| `jit_mem.c` | Executable memory, for all but WebAssembly |
 
 **IR.** A flat list over numbered values: `load_input`, `store_output`,
 `move`, `add`, `sub`, `mul`, `div`, `abs`, `sqrt`, `floor`, `ceil`, `round`,
@@ -1132,6 +1155,25 @@ compares all registers with what the caller had.
 further, that piece of code is dropped, and the rest are kept. About 1,500 calls to
 `sin` in one UDO are enough to lose the code for 8 notes. Branches on x86-64 reach 2 GB.
 
+**WebAssembly.** There are no registers to choose: each value that needn't stay in memory
+gets a local variable, and the browser does the rest. There is no executable memory either.
+`jit_wasm.c` writes a whole module, and `jit-host.js` in the browser package compiles it and puts its
+functions next to each other in Csound's function table. A function pointer is a number in
+that table, so Csound calls compiled code like any other. When Csound frees the code, its places are
+emptied and used again. The table never shrinks, and plugins get places after those.
+
+- Loading happens at once, on the thread that compiles the orchestra. If the browser refuses
+  the module, Csound interprets.
+- There are no jumps to labels, only out of blocks and back to the start of loops.
+  `find_scopes` finds where those go. A `goto` into the middle of a loop has no such form,
+  so that UDO is interpreted.
+- Converting NaN or a large number to an integer has a defined result here, not that of
+  other processors. As elsewhere, the opcode itself handles such indexes.
+- The browser build without threads can't return from `csoundLongJmp`, with or without the
+  JIT. An opcode that uses it stops Csound.
+- With threads, each has a function table of its own, so the code would have to be loaded in
+  all of them. CMake refuses `USE_JIT` there, and in the build for the command line.
+
 **The loop for the filter.** This leaves out the `interp` checks for the first
 call and for non-finite values:
 
@@ -1191,8 +1233,11 @@ installer test runs a UDO in the arm64 half, and in the Intel half if the Mac ca
 ## Turning it on
 
 - `USE_JIT`, a CMake option, off by default. It needs double precision, and arm64
-  macOS (alone or in a universal build), or arm64 or x86-64 with Linux or Windows. On Windows
+  macOS (alone or in a universal build), arm64 or x86-64 with Linux or Windows, or
+  the browser build without threads. On Windows
   it needs Visual Studio. MinGW and 32-bit Windows are not supported. CMake picks the backend.
+  For browsers, use `nix-build platform/wasm-wasi/src/csound.nix --argstr moduleKind browser
+  --arg useJit true`. The published npm package has no JIT.
 - `--enable-jit`, a command-line option, off by default.
 - `--enable-jit-udo-inline`, a command-line option, off by default. It turns the JIT on,
   and compiles UDOs into the code that calls them.
@@ -1262,7 +1307,13 @@ many. That is the most that running together could gain. Notes are not counted w
     the record says that a function starts to return, which only matters if it is interrupted
     there. The other is not touching the stack in order, which only matters if none of the
     code before went as deep.
-14. **Existing suites:** run them with the option on and off, and compare the
+14. **WebAssembly:** `tests/c/jit_wasm/` builds the tests above for WebAssembly and runs them in
+    Node.js. Those that need generated C, notes that run together or `csoundLongJmp` are
+    skipped there. Programs with random gotos cover the blocks and loops. Of 21 bugs planted in
+    the code, the tests catch 17. Two of the others make no difference in this build, and two are
+    guards against states that no test reaches. CI doesn't run these yet. The browser package has a unit
+    test for `jit-host.js`.
+15. **Existing suites:** run them with the option on and off, and compare the
    samples that every test file renders.
 
 ## Continue or stop
