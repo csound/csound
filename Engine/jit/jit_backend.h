@@ -30,7 +30,8 @@ typedef struct {
   uint8_t *bytes; /* free this and functions with csound->Free */
   size_t size;
   int32_t instructions;
-  struct jit_function *functions; /* in order, only on Windows */
+  struct jit_function *functions; /* in order, only on Windows. For
+                                     WebAssembly, there is only a count. */
   int32_t functionCount;
 } JIT_BYTES;
 
@@ -52,8 +53,9 @@ int32_t jit_emit_voices(CSOUND *csound, JIR *ir, int32_t voices,
 /* Add code to all and free it. Returns its place, counted from 1 so that it is
    not NULL as a function pointer. */
 uintptr_t jit_gather(CSOUND *csound, JIT_BYTES *all, JIT_BYTES *code);
-/* Copy code to memory that can run it, or return NULL. */
-void *jit_code_alloc(const JIT_BYTES *code, size_t *mapped);
+/* Copy code to memory that can run it, or return NULL. For WebAssembly, the
+   memory is a place in the function table, and mapped the number of functions. */
+void *jit_code_alloc(CSOUND *csound, const JIT_BYTES *code, size_t *mapped);
 void jit_code_free(void *code, size_t mapped);
 
 /* The registers that hold values, by number, in the order to use them in. */

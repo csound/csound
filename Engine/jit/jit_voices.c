@@ -403,7 +403,7 @@ void jit_voices_plan(CSOUND *csound, JIT_TEMPLATE *jit) {
     jit->stepCount = step;
     if (done && all.size > 0)
       jit->stepMemory =
-          jit_code_alloc(&all, &jit->stepMemorySize);
+          jit_code_alloc(csound, &all, &jit->stepMemorySize);
     for (int32_t i = 0; i < step; i++)
       if (jit->steps[i].code.fn != NULL)
         jit->steps[i].code.fn = (JIT_FN)(

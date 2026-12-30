@@ -14,7 +14,7 @@ struct Memory {
         JIT_BYTES all{};
         all.bytes = const_cast<uint8_t *>(bytes.data());
         all.size = bytes.size();
-        return jit_code_alloc(&all, size);
+        return jit_code_alloc(nullptr, &all, size);
     }
     ~Memory() { jit_code_free(code, size); }
 };

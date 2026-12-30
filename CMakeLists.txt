@@ -228,7 +228,7 @@ endif()
 
 ### COMPILER OPTIMIZATION FLAGS
 option(USE_COMPILER_OPTIMIZATIONS "Use the default Csound compiler optimization flags" ON)
-option(USE_JIT "Compile UDOs and instruments to machine code with --enable-jit (experimental, arm64 or x86-64 with Linux or Windows, or arm64 macOS)" OFF)
+option(USE_JIT "Compile UDOs and instruments to machine code with --enable-jit (experimental, arm64 or x86-64 with Linux or Windows, arm64 macOS, or WebAssembly for browsers)" OFF)
 option(USE_AVX2 "Require AVX2 instructions on x86-64 (no runtime CPU dispatch)" OFF)
 option(USE_APPLE_M1_BASELINE "On macOS arm64, tune for Apple M1 as the baseline CPU (-mcpu=apple-m1)" ON)
 ## USER OPTIONS ##
@@ -1623,15 +1623,21 @@ if(USE_JIT)
         set(jit_backend_SRCS
             Engine/jit/jit_x64.c
             Engine/jit/jit_x64_voices.c)
+    elseif(BUILD_WASI_BROWSER AND NOT BUILD_WASI_REALTIME)
+        # With threads, each would need its own copy of the code.
+        set(JIT_BACKEND wasm)
+        set(jit_backend_SRCS Engine/jit/jit_wasm.c)
     else()
         message(FATAL_ERROR
-            "USE_JIT needs arm64 macOS, or arm64 or x86-64 with Linux or MSVC")
+            "USE_JIT needs arm64 macOS, arm64 or x86-64 with Linux or MSVC, or WebAssembly for browsers without threads")
+    endif()
+    if(NOT JIT_BACKEND STREQUAL "wasm")
+        list(APPEND jit_backend_SRCS Engine/jit/jit_mem.c)
     endif()
     set(jit_SRCS
         ${jit_backend_SRCS}
         Engine/jit/jit_c.c
         Engine/jit/jit_ir.c
-        Engine/jit/jit_mem.c
         Engine/jit/jit_registers.c
         Engine/jit/jit.c
         Engine/jit/jit_voices.c

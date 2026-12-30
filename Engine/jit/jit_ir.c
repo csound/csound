@@ -791,6 +791,8 @@ static uint64_t ignore_denormals(void) {
   const uint64_t before = (uint64_t)_ReadStatusReg(FPCR);
   _WriteStatusReg(FPCR, (__int64)(before | (uint64_t)1 << 24));
   return before;
+#elif defined(__wasm__) /* which has no such setting */
+  return 0;
 #else
   const uint32_t before = _mm_getcsr();
   _mm_setcsr(before | 0x8040);
@@ -803,6 +805,8 @@ static void restore_denormals(uint64_t before) {
   __asm__ volatile("msr fpcr, %0" : : "r"(before));
 #elif defined(_M_ARM64)
   _WriteStatusReg(FPCR, (__int64)before);
+#elif defined(__wasm__)
+  (void)before;
 #else
   _mm_setcsr((uint32_t)before);
 #endif

@@ -44,7 +44,8 @@ static RUNTIME_FUNCTION *function_table(uint8_t *memory, size_t size) {
   return offset == 0 ? NULL : (RUNTIME_FUNCTION *)(memory + offset);
 }
 
-void *jit_code_alloc(const JIT_BYTES *code, size_t *mapped) {
+void *jit_code_alloc(CSOUND *csound, const JIT_BYTES *code, size_t *mapped) {
+  (void)csound;
   SYSTEM_INFO info;
   GetSystemInfo(&info);
   const size_t page = info.dwPageSize;
@@ -143,7 +144,8 @@ static void find_allowed(void) {
 #endif
 
 /* The system can refuse, as some Linux security policies do. */
-void *jit_code_alloc(const JIT_BYTES *code, size_t *mapped) {
+void *jit_code_alloc(CSOUND *csound, const JIT_BYTES *code, size_t *mapped) {
+  (void)csound;
   size_t page = (size_t)getpagesize();
   size_t size = (code->size + page - 1) / page * page;
 #if defined(__APPLE__) && defined(__aarch64__)

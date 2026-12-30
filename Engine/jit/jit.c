@@ -68,6 +68,7 @@ static void free_template(CSOUND *csound, JIT_TEMPLATE *jit) {
   csound->Free(csound, jit);
 }
 
+#ifndef __wasm__ /* where functions have numbers, see jit_wasm.c */
 uintptr_t jit_gather(CSOUND *csound, JIT_BYTES *all, JIT_BYTES *code) {
   size_t at = all->size;
   all->size += code->size;
@@ -90,6 +91,7 @@ uintptr_t jit_gather(CSOUND *csound, JIT_BYTES *all, JIT_BYTES *code) {
   csound->Free(csound, code->functions);
   return (uintptr_t)at + 1;
 }
+#endif
 
 /* Have these point into the memory that the code was copied to. */
 static void set_places(JIT_CODE *code, void *memory) {
@@ -202,7 +204,7 @@ void jit_compile(CSOUND *csound, INSTRTXT *instr) {
   }
   if (all.size > 0) {
     if (state->mode != JIT_NO_MEMORY)
-      jit->code = jit_code_alloc(&all, &jit->codeSize);
+      jit->code = jit_code_alloc(csound, &all, &jit->codeSize);
     if (jit->code == NULL)
       snprintf(reason, sizeof(reason), "executable memory is not available");
   }
@@ -267,7 +269,7 @@ static void inline_calls(CSOUND *csound, JIT_TEMPLATE *jit) {
     jit_ir_free(csound, &ir);
   }
   if (all.size > 0)
-    jit->inlinedCode = jit_code_alloc(&all, &jit->inlinedSize);
+    jit->inlinedCode = jit_code_alloc(csound, &all, &jit->inlinedSize);
   csound->Free(csound, all.bytes);
   csound->Free(csound, all.functions);
   for (int32_t i = 0; i < JIT_SHAPES; i++) {
