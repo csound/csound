@@ -46,6 +46,7 @@ typedef struct type_table {
     CONS_CELL* retainedStructs; /* provisional CS_TYPE* entries retained by this tree */
     CONS_CELL* retainedInstrs; /* provisional named-instr entries retained by this tree */
     CS_VAR_POOL* foundInstrs; /* its own variables for other trees' provisional instrs */
+    CONS_CELL* typedArrays; /* CS_VARIABLE* of the arrays in globalPool with a declared type */
 } TYPE_TABLE;
 
 /* Parser nodes can be detached or share children during rewriting. Track

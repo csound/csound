@@ -2787,6 +2787,9 @@ int32_t add_arg(CSOUND* csound, char* varName, char* annotation,
     var = csoundCreateVariable(csound, csound->typePool,
 				 type, lvarName, typeArg);
     csoundAddVariable(csound, pool, var);
+    if (annotation != NULL && type == &CS_VAR_TYPE_ARRAY &&
+        pool == typeTable->globalPool)
+      typeTable->typedArrays = cs_cons(csound, var, typeTable->typedArrays);
   } else {
     // for explicit non-array types, we'll allow variable redeclaration
     if (annotation != NULL) {
@@ -4968,6 +4971,7 @@ void csoundDeleteTree(CSOUND *csound, TREE *tree)
       csoundFreeParserVarPool(csound, types->instr0LocalPool);
       if (types->foundInstrs != NULL)
         csoundFreeParserVarPool(csound, types->foundInstrs);
+      cs_cons_free(csound, types->typedArrays);
       cs_cons_free_complete(csound, types->labelList);
       csound->Free(csound, types);
     }

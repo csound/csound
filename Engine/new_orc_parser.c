@@ -457,6 +457,7 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
           }
           if (typeTable->foundInstrs != NULL)
             csoundFreeParserVarPool(csound, typeTable->foundInstrs);
+          cs_cons_free(csound, typeTable->typedArrays);
           cs_cons_free_complete(csound, typeTable->labelList);
           typeTable->labelList = NULL;
           csound->Free(csound, typeTable);

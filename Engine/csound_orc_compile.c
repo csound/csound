@@ -2144,10 +2144,31 @@ static void varpool_merge(CSOUND *csound, ENGINE_STATE *current_state,
   }
 }
 
+/* An array may change its number of dimensions, as giA[][] after giA[] does,
+   unless it is declared with a type: the rule of add_arg(). */
+static int32_t array_dimensions_conflict(const TYPE_TABLE *typeTable,
+                                         const CS_VARIABLE *live,
+                                         const CS_VARIABLE *var) {
+  if (var->varType != &CS_VAR_TYPE_ARRAY || live->dimensions == var->dimensions)
+    return 0;
+  for (const CONS_CELL *cell = typeTable->typedArrays; cell != NULL;
+       cell = cell->next) {
+    if (cell->value == var) return 1;
+  }
+  return 0;
+}
+
+static char *variable_type_name(CSOUND *csound, const CS_VARIABLE *var) {
+  return csoundFormatTypeName(
+    csound, var->subType ? var->subType->varTypeName : var->varType->varTypeName,
+    var->dimensions);
+}
+
 /* Whether a global of this compilation has the name of one in service, and
    another type. The parser refuses that, but could not see the other if it was
    merged since: the instruments here would then use its memory as theirs. */
-static int32_t globals_conflict(CSOUND *csound, const ENGINE_STATE *state) {
+static int32_t globals_conflict(CSOUND *csound, const ENGINE_STATE *state,
+                                const TYPE_TABLE *typeTable) {
   int32_t conflict = 0;
   for (const CS_VARIABLE *var = state->varPool->head; var != NULL;
        var = var->next) {
@@ -2156,12 +2177,16 @@ static int32_t globals_conflict(CSOUND *csound, const ENGINE_STATE *state) {
     /* varpool_merge() has an instrument shadow an opcode */
     if (live == NULL || live->varType == &CS_VAR_TYPE_OPCODEREF ||
         var->varType == &CS_VAR_TYPE_OPCODEREF ||
-        (live->varType == var->varType && live->subType == var->subType))
+        (live->varType == var->varType && live->subType == var->subType &&
+         !array_dimensions_conflict(typeTable, live, var)))
       continue;
+    char *type = variable_type_name(csound, var);
+    char *liveType = variable_type_name(csound, live);
     csound->ErrorMsg(csound, Str("global variable %s is of type %s, but was "
                                  "defined as %s since: orchestra not merged\n"),
-                     var->varName, var->varType->varTypeName,
-                     live->varType->varTypeName);
+                     var->varName, type, liveType);
+    csound->Free(csound, type);
+    csound->Free(csound, liveType);
     conflict = 1;
   }
   return conflict;
@@ -2406,6 +2431,7 @@ static void free_typetable(CSOUND *csound, TYPE_TABLE *typeTable) {
   }
   if (typeTable->foundInstrs != NULL)
     csoundFreeParserVarPool(csound, typeTable->foundInstrs);
+  cs_cons_free(csound, typeTable->typedArrays);
   cs_cons_free_complete(csound, typeTable->labelList);
   csound->Free(csound, typeTable);
 }
@@ -2491,7 +2517,7 @@ static char *node2string(int32_t type) {
 static int32_t merge_engine_state(CSOUND *csound, ENGINE_STATE *engineState,
                                   TYPE_TABLE *typetable) {
   int32_t result = CSOUND_SUCCESS;
-  if (UNLIKELY(globals_conflict(csound, engineState))) {
+  if (UNLIKELY(globals_conflict(csound, engineState, typetable))) {
     discard_compile_state(csound, engineState);
     result = CSOUND_ERROR;
   } else {
