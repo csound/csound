@@ -113,6 +113,15 @@ int32_t is_first_compile(CSOUND *csound);
    the opcodes or the variables holds the registry mutex as well. */
 int32_t live_tables_lock(CSOUND *csound);
 void live_tables_unlock(CSOUND *csound, int32_t state);
+
+/* Around a step on the table of definitions (insert.c). */
+typedef struct instr_table_hold {
+  int32_t instances;           /* the instance lock, which some modes have */
+  int32_t state;
+} INSTR_TABLE_HOLD;
+void instr_table_lock(CSOUND *csound, INSTR_TABLE_HOLD *hold);
+void instr_table_unlock(CSOUND *csound, const INSTR_TABLE_HOLD *hold);
+
 /* For csoundLongJmp(): an allocation may fail under the lock. */
 void live_tables_unwind(CSOUND *csound);
 

@@ -1972,9 +1972,7 @@ static int32_t insert_event_node(CSOUND *csound, EVTNODE *e, int64_t time_ofs) {
     /* Realtime dispatch checks this under the publication lock. A render
        opcode must not inspect the table halfway through a background merge. */
     if (!csound->realtime_locks_initialized &&
-        UNLIKELY((uint32_t) i >
-                 (uint32_t) csound->engineState.maxinsno ||
-                 csound->engineState.instrtxtp[i] == NULL)) {
+        UNLIKELY(!instr_is_defined(csound, i))) {
       if (i > INT32_MAX-10)
         csoundErrorMsg(csound, "%s",
                       Str("event insert: invalid named instrument\n"));

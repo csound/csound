@@ -1758,6 +1758,7 @@ static size_t instrtxtp_alloc_size(const ENGINE_STATE *state) {
    one is filled in before it takes the old one's place. */
 static void resize_instrtxtp(CSOUND *csound, ENGINE_STATE *state,
                              int32_t maxinsno, int32_t maxopcno) {
+  INSTR_TABLE_HOLD hold;
   ENGINE_STATE sizes = {.maxinsno = maxinsno, .maxopcno = maxopcno};
   size_t size = instrtxtp_alloc_size(&sizes);
   size_t used = instrtxtp_alloc_size(state);
@@ -1768,11 +1769,11 @@ static void resize_instrtxtp(CSOUND *csound, ENGINE_STATE *state,
   /* these were UDOs, which get other numbers */
   for (int32_t i = state->maxinsno + 1; i <= maxinsno; i++)
     table[i] = NULL;
-  instance_list_lock(csound);
+  instr_table_lock(csound, &hold);
   state->instrtxtp = table;
   state->maxinsno = maxinsno;
   state->maxopcno = maxopcno;
-  instance_list_unlock(csound);
+  instr_table_unlock(csound, &hold);
   csound->Free(csound, old);
 }
 
@@ -1789,11 +1790,12 @@ static void ensure_instrtxtp_capacity(CSOUND *csound, ENGINE_STATE *state,
    one's, and leave its count when they end. A UDO counts its own. */
 static void set_definition(CSOUND *csound, ENGINE_STATE *state, int32_t insno,
                            INSTRTXT *definition) {
+  INSTR_TABLE_HOLD hold;
   INSTRTXT *old = state->instrtxtp[insno];
   int32_t leaves = old != NULL && old != definition && old->opcode_info == NULL;
   for (int32_t i = 0; leaves && i <= state->maxinsno; i++)
     leaves = i == insno || state->instrtxtp[i] != old;
-  instance_list_lock(csound);
+  instr_table_lock(csound, &hold);
   if (leaves) {
     PERF_ATOMIC_ADD(definition->active, PERF_ATOMIC_GET(old->active));
     PERF_ATOMIC_ADD(definition->pending_release,
@@ -1802,7 +1804,7 @@ static void set_definition(CSOUND *csound, ENGINE_STATE *state, int32_t insno,
     PERF_ATOMIC_SET(old->pending_release, 0);
   }
   state->instrtxtp[insno] = definition;
-  instance_list_unlock(csound);
+  instr_table_unlock(csound, &hold);
 }
 
 static int32_t named_instr_alloc(CSOUND *csound, char *s, INSTRTXT *ip,

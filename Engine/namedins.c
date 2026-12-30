@@ -164,7 +164,9 @@ cs_float  named_instr_find_in_engine(CSOUND *csound, char *s,
 
 cs_float named_instr_find(CSOUND *csound, char *s)
 {
-  if (csound->realtime_locks_initialized) {
+  /* A later compile changes the name table, on any thread. Until the first
+     one is done, which runs alone, the names are only there. */
+  if (ATOMIC_GET(csound->firstCompileDone)) {
     int32_t negative = *s == '-';
     const char *name = s + negative;
     const char *tag = strchr(name, '.');

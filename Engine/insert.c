@@ -234,16 +234,37 @@ void instance_list_unlock(CSOUND *csound)
 /* A merge on another thread can move the table of definitions, renumber the
    UDOs and free a definition that has no notes. It does so under the instance
    lock. What renders holds none of the merge's locks, so it takes this one to
-   read the table and what an entry points to. */
+   read the table and what an entry points to. In plain mode there is no such
+   lock, and no merge while a block renders, but a host can send events between
+   two blocks: the table itself is guarded all the same. */
+void instr_table_lock(CSOUND *csound, INSTR_TABLE_HOLD *hold)
+{
+  hold->instances =
+    csound->realtime_locks_initialized || csound->parcs_instance_lock;
+  if (hold->instances)
+    csoundSpinLock(&csound->instance_spinlock);
+  else
+    hold->state = live_tables_lock(csound);
+}
+
+void instr_table_unlock(CSOUND *csound, const INSTR_TABLE_HOLD *hold)
+{
+  if (hold->instances)
+    csoundSpinUnLock(&csound->instance_spinlock);
+  else
+    live_tables_unlock(csound, hold->state);
+}
+
 int32_t instr_is_defined(CSOUND *csound, cs_double insno)
 {
   const ENGINE_STATE *state = &csound->engineState;
+  INSTR_TABLE_HOLD hold;
   int32_t defined;
-  instance_list_lock(csound);
+  instr_table_lock(csound, &hold);
   defined = state->instrtxtp != NULL && insno >= 0.0 &&
     insno < (cs_double) state->maxinsno + 1.0 &&
     state->instrtxtp[(int32_t) insno] != NULL;
-  instance_list_unlock(csound);
+  instr_table_unlock(csound, &hold);
   return defined;
 }
 
