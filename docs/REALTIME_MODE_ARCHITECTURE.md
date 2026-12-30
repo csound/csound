@@ -253,8 +253,9 @@ another type, or if it declares an array with other dimensions than the live one
 
 Redefining a UDO can give it performance code that it lacked when its callers
 were compiled. A merge then marks those callers, and `csound->udoPerfRaises`
-tells a reused note to link its performance chain again. A note that is playing
-keeps the chain it has until it ends.
+tells a reused note to link its performance chain again. A getter that read an
+element of a string array for the call at init only follows it in performance
+from then on. A note that is playing keeps the chain it has until it ends.
 
 The init worker takes `init_pass_threadlock` before `alloc_spinlock` where
 both are needed. It releases the allocation lock around user init code,
@@ -273,6 +274,28 @@ and MIDI key chains. It is a spinlock that cannot be taken twice, so release it
 before turning a note off or calling the host. Use the accessors in
 [engine_clock.h](../H/engine_clock.h) for the clocks and the engine status, too:
 they are plain reads and writes on the usual processors.
+
+The same lock covers two more things that the audio thread and the init worker
+share:
+
+- **The instrument table.** A merge changes `instrtxtp`, its size, and its
+  entries under the lock, and passes the note counts of an old definition on to
+  the new one in the same step. A caller that holds neither the init mutex nor
+  `alloc_spinlock` must read the table under the lock too, for instance with
+  `instr_is_defined()`. For a note, use `ip->instr`: its number can lead to
+  another definition by now.
+- **When a note ends.** `offtim`, `offbet`, `xtratim`, and `relesing` can be set
+  by the note's init and by a turnoff at the same moment.
+
+Whoever claims a note for a turnoff also owns its place in the chain of note
+ends. It ends the note, or puts it back in the chain before it lets go of the
+claim, under the lock. `async_instance_lock` may be taken inside this lock, never
+the other way round.
+
+An event can continue a held note (a tie). Its init must not run while a block
+still renders that note. The init worker takes the note out of performance,
+lets go of its locks, and waits for the block to end. The note then starts anew
+instead if it is being turned off by now.
 
 ### Message output
 
