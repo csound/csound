@@ -6,6 +6,8 @@
   moduleKind ? "command",
   gitHash ? "",
   buildDate ? "",
+  # --enable-jit, which is experimental
+  useJit ? false,
 }: let
   lib = pkgs.lib;
   browserHosted =
@@ -97,6 +99,9 @@ in
       ]
       ++ lib.optionals (!browserHosted) [
         "-DBUILD_SRC_CONV=ON"
+      ]
+      ++ lib.optionals (browserHosted && useJit) [
+        "-DUSE_JIT=ON"
       ]
       ++ lib.optionals (gitHash != "") [
         "-DCSOUND_GIT_HASH=${gitHash}"
