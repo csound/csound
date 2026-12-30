@@ -3,9 +3,11 @@
 
   InOut/cmidi.c compiled against stand-in CoreMIDI functions, so that a
   test can make each step of opening MIDI input fail. The stand-ins offer
-  two sources. csound_test_cmidi_fail names the step that fails, with
-  error -304; a failing connection is that of source 1 alone.
-  csound_test_cmidi_clients counts the clients not yet disposed of.
+  three sources. csound_test_cmidi_fail names the step that fails, with
+  error -304; a failing connection is that of source 1 alone, the middle
+  one. csound_test_cmidi_clients counts the clients not yet disposed of,
+  and csound_test_cmidi_ports has the port each source is connected with,
+  or -1.
 */
 
 #include <CoreMIDI/CoreMIDI.h>
@@ -13,8 +15,9 @@
 
 int csound_test_cmidi_fail = 0;  /* 1 client, 2 port, 3 connection */
 int csound_test_cmidi_clients = 0;
+int csound_test_cmidi_ports[3] = {-1, -1, -1};
 
-static ItemCount test_sources(void) { return 2; }
+static ItemCount test_sources(void) { return 3; }
 static MIDIEndpointRef test_source(ItemCount n)
 {
     return (MIDIEndpointRef) (n + 1);
@@ -46,8 +49,10 @@ static OSStatus test_port_create(MIDIClientRef client, CFStringRef name,
 static OSStatus test_connect(MIDIPortRef port, MIDIEndpointRef source,
                              void *refcon)
 {
-    (void) port; (void) refcon;
-    return csound_test_cmidi_fail == 3 && source == 2 ? -304 : noErr;
+    (void) port;
+    if (csound_test_cmidi_fail == 3 && source == 2) return -304;
+    csound_test_cmidi_ports[source - 1] = (int) (intptr_t) refcon;
+    return noErr;
 }
 static OSStatus test_name(MIDIObjectRef object, CFStringRef property,
                           CFStringRef *name)

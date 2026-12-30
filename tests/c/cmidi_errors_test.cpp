@@ -15,6 +15,8 @@
 
 #include "csound.h"
 
+#include <algorithm>
+#include <iterator>
 #include <string>
 
 extern "C" {
@@ -22,6 +24,7 @@ int32_t csound_test_cmidi_open_input(CSOUND *, void **, const char *);
 int32_t csound_test_cmidi_close_input(CSOUND *, void *);
 extern int csound_test_cmidi_fail;
 extern int csound_test_cmidi_clients;
+extern int csound_test_cmidi_ports[3];
 }
 
 namespace {
@@ -89,12 +92,18 @@ TEST_F(CoreMidiErrorTests, ARefusedSourceIsAnError) {
 TEST_F(CoreMidiErrorTests, ARefusedSourceAmongAllIsAWarning) {
   for (const char *device : {"a", "m"}) {
     take(CSOUNDMSG_WARNING);
+    std::fill(std::begin(csound_test_cmidi_ports),
+              std::end(csound_test_cmidi_ports), -1);
     csound_test_cmidi_fail = CONNECTION;
     ASSERT_EQ(csound_test_cmidi_open_input(csound, &data, device), 0);
     ASSERT_NE(data, nullptr);
     EXPECT_NE(take(CSOUNDMSG_WARNING)
                   .find("could not connect MIDI input device 1 (error -304)"),
               std::string::npos);
+    /* The sources before and after it are open, each with its own port. */
+    EXPECT_EQ(csound_test_cmidi_ports[0], 0) << device;
+    EXPECT_EQ(csound_test_cmidi_ports[1], -1) << device;
+    EXPECT_EQ(csound_test_cmidi_ports[2], 2) << device;
     csound_test_cmidi_close_input(csound, data);
     data = nullptr;
   }
