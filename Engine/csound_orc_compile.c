@@ -2710,6 +2710,8 @@ int32_t merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
   volatile int32_t result = CSOUND_SUCCESS;
   int32_t landed;
   volatile int32_t allocLocked = 0;
+  /* the start has yet to make the init mutex when it runs the global code */
+  void *registry = opcode_registry_mutex(csound);
 #ifdef CSOUND_WASI_REALTIME
   CSOUND_WASI_COMPILE_JUMP *compile = csoundWasiCompileJumpContext(csound);
   int32_t canRecover = compile != NULL ? compile->enabled : 0;
@@ -2719,8 +2721,8 @@ int32_t merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
     compile->enabled = 0;
 #endif
   landed = init_landing_push(csound, &landing);
-  if (csound->init_pass_threadlock)
-    csoundLockMutex(csound->init_pass_threadlock);
+  if (registry != NULL)
+    csoundLockMutex(registry);
   if (landed && setjmp(landing.target) != 0) {
     if (allocLocked) {
       csoundSpinUnLock(&csound->alloc_spinlock);
@@ -2741,8 +2743,8 @@ int32_t merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
     if (result == CSOUND_SUCCESS)
       run_merged_global_init(csound);
   }
-  if (csound->init_pass_threadlock)
-    csoundUnlockMutex(csound->init_pass_threadlock);
+  if (registry != NULL)
+    csoundUnlockMutex(registry);
   if (landed)
     init_landing_pop(&landing);
 #ifdef CSOUND_WASI_REALTIME

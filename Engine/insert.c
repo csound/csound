@@ -2179,15 +2179,21 @@ void instr0_wait(CSOUND *csound, INSTRTXT *tp)
 /* Runs the global code of every compilation that has not run yet, oldest
    first: at the start, or for csoundEvalCode before it. A compilation
    before the start leaves its global code to the start and replaces
-   instr 0, and the one it replaces waits (instr0_wait). */
+   instr 0, and the one it replaces waits (instr0_wait). Other threads may
+   compile and evaluate meanwhile: this holds the registry mutex, as a merge
+   does, so that each global code runs once and the queue stays in place. */
 int32_t init0_pending(CSOUND *csound)
 {
   INSTRTXT  *tp;
+  TABLES_HOLD hold;
   int32_t   errors = 0;
 
-  if (UNLIKELY(current_instr0(csound) == NULL))
+  compile_tables_lock(csound, &hold);
+  if (UNLIKELY(current_instr0(csound) == NULL)) {
+    compile_tables_unlock(&hold);
     return csound->InitError(csound, "%s\n",
                              Str("instrument 0 is not compiled"));
+  }
   /* Re-check the queue after each initialization. A nested compilestr can
      append more globals. Once it is empty, run the current instr 0 unless
      csoundEvalCode has already initialized it. */
@@ -2208,6 +2214,7 @@ int32_t init0_pending(CSOUND *csound)
     if (UNLIKELY(tp->instance == NULL))
       break;                      /* could not be allocated: an error said */
   }
+  compile_tables_unlock(&hold);
   return errors;
 }
 
