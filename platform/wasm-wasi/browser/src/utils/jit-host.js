@@ -35,17 +35,21 @@ export function createJitHost(memory, getTable, grown) {
 
   return {
     "csoundWasiJsJitLoad": (bytes, size, count) => {
-      const table = getTable();
-      const places = free.get(count);
-      let first = places && places.pop();
+      let first;
       try {
+        // Compiling now, since Csound waits. This fails where the page's content
+        // security policy forbids it, and then Csound interprets. The addresses
+        // are signed here, so those above 2 GiB arrive as negative numbers.
+        const code = new WebAssembly.Module(
+          new Uint8Array(memory.buffer, bytes >>> 0, size >>> 0),
+        );
+        const table = getTable();
+        const places = free.get(count);
+        first = places && places.pop();
         if (first === undefined) {
           first = table.grow(count);
           grown();
         }
-        // Compiling now, since Csound waits. This fails where the page's content
-        // security policy forbids it, and then Csound interprets.
-        const code = new WebAssembly.Module(new Uint8Array(memory.buffer, bytes, size));
         // Its functions are then in the table, and nothing else is needed of it.
         // eslint-disable-next-line no-new
         new WebAssembly.Instance(code, {

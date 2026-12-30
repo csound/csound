@@ -53,8 +53,8 @@ describe("JIT host", () => {
     assert.equal(table.length, 9);
   });
 
-  it("returns 0 for code that cannot be loaded, and keeps the places", () => {
-    const { table, load } = prepare();
+  it("returns 0 for code that cannot be loaded, and leaves the table alone", () => {
+    const { table, load, grown } = prepare();
     const { warn } = console;
     console.warn = () => {};
     try {
@@ -63,7 +63,8 @@ describe("JIT host", () => {
     } finally {
       console.warn = warn;
     }
-    assert.equal(table.length, 7);
+    assert.equal(table.length, 5);
+    assert.equal(grown(), 0);
     assert.equal(load(), 5);
   });
 });
