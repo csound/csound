@@ -113,7 +113,7 @@ void retain_parsed_provisional_instrs(CSOUND *csound, TREE *astTree,
                                       TYPE_TABLE *typeTable);
 void release_provisional_instrs(CSOUND *csound, CONS_CELL **retainedInstrs);
 int32_t verify_opcode(CSOUND* csound, TREE* root, TYPE_TABLE* typeTable);
-const CS_TYPE *resolve_type_annotation(CSOUND *csound,
+const CS_TYPE *resolve_type_annotation(CSOUND *csound, const TYPE_POOL *pool,
                                        const char *annotation,
                                        ARRAY_VAR_INIT *varInit,
                                        const void **typeArg);

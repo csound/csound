@@ -28,6 +28,7 @@
 #include "arrays_internal.h"
 #include "csound_orc_structs.h"
 #include "opcode.h"
+#include "engine_clock.h"
 #include "pstream.h"
 #include "udo.h"
 #include <ctype.h>
@@ -459,7 +460,8 @@ void list_structs(CSOUND *csound) {
   const CS_TYPE_ITEM *item;
   int32_t count = 0;
 
-  for (item = csound->typePool->head; item != NULL; item = item->next) {
+  for (item = LOAD_LINK(csound->typePool->head); item != NULL;
+       item = LOAD_LINK(item->next)) {
     const CS_TYPE *type = item->cstype;
     const CONS_CELL *member;
     if (!type->userDefinedType)

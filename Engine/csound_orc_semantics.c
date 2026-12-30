@@ -2643,7 +2643,7 @@ static char *check_optional_type(CSOUND *csound, char *name) {
     return csoundStrdup(csound, name);
 }
 
-const CS_TYPE *resolve_type_annotation(CSOUND *csound,
+const CS_TYPE *resolve_type_annotation(CSOUND *csound, const TYPE_POOL *pool,
                                         const char *annotation,
                                         ARRAY_VAR_INIT *varInit,
                                         const void **typeArg) {
@@ -2652,7 +2652,7 @@ const CS_TYPE *resolve_type_annotation(CSOUND *csound,
 
   *typeArg = NULL;
   if (firstBracket == NULL) {
-    type = csoundGetTypeWithVarTypeName(csound->typePool, annotation);
+    type = csoundGetTypeWithVarTypeName(pool, annotation);
     if (type == NULL)
       csound->ErrorMsg(csound, Str("Unknown type annotation: %s\n"), annotation);
     return type;
@@ -2671,7 +2671,7 @@ const CS_TYPE *resolve_type_annotation(CSOUND *csound,
   baseType[baseLen] = '\0';
 
   const CS_TYPE *elementType =
-    csoundGetTypeWithVarTypeName(csound->typePool, baseType);
+    csoundGetTypeWithVarTypeName(pool, baseType);
   csound->Free(csound, baseType);
   if (elementType == NULL || dimensions == 0 || *p != '\0') {
     csound->ErrorMsg(csound, Str("Invalid array type annotation: %s\n"),
@@ -2682,7 +2682,7 @@ const CS_TYPE *resolve_type_annotation(CSOUND *csound,
   varInit->dimensions = dimensions;
   varInit->type = elementType;
   *typeArg = varInit;
-  return csoundGetTypeWithVarTypeName(csound->typePool, "[");
+  return csoundGetTypeWithVarTypeName(pool, "[");
 }
 
 /* This function creates a new variable for a rhs argument
@@ -2729,7 +2729,7 @@ int32_t add_arg(CSOUND* csound, char* varName, char* annotation,
       }
       // check to see if annotation is optional type
       char *nm = check_optional_type(csound, annotation);
-      type = resolve_type_annotation(csound, nm, &varInit, &typeArg);
+      type = resolve_type_annotation(csound, csound->typePool, nm, &varInit, &typeArg);
       csound->Free(csound, nm);
       if (type == NULL) {
         csound->Free(csound, lvarName);
@@ -2797,7 +2797,7 @@ int32_t add_arg(CSOUND* csound, char* varName, char* annotation,
       CS_VAR_POOL *var_pool = get_var_pool(csound, typeTable, lvarName);
       // check for optional type
       t = check_optional_type(csound, annotation);
-      type = resolve_type_annotation(csound, t, &varInit, &typeArg);
+      type = resolve_type_annotation(csound, csound->typePool, t, &varInit, &typeArg);
       if (type == NULL) {
         csound->Free(csound, t);
         csound->Free(csound, lvarName);

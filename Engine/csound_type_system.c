@@ -30,6 +30,8 @@
 #include "arrays_internal.h"
 #include "csoundCore.h"
 #include "aops.h"
+#include "opcode.h"
+#include "engine_clock.h"
 #include "arrays.h"
 
 /* Data sizes already align cs_float. Pad pool slots for pointer-bearing type
@@ -41,7 +43,7 @@
 extern char* csoundGetArgString(CSOUND *csound, cs_float p);
 
 static int32_t type_exists_with_same_name(TYPE_POOL* pool, const CS_TYPE* typeInstance) {
-    CS_TYPE_ITEM* current = pool->head;
+    CS_TYPE_ITEM* current = LOAD_LINK(pool->head);
     while (current != NULL) {
 
       /* printf("Search if type [%s] == [%s]",
@@ -51,7 +53,7 @@ static int32_t type_exists_with_same_name(TYPE_POOL* pool, const CS_TYPE* typeIn
                  typeInstance->varTypeName) == 0) {
         return 1;
       }
-      current = current->next;
+      current = LOAD_LINK(current->next);
     }
 
     return 0;
@@ -59,7 +61,7 @@ static int32_t type_exists_with_same_name(TYPE_POOL* pool, const CS_TYPE* typeIn
 
 const CS_TYPE* csoundGetTypeWithVarTypeName(const TYPE_POOL* pool, const char* typeName) {
 
-    CS_TYPE_ITEM* current = pool->head;
+    CS_TYPE_ITEM* current = LOAD_LINK(pool->head);
     if (typeName == NULL) return NULL;
     size_t namelen = strlen(typeName);
     if (namelen == 0) return NULL;
@@ -69,19 +71,19 @@ const CS_TYPE* csoundGetTypeWithVarTypeName(const TYPE_POOL* pool, const char* t
       if (strcmp(typeName, current->cstype->varTypeName) == 0) {
         return current->cstype;
       }
-      current = current->next;
+      current = LOAD_LINK(current->next);
     }
 
     // If no direct match and typeName starts with ':', try stripping the quotes
     if (typeName[0] == ':' && namelen > 2 && typeName[namelen-1] == ';') {
       char unquotedName[256];
       snprintf(unquotedName, 256, "%.*s", (int)(namelen - 2), typeName + 1);
-      current = pool->head;
+      current = LOAD_LINK(pool->head);
       while (current != NULL) {
         if (strcmp(unquotedName, current->cstype->varTypeName) == 0) {
           return current->cstype;
         }
-        current = current->next;
+        current = LOAD_LINK(current->next);
       }
     }
 
@@ -89,49 +91,58 @@ const CS_TYPE* csoundGetTypeWithVarTypeName(const TYPE_POOL* pool, const char* t
     if (typeName[0] != ':' && typeName[0] != '[') {
       char internalName[256];
       snprintf(internalName, 256, ":%s;", typeName);
-      current = pool->head;
+      current = LOAD_LINK(pool->head);
       while (current != NULL) {
         if (strcmp(internalName, current->cstype->varTypeName) == 0) {
           return current->cstype;
         }
-        current = current->next;
+        current = LOAD_LINK(current->next);
       }
     }
 
     if(UNLIKELY(typeName[namelen-1] != ']')) return NULL;
     // now check again with braces
     char type[64];
-    current = pool->head;
+    current = LOAD_LINK(pool->head);
     while (current != NULL) {
       snprintf(type, 64, "%s[]", current->cstype->varTypeName);
       if (strcmp(typeName, type) == 0) {
         return current->cstype;
       }
-      current = current->next;
+      current = LOAD_LINK(current->next);
     }
     return NULL;
+}
+
+/* Links complete types at the end. Lookups walk the pool with no lock, so the
+   caller, who holds the registry mutex, links them all at once. */
+void append_type_items(TYPE_POOL *pool, CS_TYPE_ITEM *items)
+{
+    CS_TYPE_ITEM *last = pool->head;
+    if (last == NULL) {
+      PUBLISH(pool->head, items);
+      return;
+    }
+    while (last->next != NULL) {
+      last = last->next;
+    }
+    PUBLISH(last->next, items);
 }
 
 int32_t csoundAddVariableType(CSOUND* csound, TYPE_POOL* pool, const CS_TYPE* typeInstance)
 {
     CS_TYPE_ITEM* item;
+    TABLES_HOLD hold;
+    compile_tables_lock(csound, &hold);
     if (type_exists_with_same_name(pool, typeInstance)) {
+      compile_tables_unlock(&hold);
       return 0;
     }
 
     item = (CS_TYPE_ITEM*)csound->Calloc(csound, sizeof(CS_TYPE_ITEM));
     item->cstype = typeInstance;
-
-    if (pool->head == NULL) {
-      pool->head = item;
-    } else {
-      CS_TYPE_ITEM* current = pool->head;
-      while (current->next) {
-        current = current->next;
-      }
-      current->next = item;
-      item->next = NULL;
-    }
+    append_type_items(pool, item);
+    compile_tables_unlock(&hold);
 
     /* printf("Adding type with type name: %s\n", typeInstance->varTypeName); */
 
@@ -235,7 +246,7 @@ CS_VARIABLE* csoundCreateVariable(CSOUND* csound, TYPE_POOL* pool,
                                   const CS_TYPE* type, char* name,
                                   const void* typeArg)
 {
-    CS_TYPE_ITEM* current = pool->head;
+    CS_TYPE_ITEM* current = LOAD_LINK(pool->head);
     if (LIKELY(type != NULL))
       while (current != NULL) {
         if (strcmp(type->varTypeName, current->cstype->varTypeName) == 0) {
@@ -250,7 +261,7 @@ CS_VARIABLE* csoundCreateVariable(CSOUND* csound, TYPE_POOL* pool,
           var->varName = csoundStrdup(csound, name);
           return var;
         }
-        current = current->next;
+        current = LOAD_LINK(current->next);
       }
     else {
       // Always print debug info for NULL type errors
