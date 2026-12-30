@@ -55,7 +55,6 @@ static void sched_off_time(CSOUND *, INSDS *);
 static int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn,
                            MEVENT *mep);
 static int32_t insert(CSOUND *csound, int32_t insno, EVTBLK *newevtp);
-static void maxalloc_turnoff(CSOUND *csound, int32_t insno);
 static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
                           int32_t link);
 
@@ -200,6 +199,7 @@ struct insds_private {
   INSDS *next_live;
   INSDS **prev_live;  /* link pointing here, including the definition's head */
   uint64_t allocation_order;
+  uint64_t activation_order;
 };
 
 static void instance_list_lock(CSOUND *csound)
@@ -2128,7 +2128,8 @@ static void set_xtratim(CSOUND *csound, INSDS *ip)
                 ip->ksmps * (cs_double) ip->xtratim)/csound->esr;
   ip->offbet = csound->curBeat + (csound->curBeat_inc * (cs_double) ip->xtratim);
   ip->relesing = 1;
-  PERF_ATOMIC_ADD(csound->engineState.instrtxtp[ip->insno]->pending_release, 1);
+  if (ip->linked)
+    PERF_ATOMIC_ADD(csound->engineState.instrtxtp[ip->insno]->pending_release, 1);
 }
 
 static int32_t reserve_cpu_power(CSOUND *csound, const INSTRTXT *tp)
@@ -2182,42 +2183,59 @@ int32_t insert_event(CSOUND *csound, int32_t insno, EVTBLK *newevtp) {
   else return insert(csound, insno, newevtp);
 }
 
-void maxalloc_turnoff(CSOUND *csound, int32_t insno) {
-  INSTRTXT  *tp = csound->engineState.instrtxtp[insno];
-
-  //turnoff mode: 0 do not turn off, 1 turnoff oldest, 2 turnoff newest
-  if (tp->turnoff_mode > 0) {
-    INSDS *ip, *ip2, *nip;
-    ip = &(csound->actanchor);
-    ip2 = NULL;
-    while ((ip = ip->nxtact) != NULL && (int32_t) ip->insno != insno);
-
-    if (ip != NULL) {
-      do {
-        nip = ip->nxtact;
-        ip2 = ip;
-        if (tp->turnoff_mode == 1) //turnoff oldest
-          break;
-        ip = nip;
-      } while (ip != NULL && (int32_t) ip->insno == insno);
-    }
-    if (ip2 != NULL) {
-      xturnoff_now(csound, ip2);
-      if (!ip2->actflg) {  /* if current note was deactivated: */
-        while (ip2->pds != NULL && ip2->pds->nxtp != NULL)
-          ip2->pds = ip2->pds->nxtp;            /* loop to last opds */
-      }
-    }
+/* Add a new note or move an existing one. Reuse starts a fresh note, while
+   splice and ties preserve its age even when performance order changes. */
+void link_active_after(CSOUND *csound, INSDS *ip, INSDS *previous)
+{
+  if (previous == ip || previous == ip->prvact)
+    return;
+  if (ip->prvact != NULL) {
+    ip->prvact->nxtact = ip->nxtact;
+    if (ip->nxtact != NULL)
+      ip->nxtact->prvact = ip->prvact;
   }
+  else
+    ip->private_data->activation_order = ++csound->activation_serial;
+
+  ip->prvact = previous;
+  ip->nxtact = previous->nxtact;
+  if (ip->nxtact != NULL)
+    ip->nxtact->prvact = ip;
+  previous->nxtact = ip;
 }
 
+/* The active chain can be reordered by splice, play and fractional p1.
+   Mode 1 selects the oldest eligible activation, mode 2 the newest. */
+static INSDS *select_by_age(INSDS *selected, INSDS *candidate, int32_t mode)
+{
+  if (selected == NULL)
+    return candidate;
+  uint64_t order = candidate->private_data->activation_order;
+  uint64_t current = selected->private_data->activation_order;
+  if (mode == 1 ? order < current : order > current)
+    return candidate;
+  return selected;
+}
 
-/* insert new event with different instance orderings
-   order = 0 - standard order
-   order = 1 - add to the end of chain
-*/
-static int32_t insert_new(CSOUND *csound, int32_t insno,
-                   EVTBLK *newevtp, int32_t order)
+static void maxalloc_turnoff(CSOUND *csound, int32_t insno)
+{
+  int32_t mode = csound->engineState.instrtxtp[insno]->turnoff_mode;
+  INSDS *ip, *selected = NULL;
+  if (mode == 0)
+    return;
+
+  /* Only counted notes can free a maxalloc slot. */
+  for (ip = csound->actanchor.nxtact; ip != NULL; ip = ip->nxtact) {
+    if (ip->insno == insno && ip->linked && ATOMIC_GET8(ip->actflg))
+      selected = select_by_age(selected, ip, mode);
+  }
+  if (selected != NULL)
+    xturnoff_now(csound, selected);
+}
+
+/* Order 0 sorts by instrument and p1, 1 appends, 2 prepends. */
+int32_t insert_new(CSOUND *csound, int32_t insno, EVTBLK *newevtp,
+                   int32_t order)
 {
   INSTRTXT  *tp;
   INSDS     *ip;
@@ -2334,41 +2352,21 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
     } else {
       csound->dag_changed++;      /* Need to remake DAG */
     }
-    if(order == 1) { // MODE 1 = add to end
-      INSDS *prvp, *nxtp;
-      nxtp = &(csound->actanchor);
-      // splice at end of chain
-      while ((prvp = nxtp) &&
-             (nxtp = prvp->nxtact) != NULL)
-        ;
-      ip->nxtact = nxtp;
-      ip->prvact = prvp;
-      prvp->nxtact = ip;
+    INSDS *previous = &csound->actanchor;
+    if (order == 1) {
+      while (previous->nxtact != NULL)
+        previous = previous->nxtact;
     }
-    if(order == 2) { // MODE 2 = add to start
-      INSDS *nxtp;
-      nxtp = &(csound->actanchor);
-      // splice at the top of chaing
-      ip->nxtact = nxtp->nxtact;
-      nxtp->nxtact->prvact = ip;
-      if (nxtp->nxtact) nxtp->nxtact->prvact = ip;
-      ip->prvact = nxtp;
-    }
-    else {  // default order
-      INSDS *prvp, *nxtp;
-      nxtp = &(csound->actanchor);
-      // standard splice: instrument number and p1 ascending order
-      while ((prvp = nxtp) && (nxtp = prvp->nxtact) != NULL) {
-        if (nxtp->insno > insno ||
-            (nxtp->insno == insno && nxtp->p1.value > newevtp->p[1])) {
-          nxtp->prvact = ip;
+    else if (order != 2) {
+      INSDS *next;
+      while ((next = previous->nxtact) != NULL) {
+        if (next->insno > insno ||
+            (next->insno == insno && next->p1.value > newevtp->p[1]))
           break;
-        }
+        previous = next;
       }
-      ip->nxtact = nxtp;
-      ip->prvact = prvp;
-      prvp->nxtact = ip;
     }
+    link_active_after(csound, ip, previous);
 
     ip->tieflag = 0;
     ip->actflg++;                   /*    and mark the instr active */
@@ -2678,16 +2676,10 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
   /* turned off first as well */
   ip->nxtolap = NULL;
 
-  nxtp = &(csound->actanchor);          /* now splice into activ lst */
-  while ((prvp = nxtp) && (nxtp = prvp->nxtact) != NULL) {
-    if (nxtp->insno > insno) {
-      nxtp->prvact = ip;
-      break;
-    }
-  }
-  ip->nxtact       = nxtp;
-  ip->prvact       = prvp;
-  prvp->nxtact     = ip;
+  prvp = &csound->actanchor;
+  while ((nxtp = prvp->nxtact) != NULL && nxtp->insno <= insno)
+    prvp = nxtp;
+  link_active_after(csound, ip, prvp);
   ip->actflg++;                         /* and mark the instr active */
 #ifdef PARCS
   if (csound->oparms->numThreads > 1)
@@ -3124,11 +3116,14 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
 
       opcode_native_creator_end(csound, current);
       deinit_pass(csound, current);
-      PERF_ATOMIC_ADD(csound->engineState.instrtxtp[current->insno]->active, -1);
-      if (current->xtratim > 0)
-        PERF_ATOMIC_ADD(csound->engineState.instrtxtp[current->insno]->pending_release, -1);
-      subtract_cpu_power(csound,
-        csound->engineState.instrtxtp[current->insno]->cpuload);
+      /* Handle-owned instances such as play never reserved a score slot. */
+      if (current->linked) {
+        INSTRTXT *tp = csound->engineState.instrtxtp[current->insno];
+        PERF_ATOMIC_ADD(tp->active, -1);
+        if (current->xtratim > 0 && current->relesing)
+          PERF_ATOMIC_ADD(tp->pending_release, -1);
+        subtract_cpu_power(csound, tp->cpuload);
+      }
 
       frame->stage = DEACT_AFTER_UDO;
       if (current->opcod_deact == NULL)
@@ -3369,7 +3364,7 @@ static void xturnoff_now_internal(CSOUND *csound, INSDS *ip, int32_t force)
   if (!force && instance_turnoff_claim(csound, ip, 0) !=
                   TURNOFF_DEACTIVATE)
     return;
-  if (ip->xtratim > 0 && ip->relesing)
+  if (ip->linked && ip->xtratim > 0 && ip->relesing)
     PERF_ATOMIC_ADD(csound->engineState.instrtxtp[ip->insno]->pending_release, -1);
   ip->xtratim = 0;
   ip->relesing = 0;
@@ -3383,42 +3378,33 @@ void xturnoff_now(CSOUND *csound, INSDS *ip)
   xturnoff_now_internal(csound, ip, 0);
 }
 
+/* Shared by turnoff2 and the synchronous and queued kill paths. A queued
+   request starts at its validated target. Matches can be separated by any
+   number of other instruments. */
 void xturnoff_instance(CSOUND *csound, cs_float instr, int32_t insno, INSDS *ip,
-                  int32_t mode, int32_t allow_release) {
-  INSDS *ip2 = NULL, *nip;
-  do {
-    /* This loop does not terminate in mode=0 */
-    nip = ip->nxtact;
-    if (((mode & 8) && ip->offtim >= 0.0) ||
+                       int32_t mode, int32_t allow_release)
+{
+  INSDS *next, *selected = NULL;
+  int32_t which = mode & 3;
+  for (; ip != NULL; ip = next) {
+    next = ip->nxtact;  /* Either turnoff can unlink the current note. */
+    if (ip->insno != insno || !ATOMIC_GET8(ip->actflg) ||
+        ((mode & 8) && ip->offtim >= 0.0) ||
         ((mode & 4) && ip->p1.value != instr) ||
-        (allow_release && ip->relesing)) {
-      ip = nip;
+        (allow_release && ip->relesing))
       continue;
-    }
-    if (!(mode & 3)) {
-      if (allow_release) {
-        xturnoff(csound, ip);
-      }
-      else {
-        nip = ip->nxtact;
-        xturnoff_now(csound, ip);
-      }
-    }
-    else {
-      ip2 = ip;
-      if ((mode & 3) == 1)
-        break;
-    }
-    ip = nip;
-  } while (ip != NULL && (int32_t) ip->insno == insno);
-
-  if (ip2 != NULL) {
-    if (allow_release) {
-      xturnoff(csound, ip2);
-    }
-    else {
-      xturnoff_now(csound, ip2);
-    }
+    if (which != 0)
+      selected = select_by_age(selected, ip, which);
+    else if (allow_release)
+      xturnoff(csound, ip);
+    else
+      xturnoff_now(csound, ip);
+  }
+  if (selected != NULL) {
+    if (allow_release)
+      xturnoff(csound, selected);
+    else
+      xturnoff_now(csound, selected);
   }
 }
 

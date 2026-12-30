@@ -1920,19 +1920,21 @@ const OENTRY opcodlst_1[] = {
   { "instrstr.k", S(NSTRSTR),0,       "S",    "k",    NULL, nstrstr, NULL      },
   { "nstrstr", S(NSTRSTR),0,        "S",    "i",    nstrstr, NULL, NULL      },
   { "nstrstr.k", S(NSTRSTR),0,       "S",    "k",    NULL, nstrstr, NULL      },
+  /* A turnoff can deactivate any other instrument. Order it against other
+     performance tasks even when the two instruments share no channels. */
   CSOUND_DEPRECATED_OPCODE("turnoff2_i", "turnoff2i", ALIAS, "Renamed alias; maintain the shared implementation through its supported name.")
-  { "turnoff2_i.instr",S(TURNOFF2),_CW,     "",  ":InstrDef;oo",  turnoff2Instr, NULL, NULL, NULL, 2 },
-  { "turnoff2i.instr",S(TURNOFF2),_CW,     "",  ":InstrDef;oo",  turnoff2Instr, NULL     }, /* alias */
-  { "turnoff2_i.S",S(TURNOFF2),_CW,     "",     "Soo",  turnoff2S, NULL, NULL, NULL, 2     },
-  { "turnoff2i.S",S(TURNOFF2),_CW,     "",     "Soo",  turnoff2S, NULL     }, /* alias */
-  { "turnoff2_i.i",S(TURNOFF2),_CW,     "",     "ioo",  turnoff2k, NULL, NULL, NULL, 2     },
-  { "turnoff2i.i",S(TURNOFF2),_CW,     "",     "ioo",  turnoff2k, NULL     }, /* alias */
-  { "turnoff2.Instr",S(TURNOFF2),_CW,      "",     ":InstrDef;kk",  NULL, turnoff2Instr, NULL     },
-  { "turnoff2.S",S(TURNOFF2),_CW,      "",     "SOO",  NULL, turnoff2S, NULL     },
-  { "turnoff2.c",S(TURNOFF2),_CW,      "",     "iOO",  NULL, turnoff2k, NULL     },
-  { "turnoff2.k",S(TURNOFF2),_CW,      "",     "kOO",  NULL, turnoff2k, NULL     },
-  { "turnoff2.i",S(TURNOFF2),_CW,      "",     "iOO",  NULL, turnoff2k, NULL     },
-  { "turnoff2.r",S(TURNOFF2),_CW,      "",     "iOO",  NULL, turnoff2k, NULL     },
+  { "turnoff2_i.instr",S(TURNOFF2),_CW|IW,     "",  ":InstrDef;oo",  turnoff2Instr, NULL, NULL, NULL, 2 },
+  { "turnoff2i.instr",S(TURNOFF2),_CW|IW,     "",  ":InstrDef;oo",  turnoff2Instr, NULL     }, /* alias */
+  { "turnoff2_i.S",S(TURNOFF2),_CW|IW,     "",     "Soo",  turnoff2S, NULL, NULL, NULL, 2     },
+  { "turnoff2i.S",S(TURNOFF2),_CW|IW,     "",     "Soo",  turnoff2S, NULL     }, /* alias */
+  { "turnoff2_i.i",S(TURNOFF2),_CW|IW,     "",     "ioo",  turnoff2k, NULL, NULL, NULL, 2     },
+  { "turnoff2i.i",S(TURNOFF2),_CW|IW,     "",     "ioo",  turnoff2k, NULL     }, /* alias */
+  { "turnoff2.Instr",S(TURNOFF2),_CW|IW,      "",     ":InstrDef;kk",  NULL, turnoff2Instr, NULL     },
+  { "turnoff2.S",S(TURNOFF2),_CW|IW,      "",     "SOO",  NULL, turnoff2S, NULL     },
+  { "turnoff2.c",S(TURNOFF2),_CW|IW,      "",     "iOO",  NULL, turnoff2k, NULL     },
+  { "turnoff2.k",S(TURNOFF2),_CW|IW,      "",     "kOO",  NULL, turnoff2k, NULL     },
+  { "turnoff2.i",S(TURNOFF2),_CW|IW,      "",     "iOO",  NULL, turnoff2k, NULL     },
+  { "turnoff2.r",S(TURNOFF2),_CW|IW,      "",     "iOO",  NULL, turnoff2k, NULL     },
   { "turnoff3.Instr",S(TURNOFF2),_CW,      "",     ":InstrDef;",  NULL, turnoff3Instr, NULL     },
   { "turnoff3.S",S(TURNOFF2),_CW,      "",     "S",  NULL, turnoff3S, NULL     },
   { "turnoff3.c",S(TURNOFF2),_CW,      "",     "i",  NULL, turnoff3k, NULL     },

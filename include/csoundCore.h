@@ -2269,6 +2269,7 @@ struct CSOUND_ {
 #ifdef CSOUND_SPLIT_ENGINE_CLOCK
   ENGINE_CLOCK_WORDS kcounter_words, global_kcounter_words, icurTimeSamples_words;
 #endif
+  uint64_t activation_serial;                                /* last note added to the performance chain */
   /*struct CSOUND_ **self;*/
   /**@}*/
 #endif /* __BUILDING_LIBCSOUND */

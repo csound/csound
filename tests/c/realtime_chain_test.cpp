@@ -5,6 +5,7 @@ extern "C" {
 #include "csound_orc.h"
 #include "csound_orc_compile.h"
 #include "inst_ops.h"
+int32_t csoundKillInstance(CSOUND *, cs_float, char *, int32_t, int32_t, int32_t);
 }
 #include <string>
 #include <initializer_list>
@@ -43,6 +44,139 @@ protected:
         ASSERT_EQ(csoundStart(csound), 0);
     }
 };
+
+class NoteChainTests : public ActiveChainTests {
+protected:
+    void SetUp() override
+    {
+        ActiveChainTests::SetUp();
+        ASSERT_FALSE(HasFatalFailure());
+        ASSERT_EQ(csoundCompileOrc(csound,
+            "instr 1\nendin\ninstr 2\nendin\n", 0), CSOUND_SUCCESS);
+        ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    }
+
+    INSDS *note(cs_float p1, int order = 0, cs_float duration = 10)
+    {
+        INSDS *ip = nullptr;
+        cs_float fields[] = {0, p1, 0, duration};
+        EVTBLK event{};
+        event.p = fields;
+        event.pcnt = 3;
+        event.opcod = 'i';
+        event.p3orig = duration;
+        event.pinstance = &ip;
+        EXPECT_EQ(insert_new(csound, static_cast<int32_t>(p1), &event, order), 0);
+        EXPECT_NE(ip, nullptr);
+        return ip;
+    }
+
+    void expectChain(std::initializer_list<INSDS *> notes)
+    {
+        INSDS *prev = &csound->actanchor;
+        for (auto *ip : notes) {
+            ASSERT_NE(ip, nullptr);
+            ASSERT_EQ(prev->nxtact, ip);
+            EXPECT_EQ(ip->prvact, prev);
+            EXPECT_TRUE(ip->actflg);
+            prev = ip;
+        }
+        EXPECT_EQ(prev->nxtact, nullptr);
+    }
+};
+
+TEST_F(NoteChainTests, AppendBypassesSortedInsertion)
+{
+    auto *last = note(2);
+    auto *middle = note(FL(1.5));
+    auto *first = note(FL(1.25));
+    expectChain({first, middle, last});
+    auto *tail = note(1, 1);
+    expectChain({first, middle, last, tail});
+}
+
+TEST_F(NoteChainTests, PrependUpdatesEmptyAndNonemptyHead)
+{
+    auto *first = note(1, 2);
+    expectChain({first});
+    auto *head = note(2, 2);
+    expectChain({head, first});
+    xturnoff_now(csound, head);
+    expectChain({first});
+}
+
+TEST_F(NoteChainTests, SynchronousKillVisitsAllMatchesAcrossGap)
+{
+    note(1);
+    auto *gap = note(2);
+    note(FL(1.25), 1);
+    ASSERT_EQ(csoundKillInstance(csound, 1, nullptr, 0, 0, 0), CSOUND_SUCCESS);
+    expectChain({gap});
+    EXPECT_EQ(csound->engineState.instrtxtp[1]->active, 0);
+}
+
+TEST_F(NoteChainTests, QueuedKillAppliesBothFiltersAfterGap)
+{
+    auto *finite = note(FL(1.25));
+    auto *gap = note(2);
+    auto *other = note(FL(1.5), 1, -1);
+    auto *target = note(FL(1.25), 1, -1);
+    ASSERT_EQ(csoundKillInstance(csound, FL(1.25), nullptr, 4 | 8, 0, 1), 0);
+    expectChain({finite, gap, other, target});
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    expectChain({finite, gap, other});
+}
+
+TEST_F(NoteChainTests, ReusedSlotGetsANewAgeEvenWithinOneControlPeriod)
+{
+    auto *slot = note(1);
+    auto *older = note(FL(1.5));
+    xturnoff_now(csound, slot);
+    ASSERT_EQ(note(FL(1.25)), slot);
+    expectChain({slot, older});
+    ASSERT_EQ(csoundKillInstance(csound, 1, nullptr, 2, 0, 0), 0);
+    expectChain({older});
+}
+
+TEST_F(NoteChainTests, AllowReleaseSkipsReleasingNotesAcrossGap)
+{
+    auto *first = note(1);
+    auto *gap = note(2);
+    auto *last = note(FL(1.25), 1);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(last, nullptr);
+    first->xtratim = last->xtratim = 10;
+    xturnoff(csound, first);
+    ASSERT_TRUE(first->relesing);
+    ASSERT_EQ(csoundKillInstance(csound, 1, nullptr, 1, 1, 0), 0);
+    expectChain({first, gap, last});
+    EXPECT_TRUE(last->relesing);
+    EXPECT_EQ(csound->engineState.instrtxtp[1]->pending_release, 2);
+    ASSERT_EQ(csoundKillInstance(csound, 1, nullptr, 0, 0, 0), 0);
+    expectChain({gap});
+    EXPECT_EQ(csound->engineState.instrtxtp[1]->pending_release, 0);
+}
+
+TEST_F(NoteChainTests, MaxallocSkipsPlayButExplicitKillCanStopIt)
+{
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "instr 3\nref:InstrDef init 1\nvoice:Instr = play(ref)\nendin\n", 0), 0);
+    auto *tp = csound->engineState.instrtxtp[1];
+    tp->maxalloc = 1;
+    tp->turnoff_mode = 2;
+    note(FL(1.25));
+    auto *owner = note(3);
+    ASSERT_NE(owner, nullptr);
+    auto *played = owner->nxtact;
+    ASSERT_NE(played, nullptr);
+    ASSERT_FALSE(played->linked);
+    auto *replacement = note(FL(1.5));
+    expectChain({replacement, owner, played});
+    EXPECT_EQ(tp->active, 1);
+    ASSERT_EQ(csoundKillInstance(csound, 1, nullptr, 0, 0, 0), 0);
+    expectChain({owner});
+    EXPECT_EQ(tp->active, 0);
+}
 
 TEST_F(ActiveChainTests, HeldLookupKeepsAllocationOrderAcrossMidiReuse)
 {
