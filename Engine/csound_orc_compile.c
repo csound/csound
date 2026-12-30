@@ -53,7 +53,15 @@ extern const char *SYNTHESIZED_ARG;
 static const char *INSTR_NAME_FIRST = "::^inm_first^::";
 static ARG *create_arg(CSOUND *csound, INSTRTXT *ip, char *s,
                        ENGINE_STATE *engineState);
+static void set_arg(CSOUND *csound, INSTRTXT *ip, ARG *arg, char *s,
+                    ENGINE_STATE *engineState);
+static int32_t set_local_arg(CSOUND *csound, INSTRTXT *ip, ARG *arg,
+                             char *name);
 static void instr_prep(CSOUND *, INSTRTXT *, ENGINE_STATE *engineState);
+static void prepare_templates(CSOUND *csound, ENGINE_STATE *engineState);
+static void finish_templates(CSOUND *csound, ENGINE_STATE *engineState,
+                             ENGINE_STATE *live);
+static void discard_prepared(CSOUND *csound, ENGINE_STATE *engineState);
 static void build_const_pool(CSOUND *, INSTRTXT *, char *, int32_t inarg,
                              ENGINE_STATE *engineState);
 static void close_instrument(CSOUND *csound, ENGINE_STATE *engineState, INSTRTXT *ip);
@@ -2044,6 +2052,31 @@ static void varpool_merge(CSOUND *csound, ENGINE_STATE *current_state,
   }
 }
 
+/* An argument that has to be looked up in the live engine. */
+typedef struct {
+  INSTRTXT *instrument;
+  ARG *arg;
+  char *name;
+} LIVE_ARG;
+
+/* The argument lists of one opcode. */
+typedef struct {
+  INSTRTXT *instrument;
+  TEXT *text;
+  ARG *outArgs, *inArgs;
+} PREPARED_ARGS;
+
+/* The state of a compilation that will be merged into a live engine, which is
+   any but the first. The merge can hold up the performance, so the work that
+   needs nothing from the live engine is done before it and kept here. */
+typedef struct {
+  ENGINE_STATE state; /* first: the compiler and the merge pass this around */
+  PREPARED_ARGS *prepared;
+  size_t preparedCount;
+  LIVE_ARG *liveArgs;
+  size_t liveArgCount;
+} LATER_COMPILE;
+
 typedef struct instrument_reference {
   INSTREF *destination;
   INSTRTXT *instrument;
@@ -2117,7 +2150,7 @@ static void finish_instr_references(CSOUND *csound, ENGINE_STATE *state,
    1) Add to stringPool, constantsPool and varPool (globals)
    2) Add to opinfo and UDOs
    3) Call insert_instrtxt() on csound->engineState for each new instrument
-   4) Call instr_prep() and csoundRecalculateVarPoolMemory() for each new instrument
+   4) Call finish_templates() to connect the arguments of the new instruments
    5) patch up nxtinstxt order
 */
 static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
@@ -2192,20 +2225,12 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   /* inserts after all instruments are merged so
      that we get the correct number */
   insert_opcodes(csound, csound->opcodeInfo, current_state);
-  /* this needs to be called in a separate loop
-     in case of multiple instr numbers, so instr_prep() is called only once */
-  current = (&(engineState->instxtanchor));
-  while ((current = current->nxtinstxt) != NULL) {
-    if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
-      csound->Message(csound, "instr_prep %p\n", current);
-    /* run instr_prep() to connect ARGS */
-    instr_prep(csound, current, current_state);
-    csoundRecalculateVarPoolMemory(csound, current->varPool);
+  /* connect the ARGs prepare_templates() made before the merge */
+  finish_templates(csound, engineState, current_state);
 #ifdef USE_JIT
+  for (current = engineState->instxtanchor.nxtinstxt; current != NULL;
+       current = current->nxtinstxt)
     jit_compile(csound, current);
-#endif
-  }
-#ifdef USE_JIT
   jit_plan(csound, engineState->instxtanchor.nxtinstxt);
 #endif
   /* now we need to patch up instr order */
@@ -2247,6 +2272,7 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
 }
 
 static int32_t enginestate_free(CSOUND *csound, ENGINE_STATE *engineState) {
+  discard_prepared(csound, engineState);
   cs_hash_table_free(csound, engineState->constantsPool);
   csoundFreeVarPool(csound, engineState->varPool);
   if (engineState->instrumentNames != NULL) {
@@ -2380,6 +2406,7 @@ static void discard_instrument_names(CSOUND *csound, ENGINE_STATE *state) {
 
 static void discard_compile_state(CSOUND *csound, ENGINE_STATE *state) {
   finish_instr_references(csound, state, 0);
+  discard_prepared(csound, state);
   discard_instr_chain(csound, state->instxtanchor.nxtinstxt);
   discard_instrument_names(csound, state);
   cs_hash_table_mfree_complete(csound, state->constantsPool);
@@ -2612,7 +2639,8 @@ static int32_t specialize_init_getters(CSOUND *csound,
  2) instrument 0 is treated as a global i-time instrument, header constants
  are ignored.
  3) Creates other instruments
- 4) Calls enginestate_merge() and enginestate_free()
+ 4) Runs prepare_templates(), on the calling thread
+ 5) Calls enginestate_merge() and enginestate_free()
 
  async determines asynchronous operation of the
  merge stage.
@@ -2694,7 +2722,8 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
   }
   else {
     INSTRTXT *newInstr0;
-    engineState = (ENGINE_STATE *) csound->Calloc(csound, sizeof(ENGINE_STATE));
+    engineState = &((LATER_COMPILE *)
+                    csound->Calloc(csound, sizeof(LATER_COMPILE)))->state;
     engineState->stringPool = csound->engineState.stringPool;
     engineState->constantsPool = cs_hash_table_create(csound);
 
@@ -2921,6 +2950,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
          earlier parse cannot roll them back out from under live instruments. */
       commit_provisional_structs(csound, &typeTable->retainedStructs);
       release_provisional_instrs(csound, &typeTable->retainedInstrs);
+      prepare_templates(csound, engineState);
       if (csound->oparms->realtime && csound->realtime_locks_initialized) {
         /* A synchronous background caller needs the same publication lock
            as the realtime init queue. Rendering only tries this spinlock. */
@@ -2948,6 +2978,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       /* Defer UDO opcode table binding updates until async merge runs under lock. */
       finish_compile_references(csound, references, 1, plansBuilt);
       references = NULL;
+      prepare_templates(csound, engineState);
       if (UNLIKELY(merge_state_enqueue(csound, engineState,
                                        typeTable, ids) != CSOUND_SUCCESS)) {
         typeTable->retainedStructs = retained;
@@ -3266,128 +3297,206 @@ static int32_t intype_is_label(const char *intypes, int32_t index)
   return (udo_next_type_token(p) - p == 1 && *p == 'l');
 }
 
+/* The arguments of one list. Those for `later` that need the live engine are
+   left for finish_templates(). labelTypes is an opcode's input types. */
+static ARG *create_arg_list(CSOUND *csound, INSTRTXT *tp, const ARGLST *list,
+                            const char *labelTypes, ENGINE_STATE *engineState,
+                            LATER_COMPILE *later) {
+  ARG *head = NULL, **tail = &head;
+  int32_t n, inreqd = labelTypes != NULL ? args_required(labelTypes) : 0;
+
+  if (list == NULL)
+    return NULL;
+  for (n = 0; n < list->count; n++) {
+    char *name = list->arg[n];
+    ARG *arg;
+    if (n < inreqd && intype_is_label(labelTypes, n)) {
+      arg = csound->Calloc(csound, sizeof(ARG));
+      arg->type = ARG_LABEL;
+      arg->argPtr = csound->Malloc(csound, strlen(name) + 1);
+      strcpy(arg->argPtr, name);
+      if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
+        csound->Message(csound, "\t%s:", name); /* if arg is label,  */
+    } else if (later != NULL) {
+      arg = csound->Calloc(csound, sizeof(ARG));
+      if (!set_local_arg(csound, tp, arg, name)) {
+        LIVE_ARG *live = &later->liveArgs[later->liveArgCount++];
+        live->instrument = tp;
+        live->arg = arg;
+        live->name = name;
+      }
+    } else {
+      arg = create_arg(csound, tp, name, engineState);
+    }
+    *tail = arg;
+    tail = &arg->next;
+  }
+  return head;
+}
+
+static void check_intypes(CSOUND *csound, const TEXT *ttp) {
+  if (ttp->inlist != NULL && ttp->inlist->count &&
+      ttp->oentry->intypes == NULL)
+    csoundDie(csound, Str("Malformed opcode type string for %s\n"),
+              ttp->oentry->opname);
+}
+
+static void set_pset_data(CSOUND *csound, INSTRTXT *tp, TEXT *ttp) {
+  cs_float *fp1;
+  int32_t n;
+  ARG *inArgs = ttp->inArgs;
+
+  if (inArgs == NULL)
+    return;
+  if (tp->insname) {
+    if(csound->oparms_.msglevel || csoundGetDebug(csound) & DEBUG_COMPILER)
+      csound->Message(csound, "PSET: isname=\"%s\", pmax=%d\n",
+                      tp->insname, tp->pmax);
+  } else {
+    if(csound->oparms_.msglevel || csoundGetDebug(csound) & DEBUG_COMPILER)
+      csound->Message(csound, "PSET: isno=??, pmax=%d\n", tp->pmax);
+  }
+  if (UNLIKELY((n = ttp->inArgCount) != tp->pmax)) {
+    csound->Warning(csound, Str("i[fixme] pset args != pmax\n"));
+    if (n < tp->pmax)
+      n = tp->pmax; /* cf pset, pmax    */
+  }
+  tp->psetdata = (cs_float *)csound->Calloc(csound, n * sizeof(cs_float));
+
+  for (n = 0, fp1 = tp->psetdata; n < (int)ttp->inArgCount;
+       n++, inArgs = inArgs->next) {
+    switch (inArgs->type) {
+    case ARG_CONSTANT:
+
+      *fp1++ = ((CS_VAR_MEM *)inArgs->argPtr)->value;
+      break;
+      /* FIXME - to note, because this is done during
+         compile time, pset does not work with local and
+         global variables as they have not been initialized
+         yet.  Csound5 also did not work with local/global
+         variables.  In the future, use the test in
+         tests/commandline/contrib/test_pset.csd for testing.
+      */
+    default:
+      *fp1++ = 0.0;
+      break;
+    }
+  }
+  if(csound->GetDebug(csound) & DEBUG_COMPILER)
+    csound->Message(csound, "\n");
+}
+
+/* The next opcode of an instrument that has arguments to connect, or NULL. */
+static OPTXT *next_arg_opcode(OPTXT *optxt) {
+  while ((optxt = optxt->nxtop) != NULL) { /* for each op in instr */
+    const char *name = optxt->t.oentry->opname;
+    if (strcmp(name, "endin") == 0 /*    (until ENDIN)     */
+        || strcmp(name, "endop") == 0)
+      return NULL;
+    if (strcmp(name, "$label") != 0)
+      return optxt;
+  }
+  return NULL;
+}
+
 static void instr_prep(CSOUND *csound, INSTRTXT *tp, ENGINE_STATE *engineState)
 {
-  OPTXT *optxt;
-  OENTRY *ep;
-  char **argp;
-
-  int32_t n, inreqd;
-  ARGLST *outlist, *inlist;
-
   OENTRY *pset = find_opcode(csound, "pset");
-  optxt = (OPTXT *)tp;
-  while ((optxt = optxt->nxtop) != NULL) { /* for each op in instr */
+  OPTXT *optxt = (OPTXT *)tp;
+  while ((optxt = next_arg_opcode(optxt)) != NULL) {
     TEXT *ttp = &optxt->t;
-    ep = ttp->oentry;
-
-    if (strcmp(ep->opname, "endin") == 0 /*    (until ENDIN)     */
-        || strcmp(ep->opname, "endop") == 0)
-      break;
-    if (strcmp(ep->opname, "$label") == 0) {
-      continue;
-    }
 
     if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
-      csound->Message(csound, "%s \targs:", ep->opname);
-
-    if ((outlist = ttp->outlist) == NULL || !outlist->count)
-      ttp->outArgs = NULL;
-    else {
-      ARG *outTail = NULL;
-      ttp->outArgs = NULL;
-      n = outlist->count;
-      argp = outlist->arg; /* get outarg indices */
-      while (n--) {
-        ARG *arg = create_arg(csound, tp, *argp++, engineState);
-        arg->next = NULL;
-        if (outTail == NULL) {
-          ttp->outArgs = arg;
-        } else {
-          outTail->next = arg;
-        }
-        outTail = arg;
-      }
-    }
-    if ((inlist = ttp->inlist) == NULL || !inlist->count)
-      ttp->inArgs = NULL;
-    else {
-      ARG *inTail = NULL;
-      ttp->inArgs = NULL;
-      if (ep->intypes == NULL) {
-        csoundDie(csound, Str("Malformed opcode type string for %s\n"), ep->opname);
-      }
-      inreqd = args_required(ep->intypes);
-      argp = inlist->arg; /* get inarg indices */
-      for (n = 0; n < inlist->count; n++, argp++) {
-        ARG *arg = NULL;
-        if (n < inreqd && intype_is_label(ep->intypes, n)) {
-          arg = csound->Calloc(csound, sizeof(ARG));
-          arg->type = ARG_LABEL;
-          arg->argPtr = csound->Malloc(csound, strlen(*argp) + 1);
-          strcpy(arg->argPtr, *argp);
-          if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
-            csound->Message(csound, "\t%s:", *argp); /* if arg is label,  */
-        } else {
-          char *s = *argp;
-          arg = create_arg(csound, tp, s, engineState);
-        }
-
-        arg->next = NULL;
-        if (inTail == NULL) {
-          ttp->inArgs = arg;
-        } else {
-          inTail->next = arg;
-        }
-        inTail = arg;
-      }
-
-      if (ttp->oentry == pset) {
-        cs_float *fp1;
-        int32_t n;
-        ARG *inArgs = ttp->inArgs;
-        if (tp->insname) {
-          if(csound->oparms_.msglevel || csoundGetDebug(csound) & DEBUG_COMPILER)
-            csound->Message(csound, "PSET: isname=\"%s\", pmax=%d\n",
-                            tp->insname, tp->pmax);
-        } else {
-          if(csound->oparms_.msglevel || csoundGetDebug(csound) & DEBUG_COMPILER)
-            csound->Message(csound, "PSET: isno=??, pmax=%d\n", tp->pmax);
-        }
-        if (UNLIKELY((n = ttp->inArgCount) != tp->pmax)) {
-          csound->Warning(csound, Str("i[fixme] pset args != pmax\n"));
-          if (n < tp->pmax)
-            n = tp->pmax; /* cf pset, pmax    */
-        }
-        tp->psetdata = (cs_float *)csound->Calloc(csound, n * sizeof(cs_float));
-
-        for (n = 0, fp1 = tp->psetdata; n < (int)ttp->inArgCount;
-             n++, inArgs = inArgs->next) {
-          switch (inArgs->type) {
-          case ARG_CONSTANT:
-
-            *fp1++ = ((CS_VAR_MEM *)inArgs->argPtr)->value;
-            break;
-            /* FIXME - to note, because this is done during
-               compile time, pset does not work with local and
-               global variables as they have not been initialized
-               yet.  Csound5 also did not work with local/global
-               variables.  In the future, use the test in
-               tests/commandline/contrib/test_pset.csd for testing.
-            */
-          default:
-            *fp1++ = 0.0;
-            break;
-          }
-        }
-        if(csound->GetDebug(csound) & DEBUG_COMPILER)
-          csound->Message(csound, "\n");
-      }
-    }
-
+      csound->Message(csound, "%s \targs:", ttp->oentry->opname);
+    ttp->outArgs = create_arg_list(csound, tp, ttp->outlist, NULL,
+                                   engineState, NULL);
+    ttp->inArgs = NULL;
+    check_intypes(csound, ttp);
+    ttp->inArgs = create_arg_list(csound, tp, ttp->inlist,
+                                  ttp->oentry->intypes, engineState, NULL);
+    if (ttp->oentry == pset)
+      set_pset_data(csound, tp, ttp);
     if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
       csound->Message(csound, "\n");
   }
+}
+
+/* The part of instr_prep() that needs nothing from the live engine, and the
+   variable offsets, for a compilation to be merged. It runs on the thread that
+   compiles. The lists stay out of the templates until finish_templates():
+   build_user_opcode_rewire_plan(), which runs in between, works from the names
+   of a template that has none. */
+static void prepare_templates(CSOUND *csound, ENGINE_STATE *engineState) {
+  LATER_COMPILE *later = (LATER_COMPILE *)engineState;
+  INSTRTXT *tp;
+  OPTXT *optxt;
+  size_t opcodes = 0, args = 0;
+
+  for (tp = engineState->instxtanchor.nxtinstxt; tp != NULL;
+       tp = tp->nxtinstxt) {
+    for (optxt = (OPTXT *)tp; (optxt = next_arg_opcode(optxt)) != NULL;) {
+      opcodes++;
+      if (optxt->t.outlist != NULL) args += optxt->t.outlist->count;
+      if (optxt->t.inlist != NULL) args += optxt->t.inlist->count;
+      check_intypes(csound, &optxt->t);
+    }
+  }
+  later->prepared = csound->Calloc(csound, (opcodes + 1) *
+                                   sizeof(PREPARED_ARGS));
+  later->liveArgs = csound->Calloc(csound, (args + 1) * sizeof(LIVE_ARG));
+  for (tp = engineState->instxtanchor.nxtinstxt; tp != NULL;
+       tp = tp->nxtinstxt) {
+    if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
+      csound->Message(csound, "prepare instr %p\n", tp);
+    for (optxt = (OPTXT *)tp; (optxt = next_arg_opcode(optxt)) != NULL;) {
+      PREPARED_ARGS *args = &later->prepared[later->preparedCount++];
+      args->instrument = tp;
+      args->text = &optxt->t;
+      args->outArgs = create_arg_list(csound, tp, optxt->t.outlist, NULL,
+                                      NULL, later);
+      args->inArgs = create_arg_list(csound, tp, optxt->t.inlist,
+                                     optxt->t.oentry->intypes, NULL, later);
+    }
+    csoundRecalculateVarPoolMemory(csound, tp->varPool);
+  }
+}
+
+/* The rest of instr_prep(), in the merge. */
+static void finish_templates(CSOUND *csound, ENGINE_STATE *engineState,
+                             ENGINE_STATE *live) {
+  LATER_COMPILE *later = (LATER_COMPILE *)engineState;
+  OENTRY *pset = find_opcode(csound, "pset");
+  size_t i;
+
+  for (i = 0; i < later->preparedCount; i++) {
+    PREPARED_ARGS *args = &later->prepared[i];
+    args->text->outArgs = args->outArgs;
+    args->text->inArgs = args->inArgs;
+    args->outArgs = args->inArgs = NULL; /* the template owns them now */
+  }
+  for (i = 0; i < later->liveArgCount; i++) {
+    LIVE_ARG *arg = &later->liveArgs[i];
+    set_arg(csound, arg->instrument, arg->arg, arg->name, live);
+  }
+  for (i = 0; i < later->preparedCount; i++) {
+    PREPARED_ARGS *args = &later->prepared[i];
+    if (args->text->oentry == pset)
+      set_pset_data(csound, args->instrument, args->text);
+  }
+}
+
+/* Releases what finish_templates() did not hand on. */
+static void discard_prepared(CSOUND *csound, ENGINE_STATE *engineState) {
+  LATER_COMPILE *later = (LATER_COMPILE *)engineState;
+  for (size_t i = 0; i < later->preparedCount; i++) {
+    free_arg_list(csound, later->prepared[i].outArgs);
+    free_arg_list(csound, later->prepared[i].inArgs);
+  }
+  csound->Free(csound, later->prepared);
+  csound->Free(csound, later->liveArgs);
+  later->prepared = NULL;
+  later->liveArgs = NULL;
+  later->preparedCount = later->liveArgCount = 0;
 }
 
 /* build pool of floating const values  */
@@ -3480,8 +3589,8 @@ static int32_t is_audio_var(CSOUND *csound, CS_VARIABLE *var,
 /* argument const/gbl indexes are positiv+1, */
 /* pnum/lcl negativ-1 called only after      */
 /* poolcount & lclpmax are finalised */
-static ARG *create_arg(CSOUND *csound, INSTRTXT *ip, char *s,
-                       ENGINE_STATE *engineState) {
+static void set_arg(CSOUND *csound, INSTRTXT *ip, ARG *arg, char *s,
+                    ENGINE_STATE *engineState) {
   char c;
   char *temp;
   char *orig = s;
@@ -3490,7 +3599,6 @@ static ARG *create_arg(CSOUND *csound, INSTRTXT *ip, char *s,
   s = strip_global_annotation(csound, orig);
 
   c = *s;
-  ARG *arg = csound->Calloc(csound, sizeof(ARG));
 
   if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
     csound->Message(csound, "\t%s", s);
@@ -3587,7 +3695,29 @@ static ARG *create_arg(CSOUND *csound, INSTRTXT *ip, char *s,
   if (s != orig) {
     csound->Free(csound, s);
   }
+}
+
+static ARG *create_arg(CSOUND *csound, INSTRTXT *ip, char *s,
+                       ENGINE_STATE *engineState) {
+  ARG *arg = csound->Calloc(csound, sizeof(ARG));
+  set_arg(csound, ip, arg, s, engineState);
   return arg;
+}
+
+/* What set_arg() does for a variable of the instrument's own, which hides
+   anything the engine has under that name. Returns 0, with the argument
+   unset, for any other: a constant, a string, a p-field or a global. */
+static int32_t set_local_arg(CSOUND *csound, INSTRTXT *ip, ARG *arg, char *name) {
+  char *s, c = *name;
+  if ((c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+' || c == '"')
+    return 0;
+  s = strip_global_annotation(csound, name);
+  if (get_pfield_index(s) < 0 &&
+      setup_arg_for_var_name(csound, arg, ip->varPool, s) != NULL)
+    arg->type = ARG_LOCAL;
+  if (s != name)
+    csound->Free(csound, s);
+  return arg->type == ARG_LOCAL;
 }
 
 /* For diagnostics map file name or macro name to an index */
