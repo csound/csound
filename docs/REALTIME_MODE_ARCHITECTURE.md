@@ -230,6 +230,21 @@ removes reach later parses when it is over. What they share has two locks:
   name either, since a compile beside a busy performance would then wait for
   most of a second.
 
+Running out of memory jumps out of a parse or a compile. Each
+`compile_tables_lock()` therefore gets a `TABLES_HOLD` from its caller's stack,
+and `csoundLongJmp()` releases the holds taken since the call it lands in
+began, and the spinlock if this thread has it. The function that took a hold
+must also release it.
+
+A parse that fails takes back the struct types it added, but another parse may
+have found one by then. A type belongs to the parses that define it. When the
+last of them fails, the type stays until no parse or compile is running
+(`csound->openCompiles`).
+
+Two compiles that were queued together cannot see each other's globals. A merge
+refuses the whole compile, with an error, if a global it declares is live with
+another type.
+
 The init worker takes `init_pass_threadlock` before `alloc_spinlock` where
 both are needed. It releases the allocation lock around user init code,
 which may acquire that lock itself. Preserve this order and the scope of
@@ -237,6 +252,12 @@ each lock. On shutdown, close admission before joining the worker, drain
 accepted init work, then free its queues. These are internal worker rules,
 not permission to wait from a performance callback. See
 [PR #3430](https://github.com/csound/csound/pull/3430) for queue shutdown.
+
+The audio thread walks the active notes while the init worker and the host add
+to them, and it takes no lock for that. Fill in a note before linking it, write
+the link with `PUBLISH()` and read it with `LOAD_LINK()`. Use the accessors in
+[engine_clock.h](../H/engine_clock.h) for the clocks and the engine status, too:
+they are plain reads and writes on the usual processors.
 
 ### Message output
 
