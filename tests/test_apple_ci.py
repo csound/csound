@@ -42,7 +42,7 @@ class AppleChecks(unittest.TestCase):
         full = ("full", True, True, [])
         self.assertEqual(apple.select("push", {}, "head", True), full)
         self.assertEqual(apple.select("workflow_dispatch", {}, "head", False), full)
-        for label in ("release", "apple-packages"):
+        for label in ("release", "Release", "apple-packages"):
             event = {"pull_request": {"labels": [{"name": label}]}}
             self.assertEqual(apple.select("pull_request", event, "merge", False), full)
 
@@ -56,11 +56,45 @@ class AppleChecks(unittest.TestCase):
 
     @patch.dict("os.environ", GITHUB_REPOSITORY="csound/csound")
     @patch("subprocess.check_output")
-    def test_only_skip_a_merge_with_the_tested_parent_pair(self, command):
-        for base, expected in [("base", "skip"), ("older", "smoke")]:
-            run = {"head_sha": "pr", "pull_requests": [{"base": {"sha": base}}]}
-            command.side_effect = ["base pr", json.dumps({"workflow_runs": [run]}), b"Top/main.c\0"]
-            self.assertEqual(apple.select("push", {"before": "base"}, "merge", False)[0], expected)
+    def test_only_skip_a_merge_with_the_tested_base_and_tree(self, command):
+        # A merge may contain edits beyond the two parents. A run's PR list
+        # may be empty after merge, so check the saved result name instead.
+        run = {"id": 21, "head_sha": "pr", "pull_requests": []}
+        name = "native-results-macos-brew-base-tree"
+        for saved, expired, mode in [
+            (name, False, "skip"),
+            ("native-results-macos-brew-older-tree", False, "smoke"),
+            ("native-results-macos-brew-base-unedited", False, "smoke"),
+            (name, True, "smoke"),
+            (None, False, "smoke"),
+        ]:
+            with self.subTest(saved=saved, expired=expired):
+                command.reset_mock()
+                artifacts = [{"name": saved, "expired": expired}] if saved else []
+                command.side_effect = [
+                    "base pr", "tree\n", json.dumps({"workflow_runs": [run]}),
+                    json.dumps({"artifacts": artifacts}), b"platform/ios/build.sh\0"]
+                result = apple.select("push", {"before": "base"}, "merge", False)
+                self.assertEqual(result, (mode, False, mode == "smoke", []))
+                self.assertIn(f"actions/runs/21/artifacts?name={name}",
+                              command.call_args_list[3].args[0][-1])
+
+    @patch.dict("os.environ", GITHUB_REPOSITORY="csound/csound")
+    @patch("subprocess.check_output")
+    def test_success_for_another_pr_head_keeps_checks(self, command):
+        runs = {"workflow_runs": [{"id": 21, "head_sha": "other"}]}
+        command.side_effect = ["base pr", "tree", json.dumps(runs), b"Top/main.c\0"]
+        self.assertEqual(apple.select("push", {"before": "base"}, "merge", False),
+                         ("smoke", False, False, []))
+
+    @patch.dict("os.environ", GITHUB_REPOSITORY="csound/csound")
+    @patch("subprocess.check_output")
+    def test_missing_results_permission_keeps_checks(self, command):
+        runs = {"workflow_runs": [{"id": 21, "head_sha": "pr"}]}
+        command.side_effect = ["base pr", "tree", json.dumps(runs),
+                               subprocess.CalledProcessError(1, "gh"), b"Top/main.c\0"]
+        self.assertEqual(apple.select("push", {"before": "base"}, "merge", False),
+                         ("smoke", False, False, []))
 
     @patch.dict("os.environ", GITHUB_REPOSITORY="csound/csound")
     @patch("subprocess.check_output")

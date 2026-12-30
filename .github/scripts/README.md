@@ -60,14 +60,17 @@ the planner or result checks.
 
 `apple-ci.py` reads the full Git diff on Ubuntu. Docs-only changes skip Macs.
 Other PRs and direct pushes use one `macos-15` runner for the Homebrew ASan
-build, tests and result audit. A merge can reuse a successful PR run when
-both parents match. If Git cannot compare the commits, run all Apple checks.
+build, tests and result audit. A merge can reuse a successful PR run only
+when the PR head, base and tested Git tree match. The Mac results artifact
+records the base and tree in its name. If it expires, the usual path rules
+apply. If Git cannot compare the commits, run all Apple checks.
 
 The short run covers CoreMIDI, Mach, vDSP, plugins, threads, file I/O and
 other native code. `ci-test-shards.py` keeps linked fixtures together and
 adds new or changed native CSDs to the smoke tests. To reproduce it locally,
 save the changed paths as a JSON array in `changes.json` (use `[]` for the
-baseline). Omit `--macos-smoke changes.json` for the full suite.
+baseline). Replace `--macos-smoke changes.json` with `--macos-full` for the
+full suite. Both modes check that the build includes the Apple backends.
 
 ```sh
 python3 .github/scripts/ci-test-shards.py plan --count 1 --build build \
@@ -85,9 +88,10 @@ packages use a separate queue and `macos-latest`. Ubuntu builds the Android
 and Daisy packages.
 
 Use **Run workflow** on `csound_builds` to run the full Mac suite and both
-packages for a branch. A PR with the `apple-packages` or `release` label
-also gets these checks on its next update. Each night the workflow checks
-the default branch unless a nightly run already passed at that commit.
+packages for a branch. To opt in on a PR, create the `apple-packages` label
+if needed and apply it before the next update. The `release` label also
+requests full checks. Each night the workflow checks the default branch
+unless a nightly run already passed at that commit.
 Only a release-labeled merge to `develop` or `main` can publish artifacts.
 Publishing waits for the full Mac suite.
 

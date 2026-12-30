@@ -170,17 +170,18 @@ class MacOSSmokeTests(unittest.TestCase):
         plan = shards.partition(self.ctest, self.csd, 1, macos_changes=set())
         self.assertCountEqual(plan["csd"], shards.MACOS_CSDS)
         self.assertNotIn("OtherTests.Slow", plan["ctest"])
-        full = shards.partition(self.ctest, self.csd, 1)
+        full = shards.partition(self.ctest, self.csd, 1, macos_full=True)
         self.assertCountEqual(full["csd"], self.csd)
         self.assertCountEqual(full["ctest"], [t["name"] for t in self.ctest])
 
     def test_missing_apple_backend_or_csd_is_an_error(self):
-        for test in self.ctest[2:]:
-            with self.subTest(test=test["name"]), self.assertRaisesRegex(ValueError, "No macOS"):
-                shards.partition([t for t in self.ctest if t != test], self.csd, 1,
-                                 macos_changes=set())
-        with self.assertRaisesRegex(ValueError, "Missing native macOS"):
-            shards.partition(self.ctest, self.csd[1:], 1, macos_changes=set())
+        for mode in ({"macos_changes": set()}, {"macos_full": True}):
+            with self.subTest(mode=mode):
+                for test in self.ctest[2:]:
+                    with self.subTest(test=test["name"]), self.assertRaisesRegex(ValueError, "No macOS"):
+                        shards.partition([t for t in self.ctest if t != test], self.csd, 1, **mode)
+                with self.assertRaisesRegex(ValueError, "Missing native macOS"):
+                    shards.partition(self.ctest, self.csd[1:], 1, **mode)
 
 
 class TimingTests(unittest.TestCase):

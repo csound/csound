@@ -74,20 +74,24 @@ def macos_smoke(groups, csd, changed):
     """Keep whole fixture groups, plus new and changed native CSD tests."""
     groups = [group for group in groups
               if any(name.startswith(MACOS_CTEST_PREFIXES) for name in group)]
-    # Backend 2 is vDSP. Linux also runs the other FFT and DCT backends.
-    for pattern in ("Backends/DctTests.*/2", "Backends/FftBackendTests.*/2",
-                    "CoreMidiInputTests.*", "CoreMidiOutputTests.*",
-                    "CoreMidiErrorTests.*", "CpuMeterTests.Mach*"):
-        if not any(fnmatchcase(name, pattern) for group in groups for name in group):
-            raise ValueError(f"No macOS tests matching {pattern}")
-    missing = MACOS_CSDS.difference(csd)
-    if missing:
-        raise ValueError(f"Missing native macOS smoke tests: {sorted(missing)}")
     return groups, [name for name in csd if name in MACOS_CSDS
                     or f"tests/commandline/{name}" in changed]
 
 
-def partition(ctest, csd, count, timings=None, macos_changes=None):
+def require_macos_tests(names, csd):
+    """Fail both Mac plans if the build omitted an Apple backend or baseline test."""
+    # Backend 2 is vDSP. Linux also runs the other FFT and DCT backends.
+    for pattern in ("Backends/DctTests.*/2", "Backends/FftBackendTests.*/2",
+                    "CoreMidiInputTests.*", "CoreMidiOutputTests.*",
+                    "CoreMidiErrorTests.*", "CpuMeterTests.Mach*"):
+        if not any(fnmatchcase(name, pattern) for name in names):
+            raise ValueError(f"No macOS tests matching {pattern}")
+    missing = MACOS_CSDS.difference(csd)
+    if missing:
+        raise ValueError(f"Missing native macOS smoke tests: {sorted(missing)}")
+
+
+def partition(ctest, csd, count, timings=None, macos_changes=None, macos_full=False):
     """Assign every test once, keeping linked CTest fixtures on the same shard."""
     if count < 1:
         raise ValueError("Shard count must be positive")
@@ -113,6 +117,8 @@ def partition(ctest, csd, count, timings=None, macos_changes=None):
         plan["inventory"] = {"ctest": sorted(names), "csd": sorted(csd)}
         groups, csd = macos_smoke(groups, csd, macos_changes)
         names = [name for group in groups for name in group]
+    if macos_full or macos_changes is not None:
+        require_macos_tests(names, csd)
     shards = [{"ctest": [], "csd": []} for _ in range(count)]
     timings = timings or {}
     assign_groups(groups, timings.get("ctest", {}), shards, "ctest")
@@ -168,7 +174,7 @@ def make_plan(args):
         if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
             raise ValueError("Expected a JSON array of changed paths")
         changed = set(paths)
-    plan = partition(ctest, csd, args.count, timings, changed)
+    plan = partition(ctest, csd, args.count, timings, changed, args.macos_full)
     print(f"Selected {len(plan['ctest'])}/{len(ctest)} CTest cases and "
           f"{len(plan['csd'])}/{len(csd)} CSD tests.")
     # CTest files and linked libraries can hold absolute build paths. Fail
@@ -309,8 +315,11 @@ def main():
     plan.add_argument("--plan", required=True, type=Path)
     plan.add_argument("--count", type=int, default=4)
     plan.add_argument("--timings", help="JSON file of relative test costs")
-    plan.add_argument("--macos-smoke", type=Path, metavar="CHANGED_FILES",
-                      help="Add native CSDs from this JSON array of changed paths to the Mac subset")
+    macos = plan.add_mutually_exclusive_group()
+    macos.add_argument("--macos-smoke", type=Path, metavar="CHANGED_FILES",
+                       help="Add native CSDs from this JSON array of changed paths to the Mac subset")
+    macos.add_argument("--macos-full", action="store_true",
+                       help="Require Apple backends and run the complete Mac suite")
     plan.set_defaults(function=make_plan)
     run = commands.add_parser("run")
     run.add_argument("--build", required=True, type=Path)

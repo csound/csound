@@ -66,7 +66,7 @@ runs:
           exit 0
         fi
 
-        if grep -qiw -- "$LABEL_TO_CHECK" <<< "$LABELS"; then
+        if grep -Fqix -- "$LABEL_TO_CHECK" <<< "$LABELS"; then
           echo "Label $LABEL_TO_CHECK found for commit $GITHUB_SHA (PR #$PR_NUMBER)"
           echo "has_label=true" >> "$GITHUB_OUTPUT"
         else

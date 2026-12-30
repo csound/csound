@@ -29,21 +29,31 @@ def for_changes(paths):
     return "smoke", installer, ios
 
 
-def already_passed(event, sha, base=None):
-    """Only reuse a successful nightly at this SHA or a PR on the same base."""
+def results_name(base, sha):
+    """Identify both the diff used to select checks and the code they tested."""
+    tree = subprocess.check_output(["git", "rev-parse", sha + "^{tree}"], text=True).strip()
+    return f"native-results-macos-brew-{base}-{tree}"
+
+
+def already_passed(event, sha, results=None):
+    """Require the actual PR test results. GitHub can update a run's PR refs."""
     repo = os.environ["GITHUB_REPOSITORY"]
     query = (f"repos/{repo}/actions/workflows/csound_builds.yml/runs"
              f"?event={event}&head_sha={sha}&status=success")
     try:
         runs = json.loads(subprocess.check_output(["gh", "api", query]))["workflow_runs"]
+        for run in runs:
+            if run["head_sha"] != sha:
+                continue
+            if results is None:
+                return True
+            path = f"repos/{repo}/actions/runs/{run['id']}/artifacts?name={results}"
+            artifacts = json.loads(subprocess.check_output(["gh", "api", path]))["artifacts"]
+            if any(a["name"] == results and not a["expired"] for a in artifacts):
+                return True
     except subprocess.CalledProcessError:
-        # The token may lack permission to list runs. Keep the checks in that case.
+        # Keep the checks if the token cannot list runs or artifacts.
         return False
-    for run in runs:
-        if run["head_sha"] != sha:
-            continue
-        if base is None or any(pr["base"]["sha"] == base for pr in run["pull_requests"]):
-            return True
     return False
 
 
@@ -57,7 +67,7 @@ def select(event, payload, sha, release):
         return skip if already_passed("schedule", sha) else full
     if event == "pull_request":
         pr = payload["pull_request"]
-        if any(label["name"] in ("release", "apple-packages") for label in pr["labels"]):
+        if any(label["name"].lower() in ("release", "apple-packages") for label in pr["labels"]):
             return full
         # The checkout is GitHub's test merge. Compare it with its base.
         base = pr["base"]["sha"]
@@ -66,7 +76,7 @@ def select(event, payload, sha, release):
         parents = subprocess.check_output(
             ["git", "show", "-s", "--format=%P", sha], text=True).split()
         if (len(parents) == 2 and parents[0] == base
-                and already_passed("pull_request", parents[1], base)):
+                and already_passed("pull_request", parents[1], results_name(base, sha))):
             return skip
     try:
         diff = subprocess.check_output(
@@ -85,7 +95,11 @@ if __name__ == "__main__":
         os.environ["GITHUB_EVENT_NAME"], payload, os.environ["GITHUB_SHA"],
         os.environ.get("RELEASE") == "true")
     print(f"macOS tests {mode}, installer {installer}, iOS {ios}, changed CSDs {len(csds)}")
+    results = "native-results-macos-brew"
+    if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+        results = results_name(payload["pull_request"]["base"]["sha"], os.environ["GITHUB_SHA"])
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        print(f"results={results}", file=out)
         print(f"tests={mode}", file=out)
         print(f"installer={json.dumps(installer)}", file=out)
         print(f"ios={json.dumps(ios)}", file=out)

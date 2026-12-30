@@ -29,6 +29,7 @@ jobs:
       release_version: ${{ steps.package_version.outputs.release_version }}
       release: ${{ steps.check_pr.outputs.has_label }}
       macos_tests: ${{ steps.apple.outputs.tests }}
+      macos_results: ${{ steps.apple.outputs.results }}
       changed_csds: ${{ steps.apple.outputs.csds }}
       installer: ${{ steps.apple.outputs.installer }}
       ios: ${{ steps.apple.outputs.ios }}
@@ -1105,10 +1106,10 @@ jobs:
         run: |
           python3 tests/test_ci_test_shards.py
           cmake --build build --target csdtest-harness-tests
-          args=()
+          args=(--macos-full)
           if [[ "$TEST_MODE" == smoke ]]; then
             printf '%s\n' "$CHANGED_CSDS" > "$RUNNER_TEMP/changed-csds.json"
-            args+=(--macos-smoke "$RUNNER_TEMP/changed-csds.json")
+            args=(--macos-smoke "$RUNNER_TEMP/changed-csds.json")
           fi
           python3 .github/scripts/ci-test-shards.py plan --count 1 --build build \
             --plan .ci-test-plans/macos-brew.json "${args[@]}"
@@ -1124,7 +1125,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7.0.1
         with:
-          name: native-results-macos-brew
+          name: ${{ needs.update_version.outputs.macos_results }}
           path: |
             .ci-test-plans
             .ci-test-results
