@@ -103,6 +103,7 @@ int32_t DummyMidiOutOpen(CSOUND *csound, void **userData, const char *devName);
 int32_t DummyMidiWrite(CSOUND *csound, void *userData, const unsigned char *buf,
                        int32_t nbytes);
 void csound_init_rand(CSOUND *);
+void init_boolean_constants(CSOUND *);
 
 static void set_util_sr(CSOUND *csound, cs_float sr);
 static void set_util_nchnls(CSOUND *csound, int32_t nchnls);
@@ -2310,6 +2311,7 @@ static void reset(CSOUND *csound) {
     csound->typePool = csound->Calloc(csound, sizeof(TYPE_POOL));
     csound->engineState.varPool = csoundCreateVarPool(csound);
     add_standard_types(csound, csound->typePool);
+    init_boolean_constants(csound);
     /* csoundLoadExternals(csound); */
   }
   int32_t max_len = 21;

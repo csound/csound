@@ -1031,50 +1031,12 @@ static char* get_arg_type2_impl(CSOUND* csound, TREE* tree, TYPE_TABLE* typeTabl
   case NUMBER_TOKEN:
   case INTEGER_TOKEN:
     return csoundStrdup(csound, "c");     /* const */
-  case FALSE_TOKEN: {  // trap false expr here
-    CS_VARIABLE *var = find_var_from_pools(csound, "false",
-                                           "false", typeTable);
-    if(var == NULL) {
-    var = add_global_variable(csound, &csound->engineState,
-                        &CS_VAR_TYPE_b, "false", NULL);
-    int32_t *p = (int32_t *) &(var->memBlock->value);
-    *p = 0;
-    }
-  }
-  return csoundStrdup(csound, "b");  /* boolean */
-  case TRUE_TOKEN: { // trap true expr here
-     CS_VARIABLE *var = find_var_from_pools(csound, "true",
-                                           "true", typeTable);
-    if(var == NULL) {
-     var = add_global_variable(csound, &csound->engineState,
-                        &CS_VAR_TYPE_b, "true", NULL);
-    int32_t *p = (int32_t *) &(var->memBlock->value);
-    *p = 1;
-    }
-  }
-  return csoundStrdup(csound, "b");     /* boolean */
-  case FALSEK_TOKEN: {  // trap false expr here
-    CS_VARIABLE *var = find_var_from_pools(csound, "falsek",
-                                           "falsek", typeTable);
-    if(var == NULL) {
-    var = add_global_variable(csound, &csound->engineState,
-                        &CS_VAR_TYPE_B, "falsek", NULL);
-    int32_t *p = (int32_t *) &(var->memBlock->value);
-    *p = 0;
-    }
-  }
-  return csoundStrdup(csound, "B");  /* Boolean */
-  case TRUEK_TOKEN: { // trap true expr here
-     CS_VARIABLE *var = find_var_from_pools(csound, "truek",
-                                           "truek", typeTable);
-    if(var == NULL) {
-     var = add_global_variable(csound, &csound->engineState,
-                        &CS_VAR_TYPE_B, "truek", NULL);
-    int32_t *p = (int32_t *) &(var->memBlock->value);
-    *p = 1;
-    }
-  }
-  return csoundStrdup(csound, "B");     /* Boolean */
+  case FALSE_TOKEN:
+  case TRUE_TOKEN:
+    return csoundStrdup(csound, "b");
+  case FALSEK_TOKEN:
+  case TRUEK_TOKEN:
+    return csoundStrdup(csound, "B");
   case STRING_TOKEN:
     return csoundStrdup(csound, "S");   /* quoted String */
   case LABEL_TOKEN:
@@ -5408,9 +5370,6 @@ void release_provisional_instrs(CSOUND *csound, CONS_CELL **retainedInstrs) {
   *retainedInstrs = NULL;
 }
 
-CS_VARIABLE *add_global_variable(CSOUND *csound, ENGINE_STATE *engineState,
-                                 const CS_TYPE *type, char *name,
-                                 const void *typeArg);
 void stage_instr_variables(CSOUND *csound, TREE *astTree, TYPE_TABLE *typeTable) {
   /* Stage named instrument references into the parser's globalPool so a failed
      parse or compile never leaks InstrDef entries into csound->engineState. */

@@ -946,14 +946,26 @@ CS_VARIABLE *add_global_variable(CSOUND *csound, ENGINE_STATE *engineState,
     csoundCreateVariable(csound, csound->typePool, type, name, typeArg);
   size_t memSize = CS_VAR_TYPE_OFFSET + var->memBlockSize;
   CS_VAR_MEM *varMem = csound->Calloc(csound, memSize);
-  csoundAddVariable(csound, engineState->varPool, var);
-
   varMem->varType = var->varType;
   var->memBlock = varMem;
   if (var->initializeVariableMemory != NULL) {
     var->initializeVariableMemory((void *)csound, var, &varMem->value);
   }
+  csoundAddVariable(csound, engineState->varPool, var);
   return var;
+}
+
+void init_boolean_constants(CSOUND *csound) {
+  ENGINE_STATE *engineState = &csound->engineState;
+  /* Boolean literals are reserved tokens. Install them once so concurrent
+     live parses only read the global pool. */
+  CS_VARIABLE *b = add_global_variable(csound, engineState, &CS_VAR_TYPE_b,
+                                       "true", NULL);
+  *(int32_t *)&b->memBlock->value = 1;
+  add_global_variable(csound, engineState, &CS_VAR_TYPE_b, "false", NULL);
+  b = add_global_variable(csound, engineState, &CS_VAR_TYPE_B, "truek", NULL);
+  *(int32_t *)&b->memBlock->value = 1;
+  add_global_variable(csound, engineState, &CS_VAR_TYPE_B, "falsek", NULL);
 }
 
 void *find_or_add_constant(CSOUND *csound, CS_HASH_TABLE *constantsPool,
@@ -2087,8 +2099,8 @@ static void varpool_merge(CSOUND *csound, ENGINE_STATE *current_state,
       var = csoundCreateVariable(csound, csound->typePool,
                                  (void *) gVar->varType,
                                  gVar->varName, &varInit);
-      csoundAddVariable(csound, current_state->varPool, var);
       var->memBlock = gVar->memBlock;
+      csoundAddVariable(csound, current_state->varPool, var);
       opcode_def_namespace_changed(csound, gVar->varName);
       if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
         csound->Message(csound, Str(" shadowing %p %d) %s:%s\n"), var, count,
@@ -2111,11 +2123,11 @@ static void varpool_merge(CSOUND *csound, ENGINE_STATE *current_state,
       var = csoundCreateVariable(csound, csound->typePool,
                                  (void *) gVar->varType,
                                  gVar->varName, &varInit);
-      csoundAddVariable(csound, current_state->varPool, var);
       /* memory has already been allocated, so we just point to it */
       /* when disposing of the engineState global vars, we do not
          delete the memBlock */
       var->memBlock = gVar->memBlock;
+      csoundAddVariable(csound, current_state->varPool, var);
       if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
         csound->Message(csound, Str(" adding %p %d) %s:%s\n"), var, count,
                         gVar->varName, gVar->varType->varTypeName);

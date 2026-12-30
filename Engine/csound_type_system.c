@@ -301,6 +301,8 @@ int32_t csoundAddVariable(CSOUND* csound, CS_VAR_POOL* pool, CS_VARIABLE* var) {
   }
 
   if(var != NULL) {
+    int32_t live = pool == csound->engineState.varPool;
+    int32_t state = live ? live_tables_lock(csound) : 0;
     if(pool->head == NULL) {
       pool->head = var;
       pool->tail = var;
@@ -308,16 +310,12 @@ int32_t csoundAddVariable(CSOUND* csound, CS_VAR_POOL* pool, CS_VARIABLE* var) {
       pool->tail->next = var;
       pool->tail = var;
     }
-    if (pool == csound->engineState.varPool) {
-      int32_t state = live_tables_lock(csound);
-      cs_hash_table_put(csound, pool->table, var->varName, var);
-      live_tables_unlock(csound, state);
-    }
-    else cs_hash_table_put(csound, pool->table, var->varName, var);
     var->memBlockIndex = (pool->poolSize / sizeof(cs_float)) +
       ((pool->varCount + 1) * (CS_FLOAT_ALIGN(CS_VAR_TYPE_OFFSET) / sizeof(cs_float)));
     pool->poolSize += VAR_POOL_ALIGN(var->memBlockSize);
     pool->varCount += 1;
+    cs_hash_table_put(csound, pool->table, var->varName, var);
+    if (live) live_tables_unlock(csound, state);
     return 0;
   } else return -1;
 }
