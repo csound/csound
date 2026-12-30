@@ -233,6 +233,8 @@ removes reach later parses when it is over. What they share has two locks:
 The first compile is the exception. It builds the engine's own state in place,
 so until it is done each parse and compile runs alone, under that mutex
 (`first_compile_begin()`). No performance runs yet that could wait for it.
+The global code of compiles from before the start runs under that mutex too
+(`init0_pending()`), at the start or for a `csoundEvalCode()` before it.
 
 Running out of memory jumps out of a parse or a compile. Each
 `compile_tables_lock()` therefore gets a `TABLES_HOLD` from its caller's stack,
@@ -287,13 +289,16 @@ share:
   the new one in the same step. A caller that holds neither the init mutex nor
   `alloc_spinlock` must read the table under the lock too, for instance with
   `instr_is_defined()`. For a note, use `ip->instr`: its number can lead to
-  another definition by now.
+  another definition by now. Without `--realtime` and `-j` there is no such lock.
+  A host can still send an event between two blocks while another thread
+  compiles, so `instr_table_lock()` takes the short tables lock there.
 - **When a note ends.** `offtim`, `offbet`, `xtratim`, and `relesing` can be set
   by the note's init and by a turnoff at the same moment.
 
 Whoever claims a note for a turnoff also owns its place in the chain of note
 ends. It ends the note, or puts it back in the chain before it lets go of the
-claim, under the lock. `async_instance_lock` may be taken inside this lock, never
+claim, under the lock. It makes the claim under the lock as well, so a `reinit`
+on another thread of `-j` finds the note before its release or in it. `async_instance_lock` may be taken inside this lock, never
 the other way round.
 
 An event can continue a held note (a tie). Its init must not run while a block
@@ -303,6 +308,8 @@ turned off by then, it goes on with its release, and the event starts a new one.
 
 A queued reinit clears `actflg`, but the note is not over. A turnoff or the
 note's end in the meantime is kept in `turnoff_pending` until the reinit ends.
+The same goes for a turnoff during a tie: the note sounded before, so its release
+is heard.
 
 ### Message output
 
