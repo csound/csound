@@ -121,6 +121,7 @@ void (*msgcallback_)(CSOUND *, int32_t, const char *, va_list) = NULL;
 void *csoundDCTSetup(CSOUND *csound, int32_t FFTsize, int32_t d);
 void csoundDCT(CSOUND *csound, void *p, cs_float *sig);
 void message_dequeue(CSOUND *csound);
+int32_t *orc_error_count(void);
 int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async);
 int32_t csound_compile_orc(CSOUND *csound, const char *str,
                                  int32_t async);
@@ -1663,9 +1664,14 @@ static CS_NOINLINE int32_t compile_tree_own_jumps(CSOUND *csound,
 int32_t csoundCompileTree(CSOUND *csound, TREE *root, int32_t async) {
   API_CALL call;
   int32_t retVal;
+  /* A standalone tree can come from another thread, or precede a failed
+     parse on this one. Preserve any enclosing compiler's diagnostics. */
+  int32_t savedErrors = *orc_error_count();
+  *orc_error_count() = 0;
   api_call_begin(csound, &call);
   retVal = compile_tree_own_jumps(csound, &call, root, async);
   api_call_end(&call);
+  *orc_error_count() = savedErrors;
   /* the first jump that an init pass of the global code took */
   return call.jumped ? call.jumped : retVal;
 }
