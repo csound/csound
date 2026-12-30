@@ -61,7 +61,9 @@ matrix and at 2 in the 3 × 2 matrix.
 
 Both [classic UDOs](../tests/commandline/test_udo_2d_array.csd) and
 [function-style UDOs](../tests/commandline/arrays/test_annotation_function_rank.csd)
-allow multiple bracket pairs. A signature alone does not enforce the rank.
+allow multiple bracket pairs. Prefer `i[]` for an array of i-rate numbers.
+Writing `i[][]` can show that you expect a matrix, but Csound still accepts
+a vector.
 If a UDO needs a matrix, check `lenarray(x, 0)` before using two indices.
 Also check the sizes before reading a particular cell.
 
@@ -118,12 +120,24 @@ exact match, then ignored them when it tried conversions. That gave
 `overloads 1 and 2` in the order above. Reversing the definitions gave
 `overloads 1 and 1`.
 
-Two UDOs with the same name cannot differ only in the rank of an input
-or output. For example, defining both `Which(x:i[]):i` and
+Two declarations or two definitions with the same name cannot differ only
+in the rank of an input or output. For example, defining both `Which(x:i[]):i` and
 `Which(x:i[][]):i` gives a compile error. Use distinct names or check
-`lenarray(x, 0)` inside one UDO. Keep the original bracket count when
-you define a UDO after `declare` or replace its body during a performance.
-An exact lookup in the opcode registry still requires the full signature.
+`lenarray(x, 0)` inside one UDO.
+
+### Forward declarations and live redefinition
+
+A `declare` and its definition describe one UDO. For example,
+`declare CopyGrid(x:i[]):i[]` and `opcode CopyGrid(x:i[][]):i[][]` agree.
+The number and order of arguments, element types and rates must match.
+The bracket counts may differ on both inputs and outputs.
+
+When the definition arrives, [`add_udo_definition`](../Engine/symbtab.c)
+keeps the opcode entry so earlier calls still refer to it. It records
+the definition's signature and rebuilds the argument pools with those
+dimensions. Exact registry lookups and live replacements then use the
+definition's bracket counts. In this example a later replacement must
+use `i[][]` for both the input and the output.
 
 ## Storage and indexing
 
