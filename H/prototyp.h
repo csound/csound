@@ -128,6 +128,7 @@ extern "C" {
     INSTANCE_TURNOFF_RECLAIM
   } INSTANCE_TURNOFF_STATE;
   int32_t instance_init_begin(CSOUND *, INSDS *);
+  int32_t instance_reinit_begin(CSOUND *, INSDS *);
   INSTANCE_INIT_RESULT instance_init_finish(CSOUND *, INSDS *);
   void instance_native_callbacks_finished(CSOUND *, INSDS *);
   void instance_init_request_turnoff(CSOUND *, INSDS *);

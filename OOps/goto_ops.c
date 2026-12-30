@@ -115,11 +115,11 @@ int32_t reinit(CSOUND *csound, GOTO *p)
 
     /* Publish the reinit lifecycle before the request enters the queue. A
        concurrent turnoff is retained until the event thread finishes it. */
-    if (UNLIKELY(instance_init_begin(csound, p->h.insdshead) !=
+    if (UNLIKELY(instance_reinit_begin(csound, p->h.insdshead) !=
                  CSOUND_SUCCESS)) {
+      /* another opcode ends the note: it goes no further */
       p->h.insdshead->reinitflag = 0;
-      return csound->PerfError(csound, &p->h, "%s\n",
-                               Str("reinit: instance is being turned off"));
+      return NOTOK;
     }
     ATOMIC_SET(p->h.insdshead->init_done, 0);
     if (csound->oparms->numThreads > 1) {

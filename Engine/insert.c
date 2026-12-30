@@ -424,6 +424,18 @@ int32_t instance_init_begin(CSOUND *csound, INSDS *ip)
   return result;
 }
 
+/* For a reinit that the note asks for itself. With -j, another opcode may be
+   putting it in release: that has the instance lock from its claim until it is
+   through. A note that is still refused is being deactivated. */
+int32_t instance_reinit_begin(CSOUND *csound, INSDS *ip)
+{
+  int32_t result;
+  instance_list_lock(csound);
+  result = instance_init_begin(csound, ip);
+  instance_list_unlock(csound);
+  return result;
+}
+
 INSTANCE_INIT_RESULT instance_init_finish(CSOUND *csound, INSDS *ip)
 {
   int32_t depth;
@@ -3535,6 +3547,9 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
 
   if (mode == TURNOFF_CLAIM && !instance_is_on(ip))
     return;
+  /* The init thread may be linking a new note into either chain. The claim is
+     made under the lock too, for a reinit (instance_reinit_begin). */
+  instance_list_lock(csound);
   if (mode == TURNOFF_CLAIM)
     decision = instance_turnoff_claim(csound, ip, 1);
   else if (mode == TURNOFF_PENDING_RELEASE)
@@ -3543,12 +3558,13 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
     decision = TURNOFF_ALREADY_RELEASING;
   else
     decision = TURNOFF_DEACTIVATE;
-  if (decision == TURNOFF_NONE)
+  if (decision == TURNOFF_NONE) {
+    instance_list_unlock(csound);
     return;
+  }
   if (decision == TURNOFF_ALREADY_RELEASING) {
     /* Nothing to do, but its end may have come while this had the claim, and
        could not end it: it is tried again. */
-    instance_list_lock(csound);
     if (ip->prvact != NULL && ip->private_data != NULL &&
         !ip->private_data->end_linked)
       link_note_end_locked(csound, ip);
@@ -3558,8 +3574,6 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
     return;
   }
 
-  /* The init thread may be linking a new note into either chain. */
-  instance_list_lock(csound);
   chn = ip->m_chnbp;
   if (chn != NULL) {                    /* if this was a MIDI note */
     INSDS *prvip;
