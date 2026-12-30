@@ -588,6 +588,7 @@ void compile_tables_lock(CSOUND *csound, TABLES_HOLD *hold) {
   hold->state = hold_compile_jump(csound);
   hold->mutex = opcode_registry_mutex(csound);
   hold->call = api_call_of(csound);
+  hold->landing = init_landing_of(csound);
   if (hold->mutex != NULL)
     csoundLockMutex(hold->mutex);
   hold->outer = tables_hold;
@@ -601,11 +602,13 @@ void compile_tables_unlock(TABLES_HOLD *hold) {
   release_compile_jump(hold->csound, hold->state);
 }
 
-void compile_tables_unwind(CSOUND *csound, const void *call) {
+void compile_tables_unwind(CSOUND *csound, const void *call,
+                           const void *landing) {
   /* a WASI worker's compile takes its jumps itself */
   const void *compile = compile_jump_of(csound);
   while (tables_hold != NULL && tables_hold->csound == csound &&
          (call == NULL || tables_hold->call == call) &&
+         (landing == NULL || tables_hold->landing == landing) &&
          (compile == NULL || tables_hold->compile == compile))
     compile_tables_unlock(tables_hold);
 }

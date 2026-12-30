@@ -82,20 +82,24 @@ static inline void *opcode_registry_mutex(CSOUND *csound) {
    between. In plain mode it is the one a performance holds for each block, so
    a compile that asks for it waits long: only a few times in each, please.
    An allocation may fail under it. The jump then gives back each hold taken
-   since the call that it lands in began, and leaves those of the callers. */
+   since the call or the init pass that it lands in began, and leaves those of
+   the callers. */
 typedef struct tables_hold {
   CSOUND *csound;
   void *mutex;
   const void *call;            /* the innermost API_CALL when this was taken */
   const void *compile;         /* the WASI worker's jump context then */
+  const void *landing;         /* the innermost init pass's then */
   struct tables_hold *outer;
   int32_t state;
   int32_t first;               /* held for a whole first compile */
 } TABLES_HOLD;
 void compile_tables_lock(CSOUND *csound, TABLES_HOLD *hold);
 void compile_tables_unlock(TABLES_HOLD *hold);
-/* For the jump: call is the one it lands in, or NULL for exitjmp. */
-void compile_tables_unwind(CSOUND *csound, const void *call);
+/* For the jump: call is the one it lands in, or NULL for exitjmp, and landing
+   that of the init pass that takes it first, or NULL. */
+void compile_tables_unwind(CSOUND *csound, const void *call,
+                           const void *landing);
 
 /* The first compile builds the engine's own state in place. Until it is done,
    each call that parses or compiles runs alone, with the registry mutex: no

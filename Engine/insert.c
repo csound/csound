@@ -1597,6 +1597,13 @@ void init_landing_pop(const INIT_LANDING *landing)
   init_landing = landing->outer;
 }
 
+/* The one that takes this instance's next jump on this thread, if any. */
+const INIT_LANDING *init_landing_of(const CSOUND *csound)
+{
+  return init_landing != NULL && init_landing->csound == csound ?
+    init_landing : NULL;
+}
+
 /* In the API call that runs the pass, or for good, on the init thread. */
 int32_t init_jump_pending(const CSOUND *csound)
 {

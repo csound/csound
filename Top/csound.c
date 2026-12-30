@@ -1179,7 +1179,7 @@ void csoundLongJmp(CSOUND *csound, int32_t retval) {
   set_output_wait(csound, 0);
   score_read_unwind(csound);
   live_tables_unwind(csound);
-  compile_tables_unwind(csound, api_call_of(csound));
+  compile_tables_unwind(csound, api_call_of(csound), init_landing_of(csound));
 #ifdef CSOUND_WASI_REALTIME
   CSOUND_WASI_COMPILE_JUMP *compile = csoundWasiCompileJumpContext(csound);
   if (compile != NULL && compile->enabled) {
@@ -1239,7 +1239,7 @@ static void jump_to_landing(CSOUND *csound, int32_t n) {
 
 void jump_on(CSOUND *csound, int32_t n) {
   API_CALL *call = api_call_of(csound);
-  compile_tables_unwind(csound, call);
+  compile_tables_unwind(csound, call, NULL);
   if (call != NULL)
     api_call_jump(call, n);
   opcode_execution_unwind(csound);
