@@ -1785,22 +1785,22 @@ static void ensure_instrtxtp_capacity(CSOUND *csound, ENGINE_STATE *state,
   resize_instrtxtp(csound, state, maxinsno, state->maxopcno);
 }
 
+/* Once no number is left to an old definition, its notes count as the new
+   one's, and leave its count when they end. A UDO counts its own. */
 static void set_definition(CSOUND *csound, ENGINE_STATE *state, int32_t insno,
                            INSTRTXT *definition) {
+  INSTRTXT *old = state->instrtxtp[insno];
+  int32_t leaves = old != NULL && old != definition && old->opcode_info == NULL;
+  for (int32_t i = 0; leaves && i <= state->maxinsno; i++)
+    leaves = i == insno || state->instrtxtp[i] != old;
   instance_list_lock(csound);
-  state->instrtxtp[insno] = definition;
-  instance_list_unlock(csound);
-}
-
-/* The notes of the old definition count as the new one's from here on, and
-   leave its count when they end. */
-static void replace_definition(CSOUND *csound, ENGINE_STATE *state,
-                               int32_t insno, INSTRTXT *definition) {
-  INSTRTXT *old;
-  instance_list_lock(csound);
-  old = state->instrtxtp[insno];
-  definition->active = PERF_ATOMIC_GET(old->active);
-  definition->pending_release = PERF_ATOMIC_GET(old->pending_release);
+  if (leaves) {
+    PERF_ATOMIC_ADD(definition->active, PERF_ATOMIC_GET(old->active));
+    PERF_ATOMIC_ADD(definition->pending_release,
+                    PERF_ATOMIC_GET(old->pending_release));
+    PERF_ATOMIC_SET(old->active, 0);
+    PERF_ATOMIC_SET(old->pending_release, 0);
+  }
   state->instrtxtp[insno] = definition;
   instance_list_unlock(csound);
 }
@@ -1881,13 +1881,12 @@ static int32_t named_instr_alloc(CSOUND *csound, char *s, INSTRTXT *ip,
             // so fill this with the new instrument pointer
             set_definition(csound, engineState, i, ip);
             duplicated = 1;
-            break;
           }
         }
         if (!duplicated) {
           INSTRTXT *old = engineState->instrtxtp[oldNo];
           INSDS *active = old->instance;
-          replace_definition(csound, engineState, oldNo, ip);
+          set_definition(csound, engineState, oldNo, ip);
           while (active != NULL) {
             if (!instance_is_reclaimable(csound, active)) {
               add_to_deadpool(csound, old);
@@ -2072,7 +2071,7 @@ static void insert_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,
       free_instrtxt(csound, for_deletion);
     }
     else {
-      int32_t i;
+      int32_t i, duplicated = 0;
       instrtxt->isNew = 1;
       /* redefinition of a previous compilation */
       if(csoundGetDebug(csound) & DEBUG_COMPILER)
@@ -2092,9 +2091,11 @@ static void insert_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,
           csound->Message(csound, "duplicate %d %d\n", i, instrNum);
           // so fill this with the new instrument pointer
           set_definition(csound, engineState, i, instrtxt);
-          goto end;
+          duplicated = 1;
         }
       }
+      if (duplicated)
+        goto end;
       INSDS *active = engineState->instrtxtp[instrNum]->instance;
       while (active != NULL && instrNum != 0) {
         if (!instance_is_reclaimable(csound, active)) {
@@ -2114,10 +2115,7 @@ static void insert_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,
     }
   }
  end:
-  if (engineState->instrtxtp[instrNum] != NULL)
-    replace_definition(csound, engineState, instrNum, instrtxt);
-  else
-    set_definition(csound, engineState, instrNum, instrtxt);
+  set_definition(csound, engineState, instrNum, instrtxt);
   if (retired != NULL)
     free_instrtxt(csound, retired);
   if(csound->GetDebug(csound) & DEBUG_COMPILER)
