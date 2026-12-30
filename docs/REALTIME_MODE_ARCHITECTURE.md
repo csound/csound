@@ -258,10 +258,11 @@ refuses the whole compile, with an error, if a global it declares is live with
 another type, or if it declares an array with other dimensions than the live one.
 
 Redefining a UDO can give it performance code that it lacked when its callers
-were compiled. A merge then marks those callers, and `csound->udoPerfRaises`
+were compiled. A merge then marks those callers, and `csound->udoPerfChanges`
 tells a reused note to link its performance chain again. A getter that read an
 element of a string array for the call at init only follows it in performance
-from then on. A note that is playing keeps the chain it has until it ends.
+from then on. A note that is playing keeps the chain it has until it ends, also
+when an event continues it.
 
 The init worker takes `init_pass_threadlock` before `alloc_spinlock` where
 both are needed. It releases the allocation lock around user init code,

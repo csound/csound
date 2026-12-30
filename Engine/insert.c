@@ -214,7 +214,7 @@ struct insds_private {
   INSDS *next_live;
   INSDS **prev_live;  /* link pointing here, including the definition's head */
   uint64_t allocation_order;
-  long udo_perf_raises;  /* csound->udoPerfRaises when nxtp was linked */
+  long udo_perf_changes;  /* csound->udoPerfChanges when nxtp was linked */
   int32_t end_linked;    /* in the csound->frstoff chain */
   int32_t ready;         /* renders again once a turnoff leaves it on */
 };
@@ -662,7 +662,7 @@ static void link_perf_chain(CSOUND *csound, INSDS *ip)
     tp->varPool->varCount * CS_FLOAT_ALIGN(CS_VAR_TYPE_OFFSET);
   OPDS *last = (OPDS *) ip;
 
-  ip->private_data->udo_perf_raises = ATOMIC_GET(csound->udoPerfRaises);
+  ip->private_data->udo_perf_changes = ATOMIC_GET(csound->udoPerfChanges);
   while ((optxt = optxt->nxtop) != NULL) {
     const OENTRY *ep = optxt->t.oentry;
     OPDS *opds = (OPDS *) next;
@@ -685,10 +685,17 @@ static void link_perf_chain(CSOUND *csound, INSDS *ip)
   last->nxtp = NULL;
 }
 
+/* Whether no UDO's rate has changed since the instance was linked. */
+int32_t perf_chain_is_current(CSOUND *csound, const INSDS *ip)
+{
+  return ip->private_data == NULL ||
+    ip->private_data->udo_perf_changes == ATOMIC_GET(csound->udoPerfChanges);
+}
+
 /* For an instance that starts again and does not perform now. */
 static void relink_perf_chain(CSOUND *csound, INSDS *ip)
 {
-  if (ip->private_data->udo_perf_raises != ATOMIC_GET(csound->udoPerfRaises))
+  if (!perf_chain_is_current(csound, ip))
     link_perf_chain(csound, ip);
 }
 
@@ -1616,7 +1623,7 @@ int32_t init_jump_pending(const CSOUND *csound)
 void init_pass_unwind(CSOUND *csound, int32_t n)
 {
   INIT_LANDING *landing = init_landing;
-  if (landing != NULL && landing->csound == csound) {
+  if (init_landing_of(csound) != NULL) {
     API_CALL *call = pass_call_of(csound);
     if (call != NULL) {
       if (call->jumped == 0)                    /* the first is the call's */

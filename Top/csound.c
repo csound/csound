@@ -1137,7 +1137,7 @@ static const CSOUND cenviron_ = {
     .provisionalInstrs = NULL,
     .openCompiles = 0,
     .unownedStructs = 0,
-    .udoPerfRaises = 0,
+    .udoPerfChanges = 0,
     .firstCompileDone = 0,
 
 };

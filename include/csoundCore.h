@@ -2271,7 +2271,7 @@ struct CSOUND_ {
 #endif
   volatile long openCompiles;                                /* parses and compiles running now */
   volatile long unownedStructs;                              /* struct types to drop once none runs */
-  volatile long udoPerfRaises;                               /* init-only UDOs given a performance pass */
+  volatile long udoPerfChanges;                              /* UDOs that got or lost a performance pass */
   volatile long firstCompileDone;                            /* later ones may overlap */
   /*struct CSOUND_ **self;*/
   /**@}*/

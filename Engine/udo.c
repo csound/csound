@@ -407,11 +407,20 @@ static int32_t udo_has_rate_converter(const UOPCODE *opcode)
   return opcode->cvt_in != NULL || opcode->cvt_out != NULL;
 }
 
-static int32_t udo_call_is_init_only(const UOPCODE *opcode)
+/* The entry says so, unless a redefinition took the performance pass away while
+   a note that performs the call is held: that one keeps its chain. */
+static int32_t udo_call_is_init_only(CSOUND *csound, const UOPCODE *opcode,
+                                     const INSDS *parent)
 {
-  return opcode != NULL && opcode->h.optext != NULL &&
-         opcode->h.optext->t.oentry != NULL &&
-         entry_perf(opcode->h.optext->t.oentry) == NULL;
+  const OPDS *op = NULL;
+
+  if (opcode == NULL || opcode->h.optext == NULL ||
+      opcode->h.optext->t.oentry == NULL ||
+      entry_perf(opcode->h.optext->t.oentry) != NULL)
+    return 0;
+  if (!perf_chain_is_current(csound, parent))
+    for (op = parent->nxtp; op != NULL && op != &opcode->h; op = op->nxtp);
+  return op == NULL;
 }
 
 static int32_t insds_owns_deactivation_head(const INSDS *instance)
@@ -433,7 +442,8 @@ static int32_t insds_has_deferred_lifecycle_work(const INSDS *instance)
          instance->subins_deact != NULL;
 }
 
-static int32_t udo_frame_can_be_recycled(const UOPCODE *opcode,
+static int32_t udo_frame_can_be_recycled(CSOUND *csound,
+                                         const UOPCODE *opcode,
                                          const INSDS *parent,
                                          const INSDS *child)
 {
@@ -449,7 +459,8 @@ static int32_t udo_frame_can_be_recycled(const UOPCODE *opcode,
      Opcode AUXCH allocations remain attached to the inactive INSDS for reuse;
      unlike deferred lifecycle work, they do not depend on local variable
      ownership and therefore do not block recycling. */
-  return parent != NULL && child != NULL && udo_call_is_init_only(opcode) &&
+  return parent != NULL && child != NULL &&
+         udo_call_is_init_only(csound, opcode, parent) &&
          !insds_has_deferred_lifecycle_work(child) &&
          !udo_has_rate_converter(opcode);
 }
@@ -476,7 +487,7 @@ void recycle_init_only_udo_instances(CSOUND *csound, INSDS *parent)
     }
     opcode = (UOPCODE *)parent->opcod_deact;
     child = opcode->ip;
-    if (!udo_frame_can_be_recycled(opcode, parent, child)) {
+    if (!udo_frame_can_be_recycled(csound, opcode, parent, child)) {
 #if CSOUND_SPINLOCK_AVAILABLE
       if (csound->realtime_locks_initialized)
         csoundSpinUnLock(&csound->alloc_spinlock);
@@ -2215,7 +2226,7 @@ void set_udo_perf(CSOUND *csound, OENTRY *entry, SUBR perf) {
   entry->perf = perf;
 #endif
   if (old == NULL)
-    ATOMIC_INCR(csound->udoPerfRaises);
+    ATOMIC_INCR(csound->udoPerfChanges);
 }
 
 /* Registrations are in parse order. Only the bodies in this merge supersede
@@ -2240,8 +2251,12 @@ void csound_publish_latest_udos(CSOUND *csound, const INSTRTXT *body) {
 #else
       cur->latest = head;
 #endif
-      if (cur->ip != NULL && (newer || entry_perf(head->oentry) != NULL))
+      if (cur->ip != NULL && (newer || entry_perf(head->oentry) != NULL)) {
+        /* notes that play go on performing the call */
+        if (entry_perf(head->oentry) == NULL && entry_perf(cur->oentry) != NULL)
+          ATOMIC_INCR(csound->udoPerfChanges);
         set_udo_perf(csound, cur->oentry, entry_perf(head->oentry));
+      }
     }
   }
 }

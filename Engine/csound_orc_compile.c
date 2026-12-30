@@ -2420,7 +2420,7 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   int32_t i, end = engineState->maxinsno;
   ENGINE_STATE *current_state = &csound->engineState;
   INSTRTXT *current;
-  long raises;
+  long changes;
   int32_t tables = live_tables_lock(csound);
   cs_hash_table_merge(csound, current_state->constantsPool,
                       engineState->constantsPool);
@@ -2469,7 +2469,7 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   }
 
   {
-    raises = ATOMIC_GET(csound->udoPerfRaises);
+    changes = ATOMIC_GET(csound->udoPerfChanges);
     /* again: a UDO that these call may have been redefined by a merge since */
     UDO_RATES *rates = &((LATER_COMPILE *)engineState)->udoRates;
     classify_udo_rates(csound, engineState, rates);
@@ -2485,7 +2485,7 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   csound_publish_latest_udos(csound, engineState->instxtanchor.nxtinstxt);
   end = current_state->maxinsno;
   end = end < current_state->maxopcno ? current_state->maxopcno : end;
-  if (ATOMIC_GET(csound->udoPerfRaises) != raises) {
+  if (ATOMIC_GET(csound->udoPerfChanges) != changes) {
     raise_udo_callers(csound);
     for (i = 0; i <= end; i++) {
       if (current_state->instrtxtp[i] != NULL)
