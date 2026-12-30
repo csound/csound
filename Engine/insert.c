@@ -2495,17 +2495,15 @@ static void schedule_note_end(CSOUND *csound, INSDS *ip, int32_t tie)
   }
 }
 
-/* Begins an init of a held note. From then on a turnoff waits for its end. */
+/* Begins an init of a held note. From then on a turnoff waits for its end. The
+   lock keeps one from taking a note that is over for one in its init. */
 static int32_t hold_instance(CSOUND *csound, INSDS *ip)
 {
   int32_t held;
-  if (instance_init_begin(csound, ip) != CSOUND_SUCCESS)
-    return 0;
   instance_list_lock(csound);
-  held = ATOMIC_GET8(ip->actflg) && ip->offtim < 0.0;
+  held = ATOMIC_GET8(ip->actflg) && ip->offtim < 0.0 &&
+    instance_init_begin(csound, ip) == CSOUND_SUCCESS;
   instance_list_unlock(csound);
-  if (!held)
-    (void)instance_init_finish(csound, ip);
   return held;
 }
 
