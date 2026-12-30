@@ -127,6 +127,34 @@ TEST_F(NoteChainTests, QueuedKillAppliesBothFiltersAfterGap)
     expectChain({finite, gap, other});
 }
 
+class QueuedKillTests : public NoteChainTests,
+                        public ::testing::WithParamInterface<cs_float> {};
+
+TEST_P(QueuedKillTests, IgnoresReusedSlotAcrossGap)
+{
+    auto *first = note(FL(1.25));
+    auto *gap = note(2);
+    auto *last = note(FL(1.75), 1);
+    ASSERT_NE(first, nullptr);
+    ASSERT_EQ(csoundKillInstance(csound, 1, nullptr, 0, 0, 1), CSOUND_SUCCESS);
+
+    // Reuse the slot before the queue drains, with either the same or a new p1.
+    xturnoff_now(csound, first);
+    auto *replacement = note(GetParam());
+    ASSERT_EQ(replacement, first);
+    expectChain({replacement, gap, last});
+    ASSERT_EQ(csoundPerformKsmps(csound), CSOUND_SUCCESS);
+    expectChain({replacement, gap, last});
+
+    // A fresh request must still reach both voices across the gap.
+    ASSERT_EQ(csoundKillInstance(csound, 1, nullptr, 0, 0, 1), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundPerformKsmps(csound), CSOUND_SUCCESS);
+    expectChain({gap});
+}
+
+INSTANTIATE_TEST_SUITE_P(SameOrDifferentP1, QueuedKillTests,
+                         ::testing::Values(FL(1.25), FL(1.50)));
+
 TEST_F(NoteChainTests, ReusedSlotGetsANewAgeEvenWithinOneControlPeriod)
 {
     auto *slot = note(1);

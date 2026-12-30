@@ -2204,14 +2204,19 @@ void link_active_after(CSOUND *csound, INSDS *ip, INSDS *previous)
   previous->nxtact = ip;
 }
 
+uint64_t instance_activation_order(const INSDS *ip)
+{
+  return ip->private_data->activation_order;
+}
+
 /* The active chain can be reordered by splice, play and fractional p1.
    Mode 1 selects the oldest eligible activation, mode 2 the newest. */
 static INSDS *select_by_age(INSDS *selected, INSDS *candidate, int32_t mode)
 {
   if (selected == NULL)
     return candidate;
-  uint64_t order = candidate->private_data->activation_order;
-  uint64_t current = selected->private_data->activation_order;
+  uint64_t order = instance_activation_order(candidate);
+  uint64_t current = instance_activation_order(selected);
   if (mode == 1 ? order < current : order > current)
     return candidate;
   return selected;

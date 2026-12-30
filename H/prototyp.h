@@ -100,6 +100,7 @@ extern "C" {
   void  xturnoff_now(CSOUND *, INSDS *);
   void xturnoff_instance(CSOUND *, cs_float, int32_t, INSDS *, int32_t, int32_t);
   void link_active_after(CSOUND *, INSDS *ip, INSDS *previous);
+  uint64_t instance_activation_order(const INSDS *ip);
   void  deinit_pass(CSOUND *, INSDS *);
   int32_t reinit_pass(CSOUND *, INSDS *, OPDS *);
   INSDS *instance(CSOUND *, int32_t);
