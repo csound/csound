@@ -230,6 +230,10 @@ removes reach later parses when it is over. What they share has two locks:
   name either, since a compile beside a busy performance would then wait for
   most of a second.
 
+The first compile is the exception. It builds the engine's own state in place,
+so until it is done each parse and compile runs alone, under that mutex
+(`first_compile_begin()`). No performance runs yet that could wait for it.
+
 Running out of memory jumps out of a parse or a compile. Each
 `compile_tables_lock()` therefore gets a `TABLES_HOLD` from its caller's stack,
 and `csoundLongJmp()` releases the holds taken since the call it lands in
@@ -296,6 +300,9 @@ An event can continue a held note (a tie). Its init must not run while a block
 still renders that note. The init worker takes the note out of performance,
 lets go of its locks, and waits for the block to end. The note then starts anew
 instead if it is being turned off by now.
+
+A queued reinit clears `actflg`, but the note is not over. A turnoff or the
+note's end in the meantime is kept in `turnoff_pending` until the reinit ends.
 
 ### Message output
 
