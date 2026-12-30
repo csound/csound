@@ -4124,7 +4124,11 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
   if (UNLIKELY(nxtopds > opdslim))
     csoundDie(csound, Str("inconsistent opds total\n"));
 #ifdef USE_JIT
+  /* This can discard code of the instrument, which another thread could be
+     checking for an instance of its own. */
+  inactive_instance_lock(csound);
   jit_instr_check(ip);
+  inactive_instance_unlock(csound);
 #endif
 
   if (link) {

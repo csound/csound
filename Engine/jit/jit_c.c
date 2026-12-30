@@ -32,20 +32,30 @@ typedef struct {
 } TEXT_BUFFER;
 
 static void put(TEXT_BUFFER *out, const char *format, ...) {
-  char line[256];
   va_list args;
   va_start(args, format);
-  int32_t length = vsnprintf(line, sizeof(line), format, args);
+  int32_t length = vsnprintf(NULL, 0, format, args);
   va_end(args);
-  if (out->length + (size_t)length + 1 > out->space) {
-    out->space = 2 * out->space + sizeof(line);
+  if (length < 0)
+    return;
+  const size_t space = (size_t)length + 1;
+  if (out->length + space > out->space) {
+    out->space = 2 * out->space + space;
     out->data = out->csound->ReAlloc(out->csound, out->data, out->space);
   }
-  memcpy(out->data + out->length, line, (size_t)length + 1);
+  va_start(args, format);
+  vsnprintf(out->data + out->length, space, format, args);
+  va_end(args);
   out->length += (size_t)length;
 }
 
 typedef struct { char text[64]; } OPERAND;
+
+/* Where the frame has a base */
+static int32_t base_slot(int32_t number) {
+  return (int32_t)(offsetof(JIT_FRAME, bases) +
+                   sizeof(char *) * (size_t)number);
+}
 
 /* The address of a variable. */
 static OPERAND address(const JIR *ir, int32_t index) {
@@ -53,8 +63,7 @@ static OPERAND address(const JIR *ir, int32_t index) {
   OPERAND result;
   if (v->base > 0)
     snprintf(result.text, sizeof(result.text), "PTR(f, %d) + %d",
-             (int)offsetof(JIT_FRAME, bases) + 8 * (int)v->base,
-             (int)v->offset);
+             (int)base_slot(v->base), (int)v->offset);
   else
     snprintf(result.text, sizeof(result.text),
              v->slot >= 0 ? "PTR(l, %d)" : "l + %d",
@@ -88,16 +97,16 @@ static OPERAND body_base(int32_t base) {
   OPERAND result;
   if (base > 0)
     snprintf(result.text, sizeof(result.text), "PTR(f, %d)",
-             (int)offsetof(JIT_FRAME, bases) + 8 * (int)base);
+             (int)base_slot(base));
   else
     snprintf(result.text, sizeof(result.text), "l");
   return result;
 }
 
-/* A call of one of the functions for inlined bodies */
-static OPERAND body_function(uintptr_t function) {
+/* One of the functions for inlined bodies, whose type has this name in C */
+static OPERAND body_function(const char *type, uintptr_t function) {
   OPERAND result;
-  snprintf(result.text, sizeof(result.text), "((BODY)%lluu)",
+  snprintf(result.text, sizeof(result.text), "((%s)%lluu)", type,
            (unsigned long long)function);
   return result;
 }
@@ -180,7 +189,7 @@ static void put_opcode(TEXT_BUFFER *out, const JIR *ir, const JIR_INSTR *in) {
   }
   if (in->base > 0) {
     put(out, "        if ((error = %s(f, %d, %d))) goto failed;\n",
-        body_function((uintptr_t)jit_fall_back).text, (int)in->base,
+        body_function("FALL_BACK", (uintptr_t)jit_fall_back).text, (int)in->base,
         (int)in->arg);
   } else {
     put(out, "        PTR(ip, %d) = op;\n", INSTANCE_FIELD(pds));
@@ -254,7 +263,9 @@ char *jit_c_emit(CSOUND *csound, const JIR *ir) {
             "typedef %s real;\n",
       sizeof(cs_float) == sizeof(cs_double) ? "double" : "float");
   put(&out, "typedef int32_t (*CALL)(char *, char *);\n"
-            "typedef int32_t (*BODY)(char *, int64_t, int64_t);\n");
+            "typedef void (*ENTER)(char *, int64_t);\n"
+            "typedef int32_t (*LEAVE)(char *, int64_t);\n"
+            "typedef int32_t (*FALL_BACK)(char *, int64_t, int64_t);\n");
   put(&out, "#define REAL(p, o) (*(real *)((p) + (o)))\n"
             "#define INT(p, o) (*(int32_t *)((p) + (o)))\n"
             "#define COUNT(p, o) (*(uint64_t *)((p) + (o)))\n"
@@ -363,12 +374,12 @@ char *jit_c_emit(CSOUND *csound, const JIR *ir) {
       put_call(&out, ir, in);
       break;
     case JIR_ENTER:
-      put(&out, "    %s(f, %d, 0);\n",
-          body_function((uintptr_t)jit_enter).text, (int)in->arg);
+      put(&out, "    %s(f, %d);\n",
+          body_function("ENTER", (uintptr_t)jit_enter).text, (int)in->arg);
       break;
     case JIR_LEAVE:
-      put(&out, "    if (%s(f, %d, 0)) goto resume;\n",
-          body_function((uintptr_t)jit_leave).text, (int)in->arg);
+      put(&out, "    if (%s(f, %d)) goto resume;\n",
+          body_function("LEAVE", (uintptr_t)jit_leave).text, (int)in->arg);
       break;
     case JIR_ARRAY_GET:
     case JIR_ARRAY_SET:

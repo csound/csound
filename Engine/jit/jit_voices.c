@@ -418,14 +418,14 @@ void jit_voices_plan(CSOUND *csound, JIT_TEMPLATE *jit) {
     if (done && all.size > 0)
       jit->stepMemory =
           jit_code_alloc(csound, &all, &jit->stepMemorySize);
-    for (int32_t i = 0; i < step; i++)
+    if (!done || (all.size > 0 && jit->stepMemory == NULL))
+      jit_voices_free(csound, jit);
+    for (int32_t i = 0; i < jit->stepCount; i++)
       if (jit->steps[i].code.fn != NULL)
         jit->steps[i].code.fn = (JIT_FN)(
             (uint8_t *)jit->stepMemory +
             ((uintptr_t)jit->steps[i].code.fn - 1));
-    if (!done || (all.size > 0 && jit->stepMemory == NULL))
-      jit_voices_free(csound, jit);
-    else if (csoundGetDebug(csound) & DEBUG_OPTIMIZER)
+    if (jit->stepCount > 0 && (csoundGetDebug(csound) & DEBUG_OPTIMIZER))
       csound->Message(csound, "JIT notes run %d of %d opcodes, "
                       "with %d calls, together\n", (int)last, (int)count,
                       (int)joins);

@@ -1192,7 +1192,8 @@ static int32_t lower_call(CSOUND *csound, JIR *ir, const TEXT *op,
     int32_t label = find_label(ir->instr, arg->argPtr);
     if (label < 0)
       return jit_ir_reject(ir, "%s has no label", op->oentry->opname);
-    emit(csound, ir, JIR_MAY_JUMP, JIR_BLOCK, -1, -1, -1, label);
+    emit(csound, ir, JIR_MAY_JUMP, JIR_BLOCK, -1, -1, -1,
+         ir->firstLabel + label);
   }
   return 1;
 }
@@ -1643,7 +1644,6 @@ static int32_t lower_udo(CSOUND *csound, JIR *ir, const TEXT *op,
       copiesInputs |= is_passed(out, outputs, in[i].value);
     const int32_t base =
         add_base(csound, ir, JIT_BASE_CALL, ir->base, stateOffset);
-    ir->bases[base].body = info->ip;
     ir->bases[base].serial = info->ip->jit->serial;
     ir->bases[base].byReference = byReference;
     ir->bases[base].copiesInputs = copiesInputs;

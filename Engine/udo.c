@@ -3075,7 +3075,8 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
         /* The interpreter finishes the sample, and the block with it: an
            opcode that jumped is likely to jump at the next sample too. */
         jit = NULL;
-        opstart = status == JIT_RESUME && p->ip != NULL ?
+        opstart = status == JIT_RESUME && p->ip != NULL &&
+                  this_instr->pds != NULL ?
           this_instr->pds->nxtp : NULL;
         goto run_chain;
       }

@@ -115,8 +115,7 @@ typedef struct {
   JIT_BASE_KIND kind;
   int32_t from, offset; /* offset bytes from an earlier base, or from lclbas */
   /* For a call: */
-  const INSTRTXT *body;
-  uint64_t serial;     /* of the code of that body */
+  uint64_t serial;     /* of the code of its body */
   int32_t byReference; /* how the UDO must be called */
   int32_t copiesInputs; /* and a by-reference call must copy some, or none */
   int32_t counter;     /* what counts the runs, or -1 if each run of the code
