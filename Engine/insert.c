@@ -192,11 +192,11 @@ static int32_t instance_has_perf_refs(const CSOUND *csound, const INSDS *ip)
   return (retired & 1L) && retired == current;
 }
 
-/* The allocation, reuse and live lists share the instance lock. The live
-   links are independent of performance order and of the retired successor
-   a render callback may still be following. */
+/* Under the instance lock a pooled note belongs to at most one of the
+   live and reuse lists. Both use nxtinactive so a held-note search can
+   step directly to the next voice without loading its private data.
+   nxtact remains available to render callbacks after retirement. */
 struct insds_private {
-  INSDS *next_live;
   INSDS **prev_live;  /* link pointing here, including the definition's head */
   uint64_t allocation_order;
   uint64_t activation_order;
@@ -259,10 +259,10 @@ void link_live_instance(CSOUND *csound, INSDS *ip)
   INSDS **head = &((COMPILED_INSTR *)ip->instr)->live_instances;
 
   instance_list_lock(csound);
-  node->next_live = *head;
+  ip->nxtinactive = *head;
   node->prev_live = head;
   if (*head != NULL)
-    (*head)->private_data->prev_live = &node->next_live;
+    (*head)->private_data->prev_live = &ip->nxtinactive;
   *head = ip;
   instance_list_unlock(csound);
 }
@@ -272,10 +272,10 @@ static void unlink_live_instance_locked(INSDS *ip)
   struct insds_private *node = ip->private_data;
   if (node->prev_live == NULL)
     return;
-  *node->prev_live = node->next_live;
-  if (node->next_live != NULL)
-    node->next_live->private_data->prev_live = node->prev_live;
-  node->next_live = NULL;
+  *node->prev_live = ip->nxtinactive;
+  if (ip->nxtinactive != NULL)
+    ip->nxtinactive->private_data->prev_live = node->prev_live;
+  ip->nxtinactive = NULL;
   node->prev_live = NULL;
 }
 
@@ -298,7 +298,7 @@ INSDS *find_held_instance(CSOUND *csound, const INSTRTXT *tp, int32_t insno,
   else
     instance_list_lock(csound);
   for (ip = ((const COMPILED_INSTR *)tp)->live_instances; ip != NULL;
-       ip = ip->private_data->next_live) {
+       ip = ip->nxtinactive) {
     if (ip->offtim < 0.0 && ip->p1.value == p1 &&
         (insno == 0 || ip->insno == insno)) {
       /* A queued reinit temporarily clears actflg. */

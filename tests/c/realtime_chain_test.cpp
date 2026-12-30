@@ -178,6 +178,31 @@ TEST_F(NoteChainTests, MaxallocSkipsPlayButExplicitKillCanStopIt)
     EXPECT_EQ(tp->active, 0);
 }
 
+TEST_F(NoteChainTests, LiveAndReuseListsStaySeparateAcrossMiddleRemoval)
+{
+    auto *tp = csound->engineState.instrtxtp[1];
+    auto *def = reinterpret_cast<COMPILED_INSTR *>(tp);
+    auto *oldest = note(FL(1.25), 0, -1);
+    auto *middle = note(FL(1.5), 0, -1);
+    auto *newest = note(FL(1.75), 0, -1);
+    xturnoff_now(csound, middle);
+    ASSERT_EQ(tp->act_instance, middle);
+    EXPECT_EQ(middle->nxtinactive, nullptr);
+    EXPECT_EQ(find_held_instance(csound, tp, 1, FL(1.25), nullptr), oldest);
+    EXPECT_EQ(find_held_instance(csound, tp, 1, FL(1.75), nullptr), newest);
+
+    xturnoff_now(csound, newest);
+    ASSERT_EQ(tp->act_instance, newest);
+    EXPECT_EQ(newest->nxtinactive, middle);
+    EXPECT_EQ(def->live_instances, oldest);
+    ASSERT_EQ(note(FL(1.875), 0, -1), newest);
+    EXPECT_EQ(tp->act_instance, middle);
+    EXPECT_EQ(find_held_instance(csound, tp, 1, FL(1.25), nullptr), oldest);
+    xturnoff_now(csound, oldest);
+    xturnoff_now(csound, newest);
+    EXPECT_EQ(def->live_instances, nullptr);
+}
+
 TEST_F(ActiveChainTests, HeldLookupKeepsAllocationOrderAcrossMidiReuse)
 {
     ASSERT_EQ(csoundCompileOrc(csound, "instr 1\nendin\n", 0), 0);

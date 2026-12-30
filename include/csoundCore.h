@@ -560,7 +560,8 @@ typedef struct {
     volatile int32_t async_ref_count;
     /* Private named storage. Use Create/QueryInstanceVariable to access it. */
     void *instance_variables;
-    /* Reuse list; never overwrite a retired active-chain successor. */
+    /* Engine-owned next link for the live or reuse list, never both.
+       A render callback may still need a retired note's nxtact. */
     struct insds * nxtinactive;
     /* Render interval in which this instance left the active chain. */
     volatile long retired_epoch;
