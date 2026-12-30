@@ -83,14 +83,33 @@ static void add_include_udo_dir(CSOUND *csound, CORFIL *xx)
 #endif
 }
 
+/* Install the definitions preceding 'end' with the registry locked. Another
+   parse may have defined a name since our snapshot, even if it was absent
+   then. Keep just one definition so #undef cannot reveal an older one. */
+static void install_macros(CSOUND *csound, MACRO *first, MACRO *end)
+{
+    if (first == end) return;
+    MACRO **link = &first;
+    while (*link != end) {
+      csound_pre_undef_macro_quiet(csound, &csound->orc_macros, (*link)->name);
+      link = &(*link)->next;
+    }
+    *link = csound->orc_macros;
+    csound->orc_macros = first;
+}
+
 /* The macros persist from one parse to the next, and other threads may be
    parsing: each works on a copy, and publishes what it changed. */
 static void inherit_macros(CSOUND *csound, PRE_PARM *qq)
 {
     MACRO **link = &qq->macros;
+    /* Invalid options can jump out of the preprocessor. Decode them before
+       taking the registry mutex, including any host message callbacks. */
+    MACRO *options = NULL;
+    csound_pre_init_cli_macros(csound, &options, csound->omacros, "--omacro");
     int32_t state = compile_tables_lock(csound);
     cs_init_math_constants_macros(csound);
-    cs_init_omacros(csound, csound->omacros);
+    install_macros(csound, options, NULL);
     for (const MACRO *mm = csound->orc_macros; mm != NULL; mm = mm->next) {
       size_t size = sizeof(MACRO) + (size_t)mm->margs * sizeof(char *);
       MACRO *copy = csound->Calloc(csound, size);
@@ -109,17 +128,11 @@ static void inherit_macros(CSOUND *csound, PRE_PARM *qq)
 
 static void publish_macros(CSOUND *csound, PRE_PARM *qq)
 {
-    MACRO **link = &qq->macros;
     CONS_CELL *cell;
     int32_t state = compile_tables_lock(csound);
     for (cell = qq->undefined; cell != NULL; cell = cell->next)
       csound_pre_undef_macro_quiet(csound, &csound->orc_macros, cell->value);
-    while (*link != qq->inherited)
-      link = &(*link)->next;
-    if (link != &qq->macros) {
-      *link = csound->orc_macros;
-      csound->orc_macros = qq->macros;
-    }
+    install_macros(csound, qq->macros, qq->inherited);
     compile_tables_unlock(csound, state);
     csound_pre_delete_macro_list(csound, &qq->inherited);
     qq->macros = NULL;

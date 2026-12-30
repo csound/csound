@@ -3992,6 +3992,44 @@ endin
     EXPECT_EQ(CSOUND_SUCCESS, error);
 }
 
+TEST_F(OrcCompileTests, InvalidMacroOptionReleasesRegistryMutex)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "--omacro:=1"));
+    EXPECT_NE(CSOUND_SUCCESS, csoundCompileOrc(csound, "instr 1\nendin\n"));
+    // The API mutex is recursive, so probe it from a different thread.
+    bool available = false;
+    std::thread([&] {
+        available = csoundLockMutexNoWait(csound->API_lock) == 0;
+        if (available)
+            csoundUnlockMutex(csound->API_lock);
+    }).join();
+    EXPECT_TRUE(available);
+}
+
+TEST_F(OrcCompileTests, OverlappingMacroDefinitionsHaveOneUndef)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -m7"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "#define TRIGGER #1#\n"));
+    // Start another parse after the outer parse copied the macros and
+    // before it publishes them. Neither snapshot contains SHARED.
+    bool nested = false;
+    csoundSetHostData(csound, &nested);
+    csoundSetMessageStringCallback(csound, [](CSOUND *cs, int32_t, const char *msg) {
+        auto &called = *static_cast<bool *>(csoundGetHostData(cs));
+        if (!called && strstr(msg, "TRIGGER")) {
+            called = true;
+            EXPECT_EQ(CSOUND_SUCCESS, csoundCompileOrc(cs, "#define SHARED #1#\n"));
+        }
+    });
+    EXPECT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound,
+        "#undef TRIGGER\n#define SHARED #2#\n"));
+    csoundSetMessageCallback(csound, nullptr);
+    csoundSetHostData(csound, nullptr);
+    ASSERT_TRUE(nested);
+    EXPECT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "#undef SHARED\n"));
+    EXPECT_NE(CSOUND_SUCCESS, csoundCompileOrc(csound, "giValue init $SHARED\n"));
+}
+
 TEST_F(OrcCompileTests, MacroArgumentOver98CharsExpands)
 {
     csoundSetOption(csound, "-n -d -m0");

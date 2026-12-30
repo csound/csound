@@ -82,7 +82,6 @@ typedef struct parse_parm_s {
 void    csound_pre_free_macro_args(CSOUND*, MACRO**, MACRO*, int32_t);
 int32_t *orc_error_count(void);
 void    cs_init_math_constants_macros(CSOUND*);
-void    cs_init_omacros(CSOUND*, NAMES*);
 
 uint64_t make_location(PRE_PARM *);
 extern uint8_t file_to_int(CSOUND*, const char*);

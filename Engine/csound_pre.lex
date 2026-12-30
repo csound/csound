@@ -1490,11 +1490,6 @@ void cs_init_math_constants_macros(CSOUND *csound)
     }
 }
 
-void cs_init_omacros(CSOUND *csound, NAMES *nn)
-{
-    csound_pre_init_cli_macros(csound, &csound->orc_macros, nn, "--omacro");
-}
-
 /* int csound_prewrap(void *yyscanner)  */
 /* {  */
 /*     return 1; */
