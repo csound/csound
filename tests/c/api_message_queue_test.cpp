@@ -582,36 +582,225 @@ TEST(PublicationTests, NotesTurnedOffAsTheyStartLeaveTheEndList)
 
 TEST(PublicationTests, HeldNotesStartAgainAsTheyAreTurnedOff)
 {
-    CSOUND *csound = csoundCreate(nullptr, nullptr);
+    for (const std::string release : {"0", "0.001"}) {
+        CSOUND *csound = csoundCreate(nullptr, nullptr);
+        ASSERT_NE(csound, nullptr);
+        csoundCreateMessageBuffer(csound, 0);
+        csoundSetOption(csound, "-n -m0 -d --realtime");
+        ASSERT_EQ(csoundCompileOrc(csound, (R"(
+            ksmps = 16
+            instr 1
+              xtratim )" + release + R"(
+              chnset chnget:i("started") + 1, "started"
+              ; an event may not go on with a note that is over
+              if active:i(1) < 1 then
+                chnset chnget:i("lost") + 1, "lost"
+              endif
+            endin
+            instr 2
+              turnoff2 1, 0, 1
+            endin
+        )").c_str(), 0), CSOUND_SUCCESS);
+        ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+        const auto deadline = std::chrono::steady_clock::now() + 20s;
+        const auto waiting = [&] {
+            return std::chrono::steady_clock::now() < deadline;
+        };
+        const auto channel = [&](const char *name) {
+            return static_cast<int>(csoundGetControlChannel(csound, name, nullptr));
+        };
+        csoundEventString(csound, "i2 0 -1", 0);
+        constexpr int notes = 6000;
+        for (int i = 0; i < notes; ++i) {
+            csoundEventString(csound, "i1 0 -1", 0);
+            do {
+                ASSERT_EQ(csoundPerformKsmps(csound), 0);
+            } while (channel("started") < i - 20 && waiting());
+        }
+        const INSTRTXT *tp = csound->engineState.instrtxtp[1];
+        while ((channel("started") < notes || tp->active > 0) && waiting())
+            ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        EXPECT_EQ(channel("started"), notes) << release;
+        EXPECT_EQ(channel("lost"), 0) << release;
+        EXPECT_EQ(tp->active, 0) << release;
+        EXPECT_EQ(tp->pending_release, 0) << release;
+        csoundDestroy(csound);
+    }
+}
+
+// An event that finds a held note waits for the block that renders it. In that
+// block, this lets the note be paused before instr 2 goes on.
+struct HeldNotePause {
+    bool enabled = false;
+    int calls = 0;
+    std::array<INSDS *, 2> notes{};
+    std::array<bool, 2> paused{};
+    int midiBytes = 0;
+
+    static int32_t openMidi(CSOUND *, void **data, const char *)
+    {
+        *data = nullptr;
+        return 0;
+    }
+    static int32_t readMidi(CSOUND *csound, void *, unsigned char *buffer, int32_t)
+    {
+        auto *self = static_cast<HeldNotePause *>(csoundGetHostData(csound));
+        const unsigned char keys[] = {0x90, 60, 100, 0x90, 64, 100};
+        const int count = self->midiBytes;
+        std::memcpy(buffer, keys, count);
+        self->midiBytes = 0;
+        return count;
+    }
+    static void pause(CSOUND *csound, const char *, void *value, const void *)
+    {
+        auto *self = static_cast<HeldNotePause *>(csoundGetHostData(csound));
+        *static_cast<cs_float *>(value) = 0;
+        if (!self->enabled || self->calls >= 2)
+            return;
+        const int call = self->calls++;
+        const INSDS *note = self->notes[call];
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (note != nullptr && ATOMIC_GET(note->init_done) &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(100us);
+        self->paused[call] = note != nullptr && !ATOMIC_GET(note->init_done);
+        *static_cast<cs_float *>(value) = call == 0;
+    }
+};
+
+TEST(PublicationTests, PausedNoteSoundsInItsRelease)
+{
+    HeldNotePause pause;
+    CSOUND *csound = csoundCreate(&pause, nullptr);
     ASSERT_NE(csound, nullptr);
     csoundCreateMessageBuffer(csound, 0);
-    csoundSetOption(csound, "-n -m0 -d --realtime");
+    csoundSetOption(csound, "-n -m0 -d --realtime -M0");
+    csoundSetHostMIDIIO(csound);
+    csoundSetExternalMidiInOpenCallback(csound, HeldNotePause::openMidi);
+    csoundSetExternalMidiReadCallback(csound, HeldNotePause::readMidi);
+    csoundSetInputChannelCallback(csound, HeldNotePause::pause);
     ASSERT_EQ(csoundCompileOrc(csound, R"(
-        ksmps = 16
+        ksmps = 48
+        kr = 1000
         instr 1
-          chnset chnget:i("started") + 1, "started"
+          xtratim 0.03
+          chnset chnget:k("released") + release(), "released"
         endin
         instr 2
-          turnoff2 1, 0, 0
+          kPaused invalue "pause"
+          if kPaused == 1 then
+            turnoff2 1, 1, 1
+          endif
         endin
     )", 0), CSOUND_SUCCESS);
     ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
-    const auto deadline = std::chrono::steady_clock::now() + 20s;
-    const auto started = [&] {
-        return static_cast<int>(csoundGetControlChannel(csound, "started", nullptr));
-    };
     csoundEventString(csound, "i2 0 -1", 0);
-    constexpr int notes = 6000;
-    for (int i = 0; i < notes; ++i) {
-        csoundEventString(csound, "i1 0 -1", 0);
-        do {
-            ASSERT_EQ(csoundPerformKsmps(csound), 0);
-        } while (started() < i - 20 &&
-                 std::chrono::steady_clock::now() < deadline);
-    }
-    while (started() < notes && std::chrono::steady_clock::now() < deadline)
+    pause.midiBytes = 6;
+    const INSTRTXT *tp = csound->engineState.instrtxtp[1];
+    const auto ready = [&] {
+        size_t found = 0;
+        for (INSDS *ip = tp->instance; ip != nullptr; ip = ip->nxtinstance)
+            if (found < 2 && ATOMIC_GET(ip->init_done))
+                pause.notes[found++] = ip;
+        return found == 2;
+    };
+    for (int i = 0; i < 2000 && !ready(); ++i) {
         ASSERT_EQ(csoundPerformKsmps(csound), 0);
-    EXPECT_EQ(started(), notes);
+        std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_TRUE(ready());
+    // the event is for the older one, and once that is over for the other one
+    pause.enabled = true;
+    csoundEventString(csound, "i1 0 0.01", 0);
+    for (int i = 0; i < 80; ++i) {
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        std::this_thread::sleep_for(500us);
+    }
+    EXPECT_EQ(pause.calls, 2);
+    EXPECT_TRUE(pause.paused[0]);
+    EXPECT_TRUE(pause.paused[1]);
+    EXPECT_GT(csoundGetControlChannel(csound, "released", nullptr), 35);
+    csoundDestroy(csound);
+}
+
+TEST(PublicationTests, FailedTieEndsThePerformanceOfItsNote)
+{
+    HeldNotePause pause;
+    CSOUND *csound = csoundCreate(&pause, nullptr);
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -m0 -d --realtime");
+    csoundSetInputChannelCallback(csound, HeldNotePause::pause);
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        ksmps = 48
+        kr = 1000
+        instr 1
+          if p4 == 2 then
+            event_i "i", "nosuch", 0, 1
+            chnset 1, "failed"
+          endif
+          chnset chnget:k("blocks") + 1, "blocks"
+        endin
+        instr 2
+          kPaused invalue "pause"
+        endin
+    )", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    csoundEventString(csound, "i2 0 -1\ni1 0 -1 1", 0);
+    const auto blocks = [&] {
+        return static_cast<int>(csoundGetControlChannel(csound, "blocks", nullptr));
+    };
+    for (int i = 0; i < 2000 && blocks() < 3; ++i) {
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_GE(blocks(), 3);
+    pause.notes[0] = csound->engineState.instrtxtp[1]->instance;
+    pause.enabled = true;
+    pause.calls = 0;
+    csoundEventString(csound, "i1 0 -1 2", 0);
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    EXPECT_TRUE(pause.paused[0]);
+    pause.enabled = false;
+    const auto perform = [&] {
+        for (int i = 0; i < 30; ++i) {
+            EXPECT_EQ(csoundPerformKsmps(csound), 0);
+            std::this_thread::sleep_for(500us);
+        }
+        return blocks();
+    };
+    const int before = perform();
+    EXPECT_EQ(perform(), before);
+    csoundDestroy(csound);
+}
+
+TEST(PublicationTests, EvaluatedCodeReturnsItsOwnValue)
+{
+    CSOUND *csound = csoundCreate(nullptr, nullptr);
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -m0 -d");
+    ASSERT_EQ(csoundCompileOrc(csound, "ksmps = 16\n", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    std::atomic<int> running{3}, wrong{0};
+    std::vector<std::thread> threads;
+    for (int thread = 0; thread < 3; ++thread)
+        threads.emplace_back([&, thread] {
+            for (int i = 0; i < 300; ++i) {
+                const int value = thread * 1000 + i;
+                const std::string code = "return " + std::to_string(value) + "\n";
+                if (csoundEvalCode(csound, code.c_str()) != value)
+                    ++wrong;
+            }
+            --running;
+        });
+    while (running > 0) {
+        EXPECT_EQ(csoundPerformKsmps(csound), 0);
+        std::this_thread::yield();
+    }
+    for (auto &thread : threads)
+        thread.join();
+    EXPECT_EQ(wrong, 0);
     csoundDestroy(csound);
 }
 
