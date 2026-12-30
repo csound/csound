@@ -239,11 +239,22 @@ must also release it.
 A parse that fails takes back the struct types it added, but another parse may
 have found one by then. A type belongs to the parses that define it. When the
 last of them fails, the type stays until no parse or compile is running
-(`csound->openCompiles`).
+(`csound->openCompiles`). The same holds for a compile that a merge refuses, so
+its struct types are committed only once the merge has accepted it.
+
+Any thread may walk the struct types with no lock. A definition builds its types
+in a private list and links them into the shared pool in one step, once their
+members are resolved. A type taken out of the pool keeps its name and its link
+until the engine is reset.
 
 Two compiles that were queued together cannot see each other's globals. A merge
 refuses the whole compile, with an error, if a global it declares is live with
-another type.
+another type, or if it declares an array with other dimensions than the live one.
+
+Redefining a UDO can give it performance code that it lacked when its callers
+were compiled. A merge then marks those callers, and `csound->udoPerfRaises`
+tells a reused note to link its performance chain again. A note that is playing
+keeps the chain it has until it ends.
 
 The init worker takes `init_pass_threadlock` before `alloc_spinlock` where
 both are needed. It releases the allocation lock around user init code,
@@ -255,7 +266,11 @@ not permission to wait from a performance callback. See
 
 The audio thread walks the active notes while the init worker and the host add
 to them, and it takes no lock for that. Fill in a note before linking it, write
-the link with `PUBLISH()` and read it with `LOAD_LINK()`. Use the accessors in
+the link with `PUBLISH()` and read it with `LOAD_LINK()`. An opcode such as
+`turnoff2` can also unlink a note at the same moment as the init worker links
+one. Hold `instance_list_lock()` for every change to the active, scheduled-end,
+and MIDI key chains. It is a spinlock that cannot be taken twice, so release it
+before turning a note off or calling the host. Use the accessors in
 [engine_clock.h](../H/engine_clock.h) for the clocks and the engine status, too:
 they are plain reads and writes on the usual processors.
 
