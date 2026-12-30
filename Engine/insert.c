@@ -1923,7 +1923,13 @@ uintptr_t event_insert_thread(void *p) {
             if (queued_before_rewind(csound, &data))
               error = NOTOK;
           }
+          if (error == 0)
+            ATOMIC_SET8(ip->actflg, 1);
           initResult = instance_init_finish(csound, ip);
+          /* a note turned off meanwhile still sounds if it has a release */
+          if (initResult == INSTANCE_INIT_TURNOFF &&
+              ATOMIC_GET8(ip->turnoff_allow_release))
+            initResult = INSTANCE_INIT_COMPLETE;
           if (error == 0 && initResult != INSTANCE_INIT_TURNOFF) {
 #ifdef PARCS
             int32_t snapshotReady = 1;
@@ -1937,17 +1943,13 @@ uintptr_t event_insert_thread(void *p) {
               ATOMIC_SET(ip->init_done, 0);
               snapshotReady = 0;
             }
-            if (snapshotReady) {
-              ATOMIC_SET8(ip->actflg, 1);
-              if (initResult == INSTANCE_INIT_COMPLETE) {
-                if (csound->oparms->numThreads > 1) {
-                  PERF_ATOMIC_ADD(csound->dag_changed, 1);
-                }
-                ATOMIC_SET(ip->init_done, 1);
+            if (snapshotReady && initResult == INSTANCE_INIT_COMPLETE) {
+              if (csound->oparms->numThreads > 1) {
+                PERF_ATOMIC_ADD(csound->dag_changed, 1);
               }
+              ATOMIC_SET(ip->init_done, 1);
             }
 #else
-            ATOMIC_SET8(ip->actflg, 1);
             if (initResult == INSTANCE_INIT_COMPLETE) {
               if (csound->oparms->numThreads > 1) {
                 PERF_ATOMIC_ADD(csound->dag_changed, 1);
@@ -3159,6 +3161,15 @@ typedef enum {
   TURNOFF_DEACTIVATE
 } TURNOFF_DECISION;
 
+/* A queued reinit clears actflg, but the note goes on after it. A turnoff in
+   the meantime is kept until then. actflg is set again before init_running
+   drops, so the second look finds a note whose reinit ends between the two. */
+static int32_t instance_is_on(INSDS *ip)
+{
+  return ATOMIC_GET8(ip->actflg) || ATOMIC_GET(ip->init_running) > 0 ||
+    ATOMIC_GET8(ip->actflg);
+}
+
 static TURNOFF_DECISION instance_turnoff_claim(CSOUND *csound, INSDS *ip,
                                                int32_t allowRelease)
 {
@@ -3337,7 +3348,7 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
       if (udo->ip == NULL || ATOMIC_GET(udo->ip->init_running) == 0)
         free_user_opcode_buffers(csound, udo);
 
-      if (udo->ip == NULL || ATOMIC_GET8(udo->ip->actflg) == 0 ||
+      if (udo->ip == NULL || !instance_is_on(udo->ip) ||
           instance_turnoff_claim(csound, udo->ip, 0) !=
             TURNOFF_DEACTIVATE)
         continue;
@@ -3365,7 +3376,7 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
         continue;
 
       subinstr = (SUBINST *) current->subins_deact;
-      if (subinstr->ip == NULL || ATOMIC_GET8(subinstr->ip->actflg) == 0 ||
+      if (subinstr->ip == NULL || !instance_is_on(subinstr->ip) ||
           instance_turnoff_claim(csound, subinstr->ip, 0) !=
             TURNOFF_DEACTIVATE)
         continue;
@@ -3480,7 +3491,7 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
   int32_t completeClaim = mode != TURNOFF_FORCE_DEACTIVATE;
   int32_t first = 0;
 
-  if (mode == TURNOFF_CLAIM && ATOMIC_GET8(ip->actflg) == 0)
+  if (mode == TURNOFF_CLAIM && !instance_is_on(ip))
     return;
   if (mode == TURNOFF_CLAIM)
     decision = instance_turnoff_claim(csound, ip, 1);
@@ -3561,7 +3572,7 @@ void xturnoff(CSOUND *csound, INSDS *ip)  /* turnoff a particular insalloc  */
 /* Removes alloc from list of active MIDI notes. */
 static void xturnoff_now_internal(CSOUND *csound, INSDS *ip, int32_t force)
 {
-  if (!force && ATOMIC_GET8(ip->actflg) == 0)
+  if (!force && !instance_is_on(ip))
     return;
   if (!force && instance_turnoff_claim(csound, ip, 0) !=
                   TURNOFF_DEACTIVATE)
@@ -3921,7 +3932,7 @@ static void expire_notes(CSOUND *csound, cs_double end, int32_t beats)
     /* If another thread has claimed the note, that one ends it, or puts it back
        in the chain. */
     else
-      ends = ATOMIC_GET8(ip->actflg) != 0 &&
+      ends = instance_is_on(ip) &&
         instance_turnoff_claim(csound, ip, 0) == TURNOFF_DEACTIVATE;
     instance_list_unlock(csound);
     if (ends) {     /* IV - Sep 5 2002: also deactivates subinstrument instances */
