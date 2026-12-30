@@ -1170,11 +1170,10 @@ static void retain_parsed_provisional_structs_locked(CSOUND *csound, TREE *astTr
 void retain_parsed_provisional_structs(CSOUND *csound, TREE *astTree,
                                        TYPE_TABLE *typeTable,
                                        CONS_CELL **newTypes) {
-  if (csound == NULL)
-    return;
-  int32_t state = compile_tables_lock(csound);
+  TABLES_HOLD hold;
+  compile_tables_lock(csound, &hold);
   retain_parsed_provisional_structs_locked(csound, astTree, typeTable, newTypes);
-  compile_tables_unlock(csound, state);
+  compile_tables_unlock(&hold);
 }
 
 static void commit_single_provisional_type(CSOUND *csound, const CS_TYPE *type) {
@@ -1222,9 +1221,10 @@ static void commit_provisional_structs_locked(CSOUND *csound, CONS_CELL **retain
 void commit_provisional_structs(CSOUND *csound, CONS_CELL **retainedTypes) {
   if (csound == NULL)
     return;
-  int32_t state = compile_tables_lock(csound);
+  TABLES_HOLD hold;
+  compile_tables_lock(csound, &hold);
   commit_provisional_structs_locked(csound, retainedTypes);
-  compile_tables_unlock(csound, state);
+  compile_tables_unlock(&hold);
 }
 
 static void release_provisional_structs_locked(CSOUND *csound, CONS_CELL **retainedTypes) {
@@ -1259,9 +1259,10 @@ static void release_provisional_structs_locked(CSOUND *csound, CONS_CELL **retai
 void release_provisional_structs(CSOUND *csound, CONS_CELL **retainedTypes) {
   if (csound == NULL)
     return;
-  int32_t state = compile_tables_lock(csound);
+  TABLES_HOLD hold;
+  compile_tables_lock(csound, &hold);
   release_provisional_structs_locked(csound, retainedTypes);
-  compile_tables_unlock(csound, state);
+  compile_tables_unlock(&hold);
 }
 
 // Phase 1: Register struct name as placeholder type (for recursive references)

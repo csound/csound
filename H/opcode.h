@@ -81,9 +81,19 @@ static inline void *opcode_registry_mutex(CSOUND *csound) {
    already, so nothing longer may run under it and no other lock may come
    between. In plain mode it is the one a performance holds for each block, so
    a compile that asks for it waits long: only a few times in each, please.
-   Give the result of the first to the second. */
-int32_t compile_tables_lock(CSOUND *csound);
-void compile_tables_unlock(CSOUND *csound, int32_t state);
+   An allocation may fail under it. The jump then gives back each hold taken
+   since the call that it lands in began, and leaves those of the callers. */
+typedef struct tables_hold {
+  CSOUND *csound;
+  void *mutex;
+  const void *call;            /* the innermost API_CALL when this was taken */
+  struct tables_hold *outer;
+  int32_t state;
+} TABLES_HOLD;
+void compile_tables_lock(CSOUND *csound, TABLES_HOLD *hold);
+void compile_tables_unlock(TABLES_HOLD *hold);
+/* For the jump: call is the one it lands in, or NULL for exitjmp. */
+void compile_tables_unwind(CSOUND *csound, const void *call);
 
 /* Around one access to the opcode table or to csound->engineState's variable,
    constant, or string pool. Compiles read these for every name, and add to the

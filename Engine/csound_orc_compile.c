@@ -3769,9 +3769,10 @@ static uint8_t file_to_int_locked(CSOUND *csound, const char *name) {
 }
 
 uint8_t file_to_int(CSOUND *csound, const char *name) {
-  int32_t state = compile_tables_lock(csound);
+  TABLES_HOLD hold;
+  compile_tables_lock(csound, &hold);
   uint8_t n = file_to_int_locked(csound, name);
-  compile_tables_unlock(csound, state);
+  compile_tables_unlock(&hold);
   return n;
 }
 

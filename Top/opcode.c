@@ -564,19 +564,30 @@ static void release_compile_jump(CSOUND *csound, int32_t state) {
 #endif
 }
 
-int32_t compile_tables_lock(CSOUND *csound) {
-  int32_t state = hold_compile_jump(csound);
-  void *mutex = opcode_registry_mutex(csound);
-  if (mutex != NULL)
-    csoundLockMutex(mutex);
-  return state;
+static ORC_THREAD_LOCAL TABLES_HOLD *tables_hold; /* the innermost */
+
+void compile_tables_lock(CSOUND *csound, TABLES_HOLD *hold) {
+  hold->csound = csound;
+  hold->state = hold_compile_jump(csound);
+  hold->mutex = opcode_registry_mutex(csound);
+  hold->call = api_call_of(csound);
+  if (hold->mutex != NULL)
+    csoundLockMutex(hold->mutex);
+  hold->outer = tables_hold;
+  tables_hold = hold;
 }
 
-void compile_tables_unlock(CSOUND *csound, int32_t state) {
-  void *mutex = opcode_registry_mutex(csound);
-  if (mutex != NULL)
-    csoundUnlockMutex(mutex);
-  release_compile_jump(csound, state);
+void compile_tables_unlock(TABLES_HOLD *hold) {
+  tables_hold = hold->outer;
+  if (hold->mutex != NULL)
+    csoundUnlockMutex(hold->mutex);
+  release_compile_jump(hold->csound, hold->state);
+}
+
+void compile_tables_unwind(CSOUND *csound, const void *call) {
+  while (tables_hold != NULL && tables_hold->csound == csound &&
+         (call == NULL || tables_hold->call == call))
+    compile_tables_unlock(tables_hold);
 }
 
 static ORC_THREAD_LOCAL CSOUND *live_tables_holder;

@@ -107,7 +107,8 @@ static void inherit_macros(CSOUND *csound, PRE_PARM *qq)
        taking the registry mutex, including any host message callbacks. */
     MACRO *options = NULL;
     csound_pre_init_cli_macros(csound, &options, csound->omacros, "--omacro");
-    int32_t state = compile_tables_lock(csound);
+    TABLES_HOLD hold;
+    compile_tables_lock(csound, &hold);
     cs_init_math_constants_macros(csound);
     install_macros(csound, options, NULL);
     for (const MACRO *mm = csound->orc_macros; mm != NULL; mm = mm->next) {
@@ -122,18 +123,19 @@ static void inherit_macros(CSOUND *csound, PRE_PARM *qq)
       *link = copy;
       link = &copy->next;
     }
-    compile_tables_unlock(csound, state);
+    compile_tables_unlock(&hold);
     qq->inherited = qq->macros;
 }
 
 static void publish_macros(CSOUND *csound, PRE_PARM *qq)
 {
     CONS_CELL *cell;
-    int32_t state = compile_tables_lock(csound);
+    TABLES_HOLD hold;
+    compile_tables_lock(csound, &hold);
     for (cell = qq->undefined; cell != NULL; cell = cell->next)
       csound_pre_undef_macro_quiet(csound, &csound->orc_macros, cell->value);
     install_macros(csound, qq->macros, qq->inherited);
-    compile_tables_unlock(csound, state);
+    compile_tables_unlock(&hold);
     csound_pre_delete_macro_list(csound, &qq->inherited);
     qq->macros = NULL;
     cs_cons_free_complete(csound, qq->undefined);
@@ -182,7 +184,7 @@ static void free_preprocessor(CSOUND *csound, PRE_PARM *qq)
 
 static int32_t preprocess_orc(CSOUND *csound, const char *str, PRE_PARM *qq)
 {
-      int32_t state;
+      TABLES_HOLD hold;
       /* A failed live edit must not carry errors into the next request. */
       *orc_error_count() = 0;
       qq->csound = csound;
@@ -192,10 +194,10 @@ static int32_t preprocess_orc(CSOUND *csound, const char *str, PRE_PARM *qq)
       qq->expanded = corfile_create_w(csound);
       /* The host may have left a text here: for this parse if it brings
          none. */
-      state = compile_tables_lock(csound);
+      compile_tables_lock(csound, &hold);
       qq->source = csound->orchstr;
       csound->orchstr = NULL;
-      compile_tables_unlock(csound, state);
+      compile_tables_unlock(&hold);
       file_to_int(csound, "**unknown**");
       if (str==NULL) {
         char bb[80];
@@ -353,11 +355,12 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
 
       // EARLY two-phase struct processing: must happen before any variable declarations
       // This ensures struct types are available when parsing variable declarations like john:Person
-      int32_t tables = compile_tables_lock(csound);
+      TABLES_HOLD hold;
+      compile_tables_lock(csound, &hold);
       int32_t structsDone =
         process_struct_definitions_two_phase_tracked(csound, astTree,
                                                      &newStructTypes);
-      compile_tables_unlock(csound, tables);
+      compile_tables_unlock(&hold);
       if (!structsDone) {
         csound->ErrorMsg(csound, Str("Error in early two-phase struct processing\n"));
         err = 3;
