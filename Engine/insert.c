@@ -216,6 +216,7 @@ struct insds_private {
   uint64_t allocation_order;
   long udo_perf_raises;  /* csound->udoPerfRaises when nxtp was linked */
   int32_t end_linked;    /* in the csound->frstoff chain */
+  int32_t ready;         /* renders again once a turnoff leaves it on */
 };
 
 void instance_list_lock(CSOUND *csound)
@@ -414,8 +415,11 @@ int32_t instance_init_begin(CSOUND *csound, INSDS *ip)
       (state == INSTANCE_TURNOFF_REQUESTED && depth == 0)) {
     result = CSOUND_ERROR;
   }
-  else
+  else {
     ATOMIC_SET(ip->init_running, depth + 1);
+    if (ip->private_data != NULL)
+      ip->private_data->ready = 0;
+  }
   async_instance_unlock(csound);
   return result;
 }
@@ -455,14 +459,18 @@ INSTANCE_INIT_RESULT instance_init_finish(CSOUND *csound, INSDS *ip)
 }
 
 /* Final scheduling can expire a short note. A concurrent turnoff request
-   also owns init_done, so publish readiness under the same state lock. */
+   also owns init_done, so publish readiness under the same state lock. If a
+   turnoff only starts the release, it does this when it is through. */
 static void instance_publish_ready(CSOUND *csound, INSDS *ip)
 {
   async_instance_lock(csound);
-  if (ATOMIC_GET8(ip->actflg) &&
-      ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_NONE &&
-      ATOMIC_GET(ip->init_running) == 0)
-    ATOMIC_SET(ip->init_done, 1);
+  if (ATOMIC_GET8(ip->actflg) && ATOMIC_GET(ip->init_running) == 0) {
+    if (ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_NONE) {
+      ATOMIC_SET(ip->init_done, 1);
+    }
+    else
+      ip->private_data->ready = 1;
+  }
   async_instance_unlock(csound);
 }
 
@@ -1832,9 +1840,11 @@ static void wait_for_block(CSOUND *csound)
 /* An event may not continue the note paused for it after all: the instrument was
    muted meanwhile, or the note is in release. The note goes on, if it is still
    there. */
-static void resume_paused_note(CSOUND *csound, const PAUSED_NOTE *paused)
+static void resume_paused_note(CSOUND *csound, PAUSED_NOTE *paused)
 {
   INSDS *ip;
+  if (paused->note == NULL)
+    return;
   instance_list_lock(csound);
   for (ip = csound->actanchor.nxtact; ip != NULL; ip = ip->nxtact) {
     if (ip == paused->note &&
@@ -1842,6 +1852,7 @@ static void resume_paused_note(CSOUND *csound, const PAUSED_NOTE *paused)
       break;
   }
   instance_list_unlock(csound);
+  paused->note = NULL;
   if (ip != NULL)
     instance_publish_ready(csound, ip);
 }
@@ -1868,8 +1879,7 @@ static int32_t insert_queued_note(CSOUND *csound, ALLOC_DATA *data)
       wait_for_block(csound);
     }
   }
-  if (paused.note != NULL)
-    resume_paused_note(csound, &paused);
+  resume_paused_note(csound, &paused);
   csoundSpinUnLock(&csound->alloc_spinlock);
   if (landed)
     init_landing_pop(&landing);
@@ -2412,6 +2422,20 @@ static void schedule_note_end(CSOUND *csound, INSDS *ip, int32_t tie)
   }
 }
 
+/* Begins an init of a held note. From then on a turnoff waits for its end. */
+static int32_t hold_instance(CSOUND *csound, INSDS *ip)
+{
+  int32_t held;
+  if (instance_init_begin(csound, ip) != CSOUND_SUCCESS)
+    return 0;
+  instance_list_lock(csound);
+  held = ATOMIC_GET8(ip->actflg) && ip->offtim < 0.0;
+  instance_list_unlock(csound);
+  if (!held)
+    (void)instance_init_finish(csound, ip);
+  return held;
+}
+
 /* insert new event
    For a held note that a block may be rendering, on another thread, this stops
    it, sets paused and gives NOTE_IS_RENDERED. Call again after the block.
@@ -2466,9 +2490,13 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
     }
   }
   ip = find_held_instance(csound, tp, 0, newevtp->p[1], NULL);
-  /* A held note that the performance is turning off right now is over: this
-     one starts anew, as it would a moment later. */
-  if (ip != NULL && instance_init_begin(csound, ip) == CSOUND_SUCCESS) {
+  /* A held note that the performance turns off right now, or has since it was
+     found, is over: this one starts anew, as it would a moment later. */
+  if (ip != NULL && !hold_instance(csound, ip))
+    ip = NULL;
+  if (paused != NULL && paused->note != ip)
+    resume_paused_note(csound, paused);
+  if (ip != NULL) {
     int32_t renders = ATOMIC_GET(ip->init_done);
     ATOMIC_SET(ip->init_done, 0);
     /* a block that starts from here on skips the note */
@@ -2480,6 +2508,8 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
       release_cpu_power(csound, tp);
       return NOTE_IS_RENDERED;
     }
+    if (paused != NULL)
+      paused->note = NULL;              /* taken: its init says how it goes on */
     csound->tieflag++;
     ip->tieflag = 1;
     tie = 1;
@@ -3234,8 +3264,13 @@ static void instance_turnoff_complete(CSOUND *csound, INSDS *ip,
     if(ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_NONE)
       ATOMIC_SET8(ip->turnoff_allow_release, 0);
     if(!deactivated &&
-       ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_NONE)
+       ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_NONE) {
       opcode_native_creator_cancel_turnoff(csound, ip);
+      if (ip->private_data != NULL && ip->private_data->ready) {
+        ip->private_data->ready = 0;
+        ATOMIC_SET(ip->init_done, 1);
+      }
+    }
   }
   async_instance_unlock(csound);
 }
