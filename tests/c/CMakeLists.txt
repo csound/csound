@@ -431,13 +431,20 @@ if(BUILD_TESTS)
                 $<TARGET_FILE:cmidi> ${TEST_COREMIDI_PLUGIN_DIR}/
             DEPENDS cmidi
         )
-        add_dependencies(unittests unittests_coremidi_plugin)
+        # A process that keeps MIDIServer running during the tests.
+        add_executable(coremidi_server_holder
+            fixtures/coremidi_server_holder.c)
+        target_link_libraries(coremidi_server_holder PRIVATE
+            "-framework CoreMIDI" "-framework CoreFoundation")
+        add_dependencies(unittests unittests_coremidi_plugin
+                                   coremidi_server_holder)
         target_sources(unittests PRIVATE cmidi_output_test.cpp
                                            cmidi_input_test.cpp)
         target_link_libraries(unittests PRIVATE
             "-framework CoreMIDI" "-framework CoreFoundation")
         target_compile_definitions(unittests PRIVATE
             CSOUND_TEST_COREMIDI_PLUGIN_DIR="${TEST_COREMIDI_PLUGIN_DIR}"
+            CSOUND_TEST_COREMIDI_HOLDER="$<TARGET_FILE:coremidi_server_holder>"
         )
     endif()
 
