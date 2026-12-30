@@ -43,6 +43,8 @@ extern "C" {
 #include "aops.h"
 }
 
+extern "C" size_t csound_tracked_block_count(CSOUND *csound);
+
 #define csoundCompileOrc(a,b) csoundCompileOrc(a,b,0)
 #define csoundReadScore(a,b) csoundEventString(a,b,0)
 
@@ -4042,6 +4044,174 @@ TEST_F(OrcCompileTests, InvalidMacroOptionReleasesRegistryMutex)
             csoundUnlockMutex(csound->API_lock);
     }).join();
     EXPECT_TRUE(available);
+}
+
+namespace {
+void *(*systemCalloc)(CSOUND *, size_t);
+long allocationsLeft;
+
+void *callocThatFails(CSOUND *csound, size_t size)
+{
+    if (allocationsLeft > 0 && --allocationsLeft == 0)
+        size = SIZE_MAX; // the allocator's own error, and its jump
+    return systemCalloc(csound, size);
+}
+}
+
+// Out of memory under the registry mutex: the compile fails, and leaves the
+// mutex to the other threads and the engine fit for the next compile.
+TEST_F(OrcCompileTests, FailedAllocationReleasesRegistryMutex)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -m0 -d"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "0dbfs = 1\n"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    systemCalloc = csound->Calloc;
+    int id = 0, failures = 0;
+    for (const char *orc : {"struct Mem@ one:i, two:i\nstruct Two@ a:Mem@, b:k\n",
+                            "#define MEM #1#\n#undef MEM\n", "instr Mem@\nendin\n"}) {
+        for (long allocation = 1;; ++allocation) {
+            ASSERT_LT(allocation, 5000) << orc;
+            std::string text = orc;
+            ++id;
+            for (size_t at; (at = text.find('@')) != std::string::npos;)
+                text.replace(at, 1, std::to_string(id));
+            allocationsLeft = allocation;
+            csound->Calloc = callocThatFails;
+            csoundCompileOrc(csound, text.c_str());
+            csound->Calloc = systemCalloc;
+            const bool failed = allocationsLeft == 0;
+            allocationsLeft = 0;
+            if (!failed)
+                break;
+            ++failures;
+            bool available = false;
+            std::thread([&] {
+                available = csoundLockMutexNoWait(csound->API_lock) == 0;
+                if (available)
+                    csoundUnlockMutex(csound->API_lock);
+            }).join();
+            ASSERT_TRUE(available) << text << " allocation " << allocation;
+        }
+        ASSERT_EQ(5, csoundEvalCode(csound, "return 2 + 3\n")) << orc;
+    }
+    EXPECT_GT(failures, 50);
+}
+
+// A parse that ends in a jump frees its copy of the macros and its buffers.
+TEST_F(OrcCompileTests, FailedPreprocessingKeepsNoMemory)
+{
+    std::string macros;
+    for (int i = 0; i < 100; ++i)
+        macros += "#define MACRO" + std::to_string(i) + "(A'B) #$A+$B#\n";
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, macros.c_str()));
+    for (const char *bad : {"#undef UNKNOWN_MACRO\n", "#define BAD(x #1#\n",
+                            "#include \"no_such_file.inc\"\n",
+                            "#ifdef MACRO1\ngi1 = 1\n"}) {
+        for (int i = 0; i < 2; ++i) // settles one-time tables
+            ASSERT_NE(CSOUND_SUCCESS, csoundCompileOrc(csound, bad));
+        const size_t blocks = csound_tracked_block_count(csound);
+        for (int i = 0; i < 10; ++i)
+            ASSERT_NE(CSOUND_SUCCESS, csoundCompileOrc(csound, bad));
+        EXPECT_EQ(blocks, csound_tracked_block_count(csound)) << bad;
+    }
+    EXPECT_EQ(5, csoundEvalCode(csound, "return $MACRO7(2'3)\n"));
+}
+
+// A host may compile on another instance while this one reports to it.
+TEST_F(OrcCompileTests, NestedCompileOnAnotherInstanceKeepsItsErrors)
+{
+    struct Nested {
+        CSOUND *other;
+        int calls, result;
+        bool jump;
+    } nested{};
+    std::unique_ptr<CSOUND, decltype(&csoundDestroy)> other(
+        csoundCreate(nullptr, nullptr), csoundDestroy);
+    ASSERT_NE(nullptr, other);
+    csoundCreateMessageBuffer(other.get(), 0);
+    nested.other = other.get();
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "opcode dup,0,0\nendop\n"));
+    csoundSetHostData(csound, &nested);
+    csoundSetMessageStringCallback(csound, [](CSOUND *cs, int32_t, const char *msg) {
+        auto &data = *static_cast<Nested *>(csoundGetHostData(cs));
+        if (strstr(msg, "redefined opcode")) {
+            ++data.calls;
+            data.result = csoundCompileOrc(data.other, data.jump
+                ? "#undef UNKNOWN_MACRO\n"
+                : "instr 1\n k1 = kUndeclared\nendin\n");
+        }
+    });
+    for (const bool jump : {false, true}) {
+        nested.jump = jump;
+        nested.result = CSOUND_SUCCESS;
+        EXPECT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound,
+            "opcode dup,0,0\nendop\n")) << jump;
+        EXPECT_NE(CSOUND_SUCCESS, nested.result);
+    }
+    csoundSetMessageCallback(csound, nullptr);
+    csoundSetHostData(csound, nullptr);
+    EXPECT_EQ(2, nested.calls);
+}
+
+// A parse finds a struct that another defines, and is over before the other
+// fails: the struct stays for it, in its tree or once it is compiled.
+TEST_F(OrcCompileTests, StructOutlivesTheFailedParseThatDefinedIt)
+{
+    struct Nested {
+        bool compile;
+        int calls, result;
+        TREE *tree;
+    } nested{};
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -m0 -d"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "ksmps = 16\n0dbfs = 1\n"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    csoundSetHostData(csound, &nested);
+    int id = 0;
+    for (const bool compile : {true, false}) {
+        for (const bool use : {true, false}) {
+            nested = {compile, 0, CSOUND_SUCCESS, nullptr};
+            static std::string text;
+            const std::string name = "Shared" + std::to_string(++id);
+            text = use ? "instr 2\n f:" + name + " init 3, 4\n"
+                         " chnset f.two, \"two\"\nendin\n"
+                       : "instr 2\nendin\n";
+            // the report of its first error
+            csoundSetMessageStringCallback(csound,
+                                           [](CSOUND *cs, int32_t, const char *) {
+                auto &data = *static_cast<Nested *>(csoundGetHostData(cs));
+                if (data.calls++ > 0)
+                    return;
+                if (data.compile)
+                    data.result = csoundCompileOrc(cs, text.c_str());
+                else
+                    data.tree = csoundParseOrc(cs, text.c_str());
+            });
+            const std::string failing = "struct " + name + " one:i, two:i\n"
+                "instr 1\n k1 = kUndeclared\nendin\n";
+            EXPECT_NE(CSOUND_SUCCESS, csoundCompileOrc(csound, failing.c_str()));
+            csoundSetMessageCallback(csound, nullptr);
+            ASSERT_GT(nested.calls, 0);
+            EXPECT_EQ(CSOUND_SUCCESS, nested.result);
+            if (!compile) {
+                ASSERT_NE(nullptr, nested.tree);
+                EXPECT_EQ(CSOUND_SUCCESS,
+                          csoundCompileTree(csound, nested.tree, 0));
+                csoundDeleteTree(csound, nested.tree);
+            }
+            if (use) {
+                csoundSetControlChannel(csound, "two", 0);
+                csoundEventString(csound, "i 2 0 0.01", 0);
+                for (int i = 0; i < 10; ++i)
+                    csoundPerformKsmps(csound);
+                EXPECT_EQ(4, csoundGetControlChannel(csound, "two", nullptr));
+            } else {
+                // nobody has it, so the name is free for another definition
+                EXPECT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound,
+                    ("struct " + name + " other:S\n").c_str()));
+            }
+        }
+    }
+    csoundSetHostData(csound, nullptr);
 }
 
 TEST_F(OrcCompileTests, OverlappingMacroDefinitionsHaveOneUndef)

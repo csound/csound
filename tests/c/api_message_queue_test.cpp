@@ -22,6 +22,7 @@ extern "C" void score_event_async(CSOUND *, char, const cs_float *, long);
 extern "C" int32_t csoundKillInstance(CSOUND *, cs_float, char *, int32_t,
                                       int32_t, int32_t);
 extern "C" void free_inactive_instances(CSOUND *csound);
+extern "C" int32_t csound_cleanup(CSOUND *csound);
 
 TEST(ApiMessageQueueStorageTests, SetupUsesTwoTrackedBlocksAfterReset)
 {
@@ -345,6 +346,64 @@ TEST_F(AsyncMergeTests, NoteRunsTheMergedUdoUntilTheNextIsMerged)
     ASSERT_NO_FATAL_FAILURE(note(40));
 }
 
+// The entry a new caller finds is the last one parsed. It has to run at the
+// rate of the body it gets, which is the last one merged.
+TEST_F(AsyncMergeTests, NewCallerRunsAtTheRateOfTheMergedUdo)
+{
+    const char *perf = "opcode reversed,0,0\n"
+        " kn chnget \"blocks\"\n chnset kn + 1, \"blocks\"\nendop\n";
+    const char *init = "opcode reversed,0,0\n"
+        " chnset 1, \"inits\"\nendop\n";
+    for (const bool perfLast : {true, false}) {
+        TREE *first = csoundParseOrc(csound, perfLast ? perf : init);
+        TREE *second = csoundParseOrc(csound, perfLast ? init : perf);
+        ASSERT_NE(first, nullptr);
+        ASSERT_NE(second, nullptr);
+        ASSERT_EQ(csoundCompileTree(csound, second, 1), CSOUND_SUCCESS);
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        ASSERT_EQ(csoundCompileTree(csound, first, 1), CSOUND_SUCCESS);
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        csoundDeleteTree(csound, first);
+        csoundDeleteTree(csound, second);
+        csoundSetControlChannel(csound, "blocks", 0);
+        csoundSetControlChannel(csound, "inits", 0);
+        ASSERT_EQ(csoundCompileOrc(csound,
+            "instr 65\n reversed\nendin\n", 1), CSOUND_SUCCESS);
+        ASSERT_NO_FATAL_FAILURE(perform("i 65 0 -1"));
+        for (int i = 0; i < 10; ++i)
+            ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        if (perfLast)
+            EXPECT_GE(channel("blocks"), 10);
+        else
+            EXPECT_EQ(channel("blocks"), 0);
+        EXPECT_EQ(channel("inits"), perfLast ? 0 : 1);
+        csoundEventString(csound, "i -65 0 0", 0);
+    }
+}
+
+// Both compile before either is merged, so neither sees the other's type. The
+// second cannot join: its instrument would write a number into the first's
+// audio buffer.
+TEST_F(AsyncMergeTests, CompileWithAConflictingGlobalIsNotMerged)
+{
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "gBus@global:a init 0\ninstr 66\n gBus = a(3)\n"
+        " chnset k(gBus), \"audio\"\nendin\n", 1), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "gBus@global:i init 5\ninstr 67\n gBus init 6\n"
+        " chnset gBus, \"number\"\nendin\n", 1), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    csoundEventString(csound, "i 67 0 0.1", 0);
+    ASSERT_NO_FATAL_FAILURE(perform("i 66 0 0.1"));
+    EXPECT_EQ(channel("audio"), 3);
+    EXPECT_EQ(channel("number"), 0);
+    // and its instruments can still be sent again
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "instr 67\n chnset 7, \"number\"\nendin\n", 1), CSOUND_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(perform("i 67 0 0.1"));
+    EXPECT_EQ(channel("number"), 7);
+}
+
 // A new caller can bind to the entry that a discarded parse prepended.
 TEST_F(AsyncMergeTests, NewCallerUsesTheMergedUdoAfterAnAbandonedParse)
 {
@@ -396,18 +455,46 @@ TEST_F(AsyncMergeTests, OverlappingCompilesKeepTheirOwnUdoBodies)
     csoundDeleteTree(csound, second);
 }
 
+// With -m0 --realtime messages go nowhere, so these tests cannot use it. The
+// amplitude reports would fill the queue: only warnings and errors are wanted.
+constexpr const char *asyncCompileOptions[] = {"-n -m4 -d",
+                                               "-n -m4 -d --realtime"};
+
+// The log can lose messages, so the notes also count themselves in a channel.
+// Performs until the merges and notes accepted so far are done, and then ends
+// the performance: that joins the init thread, once it has done and reported
+// all it took.
+void finishPerformance(CSOUND *csound)
+{
+    auto waiting = [csound] {
+        return csound->msg_queue_read != csound->msg_queue_write ||
+               csound->alloc_queue_items > 0;
+    };
+    for (int i = 0; i < 5000 && waiting(); ++i) {
+        csoundPerformKsmps(csound);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_FALSE(waiting());
+    csound_cleanup(csound);
+}
+
 // Notes start while two hosts' threads take turns to redefine a UDO. A merge
 // must not put the body that the next compile is working on into service.
 TEST(AsyncCompileTests, NotesStartWhileUdosAreRedefined)
 {
-    for (const char *options : {"-n -m0 -d", "-n -m0 -d --realtime"}) {
+    // the last thing that a note's init does
+    const std::string counts =
+        " chnset chnget:i(\"notes\") + 1, \"notes\"\n";
+    for (const char *options : asyncCompileOptions) {
         std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
             csoundCreate(nullptr, nullptr), csoundDestroy);
         CSOUND *csound = engine.get();
         ASSERT_NE(csound, nullptr);
         csoundCreateMessageBuffer(csound, 0);
         ASSERT_EQ(csoundSetOption(csound, options), CSOUND_SUCCESS);
-        ASSERT_EQ(csoundCompileOrc(csound, "ksmps = 16\n0dbfs = 1\n", 0),
+        ASSERT_EQ(csoundCompileOrc(csound,
+                                   ("ksmps = 16\n0dbfs = 1\n"
+                                   "instr 70, 71\n" + counts + "endin\n").c_str(), 0),
                   CSOUND_SUCCESS);
         ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
 
@@ -419,7 +506,7 @@ TEST(AsyncCompileTests, NotesStartWhileUdosAreRedefined)
                     "opcode raceUdo,k,k\n kx xin\n ky init 1\n" +
                     std::string(i % 2 ? " ky += kx\n" : "") +
                     " xout ky\nendop\ninstr " + std::to_string(70 + thread) +
-                    "\n kx init 0.5\n ky raceUdo kx\n out a(ky)\nendin\n";
+                    "\n kx init 0.5\n ky raceUdo kx\n out a(ky)\n" + counts + "endin\n";
                 int tries = 0;
                 for (; tries < 1000; ++tries) { // the queue can be full
                     {
@@ -436,21 +523,24 @@ TEST(AsyncCompileTests, NotesStartWhileUdosAreRedefined)
             --working;
         };
         std::thread first(redefine, 0), second(redefine, 1);
+        int notes = 0;
         for (int i = 0; working > 0 || i < 20; ++i) {
-            if (i % 10 == 0)
+            // the init thread can refuse notes when it has too many to do
+            if (i % 10 == 0 && csound->alloc_queue_items < 16) {
                 csoundEventString(csound, i % 20 ? "i 70 0 0.01" : "i 71 0 0.01",
-                                  1);
+                                  0);
+                ++notes;
+            }
             csoundPerformKsmps(csound);
         }
         first.join();
         second.join();
         EXPECT_EQ(failed, 0);
+        ASSERT_NO_FATAL_FAILURE(finishPerformance(csound));
+        EXPECT_EQ(csoundGetControlChannel(csound, "notes", nullptr), notes);
         for (; csoundGetMessageCnt(csound) > 0; csoundPopFirstMessage(csound)) {
             const std::string message = csoundGetFirstMessage(csound);
-            // this loop can start notes faster than the init thread takes them
-            if (message.find("queue is full") == std::string::npos)
-                EXPECT_EQ(message.find("INIT ERROR"), std::string::npos)
-                    << message;
+            EXPECT_EQ(message.find("INIT ERROR"), std::string::npos) << message;
         }
     }
 }
@@ -460,7 +550,7 @@ TEST(AsyncCompileTests, NotesStartWhileUdosAreRedefined)
 TEST(AsyncCompileTests, ThreadsCompileAtTheSameTime)
 {
     constexpr int threads = 3, rounds = 15;
-    for (const char *options : {"-n -m0 -d", "-n -m0 -d --realtime"}) {
+    for (const char *options : asyncCompileOptions) {
         std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
             csoundCreate(nullptr, nullptr), csoundDestroy);
         CSOUND *csound = engine.get();
@@ -495,10 +585,13 @@ TEST(AsyncCompileTests, ThreadsCompileAtTheSameTime)
                     " iSame strcmp gSname" + id + ", \"text" + id + "\"\n"
                     " if !true || false || iSum != 14 || iSame != 0 || P.two != $LOCAL || "
                     "giNew" + id + " != P.two then\n"
-                    "  prints \"WRONG " + id + "\\n\"\n endif\n"
+                    "  prints \"WRONG " + id + "\\n\"\n"
+                    "  chnset 1, \"wrong\"\n endif\n"
                     " k1 = sameTime($LOCAL, 2)\n"
                     " if !truek || falsek || k1 != 2 * " + t + r + " + 1 then\n"
-                    "  printks \"WRONG k " + id + "\\n\", 0\n endif\n"
+                    "  printks \"WRONG k " + id + "\\n\", 0\n"
+                    "  chnset k(1), \"wrong\"\n endif\n"
+                    " chnset chnget:i(\"notes\") + 1, \"notes\"\n"
                     "endin\n"
                     "schedule \"Named" + id + "\", 0, 0.002\n"
                     "chnset " + r + ", \"done" + t + "\"\n";
@@ -546,12 +639,65 @@ TEST(AsyncCompileTests, ThreadsCompileAtTheSameTime)
         for (int i = 0; i < 50; ++i)
             csoundPerformKsmps(csound);
         EXPECT_TRUE(finished());
+        ASSERT_NO_FATAL_FAILURE(finishPerformance(csound));
+        // each note got through its init, and found its own values
+        EXPECT_EQ(csoundGetControlChannel(csound, "notes", nullptr),
+                  threads * rounds);
+        EXPECT_EQ(csoundGetControlChannel(csound, "wrong", nullptr), 0);
         EXPECT_EQ(refused, 0);
         EXPECT_EQ(accepted, 0);
         for (; csoundGetMessageCnt(csound) > 0; csoundPopFirstMessage(csound)) {
             const std::string message = csoundGetFirstMessage(csound);
             EXPECT_EQ(message.find("WRONG"), std::string::npos) << message;
             EXPECT_EQ(message.find("INIT ERROR"), std::string::npos) << message;
+        }
+    }
+}
+
+// Named instruments get their numbers as they are merged. Compiles that end at
+// the same moment must not give the same one to two.
+TEST(AsyncCompileTests, NamedInstrumentsGetTheirOwnNumbers)
+{
+    constexpr int threads = 3, rounds = 60;
+    std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
+        csoundCreate(nullptr, nullptr), csoundDestroy);
+    CSOUND *csound = engine.get();
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    ASSERT_EQ(csoundSetOption(csound, "-n -m0 -d"), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundCompileOrc(csound, "ksmps = 16\n0dbfs = 1\n", 0),
+              CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    for (int round = 0; round < rounds; ++round) {
+        std::vector<TREE *> trees;
+        std::atomic<int> ready{0}, failed{0};
+        std::vector<std::thread> hosts;
+        std::vector<std::string> names;
+        for (int t = 0; t < threads; ++t) {
+            names.push_back("Own" + std::to_string(t) + "_" +
+                            std::to_string(round));
+            trees.push_back(csoundParseOrc(csound,
+                ("instr " + names.back() + "\n k1 = 1\nendin\n").c_str()));
+            ASSERT_NE(trees.back(), nullptr);
+        }
+        for (int t = 0; t < threads; ++t)
+            hosts.emplace_back([&, t] {
+                for (++ready; ready < threads;)
+                    std::this_thread::yield();
+                if (csoundCompileTree(csound, trees[t], 0) != CSOUND_SUCCESS)
+                    ++failed;
+            });
+        for (auto &host : hosts)
+            host.join();
+        EXPECT_EQ(failed, 0);
+        std::vector<cs_float> numbers;
+        for (int t = 0; t < threads; ++t) {
+            csoundDeleteTree(csound, trees[t]);
+            const cs_float number = csoundEvalCode(csound,
+                ("return nstrnum(\"" + names[t] + "\")\n").c_str());
+            for (const cs_float other : numbers)
+                ASSERT_NE(number, other) << names[t];
+            numbers.push_back(number);
         }
     }
 }
