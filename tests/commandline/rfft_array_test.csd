@@ -1,5 +1,6 @@
 <CsTest>
 description = "testing complex rfft array ops"
+macos_smoke = true
 
 [expect]
 exit = 0

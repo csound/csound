@@ -14,7 +14,7 @@ branch (or the master branch, containing the latest and final release
 of this version). Note that 6.x is EOL and no more releases of that
 version are planned.
 
-![Build Status](https://github.com/csound/csound/actions/workflows/csound_builds.yml/badge.svg?branch=develop)
+![Build Status](https://github.com/csound/csound/actions/workflows/csound_builds.yml/badge.svg?branch=develop&event=push)
 <!--- ![Coverity Status](https://scan.coverity.com/projects/1822/badge.svg) --->
 A sound and music computing system.
 

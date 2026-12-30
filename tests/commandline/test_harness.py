@@ -43,6 +43,14 @@ class MetadataTests(unittest.TestCase):
         self.write("new.csd")
         self.assertEqual(len(discover_tests(self.root)), 3)
 
+    def test_macos_smoke_follows_the_csd_when_it_moves(self):
+        marked = self.write("original.csd", "macos_smoke = true")
+        self.write("plain.csd")
+        self.write("nested/other.csd", "macos_smoke = false")
+        marked.rename(self.root / "nested/renamed.csd")
+        self.assertEqual([case.filename for case in discover_tests(self.root)
+                          if case.macos_smoke], ["nested/renamed.csd"])
+
     def test_special_arguments_preserve_empty_strings_and_spaces(self):
         path = self.write(metadata='''
 args = []
@@ -78,6 +86,7 @@ stderr = ["no threads"]
                      'expect = {exit = 0, stdout_excludes = "crash"}',
                      'expect = {exit = "nonzero", output_excludes = ["crash"]}',
                      'args = "-n"', 'stack_limit_kb = -1',
+                     'macos_smoke = 1', 'macos_smoke = "true"',
                      'profiles.wasm.skip = true'):
             with self.subTest(data=data):
                 path = self.write(metadata=data)
