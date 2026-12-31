@@ -151,15 +151,15 @@ TEST(PrintksFormat, FreesTheCopyWhenSectionsReclaimInstances)
     for (int i = 0; i < 20000; i++) {
         if (csoundPerformKsmps(csound) != 0)
             break;
-        const double hits = csoundGetControlChannel(csound, "hits", nullptr);
-        if (at16 == 0 && hits >= 16.0)
+        const cs_float hits = csoundGetControlChannel(csound, "hits", nullptr);
+        if (at16 == 0 && hits >= FL(16.0))
             at16 = csound_tracked_block_count(csound);
-        if (hits >= 200.0) {
+        if (hits >= FL(200.0)) {
             at200 = csound_tracked_block_count(csound);
             break;
         }
     }
-    EXPECT_EQ(200.0, csoundGetControlChannel(csound, "hits", nullptr));
+    EXPECT_EQ(FL(200.0), csoundGetControlChannel(csound, "hits", nullptr));
     EXPECT_GT(at16, (size_t) 0);
     EXPECT_EQ((long) at16, (long) at200);
     EXPECT_EQ(0, csoundErrCnt(csound));
