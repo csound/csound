@@ -47,6 +47,7 @@ typedef struct type_table {
     CONS_CELL* retainedInstrs; /* provisional named-instr entries retained by this tree */
     CS_VAR_POOL* foundInstrs; /* its own variables for other trees' provisional instrs */
     CONS_CELL* typedArrays; /* CS_VARIABLE* of the arrays in globalPool with a declared type */
+    long parse; /* the number of this one */
 } TYPE_TABLE;
 
 /* Parser nodes can be detached or share children during rewriting. Track
@@ -110,6 +111,12 @@ static inline int32_t next_label(CSOUND *csound)
     return csound->genlabs++;
 #endif
 }
+
+/* Whether an opcode is a UDO that this parse defines. The rate of its body is
+   not known until the compile, and its entry has that of the body in service, if
+   there is one: other parses can find the entry meanwhile, and this one may come
+   to nothing. */
+int32_t is_udo_of_parse(const TYPE_TABLE *, const OENTRY *);
 
 /* Diagnostic only; called after execution-rate resolution. */
 struct udo_rates;

@@ -259,7 +259,7 @@ extern "C" {
     PBR_REWIRE_PLAN *pbr_plan;
     struct opcodinfo *prv;
     struct opcodinfo *latest; /* the newest in service with this signature */
-    const void *typeTable; /* of the parse that defined it, only to compare */
+    volatile long parse; /* the one that defined it */
   } OPCODINFO;
 
 

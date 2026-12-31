@@ -2150,7 +2150,8 @@ TREE* expand_statement(CSOUND* csound, TREE* current, TYPE_TABLE* typeTable)
   int32_t initContext =
     (current->value != NULL && current->value->lexeme != NULL &&
      strcmp(current->value->lexeme, "init") == 0) ||
-    opcode_is_init_only_value_consumer(statementEntry);
+    (opcode_is_init_only_value_consumer(statementEntry) &&
+     !is_udo_of_parse(typeTable, statementEntry));
 
   current->next = NULL;
 

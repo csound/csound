@@ -2233,9 +2233,9 @@ int32_t set_udo_perf(CSOUND *csound, OENTRY *entry, SUBR perf) {
 /* Registrations are in parse order. Only the bodies in this merge supersede
    the definitions in service, even if their parses finished much earlier. A
    new caller binds to the entry registered last, so one that is newer than its
-   body takes that body's rate too. One that has not been merged yet runs at
-   both rates until it is. Callers compiled against an older entry call the
-   new body too, so that one gets a performance pass if the body has any. */
+   body takes that body's rate too, also if it has not been merged: its own parse
+   does not rely on it. Callers compiled against an older entry call the new body
+   too, so that one gets a performance pass if the body has any. */
 int32_t csound_publish_latest_udos(CSOUND *csound, const INSTRTXT *body) {
   int32_t raised = 0;
   for (; body != NULL; body = body->nxtinstxt) {
@@ -2253,7 +2253,7 @@ int32_t csound_publish_latest_udos(CSOUND *csound, const INSTRTXT *body) {
 #else
       cur->latest = head;
 #endif
-      if (cur->ip != NULL && (newer || entry_perf(head->oentry) != NULL))
+      if (newer || entry_perf(head->oentry) != NULL)
         raised |= set_udo_perf(csound, cur->oentry, entry_perf(head->oentry));
     }
   }

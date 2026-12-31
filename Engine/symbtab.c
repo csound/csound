@@ -304,7 +304,7 @@ static int32_t restore_declared_pools(CSOUND *csound, void *data)
  */
 int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
                        char *outtypes, char *intypes,
-                       int32_t flags, const void *typeTable) {
+                       int32_t flags, const TYPE_TABLE *typeTable) {
 
     OENTRY    tmpEntry, *opc;
     OPCODINFO *inm;
@@ -341,7 +341,7 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
         if (opc->flags & UNDEFINED) {
           if (!(flags & UNDEFINED)) {
             declInfo->newStyle = newStyle;
-            declInfo->typeTable = typeTable;
+            ATOMIC_SET(declInfo->parse, typeTable->parse);
             ATOMIC_SET(opc->flags, opc->flags & ~UNDEFINED);
             ATOMIC_INCR(csound->opcode_def_generation);
           }
@@ -374,7 +374,7 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
     inm->name = csoundStrdup(csound, opname);
     inm->newStyle = newStyle;
     inm->latest = inm;
-    inm->typeTable = typeTable;
+    inm->parse = typeTable->parse;
     /* Duplicate strings to avoid dangling pointers to parser-allocated memory */
     inm->intypes = csoundStrdup(csound, intypes);
     inm->outtypes = csoundStrdup(csound, outtypes);
@@ -425,6 +425,13 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
       return -3;
     }
     return 0;
+}
+
+int32_t is_udo_of_parse(const TYPE_TABLE *typeTable, const OENTRY *entry)
+{
+    return entry != NULL && entry->init == (SUBR) useropcdset &&
+      entry->useropinfo != NULL &&
+      ATOMIC_GET(((OPCODINFO *) entry->useropinfo)->parse) == typeTable->parse;
 }
 
 /* A parse and its compile stay on one thread, and count the errors they find

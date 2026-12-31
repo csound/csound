@@ -1140,6 +1140,7 @@ static const CSOUND cenviron_ = {
     .udoPerfChanges = 0,
     .firstCompileDone = 0,
     .renderedNotes = NULL,
+    .parses = 0,
 
 };
 
@@ -1856,7 +1857,8 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
   shortName = get_opcode_short_name(csound, ep->opname);
   head = cs_hash_table_get(csound, csound->opcodes, shortName);
   /* A fresh entry can be selected by another parse before this one merges,
-     or after it is discarded. Inherit the body in service for its signature.
+     or after it is discarded. Inherit the body in service for its signature,
+     and its rate (is_udo_of_parse).
      Registration and merge both hold the opcode registry mutex. */
   if (udo != NULL && head != NULL) {
     for (OPCODINFO *prior = csound->opcodeInfo; prior != NULL; prior = prior->prv) {
@@ -1871,6 +1873,8 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
   entryCopy = csound->Malloc(csound, sizeof(OENTRY));
   memcpy(entryCopy, ep, sizeof(OENTRY));
   entryCopy->useropinfo = udo;
+  if (udo != NULL && udo->latest != udo)
+    entryCopy->perf = entry_perf(udo->latest->oentry);
 
   int32_t state = live_tables_lock(csound);
   if (head != NULL) {

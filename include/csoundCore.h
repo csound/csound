@@ -2274,6 +2274,7 @@ struct CSOUND_ {
   volatile long udoPerfChanges;                              /* UDOs that got or lost a performance pass */
   volatile long firstCompileDone;                            /* later ones may overlap */
   INSDS *volatile *renderedNotes;                            /* --realtime: each performing thread's note */
+  volatile long parses;                                      /* parses so far, which numbers them */
   /*struct CSOUND_ **self;*/
   /**@}*/
 #endif /* __BUILDING_LIBCSOUND */

@@ -57,7 +57,7 @@ char *csound_orcget_text ( void *scanner );
 uint64_t csound_orcget_locn(void *);
 int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
                            char *outtypes, char *intypes, int32_t flags,
-                           const void *typeTable);
+                           const TYPE_TABLE *typeTable);
 
 const char* SYNTHESIZED_ARG = "_synthesized";
 
@@ -3666,7 +3666,8 @@ static TREE* convert_boolean_args(CSOUND* csound, TREE* statement,
     int32_t perf;
     if (type == NULL) break;
     if (is_in_var_arg(type)) varArg = type;
-    perf = xout || entry_perf(entry) != NULL;
+    perf = xout || entry_perf(entry) != NULL ||
+      is_udo_of_parse(typeTable, entry);
     if ((found = get_arg_type2(csound, *slot, typeTable)) == NULL) continue;
     opname = boolean_conversion(found, type, numeric, perf, &target);
     csound->Free(csound, found);

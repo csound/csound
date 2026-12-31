@@ -367,7 +367,7 @@ static void raise_udo_callers(CSOUND *csound) {
     raised = 0;
     for (OPCODINFO *info = csound->opcodeInfo; info != NULL; info = info->prv) {
       OPCODINFO *latest = info->latest; /* the body that calls of it run */
-      if (info->ip == NULL || entry_perf(info->oentry) != NULL)
+      if (latest->ip == NULL || entry_perf(info->oentry) != NULL)
         continue;
       if (latest == info ? body_calls_perf_udo(info->ip)
                          : entry_perf(latest->oentry) != NULL) {
@@ -2191,10 +2191,7 @@ static OPCODINFO *find_opcode_info(CSOUND *csound, OPCODINFO *infoList,
                  inargs_match(opinfo->intypes, inargs) == 0 &&
                  strcmp(opinfo->outtypes, outargs) == 0)) {
       /* A concurrent definition may claim a forward declaration. */
-      int32_t state = live_tables_lock(csound);
-      int32_t own = opinfo->typeTable == typeTable;
-      live_tables_unlock(csound, state);
-      if (own) return opinfo;
+      if (ATOMIC_GET(opinfo->parse) == typeTable->parse) return opinfo;
       if (newest == NULL) newest = opinfo;
     }
     opinfo = opinfo->prv; /* Move on: JPff suggestion */

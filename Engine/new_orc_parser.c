@@ -358,6 +358,7 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
       }
 
       typeTable = csoundParserOwn(csound, csound->Calloc(csound, sizeof(TYPE_TABLE)));
+      typeTable->parse = ATOMIC_INCR(csound->parses);
       typeTable->udos = NULL;
       typeTable->retainedStructs = NULL;
       typeTable->retainedInstrs = NULL;
