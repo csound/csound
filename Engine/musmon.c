@@ -211,9 +211,7 @@ static int32_t realtime_engine_locks_init(CSOUND *csound)
     goto fail_async_ref;
   if (realtime_spin_lock_init(&csound->rt_event_spinlock) != OK)
     goto fail_rt_event;
-  csound->renderedNotes = (INSDS *volatile *)
-    csound->Calloc(csound, rendered_note_slots(csound) * RENDERED_NOTE_STRIDE *
-                           sizeof(INSDS *));
+  rendered_notes_create(csound);
   csound->realtime_locks_initialized = 1;
   return CSOUND_SUCCESS;
 
@@ -234,8 +232,7 @@ static void realtime_engine_locks_destroy(CSOUND *csound)
   if (!csound->realtime_locks_initialized)
     return;
   csound->realtime_locks_initialized = 0;
-  csound->Free(csound, (void *) csound->renderedNotes);
-  csound->renderedNotes = NULL;
+  rendered_notes_destroy(csound);
   realtime_spin_lock_destroy(&csound->rt_event_spinlock);
   realtime_spin_lock_destroy(&csound->async_ref_spinlock);
   realtime_spin_lock_destroy(&csound->instance_spinlock);
@@ -532,6 +529,7 @@ int32_t start_engine(CSOUND *csound)
                          Str("Failed to initialise parallel event lock\n"));
         return CSOUND_ERROR;
       }
+      rendered_notes_create(csound);
       csound->parcs_instance_lock = 1;
     }
 #endif
@@ -852,6 +850,7 @@ int32_t csound_cleanup(CSOUND *csound)
       realtime_spin_lock_destroy(&csound->instance_spinlock);
       realtime_spin_lock_destroy(&csound->async_ref_spinlock);
       csound->parcs_instance_lock = 0;
+      rendered_notes_destroy(csound);
     }
 #endif
 #endif

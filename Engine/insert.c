@@ -49,7 +49,7 @@ typedef enum {
   TURNOFF_PENDING_RELEASE,
   TURNOFF_PENDING_ALREADY_RELEASING
 } TURNOFF_MODE;
-static void xturnoff_internal(CSOUND *, INSDS *, TURNOFF_MODE);
+static int32_t xturnoff_internal(CSOUND *, INSDS *, TURNOFF_MODE);
 static void xturnoff_now_internal(CSOUND *, INSDS *, int32_t);
 static void free_unlinked_instance(CSOUND *, INSDS *);
 static int32_t link_note_end_locked(CSOUND *, INSDS *);
@@ -218,7 +218,14 @@ struct insds_private {
   long udo_perf_changes;  /* csound->udoPerfChanges when nxtp was linked */
   int32_t end_linked;    /* in the csound->frstoff chain */
   int32_t ready;         /* renders again once a turnoff leaves it on */
+  volatile long over;    /* counts no more, but may still be in the chain */
 };
+
+/* Whether a note that is still in the chain has been ended. */
+int32_t note_is_over(const INSDS *ip)
+{
+  return ip->private_data != NULL && ATOMIC_GET(ip->private_data->over);
+}
 
 void instance_list_lock(CSOUND *csound)
 {
@@ -414,7 +421,7 @@ INSDS *find_held_instance(CSOUND *csound, const INSTRTXT *tp, int32_t insno,
   for (ip = tp == NULL ? NULL : ((const COMPILED_INSTR *)tp)->live_instances;
        ip != NULL;
        ip = ip->private_data->next_live) {
-    if (ip->offtim < 0.0 && ip->p1.value == p1 &&
+    if (ip->offtim < 0.0 && ip->p1.value == p1 && !note_is_over(ip) &&
         (insno == 0 || ip->insno == insno)) {
       /* A queued reinit temporarily clears actflg. */
       if (defer != NULL && ATOMIC_GET(ip->init_running) > 0) {
@@ -777,6 +784,8 @@ static INSDS *take_inactive_instance(CSOUND *csound, INSTRTXT *tp)
   else
     previous->nxtinactive = current->nxtinactive;
   current->nxtinactive = NULL;
+  if (current->private_data != NULL)
+    ATOMIC_SET(current->private_data->over, 0);
   instance_list_unlock(csound);
   /* A previous deactivation may have deferred this close until its final
      asynchronous reader released the instance. No reader remains here. */
@@ -1421,6 +1430,18 @@ int32_t opcode_execution_init_depth(CSOUND *csound, INSTRTXT *tp)
       depth++;
   }
   return depth;
+}
+
+/* Whether this thread renders the note: what runs here is part of it. */
+static int32_t opcode_execution_renders(CSOUND *csound, const INSDS *ip)
+{
+  for (const OPCODE_EXECUTION *scope = opcode_execution; scope != NULL;
+       scope = scope->outer) {
+    if (scope->csound == csound && scope->instrument == ip &&
+        scope->phase == OPCODE_PERF)
+      return 1;
+  }
+  return 0;
 }
 
 OPCODE_PHASE opcode_execution_phase(CSOUND *csound)
@@ -2477,19 +2498,18 @@ void maxalloc_turnoff(CSOUND *csound, int32_t insno) {
 
   //turnoff mode: 0 do not turn off, 1 turnoff oldest, 2 turnoff newest
   if (tp->turnoff_mode > 0) {
-    INSDS *ip, *ip2, *nip;
+    INSDS *ip, *ip2;
     ip = &(csound->actanchor);
     ip2 = NULL;
     while ((ip = LOAD_LINK(ip->nxtact)) != NULL && (int32_t) ip->insno != insno);
 
-    if (ip != NULL) {
-      do {
-        nip = LOAD_LINK(ip->nxtact);
-        ip2 = ip;
-        if (tp->turnoff_mode == 1) //turnoff oldest
-          break;
-        ip = nip;
-      } while (ip != NULL && (int32_t) ip->insno == insno);
+    for (; ip != NULL && (int32_t) ip->insno == insno;
+         ip = LOAD_LINK(ip->nxtact)) {
+      if (note_is_over(ip))
+        continue;
+      ip2 = ip;
+      if (tp->turnoff_mode == 1) //turnoff oldest
+        break;
     }
     if (ip2 != NULL) {
       xturnoff_now(csound, ip2);
@@ -3449,6 +3469,45 @@ static DEACT_FRAME *deact_grow_stack(CSOUND *csound, DEACT_FRAME *stack,
   return grown;
 }
 
+/* A note that ends counts for its instrument no more, once. */
+static void uncount_note(CSOUND *csound, INSDS *ip)
+{
+  cs_float load = FL(0.0);
+  instance_list_lock(csound);
+  if (!note_is_over(ip)) {
+    INSTRTXT *counting = counting_definition_locked(csound, ip);
+    PERF_ATOMIC_ADD(counting->active, -1);
+    if (ip->xtratim > 0)
+      PERF_ATOMIC_ADD(counting->pending_release, -1);
+    load = counting->cpuload;
+    if (ip->private_data != NULL)
+      ATOMIC_SET(ip->private_data->over, 1);
+  }
+  instance_list_unlock(csound);
+  subtract_cpu_power(csound, load);
+}
+
+/* Whether another thread renders a note that this one is about to deactivate,
+   and still uses what that would close or free. No block that starts from here
+   on renders it. The note is then over, but the performance deactivates it
+   between two blocks. Call it with the turnoff claimed, and leave that so if it
+   gives 1. */
+static int32_t put_off_deactivation(CSOUND *csound, INSDS *ip)
+{
+  ATOMIC_SET(ip->init_done, 0);
+  if (!note_is_rendered(csound, ip) || opcode_execution_renders(csound, ip))
+    return 0;
+  uncount_note(csound, ip);
+  instance_list_lock(csound);
+  ip->xtratim = 0;                      /* counted above */
+  ATOMIC_SET8(ip->relesing, 0);
+  instance_list_unlock(csound);
+  async_instance_lock(csound);
+  enqueue_init_turnoff_locked(csound, ip);
+  async_instance_unlock(csound);
+  return 1;
+}
+
 /* unlink single instr from activ chain */
 /*      and mark it inactive            */
 static void deact_internal(CSOUND *csound, INSDS *ip)
@@ -3471,19 +3530,10 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
     switch (frame->stage) {
     case DEACT_ENTER: {
       UOPCODE *udo;
-      INSTRTXT *counting;
-      cs_float load;
 
       opcode_native_creator_end(csound, current);
       deinit_pass(csound, current);
-      instance_list_lock(csound);
-      counting = counting_definition_locked(csound, current);
-      PERF_ATOMIC_ADD(counting->active, -1);
-      if (current->xtratim > 0)
-        PERF_ATOMIC_ADD(counting->pending_release, -1);
-      load = counting->cpuload;
-      instance_list_unlock(csound);
-      subtract_cpu_power(csound, load);
+      uncount_note(csound, current);
 
       frame->stage = DEACT_AFTER_UDO;
       if (current->opcod_deact == NULL)
@@ -3572,6 +3622,8 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
             nxtp->prvact = current->prvact;
         }
         current->prvact = NULL;
+        if (current->private_data != NULL)
+          ATOMIC_SET(current->private_data->over, 0);
         unlink_note_end_locked(csound, current);
         instance_list_unlock(csound);
         /* A render callback may have retained this successor before turnoff.
@@ -3632,7 +3684,8 @@ static void deact(CSOUND *csound, INSDS *ip)
 
 /* Turn off a particular insalloc, also remove from list of active */
 /* MIDI notes. Allows for releasing if ip->xtratim > 0. */
-static void xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
+/* Gives 1 if the end of the note is put off, and its claim with it. */
+static int32_t xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
 {
   MCHNBLK *chn;
   TURNOFF_DECISION decision;
@@ -3640,7 +3693,7 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
   int32_t first = 0;
 
   if (mode == TURNOFF_CLAIM && !instance_is_on(ip))
-    return;
+    return 0;
   /* The init thread may be linking a new note into either chain. The claim is
      made under the lock too, for a reinit (instance_reinit_begin). */
   instance_list_lock(csound);
@@ -3654,7 +3707,7 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
     decision = TURNOFF_DEACTIVATE;
   if (decision == TURNOFF_NONE) {
     instance_list_unlock(csound);
-    return;
+    return 0;
   }
   if (decision == TURNOFF_ALREADY_RELEASING) {
     /* Nothing to do, but its end may have come while this had the claim, and
@@ -3665,7 +3718,7 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
     if (completeClaim)
       instance_turnoff_complete(csound, ip, 0);
     instance_list_unlock(csound);
-    return;
+    return 0;
   }
 
   chn = ip->m_chnbp;
@@ -3704,6 +3757,8 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
   }
   else {
     /* no extra time needed: deactivate immediately */
+    if (put_off_deactivation(csound, ip))
+      return 1;
     deact_internal(csound, ip);
     if (csound->oparms->numThreads > 1) {
       PERF_ATOMIC_ADD(csound->dag_changed, 1);
@@ -3711,6 +3766,7 @@ static void xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
     if (completeClaim)
       instance_turnoff_complete(csound, ip, 1);
   }
+  return 0;
 }
 
 void xturnoff(CSOUND *csound, INSDS *ip)  /* turnoff a particular insalloc  */
@@ -3737,8 +3793,7 @@ static void xturnoff_now_internal(CSOUND *csound, INSDS *ip, int32_t force)
   ip->xtratim = 0;
   ATOMIC_SET8(ip->relesing, 0);
   instance_list_unlock(csound);
-  xturnoff_internal(csound, ip, TURNOFF_FORCE_DEACTIVATE);
-  if (!force)
+  if (!xturnoff_internal(csound, ip, TURNOFF_FORCE_DEACTIVATE) && !force)
     instance_turnoff_complete(csound, ip, 1);
 }
 
@@ -3754,7 +3809,7 @@ int32_t turnoff_selects(CSOUND *csound, const INSDS *ip, cs_float p1,
 {
   int32_t selects;
   instance_list_lock(csound);
-  selects = !((mode & 8) && ip->offtim >= 0.0) &&
+  selects = !note_is_over(ip) && !((mode & 8) && ip->offtim >= 0.0) &&
     !((mode & 4) && ip->p1.value != p1) &&
     !(allow_release && ip->relesing);
   instance_list_unlock(csound);
@@ -4081,7 +4136,8 @@ static void expire_notes(CSOUND *csound, cs_double end, int32_t beats)
       ends = instance_is_on(ip) &&
         instance_turnoff_claim(csound, ip, 0) == TURNOFF_DEACTIVATE;
     instance_list_unlock(csound);
-    if (ends) {     /* IV - Sep 5 2002: also deactivates subinstrument instances */
+    if (ends && !put_off_deactivation(csound, ip)) {
+      /* IV - Sep 5 2002: also deactivates subinstrument instances */
       deact_internal(csound, ip);
       instance_turnoff_complete(csound, ip, 1);
     }

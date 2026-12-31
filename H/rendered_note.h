@@ -4,10 +4,11 @@
 #include "csoundCore.h"
 #include "prototyp.h"
 
-/* Under --realtime, each thread that performs shows the note that it renders. The
-   init thread clears a note's init_done and then looks here, and the performing
-   thread sets this and then reads init_done: one of them sees the other. Each
-   thread has a cache line of its own. */
+/* Under --realtime and with -j, each thread that performs shows the note that it
+   renders. Another one that wants to init or end that note clears its init_done
+   and then looks here, and the performing thread sets this and then reads
+   init_done: one of them sees the other. Each thread has a cache line of its
+   own. */
 #define RENDERED_NOTE_STRIDE 16
 
 /* The option takes 0 threads too, for one. */
@@ -39,6 +40,19 @@ static inline INSDS *rendered_note_get(CSOUND *csound, int32_t thread)
 #else
   return *slot;
 #endif
+}
+
+static inline void rendered_notes_create(CSOUND *csound)
+{
+  csound->renderedNotes = (INSDS *volatile *)
+    csound->Calloc(csound, rendered_note_slots(csound) * RENDERED_NOTE_STRIDE *
+                           sizeof(INSDS *));
+}
+
+static inline void rendered_notes_destroy(CSOUND *csound)
+{
+  csound->Free(csound, (void *) csound->renderedNotes);
+  csound->renderedNotes = NULL;
 }
 
 /* Whether a note is ready to be rendered. Call note_render_end() after it. */

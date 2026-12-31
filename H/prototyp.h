@@ -116,6 +116,7 @@ extern "C" {
                             cs_float p1, int32_t *defer);
   int32_t instance_has_async_refs(const INSDS *);
   int32_t instance_is_reclaimable(CSOUND *, const INSDS *);
+  int32_t note_is_over(const INSDS *);
   int32_t definition_in_use(CSOUND *, const INSTRTXT *);
   typedef enum {
     INSTANCE_INIT_DEFERRED = 0,

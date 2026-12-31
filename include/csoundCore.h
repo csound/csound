@@ -2273,7 +2273,7 @@ struct CSOUND_ {
   volatile long unownedStructs;                              /* struct types to drop once none runs */
   volatile long udoPerfChanges;                              /* UDOs that got or lost a performance pass */
   volatile long firstCompileDone;                            /* later ones may overlap */
-  INSDS *volatile *renderedNotes;                            /* --realtime: each performing thread's note */
+  INSDS *volatile *renderedNotes;                            /* --realtime, -j: each performing thread's note */
   volatile long parses;                                      /* parses so far, which numbers them */
   /*struct CSOUND_ **self;*/
   /**@}*/
