@@ -1703,7 +1703,7 @@ static CS_NOINLINE cs_float eval_code_body(CSOUND *csound, const char *str)
   /* The block evaluated: before the start its global code runs below, and
      a compilestr in it puts another global instrument in instr 0's place. */
   const INSTRTXT *evaluated = last_compiled_global_code();
-  if (!(csound->engineStatus & CS_STATE_COMP)) {
+  if (!(engine_status(csound) & CS_STATE_COMP)) {
     init0_pending(csound);
   }
   if (csound->API_lock != NULL)
