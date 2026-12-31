@@ -79,10 +79,10 @@ static int32_t copy_init_pair(CSOUND *csound, CS_VAR_POOL *pool,
     return !entry_perf(producer) && !producer->deinit &&
         !entry_perf(consumer) && !consumer->deinit &&
         (consumer->init == (SUBR)assign || consumer->init == (SUBR)minit) &&
-        producer->outypes && !strcmp(producer->outypes, "i") &&
-        producer->intypes && !strcmp(producer->intypes, "ii") &&
         (producer->init == (SUBR)addkk || producer->init == (SUBR)subkk ||
          producer->init == (SUBR)mulkk) &&
+        producer->outypes && !strcmp(producer->outypes, "i") &&
+        producer->intypes && !strcmp(producer->intypes, "ii") &&
         copy_scalar_input(csound, pool, node->right) &&
         copy_scalar_input(csound, pool, node->right->next) &&
         !node->right->next->next;
@@ -448,8 +448,9 @@ static int32_t literal_operator(const TREE *node)
 {
     if (node->type != T_OPCALL || !node->markup) return 0;
     const OENTRY *op = node->markup;
-    if (entry_perf(op) || op->deinit || !op->outypes || !op->intypes ||
-        strcmp(op->outypes, "i") || strcmp(op->intypes, "ii")) return 0;
+    const char *out = LOAD_LINK(op->outypes), *in = LOAD_LINK(op->intypes);
+    if (entry_perf(op) || op->deinit || !out || !in ||
+        strcmp(out, "i") || strcmp(in, "ii")) return 0;
     if (op->init == (SUBR)addkk) return '+';
     if (op->init == (SUBR)subkk) return '-';
     if (op->init == (SUBR)mulkk) return '*';
@@ -685,13 +686,13 @@ static void dump_entry(CSOUND *csound, ORC_DUMP *dump, const OENTRY *entry,
                        const struct udo_rates *rates)
 {
     int32_t performs = entry_performs(rates, entry);
+    const char *out = LOAD_LINK(entry->outypes), *in = LOAD_LINK(entry->intypes);
     dump->operations++;
     dump->init += entry->init != NULL;
     dump->perf += performs;
     dump->deinit += entry->deinit != NULL;
     csound->Message(csound, "  op %s out=%s in=%s phase=%s%s%s ",
-                    entry->opname, entry->outypes ? entry->outypes : "",
-                    entry->intypes ? entry->intypes : "",
+                    entry->opname, out ? out : "", in ? in : "",
                     entry->init ? "i" : "", performs ? "p" : "",
                     entry->deinit ? "d" : "");
 }

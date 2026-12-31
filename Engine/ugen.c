@@ -322,8 +322,8 @@ UGEN* csoundUgenNew(UGEN_FACTORY* factory, char* opName,
     const CS_TYPE** parsedOutTypes = csound->Calloc(csound, maxArgs * sizeof(CS_TYPE*));
     const CS_TYPE** parsedInTypes = csound->Calloc(csound, maxArgs * sizeof(CS_TYPE*));
 
-    int32_t outCount = parse_out_types(oentry->outypes, parsedOutTypes, maxArgs);
-    int32_t inCount = parse_in_types(oentry->intypes, parsedInTypes, maxArgs);
+    int32_t outCount = parse_out_types(LOAD_LINK(oentry->outypes), parsedOutTypes, maxArgs);
+    int32_t inCount = parse_in_types(LOAD_LINK(oentry->intypes), parsedInTypes, maxArgs);
 
     ugen->outCount = outCount;
     ugen->inCount = inCount;
@@ -860,9 +860,9 @@ bool csoundUgenFindOpcode(UGEN_FACTORY* factory, const char* opname,
         if (temp == NULL) continue;
 
         bool outMatch = (outargTypes == NULL) ||
-                        (strcmp(outargTypes, temp->outypes) == 0);
+                        (strcmp(outargTypes, LOAD_LINK(temp->outypes)) == 0);
         bool inMatch = (inargTypes == NULL) ||
-                       (strcmp(inargTypes, temp->intypes) == 0);
+                       (strcmp(inargTypes, LOAD_LINK(temp->intypes)) == 0);
 
         if (outMatch && inMatch) {
             found = true;

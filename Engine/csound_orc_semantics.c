@@ -182,7 +182,7 @@ char *check_annotated_type(CSOUND* csound, OENTRIES* entries,
   int32_t i;
   for (i = 0; i < entries->count; i++) {
     OENTRY* temp = entries->entries[i];
-    if (check_out_args(csound, outArgTypes, temp->outypes))
+    if (check_out_args(csound, outArgTypes, LOAD_LINK(temp->outypes)))
       return outArgTypes;
   }
   return NULL;

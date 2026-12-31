@@ -4489,7 +4489,7 @@ static void setup_opcode_argpp(
       arg = arg->next;
     }
 
-    for (argStringCount = args_required(ep->outypes); n < argStringCount; n++) {
+    for (argStringCount = args_required(LOAD_LINK(ep->outypes)); n < argStringCount; n++) {
       argpp[n] = NULL;
     }
 

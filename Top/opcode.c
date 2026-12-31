@@ -523,18 +523,19 @@ static int32_t  check_name(const char *name) {
 /** check opcodes without any inputs or *only* optional inputs
  */
 static int32_t check_oentry(OENTRY *ep) {
-  if(ep->intypes &&
-     *(ep->intypes) != 'o' &&
-     *(ep->intypes) != 'p' &&
-     *(ep->intypes) != 'q' &&
-     *(ep->intypes) != 'h' &&
-     *(ep->intypes) != 'j' &&
-     *(ep->intypes) != 'v' &&
-     *(ep->intypes) != 'O' &&
-     *(ep->intypes) != 'J' &&
-     *(ep->intypes) != 'V' &&
-     *(ep->intypes) != 'P' &&
-     *(ep->intypes) != '\0'
+  const char *types = LOAD_LINK(ep->intypes);
+  if(types &&
+     *types != 'o' &&
+     *types != 'p' &&
+     *types != 'q' &&
+     *types != 'h' &&
+     *types != 'j' &&
+     *types != 'v' &&
+     *types != 'O' &&
+     *types != 'J' &&
+     *types != 'V' &&
+     *types != 'P' &&
+     *types != '\0'
      )
     return 1;
   else return 0;
@@ -858,7 +859,7 @@ int32_t opcode_info(CSOUND *csound, OPINFO *p) {
   for(n = 0; n < nep; n++) {
     ep = p->ref->entries->entries[n];
     csound->Message(csound, Str("(%d)\t%s\tout-types: %s\tin-types: %s\n"),
-                    n, ep->opname, ep->outypes, ep->intypes);
+                    n, ep->opname, LOAD_LINK(ep->outypes), LOAD_LINK(ep->intypes));
   }
   return OK;
 }
@@ -964,7 +965,7 @@ static int32_t setup_args_plan(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float
     // opcode args located after OPDS struct
     outargs = (cs_float **) (dataspace + 1);
   }
-  inSlots = input_slots(ep->intypes, (uint32_t) ni);
+  inSlots = input_slots(LOAD_LINK(ep->intypes), (uint32_t) ni);
   if((uint32_t) no > VARGMAX || inSlots > VARGMAX) {
     csound->Message(csound,
                     Str("%s argument list too large for transactional bind\n"),
@@ -972,7 +973,7 @@ static int32_t setup_args_plan(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float
     return NOTOK;
   }
   // out args first
-  types = ep->outypes;
+  types = LOAD_LINK(ep->outypes);
   while(*types != '\0') {
     // deal with multipe out args first
     if(*types == '*') {
@@ -1200,7 +1201,7 @@ static int32_t setup_args_plan(CSOUND *csound, OPCODEOBJ *obj, OPDS *h, cs_float
 
   // now check inargs
   n++;    // skip opc obj arg
-  types = ep->intypes;
+  types = LOAD_LINK(ep->intypes);
   // opcode input args located after after outargs
   inargs = outargs + outSlots;
   i = 0;  // set inarg count to 0
@@ -1782,7 +1783,7 @@ static int32_t check_and_set_arg(CSOUND *csound, OPCODE_SNAPSHOT *snap,
     const TEXT *t = &(snap->dataspace->optext->t);
     const CS_TYPE *oldType, *newType;
     // the slots setup_args filled; one a failed call left empty is none
-    if(ndx >= input_slots(t->oentry->intypes, t->inArgCount) ||
+    if(ndx >= input_slots(LOAD_LINK(t->oentry->intypes), t->inArgCount) ||
        inargp[ndx] == NULL) return NOTOK;
     oldType = csoundGetTypeForArg(inargp[ndx]);
     newType = csoundGetTypeForArg(arg);
@@ -3232,7 +3233,7 @@ static void opcode_dataspace_restore_setp(OPDS *dataspace,
   OPCODE_SETP_ENTRY *entry;
   if(dataspace == NULL || inargp == NULL) return;
   t = &(dataspace->optext->t);
-  slots = input_slots(t->oentry->intypes, t->inArgCount);
+  slots = input_slots(LOAD_LINK(t->oentry->intypes), t->inArgCount);
   for(entry = (OPCODE_SETP_ENTRY *)
         OPCODE_ATOMIC_LOAD_PTR(opcode_dataspace_header(dataspace)->setp);
       entry != NULL; entry = entry->next)
@@ -3929,11 +3930,11 @@ static void print_overload_list(CSOUND *csound, OPCODEREF *ref) {
   csound->Message(csound, Str("available overloads:\n"));
   for (i = 0; i < ref->entries->count; i++) {
     OENTRY *candidate = ref->entries->entries[i];
+    const char *in = LOAD_LINK(candidate->intypes);
+    const char *out = LOAD_LINK(candidate->outypes);
     csound->Message(csound, Str("  %s->%s\n"),
-      candidate->intypes != NULL && candidate->intypes[0] != '\0'
-        ? candidate->intypes : "()",
-      candidate->outypes != NULL && candidate->outypes[0] != '\0'
-        ? candidate->outypes : "()");
+      in != NULL && in[0] != '\0' ? in : "()",
+      out != NULL && out[0] != '\0' ? out : "()");
   }
 }
 
@@ -4170,7 +4171,7 @@ int32_t opcode_object_info(CSOUND *csound, OPINFO *p) {
     OENTRY *ep = snap.dataspace->optext->t.oentry;
     csound->Message(csound, Str("%s %s\tout-types: %s\tin-types: %s \n"),
                     ep->opname, snap.udo_flag ? "(UDO)" : "",
-                    ep->outypes, ep->intypes);
+                    LOAD_LINK(ep->outypes), LOAD_LINK(ep->intypes));
     opcode_dataspace_release_read(csound, snap.dataspace);
   }
   return OK;
@@ -4256,8 +4257,8 @@ int32_t opcode_object_init(CSOUND *csound, OPRUN *p) {
                            "for opcode obj %s\t"
                            "outypes: %s\tintypes: %s\n"),
                            snap.dataspace->optext->t.oentry->opname,
-                           snap.dataspace->optext->t.oentry->outypes,
-                           snap.dataspace->optext->t.oentry->intypes);
+                           LOAD_LINK(snap.dataspace->optext->t.oentry->outypes),
+                           LOAD_LINK(snap.dataspace->optext->t.oentry->intypes));
 done:
   opcode_dataspace_release_init(csound, &snap);
   return result;
@@ -4309,8 +4310,8 @@ int32_t opcode_object_perf(CSOUND *csound, OPRUN *p) {
                            "for opcode obj %s\t"
                            "outypes: %s\tintypes: %s\n"),
                            snap.dataspace->optext->t.oentry->opname,
-                           snap.dataspace->optext->t.oentry->outypes,
-                           snap.dataspace->optext->t.oentry->intypes);
+                           LOAD_LINK(snap.dataspace->optext->t.oentry->outypes),
+                           LOAD_LINK(snap.dataspace->optext->t.oentry->intypes));
       goto done;
     }
     ATOMIC_SET(opcode_dataspace_header(snap.dataspace)->needs_rebind, 1);
@@ -4448,8 +4449,8 @@ int32_t opcode_run_perf(CSOUND *csound, OPRUN *p) {
                            "for opcode obj %s\t"
                            "outypes: %s\tintypes: %s\n"),
                            snap.dataspace->optext->t.oentry->opname,
-                           snap.dataspace->optext->t.oentry->outypes,
-                           snap.dataspace->optext->t.oentry->intypes);
+                           LOAD_LINK(snap.dataspace->optext->t.oentry->outypes),
+                           LOAD_LINK(snap.dataspace->optext->t.oentry->intypes));
       goto done;
     }
     ATOMIC_SET(opcode_dataspace_header(snap.dataspace)->needs_rebind, 1);
@@ -4507,7 +4508,7 @@ static int32_t isTypeArray_dataspace(OPDS *dataspace, int32_t n,
                                      int32_t isInput) {
   TEXT *t = &(dataspace->optext->t);
   OENTRY *ep = t->oentry;
-  const char *types = isInput ? ep->intypes : ep->outypes;
+  const char *types = isInput ? LOAD_LINK(ep->intypes) : LOAD_LINK(ep->outypes);
   int32_t i = 0;
   while (*types) {
     int32_t array = 0;
@@ -4795,8 +4796,8 @@ array_prepass_done:
                                     "for opcode obj %s\t"
                                     "outypes: %s\tintypes: %s\n"),
                                     snap.dataspace->optext->t.oentry->opname,
-                                    snap.dataspace->optext->t.oentry->outypes,
-                                    snap.dataspace->optext->t.oentry->intypes);
+                                    LOAD_LINK(snap.dataspace->optext->t.oentry->outypes),
+                                    LOAD_LINK(snap.dataspace->optext->t.oentry->intypes));
 array_init_done:
     opcode_dataspace_release_init(csound, &snap);
     if(initError != OK) return initError;
@@ -4960,9 +4961,10 @@ static int32_t opcode_array_run(CSOUND *csound, OPRUN *p,
     }
 
     const OENTRY *entry = snap.dataspace->optext->t.oentry;
-    if(i == 0 || entry->intypes != intypes || entry->outypes != outypes) {
-      intypes = entry->intypes;
-      outypes = entry->outypes;
+    const char *in = LOAD_LINK(entry->intypes), *out = LOAD_LINK(entry->outypes);
+    if(i == 0 || in != intypes || out != outypes) {
+      intypes = in;
+      outypes = out;
       for(j = 0; j < argn; j++)
         splits[j] = (char) oprun_splits_arg(p, pargs, snap.dataspace, j);
     }
@@ -5367,7 +5369,7 @@ int32_t set_opcode_param(CSOUND *csound, AOP *p) {
     goto done;
   }
   ndx = (uint32_t) index;
-  slots = input_slots(snap.dataspace->optext->t.oentry->intypes,
+  slots = input_slots(LOAD_LINK(snap.dataspace->optext->t.oentry->intypes),
                       snap.dataspace->optext->t.inArgCount);
   if(opcode_setp_type_has_fsig(csoundGetTypeForArg(arg), arg)) {
     result = csound->PerfError(csound, &(p->h),

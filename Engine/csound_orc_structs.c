@@ -857,8 +857,9 @@ static size_t collect_provisional_oentries(CSOUND *csound,
   }
   for (CONS_CELL *cell = head; cell != NULL; cell = cell->next) {
     OENTRY *ep = (OENTRY *)cell->value;
-    if (ep == NULL || ep->outypes == NULL ||
-        (ep->init != initStructVar && ep->init != copy_var_generic_init)) {
+    if (ep == NULL ||
+        (ep->init != initStructVar && ep->init != copy_var_generic_init) ||
+        ep->outypes == NULL) {
       continue;
     }
     for (size_t i = 0; i < count; i++) {
@@ -875,8 +876,9 @@ static size_t collect_provisional_oentries(CSOUND *csound,
     csound, sizeof(PROVISIONAL_OENTRY_REF) * total);
   for (CONS_CELL *cell = head; cell != NULL; cell = cell->next) {
     OENTRY *ep = (OENTRY *)cell->value;
-    if (ep == NULL || ep->outypes == NULL ||
-        (ep->init != initStructVar && ep->init != copy_var_generic_init)) {
+    if (ep == NULL ||
+        (ep->init != initStructVar && ep->init != copy_var_generic_init) ||
+        ep->outypes == NULL) {
       continue;
     }
     for (size_t i = 0; i < count; i++) {

@@ -50,6 +50,8 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
 int32_t complete_udo_declaration(CSOUND *csound, OENTRY *opc, bool newStyle,
                                  char *outtypes, char *intypes,
                                  const TYPE_TABLE *typeTable);
+OENTRIES *find_opcode2(CSOUND *csound, char *opname);
+char *check_annotated_type(CSOUND *csound, OENTRIES *entries, char *outArgTypes);
 }
 
 extern "C" size_t csound_tracked_block_count(CSOUND *csound);
@@ -6320,6 +6322,38 @@ TEST_F(UdoRedefinitionTests, OnlyOneOfTwoParsesCompletesADeclaration)
     EXPECT_NE(0, complete_udo_declaration(csound, declaration, true, out, declared, &parses[2]));
     EXPECT_EQ(newest, csound->opcodeInfo);
     EXPECT_STREQ(grid, declaration->intypes);
+}
+
+/* An annotated call checks the signature while a definition of another rank
+   completes the declaration. ThreadSanitizer reports a plain read there. */
+TEST_F(UdoRedefinitionTests, AnnotatedCallDuringARankChangingCompletion)
+{
+    char out[] = "i", grid[] = "i[][]";
+    for (int i = 0; i < 100; i++) {
+        std::string name = "Typed" + std::to_string(i);
+        ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound,
+            ("declare " + name + "(x:i[]):i\n").c_str()));
+        OENTRIES *entries = find_opcode2(csound, name.data());
+        ASSERT_EQ(1, entries->count);
+        TYPE_TABLE table = {};
+        table.parse = ATOMIC_INCR(csound->parses);
+        std::atomic<bool> reading{false}, completed{false};
+        int32_t missed = 0;
+        std::thread caller([&] {
+            do {
+                missed += check_annotated_type(csound, entries, out) == nullptr;
+                reading = true;
+            } while (!completed);
+        });
+        while (!reading) {}
+        EXPECT_EQ(0, complete_udo_declaration(csound, entries->entries[0], true,
+                                              out, grid, &table));
+        completed = true;
+        caller.join();
+        EXPECT_EQ(0, missed);
+        EXPECT_STREQ(grid, entries->entries[0]->intypes);
+        csound->Free(csound, entries);
+    }
 }
 
 /* A reinit keeps the UDO instance, and so the body it was made from, whatever

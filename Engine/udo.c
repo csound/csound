@@ -1143,7 +1143,7 @@ static void pbr_collect_rewire_entries(CSOUND *csound,
       /* Inputs follow the outputs the call gives, or the slots the opcode
          declares if those are more, as setup_opcode_argpp lays them out:
          "*" declares one slot however many outputs the call gives. */
-      int32_t actual_outcount = count_args(ep->outypes);
+      int32_t actual_outcount = count_args(LOAD_LINK(ep->outypes));
       int32_t i;
 
       if (ttp->outlist != NULL && ttp->outlist->count > actual_outcount) {
@@ -1162,8 +1162,8 @@ static void pbr_collect_rewire_entries(CSOUND *csound,
            body must see that write, as it does for a variable. */
         if (ar_index >= (int32_t) udoinfo->outchns &&
             (ep->useropinfo != NULL ||
-             (ep->intypes != NULL &&
-              strncmp(ep->intypes, ":Opcode;", 8) == 0))) {
+             (LOAD_LINK(ep->intypes) != NULL &&
+              strncmp(LOAD_LINK(ep->intypes), ":Opcode;", 8) == 0))) {
           builder->input_written[ar_index - udoinfo->outchns] = 1;
         }
 
