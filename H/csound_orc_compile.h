@@ -28,6 +28,7 @@
 typedef struct {
   INSTRTXT text;
   INSDS *live_instances;
+  volatile long created; /* instances by create or play, in no list of these */
 } COMPILED_INSTR;
 
 int32_t get_pfield(CSOUND *csound, ENGINE_STATE *engineState,

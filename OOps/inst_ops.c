@@ -170,17 +170,17 @@ int32_t delete_instr(CSOUND *csound, DELETEIN *p)
         Str("Cannot update active chain snapshot before deleting instrument %d\n"),
         n);
   active = ip->instance;
-  while (active != NULL) {    /* Check there are no active instances */
+  if (UNLIKELY(definition_in_use(csound, ip))) {
+    char *name = ip->insname;
+    if (name)
+      return csound->InitError(csound,
+                               Str("Instrument %s is still active\n"), name);
+    else
+      return csound->InitError(csound,
+                               Str("Instrument %d is still active\n"), n);
+  }
+  while (active != NULL) {
     INSDS   *nxt = active->nxtinstance;
-    if (UNLIKELY(!instance_is_reclaimable(csound, active))) {
-      char *name = csound->engineState.instrtxtp[n]->insname;
-      if (name)
-        return csound->InitError(csound,
-                                 Str("Instrument %s is still active\n"), name);
-      else
-        return csound->InitError(csound,
-                                 Str("Instrument %d is still active\n"), n);
-    }
 #if 0
     if (active->opcod_iobufs && active->insno > csound->engineState.maxinsno)
       csound->Free(csound, active->opcod_iobufs);        /* IV - Nov 10 2002 */
@@ -237,17 +237,17 @@ int32_t delete_instrdef_opcode(CSOUND *csound, DELETE_INSTRDEF *p)
         Str("Cannot update active chain snapshot before deleting instrument %d\n"),
         n);
   active = ip->instance;
-  while (active != NULL) {    /* Check there are no active instances */
+  if (UNLIKELY(definition_in_use(csound, ip))) {
+    char *name = ip->insname;
+    if (name)
+      return csound->InitError(csound,
+                               Str("Instrument %s is still active\n"), name);
+    else
+      return csound->InitError(csound,
+                               Str("Instrument %d is still active\n"), n);
+  }
+  while (active != NULL) {
     INSDS   *nxt = active->nxtinstance;
-    if (UNLIKELY(!instance_is_reclaimable(csound, active))) {
-      char *name = csound->engineState.instrtxtp[n]->insname;
-      if (name)
-        return csound->InitError(csound,
-                                 Str("Instrument %s is still active\n"), name);
-      else
-        return csound->InitError(csound,
-                                 Str("Instrument %d is still active\n"), n);
-    }
 #if 0
     if (active->opcod_iobufs && active->insno > csound->engineState.maxinsno)
       csound->Free(csound, active->opcod_iobufs);        /* IV - Nov 10 2002 */

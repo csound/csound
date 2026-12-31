@@ -1711,15 +1711,7 @@ static void add_to_deadpool(CSOUND *csound, INSTRTXT *instrtxt) {
   int32_t i;
   for (i = 0; i < csound->dead_instr_no; i++) {
     if (csound->dead_instr_pool[i] != NULL) {
-      INSDS *active = csound->dead_instr_pool[i]->instance;
-      while (active != NULL) {
-        if (!instance_is_reclaimable(csound, active)) {
-          break;
-        }
-        active = active->nxtinstance;
-      }
-      /* no active instances */
-      if (active == NULL) {
+      if (!definition_in_use(csound, csound->dead_instr_pool[i])) {
         if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
           csound->Message(csound, Str(" -- free instr def %p %p\n"),
                           csound->dead_instr_pool[i]->instance,
@@ -1896,17 +1888,10 @@ static int32_t named_instr_alloc(CSOUND *csound, char *s, INSTRTXT *ip,
         }
         if (!duplicated) {
           INSTRTXT *old = engineState->instrtxtp[oldNo];
-          INSDS *active = old->instance;
           set_definition(csound, engineState, oldNo, ip);
-          while (active != NULL) {
-            if (!instance_is_reclaimable(csound, active)) {
-              add_to_deadpool(csound, old);
-              break;
-            }
-            active = active->nxtinstance;
-          }
-          /* no active instances */
-          if (active == NULL) {
+          if (definition_in_use(csound, old))
+            add_to_deadpool(csound, old);
+          else {
             if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
               csound->Message(csound, Str("no active instances\n"));
             free_instrtxt(csound, old);
@@ -2107,17 +2092,11 @@ static void insert_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,
       }
       if (duplicated)
         goto end;
-      INSDS *active = engineState->instrtxtp[instrNum]->instance;
-      while (active != NULL && instrNum != 0) {
-        if (!instance_is_reclaimable(csound, active)) {
-          add_to_deadpool(csound, engineState->instrtxtp[instrNum]);
-          break;
-        }
-        active = active->nxtinstance;
-      }
-      /* no active instances */
       /* instr0 is freed elsewhere */
-      if (active == NULL && instrNum != 0) {
+      if (instrNum != 0 &&
+          definition_in_use(csound, engineState->instrtxtp[instrNum]))
+        add_to_deadpool(csound, engineState->instrtxtp[instrNum]);
+      else if (instrNum != 0) {
         if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
           csound->Message(csound, Str("no active instances of instr %d\n"),
                           instrNum);

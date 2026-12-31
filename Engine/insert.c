@@ -335,6 +335,18 @@ int32_t instance_is_reclaimable(CSOUND *csound, const INSDS *ip)
   return result;
 }
 
+/* Whether any instance needs its definition: this has to outlive them. */
+int32_t definition_in_use(CSOUND *csound, const INSTRTXT *tp)
+{
+  if (ATOMIC_GET(((const COMPILED_INSTR *) tp)->created) > 0)
+    return 1;
+  for (const INSDS *ip = tp->instance; ip != NULL; ip = ip->nxtinstance) {
+    if (!instance_is_reclaimable(csound, ip))
+      return 1;
+  }
+  return 0;
+}
+
 static void append_instance_locked(INSTRTXT *tp, INSDS *ip)
 {
   INSDS *last = tp->lst_instance;
@@ -3893,16 +3905,7 @@ void free_inactive_instances(CSOUND *csound)
     int32_t i;
     for (i=0; i < csound->dead_instr_no; i++) {
       if (csound->dead_instr_pool[i] != NULL) {
-        INSDS *active = csound->dead_instr_pool[i]->instance;
-        while (active != NULL) {
-          if (!instance_is_reclaimable(csound, active)) {
-            // add_to_deadpool(csound,csound->dead_instr_pool[i]);
-            break;
-          }
-          active = active->nxtinstance;
-        }
-        /* no active instances */
-        if (active == NULL) {
+        if (!definition_in_use(csound, csound->dead_instr_pool[i])) {
           free_instrtxt(csound, csound->dead_instr_pool[i]);
           csound->dead_instr_pool[i] = NULL;
         }
@@ -4594,6 +4597,7 @@ INSDS *create_instance(CSOUND *csound, int32_t insno)
   // create instance but don't link into act_instance chain
   ip = instantiate(csound, csound->engineState.instrtxtp[insno], insno, 0);
   if(ip != NULL) {
+    ATOMIC_INCR(((COMPILED_INSTR *) ip->instr)->created);
     ip->init_done = 0;
     ip->insno = (int16_t) insno;
     ip->esr = csound->esr;
@@ -4690,6 +4694,7 @@ static void free_unlinked_instance(CSOUND *csound, INSDS *ip)
                        (unsigned long long) ip->instance_id, ip->insno);
   }
   free_instance_variables(csound, ip);
+  ATOMIC_DECR(((COMPILED_INSTR *) ip->instr)->created);
   csound->Free(csound, ip);
 }
 
