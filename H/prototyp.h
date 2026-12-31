@@ -66,6 +66,13 @@ extern "C" {
   CS_PRINTF2  void csoundErrorMsg(CSOUND *, const char *, ...);
   void csoundErrorMsgS(CSOUND *, int32_t attr, const char *, ...);
   void csoundErrMsgV(CSOUND *, const char *, const char *, va_list);
+  void message_defer_begin(void);
+  void message_defer_end(void);
+  int32_t message_defer_depth(void);
+  void message_defer_reset(void);
+  void message_defer_restore(int32_t depth);
+  void line_event_unlock_if_owned(CSOUND *);
+  void line_event_unlock_on_jump(CSOUND *);
   CS_NORETURN void csoundLongJmp(CSOUND *, int32_t retval);
   /* Passes on a jump that setjmp gives as n, as longjmp(exitjmp, n) did:
      to the innermost API call on this thread, or to exitjmp. For a frame
@@ -306,6 +313,7 @@ extern "C" {
      takes the jumps made in them too. Pop it on every way out. */
   int32_t init_landing_push(CSOUND *, INIT_LANDING *);
   void init_landing_pop(const INIT_LANDING *);
+  INIT_LANDING *init_landing_current(void);
   /* Whether an init pass on this thread must stop: a pass took a jump. A
      loop that runs init opcodes of its own (a UDO's, subinstr's) stops too. */
   int32_t init_jump_pending(const CSOUND *);
@@ -383,6 +391,8 @@ extern "C" {
   void api_call_begin(CSOUND *, API_CALL *);
   void api_call_end(const API_CALL *);
   void api_call_unwind(const API_CALL *);
+  void api_call_unwind_to(const API_CALL *);
+  API_CALL *api_call_current(void);
   API_CALL *api_call_of(const CSOUND *);
   /* The other calls catch their jumps as the frame that held exitjmp for
      their length did (api_call_catch): they stand aside for the passes and
