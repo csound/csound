@@ -1,6 +1,7 @@
 #define __BUILDING_LIBCSOUND
 #include "csoundCore.h"
 #include "rendered_note.h"
+#include "rendered_note.h"
 #include "gtest/gtest.h"
 #include <array>
 #include <climits>
@@ -1042,6 +1043,126 @@ TEST(PublicationTests, PausedNoteEndsWithItsError)
     csoundDestroy(csound);
 }
 #endif
+
+// The slot stands for a thread that renders the note. It may not lose what it
+// uses, but the note counts no more and nothing else can pick it.
+TEST(PublicationTests, NoteThatAnotherThreadRendersEndsBetweenBlocks)
+{
+    for (const char *mode : {"--realtime", "-j2"}) {
+        SCOPED_TRACE(mode);
+        CSOUND *csound = csoundCreate(nullptr, nullptr);
+        ASSERT_NE(csound, nullptr);
+        csoundCreateMessageBuffer(csound, 0);
+        csoundSetOption(csound, (std::string("-n -m0 -d ") + mode).c_str());
+        ASSERT_EQ(csoundCompileOrc(csound, R"(
+            ksmps = 48
+            maxalloc 1, 2, 1
+            instr 1
+              kEnv linsegr 1, 1, 1, 100, 0
+            endin
+        )", 0), CSOUND_SUCCESS);
+        ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+        const INSTRTXT *tp = csound->engineState.instrtxtp[1];
+        const auto start = [&](const char *event) {
+            const int before = tp->instcnt;
+            csoundEventString(csound, event, 0);
+            for (int i = 0; i < 2000 && tp->instcnt == before; ++i) {
+                ASSERT_EQ(csoundPerformKsmps(csound), 0);
+                csoundSleep(1);
+            }
+            for (int i = 0; i < 20; ++i)
+                ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        };
+        start("i1.1 0 -1");
+        start("i1.2 0 -1");
+        ASSERT_EQ(tp->active, 2);
+        INSDS *note = csound->actanchor.nxtact;
+        ASSERT_NE(note, nullptr);
+        INSDS *other = note->nxtact;
+        ASSERT_NE(other, nullptr);
+        ASSERT_NE(csound->renderedNotes, nullptr);
+        xturnoff(csound, note);
+        ASSERT_EQ(tp->pending_release, 1);
+        const long epoch = csound->performance_epoch;
+        csound->performance_epoch = epoch | 1L;
+        rendered_note_set(csound, 0, note);
+        xturnoff_now(csound, note);
+        EXPECT_EQ(note->actflg, 1);
+        EXPECT_EQ(note->init_done, 0);
+        EXPECT_EQ(csound->actanchor.nxtact, note);
+        EXPECT_EQ(tp->active, 1);
+        EXPECT_EQ(tp->pending_release, 0);
+        EXPECT_FALSE(turnoff_selects(csound, note, 1, 0, 0));
+        EXPECT_TRUE(turnoff_selects(csound, other, 1, 0, 0));
+        xturnoff_now(csound, note);
+        EXPECT_EQ(tp->active, 1);
+        rendered_note_set(csound, 0, nullptr);
+        csound->performance_epoch = epoch;
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        EXPECT_EQ(note->actflg, 0);
+        EXPECT_EQ(csound->actanchor.nxtact, other);
+        EXPECT_EQ(tp->active, 1);
+        EXPECT_EQ(tp->pending_release, 0);
+        start("i1.3 0 -1");                    // takes its instance
+        EXPECT_EQ(tp->active, 2);
+        EXPECT_EQ(other->actflg, 1);
+        start("i1.4 0 -1");                    // and this ends the oldest
+        EXPECT_EQ(tp->active, 2);
+        csoundDestroy(csound);
+    }
+}
+
+TEST(PublicationTests, NotesEndBesideTheThreadThatRendersThem)
+{
+    for (const char *mode : {"--realtime", "-j4"}) {
+        SCOPED_TRACE(mode);
+        CSOUND *csound = csoundCreate(nullptr, nullptr);
+        ASSERT_NE(csound, nullptr);
+        csoundCreateMessageBuffer(csound, 0);
+        csoundSetOption(csound, (std::string("-n -m0 -d ") + mode).c_str());
+        const std::string calls = " a1 Tone 1\n a2 Tone 1\n a3 Tone 1\n"
+            " a4 Tone 1\nendin\n";
+        ASSERT_EQ(csoundCompileOrc(csound, ("ksmps = 16\nmaxalloc 2, 6, 1\n"
+            "opcode Tone, a, k\n kIn xin\n aOut oscili kIn, 200\n"
+            " xout aOut\nendop\n"
+            "instr 1\n" + calls + "instr 2\n" + calls +
+            "instr 3\n turnoff2_i 1, 0, 0\nendin\n"
+            "instr 4\n turnoff2 1, 0, 0\nendin\n").c_str(), 0),
+            CSOUND_SUCCESS);
+        ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+        const auto count = [&](int insno) {
+            int notes = 0;
+            for (INSDS *ip = csound->actanchor.nxtact; ip; ip = ip->nxtact)
+                notes += ip->insno == insno;
+            return notes;
+        };
+        for (int round = 0; round < 3000; ++round) {
+            if (csound->alloc_queue_items < 100) {
+                for (int i = 1; i <= 12; ++i) {
+                    const std::string p1 = "." + std::to_string(i) + " 0 -1";
+                    csoundEventString(csound, ("i1" + p1).c_str(), 0);
+                    if (i <= 7)
+                        csoundEventString(csound, ("i2" + p1).c_str(), 0);
+                }
+                csoundEventString(csound, "i3 0 0.001", 0);
+                csoundEventString(csound, "i4 0 0.001", 0);
+            }
+            for (int i = 0; i < 12; ++i)
+                ASSERT_EQ(csoundPerformKsmps(csound), 0);
+            ASSERT_LE(csound->engineState.instrtxtp[2]->active, 6);
+        }
+        for (int i = 0; i < 2000 && (count(1) != 0 || i < 50); ++i) {
+            if (i % 10 == 0) csoundEventString(csound, "i3 0 0.001", 0);
+            ASSERT_EQ(csoundPerformKsmps(csound), 0);
+            csoundSleep(1);
+        }
+        EXPECT_EQ(csound->engineState.instrtxtp[1]->active, 0);
+        EXPECT_EQ(count(1), 0);
+        EXPECT_EQ(csound->engineState.instrtxtp[2]->active, count(2));
+        EXPECT_EQ(csound->perferrcnt, 0);
+        csoundDestroy(csound);
+    }
+}
 
 // Both parses find the reference to the opcode, and one of them removes it.
 TEST(PublicationTests, TwoParsesTakeTheNameOfAnOpcode)
