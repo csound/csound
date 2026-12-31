@@ -29,16 +29,8 @@ char* csoundGetArgString(CSOUND *csound, cs_float p)
     INSDS *ip = opcode_execution_instrument(csound);
     while (ip != NULL && ip->opcod_iobufs != NULL)
       ip = ((OPCOD_IOBUFS*)ip->opcod_iobufs)->parent_ip;
-    if (ip == NULL || ip->strarg == NULL)
-      return NULL;
-    /* A tie may have replaced the list with a shorter one. */
     int32_t index = csound_decode_sstrcod(p);
-    if (index < 0 || index >= instance_string_count(ip))
-      return NULL;
-    char *text = ip->strarg;
-    while (index-- > 0)
-      text += strlen(text) + 1;
-    return text;
+    return instance_string_arg(ip, index);
 }
 
 char* get_string_arg_from_evt(CSOUND *csound, cs_float p, EVTBLK *evt)

@@ -72,6 +72,83 @@ TEST_F(PfieldStringTests, InstanceKeepsItsOwnStringsUntilTheNextEvent)
     instance_process_pending_turnoffs(csound);
 }
 
+TEST_F(PfieldStringTests, ReplacedStringStaysReadableThroughRenderAndDeinit)
+{
+    ASSERT_EQ(csoundCompileOrc(csound, "instr 1\niValue = p4\nendin\n", 0),
+              CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    INSDS *instance = create_instance(csound, 1);
+    ASSERT_NE(instance, nullptr);
+
+    const cs_float code = csound_encode_sstrcod(0);
+    cs_float fields[] = {0, 1, 0, 1, code};
+    char first[] = "first";
+    EVTBLK event{};
+    event.opcod = 'i';
+    event.p = fields;
+    event.pcnt = 4;
+    event.strarg = first;
+    event.scnt = 1;
+    ASSERT_EQ(init_instance(csound, instance, &event), CSOUND_SUCCESS);
+    const char *held = lookup(instance, code);
+    ASSERT_NE(held, nullptr);
+
+    /* A render opcode may still hold this pointer when a tied event arrives. */
+    ATOMIC_SET(csound->performance_epoch, 1L);
+    char replacement[] = "a longer string that needs a new allocation";
+    event.strarg = replacement;
+    const int32_t result = init_instance(csound, instance, &event);
+    EXPECT_STREQ(held, "first");
+    ATOMIC_SET(csound->performance_epoch, 2L);
+    EXPECT_EQ(result, CSOUND_SUCCESS);
+    EXPECT_STREQ(lookup(instance, code), replacement);
+
+    /* Post-render deinit runs at the even epoch. */
+    char third[] = "another tied string";
+    event.strarg = third;
+    EXPECT_EQ(init_instance(csound, instance, &event), CSOUND_SUCCESS);
+    EXPECT_STREQ(held, "first");
+    ATOMIC_SET(csound->performance_epoch, 3L);
+    EXPECT_STREQ(lookup(instance, code), third);
+    ATOMIC_SET(csound->performance_epoch, 4L);
+
+    free_instance(csound, instance);
+    instance_process_pending_turnoffs(csound);
+}
+
+TEST_F(PfieldStringTests, ReplacedStringStaysReadableUntilOuterInitEnds)
+{
+    ASSERT_EQ(csoundCompileOrc(csound, "instr 1\niValue = p4\nendin\n", 0),
+              CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    INSDS *instance = create_instance(csound, 1);
+    ASSERT_NE(instance, nullptr);
+
+    const cs_float code = csound_encode_sstrcod(0);
+    cs_float fields[] = {0, 1, 0, 1, code};
+    char first[] = "first";
+    EVTBLK event{};
+    event.opcod = 'i';
+    event.p = fields;
+    event.pcnt = 4;
+    event.strarg = first;
+    event.scnt = 1;
+    ASSERT_EQ(init_instance(csound, instance, &event), CSOUND_SUCCESS);
+
+    ASSERT_EQ(instance_init_begin(csound, instance), CSOUND_SUCCESS);
+    const char *held = lookup(instance, code);
+    ASSERT_NE(held, nullptr);
+    char replacement[] = "a longer nested string";
+    event.strarg = replacement;
+    const int32_t result = init_instance(csound, instance, &event);
+    EXPECT_STREQ(held, "first");
+    EXPECT_EQ(result, CSOUND_SUCCESS);
+    EXPECT_EQ(instance_init_finish(csound, instance), INSTANCE_INIT_COMPLETE);
+
+    free_instance(csound, instance);
+    instance_process_pending_turnoffs(csound);
+}
+
 TEST_F(PfieldStringTests, SubinstrumentReadsItsOwnSecondString)
 {
     const char *orc = R"(
