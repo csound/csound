@@ -305,8 +305,9 @@ static int32_t append_message(CSOUND *csound, const char *message,
    (memdie) lands there with the lock held, the message is lost, and the lock
    is let go as on the way out. The landing is this thread's (insert.c), so
    csound->exitjmp, which another API call may hold, is neither used nor set
-   here. Host messages from the append, including memdie's, are deferred until
-   the lock and this call are gone. */
+   here. Inside csoundReadScore(), as from its message callback, the score
+   reader takes the jump and lets the lock go. Host messages from the append,
+   including memdie's, are deferred until the lock and this call are gone. */
 #if defined(_MSC_VER)
 #define LINEVENT_THREAD_LOCAL __declspec(thread)
 #elif defined(BARE_METAL)
@@ -372,8 +373,10 @@ static int32_t input_message(CSOUND *csound, const char *message,
 
     api_call_begin(csound, &call);
     landed = init_landing_push(csound, &landing);
-    if (landed)
+    if (landed) {
+      call.scoreReadLanding = &landing;
       message_defer_begin();
+    }
     if (!landed || setjmp(landing.target) == 0) {
       line_event_lock(csound);
       lost = append_message(csound, message, block, grown);

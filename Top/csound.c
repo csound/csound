@@ -129,7 +129,6 @@ int32_t csound_compile_orc(CSOUND *csound, const char *str,
                                  int32_t async);
 const INSTRTXT *last_compiled_global_code(void);
 int32_t csoundReadScore(CSOUND *csound, const char *message);
-void score_read_unwind(CSOUND *csound);
 void csoundDefaultMessageCallback(CSOUND *, int32_t, const char *,
                                          va_list);
 static INSTRTXT **csoundGetInstrumentList(CSOUND *csound);
@@ -1243,7 +1242,9 @@ static void jump_to_landing(CSOUND *csound, int32_t n) {
 }
 
 void jump_on(CSOUND *csound, int32_t n) {
-  API_CALL *call = api_call_of(csound);
+  API_CALL *call;
+  score_read_unwind(csound);
+  call = api_call_of(csound);
   compile_tables_unwind(csound, call, NULL);
   if (call != NULL)
     api_call_jump(call, n);

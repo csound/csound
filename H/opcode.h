@@ -101,6 +101,10 @@ void compile_tables_unlock(TABLES_HOLD *hold);
    that of the init pass that takes it first, or NULL. */
 void compile_tables_unwind(CSOUND *csound, const void *call,
                            const void *landing);
+/* For the score reader's landing: the innermost hold on this thread, and the
+   release of each one taken since. */
+TABLES_HOLD *compile_tables_current(void);
+void compile_tables_unwind_to(const TABLES_HOLD *hold);
 
 /* The first compile builds the engine's own state in place. Until it is done,
    each call that parses or compiles runs alone, with the registry mutex: no

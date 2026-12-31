@@ -2464,4 +2464,123 @@ TEST(HostLineEvents, ANestedLineEventCallKeepsTheOuterLockOwner)
     crossAInstance = nullptr;
     crossOther = nullptr;
 }
+
+/* What a score error's message callback calls, and what that gave. */
+struct ScoreErrorCall {
+    int32_t (*call)(CSOUND *);
+    int32_t result = -99;           /* stays, if a jump skips the call's end */
+    bool made = false;
+    std::string said;
+};
+
+void callOnScoreError(CSOUND *csound, int32_t, const char *format, va_list args)
+{
+    char text[256];
+    vsnprintf(text, sizeof text, format, args);
+    auto *state = static_cast<ScoreErrorCall *>(csoundGetHostData(csound));
+    state->said += text;
+    if (!state->made) {
+        state->made = true;
+        state->result = state->call(csound);
+    }
+}
+
+int32_t compileUnfinishedIfdef(CSOUND *csound)
+{
+    return csoundCompileOrc(csound, "#ifdef X\n", 0);
+}
+
+int32_t parseUnfinishedIfdef(CSOUND *csound)
+{
+    return csoundParseOrc(csound, "#ifdef X\n") != nullptr;
+}
+
+/* Makes the call from a score error, and then has another thread compile. */
+void failInsideScoreError(CSOUND *csound, ScoreErrorCall &state)
+{
+    API_CALL *const outerCall = api_call_current();
+    INIT_LANDING *const outerLanding = init_landing_current();
+    csoundSetHostData(csound, &state);
+    csoundSetMessageCallback(csound, callOnScoreError);
+    csoundEventString(csound, "nonsense\n", 0);
+    EXPECT_TRUE(state.made);
+    /* a call that ends itself leaves the score reader to say what it found */
+    EXPECT_NE(std::string::npos,
+              state.said.find(state.result == -99 ? "score refused"
+                                                  : "onsense not found"))
+        << state.said;
+    EXPECT_EQ(outerCall, api_call_current());
+    EXPECT_EQ(outerLanding, init_landing_current());
+    EXPECT_FALSE(api_call_running(csound));
+    EXPECT_EQ(0, message_defer_depth());
+    EXPECT_EQ(0, csound->openCompiles) << state.said;
+    int32_t later = -99;
+    std::thread other([&] {
+        later = csoundCompileOrc(csound, "instr 9\nendin\n", 0);
+    });
+    other.join();
+    EXPECT_EQ(CSOUND_SUCCESS, later) << state.said;
+    csoundSetMessageCallback(csound, nullptr);
+    csoundSetHostData(csound, nullptr);
+}
+
+/* Not Host: its orchestra is a first compile. */
+class FreshInstance {
+public:
+    FreshInstance() : csound(csoundCreate(nullptr, nullptr))
+    {
+        csoundSetOption(csound, "-n");
+        csoundSetOption(csound, "-d");
+    }
+    ~FreshInstance() { csoundDestroy(csound); }
+    CSOUND *csound;
+};
+
+TEST(HostLineEvents, AFailedFirstCompileInAScoreErrorEndsItself)
+{
+    DeadlockWatchdog watchdog;
+    FreshInstance fresh;
+    ScoreErrorCall state{compileUnfinishedIfdef};
+    failInsideScoreError(fresh.csound, state);
+    EXPECT_NE(-99, state.result) << "the compile did not return";
+    EXPECT_NE(CSOUND_SUCCESS, state.result);
+}
+
+TEST(HostLineEvents, AFailedLiveCompileInAScoreErrorEndsItself)
+{
+    DeadlockWatchdog watchdog;
+    Host host;
+    ASSERT_NO_FATAL_FAILURE(host.start());
+    ScoreErrorCall state{compileUnfinishedIfdef};
+    failInsideScoreError(host.csound, state);
+    EXPECT_NE(-99, state.result) << "the compile did not return";
+    EXPECT_NE(CSOUND_SUCCESS, state.result);
+    host.perform();
+}
+
+/* A parse passes its jump on, once it has cleaned up: the score reader takes
+   it, and gives back the lock of the first compile. */
+TEST(HostLineEvents, AFailedFirstParseInAScoreErrorLeavesNoLock)
+{
+    DeadlockWatchdog watchdog;
+    FreshInstance fresh;
+    ScoreErrorCall state{parseUnfinishedIfdef};
+    failInsideScoreError(fresh.csound, state);
+    EXPECT_EQ(-99, state.result);
+}
+
+/* One option stops through csoundLongJmp(), the other through csoundDie(). */
+TEST(HostLineEvents, ARefusedOptionInAScoreErrorGivesItsError)
+{
+    DeadlockWatchdog watchdog;
+    int32_t (*const options[])(CSOUND *) = {
+        [](CSOUND *csound) { return csoundSetOption(csound, "-b"); },
+        [](CSOUND *csound) { return csoundSetOption(csound, "-istdout"); }};
+    for (auto option : options) {
+        FreshInstance fresh;
+        ScoreErrorCall state{option};
+        failInsideScoreError(fresh.csound, state);
+        EXPECT_EQ(1, state.result) << state.said;
+    }
+}
 } // namespace

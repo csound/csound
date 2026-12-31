@@ -1925,6 +1925,7 @@ void api_call_begin(CSOUND *csound, API_CALL *call)
   call->jumped = 0;
   call->catching = 0;
   call->forwardJumpDepth = -1;
+  call->scoreReadLanding = NULL;
   init_thread = NULL;
   init_landing = NULL;
   init_jumped = 0;
@@ -1964,6 +1965,7 @@ void api_call_catch(CSOUND *csound, API_CALL *call)
   call->jumped = 0;
   call->catching = 1;
   call->forwardJumpDepth = -1;
+  call->scoreReadLanding = NULL;
   init_landing = NULL;
   api_call = call;
 }
@@ -1996,11 +1998,12 @@ int32_t api_call_running(const CSOUND *csound)
 
 /* A call that sets exitjmp and keeps it when it runs on its own: inside
    another call on this thread (api_call_running), it catches its jumps in a
-   call of its own instead, and exitjmp stays the outer frame's. On its own,
-   it marks the thread as running a call while it does. */
+   call of its own instead, and exitjmp stays the outer frame's. So it does
+   inside a score read, which would take a jump to exitjmp. On its own, it
+   marks the thread as running a call while it does. */
 jmp_buf *api_call_nested(CSOUND *csound, API_CALL *call)
 {
-  if (api_call_running(csound)) {
+  if (api_call_running(csound) || score_read_runs(csound)) {
     api_call_catch(csound, call);
     return &call->target;
   }

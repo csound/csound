@@ -614,6 +614,15 @@ void compile_tables_unwind(CSOUND *csound, const void *call,
     compile_tables_unlock(tables_hold);
 }
 
+TABLES_HOLD *compile_tables_current(void) {
+  return tables_hold;
+}
+
+void compile_tables_unwind_to(const TABLES_HOLD *hold) {
+  while (tables_hold != NULL && tables_hold != hold)
+    compile_tables_unlock(tables_hold);
+}
+
 int32_t first_compile_begin(CSOUND *csound, TABLES_HOLD *hold) {
   if (ATOMIC_GET(csound->firstCompileDone))
     return 0;

@@ -22,6 +22,7 @@
 #include "csoundCore.h"
 #include "engine_clock.h"
 #include "corfile.h"
+#include "opcode.h"
 #include "sread.h"
 
 void score_event_async(CSOUND *csound, char type, const cs_float *pfields,
@@ -92,26 +93,63 @@ typedef struct score_read_s {
   struct score_read_s *outer;
   const API_CALL *apiCall;
   const INIT_LANDING *initLanding;
+  const TABLES_HOLD *tables;
+#ifdef CSOUND_WASI_REALTIME
+  const void *compile;         /* the worker's compile around the read */
+#endif
   int32_t deferDepth;
 } SCORE_READ;
 
 static SCORE_READ_LOCAL SCORE_READ *score_read;
 
-/* Does not return if this thread is reading a score for this instance. */
-void score_read_unwind(CSOUND *csound) {
-  if (score_read != NULL && score_read->csound == csound) {
-    SCORE_READ *guard = score_read;
-    /* This jump skips input_message's landing and its API scope: release
-       the line-event lock, restore the enclosing call and init state, and
-       deliver the deferred diagnostics before returning to the reader. */
-    line_event_unlock_if_owned(csound);
-    api_call_unwind_to(guard->apiCall);
-    while (init_landing_current() != NULL &&
-           init_landing_current() != guard->initLanding)
-      init_landing_pop(init_landing_current());
-    message_defer_restore(guard->deferDepth);
-    longjmp(guard->target, 1);
+static SCORE_READ *score_read_of(const CSOUND *csound) {
+  SCORE_READ *guard = score_read;
+  while (guard != NULL && guard->csound != csound)
+    guard = guard->outer;
+  return guard;
+}
+
+int32_t score_read_runs(const CSOUND *csound) {
+  return score_read_of(csound) != NULL;
+}
+
+/* Whether a call or an init pass that began inside the score read, as from
+   its message callback, takes the jump itself. It has to: a compile, say,
+   holds locks and state that only its own way out gives back. */
+static int32_t taken_inside(CSOUND *csound, const SCORE_READ *guard) {
+  const INIT_LANDING *landing = init_landing_current();
+  const API_CALL *call;
+#ifdef CSOUND_WASI_REALTIME
+  if (csoundWasiCompileJumpContext(csound) != guard->compile)
+    return 1;
+#endif
+  for (call = api_call_current(); call != NULL && call != guard->apiCall;
+       call = call->outer) {
+    if (call->csound == csound &&
+        (call->scoreReadLanding == NULL || landing != call->scoreReadLanding)) {
+      /* the jump lands in the innermost call: leave another instance's */
+      api_call_unwind_to(call);
+      return 1;
+    }
+    landing = call->initLanding;
   }
+  return landing != guard->initLanding;
+}
+
+void score_read_unwind(CSOUND *csound) {
+  SCORE_READ *guard = score_read_of(csound);
+  if (guard == NULL || taken_inside(csound, guard))
+    return;
+  /* This jump skips input_message's landing and its API scope, and the end of
+     a parse that passed its error on: release the locks, restore the
+     enclosing call and init state, and deliver the deferred diagnostics
+     before returning to the reader. */
+  live_tables_unwind(csound);
+  compile_tables_unwind_to(guard->tables);
+  line_event_unlock_if_owned(csound);
+  api_call_unwind_to(guard->apiCall);
+  message_defer_restore(guard->deferDepth);
+  longjmp(guard->target, 1);
 }
 
 int32_t csoundReadScore(CSOUND *csound, const char *str) {
@@ -136,6 +174,10 @@ int32_t csoundReadScore(CSOUND *csound, const char *str) {
   guard.outer = score_read;
   guard.apiCall = api_call_current();
   guard.initLanding = init_landing_current();
+  guard.tables = compile_tables_current();
+#ifdef CSOUND_WASI_REALTIME
+  guard.compile = csoundWasiCompileJumpContext(csound);
+#endif
   guard.deferDepth = message_defer_depth();
   if (setjmp(guard.target)) {
     score_read = guard.outer;

@@ -72,6 +72,12 @@ extern "C" {
   void message_defer_reset(void);
   void message_defer_restore(int32_t depth);
   void line_event_unlock_if_owned(CSOUND *);
+  /* csound_events.c. For each way that a jump begins: the innermost
+     csoundReadScore() of the instance on this thread takes it, and this does
+     not return, unless a call or an init pass begun inside that read has a
+     landing of its own. */
+  void score_read_unwind(CSOUND *);
+  int32_t score_read_runs(const CSOUND *);
   void line_event_unlock_on_jump(CSOUND *);
   CS_NORETURN void csoundLongJmp(CSOUND *, int32_t retval);
   /* Passes on a jump that setjmp gives as n, as longjmp(exitjmp, n) did:
@@ -389,6 +395,8 @@ extern "C" {
     int32_t catching;           /* api_call_catch's */
     int32_t forwardJumpDepth;   /* callback depth for a forwarded jump, or -1 */
     const CSOUND *ownerBefore;  /* api_call_nested's, when it gave exitjmp */
+    const INIT_LANDING *scoreReadLanding; /* its own landing, if a score read
+                                   around the call takes the jumps instead */
     jmp_buf target;             /* where a jump inside the call lands */
   } API_CALL;
   /* Performance sets a target for every control period. On macOS setjmp()
