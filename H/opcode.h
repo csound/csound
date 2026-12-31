@@ -33,8 +33,10 @@ typedef struct _opinfo {
 typedef struct _oprun {
   OPDS h;
   cs_float *args[VARGMAX];
-  AUXCH mem;    /* Opcode[] run: slot table, one entry per object and arg */
+  AUXCH mem;    /* Opcode[] run: slot table, one entry per object and arg,
+                   then the arguments of the last call */
   AUXCH slots;  /* Opcode[] run: storage for the split array elements */
+  uint64_t serial; /* Opcode[] run: changes when the arguments move */
 } OPRUN;
 
 /* run(OpcodeDef, n, ...) creates its objects, then reuses the Opcode[] run

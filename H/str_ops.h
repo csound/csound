@@ -138,6 +138,18 @@ typedef struct {
 
 typedef struct {
     OPDS    h;
+    STRINGDAT   *Sdst;
+    STRINGDAT   *Scmd;
+} GETCFG_S_OP;
+
+typedef struct {
+    OPDS    h;
+    cs_float   *idst;
+    STRINGDAT   *Scmd;
+} GETCFG_I_OP;
+
+typedef struct {
+    OPDS    h;
     cs_float   *ipos;
     STRINGDAT   *Ssrc1;
     STRINGDAT   *Ssrc2;
@@ -179,6 +191,8 @@ int32_t     strlen_opcode(CSOUND *, void *);
 int32_t     strupper_opcode(CSOUND *, void *);
 int32_t     strlower_opcode(CSOUND *, void *);
 int32_t     getcfg_opcode(CSOUND *, void *);
+int32_t     getcfg_string_opcode(CSOUND *, void *);
+int32_t     getcfg_int_opcode(CSOUND *, void *);
 int32_t     strindex_opcode(CSOUND *, void *);
 int32_t     strrindex_opcode(CSOUND *, void *);
 int32_t     str_changed(CSOUND *csound, STRCHGD *p);

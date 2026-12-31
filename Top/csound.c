@@ -630,12 +630,15 @@ static const CSOUND cenviron_ = {
     csound_array_ensure_capacity_impl,
     csoundRegisterStruct,
     set_output_wait,
-    /* space for API expansion: 44 slots */
+    csoundParseOrc,
+    csoundCompileTree,
+    csoundDeleteTree,
+    csoundCompileOrc,
+    /* space for API expansion: 40 slots */
     {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
      NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
      NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-     NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-     NULL, NULL, NULL, NULL},
+     NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,},
     /* ------- private data (not to be used by hosts or externals) ------- */
 
     /* -------- Callback pointers preserved by csoundReset() (between the two markers) -------- */
@@ -1143,7 +1146,7 @@ static CS_NORETURN void api_call_jump(API_CALL *call, int32_t n)
     api_call_end(call);
     csoundLongJmp(csound, CSOUND_EXITJMP_SUCCESS - (n != 0 ? n : 1));
   }
-  longjmp(call->target, n);
+  API_CALL_LONGJMP(call->target, n);
 }
 
 /* The top API frame belongs to this thread and instance. Keep the render
@@ -2366,7 +2369,7 @@ static void reset(CSOUND *csound) {
   {
     csoundCreateGlobalVariable(csound, "__orc_optimizer", sizeof(int32_t));
     int32_t *passes = csoundQueryGlobalVariable(csound, "__orc_optimizer");
-    *passes = CSOUND_OPT_LEGACY;
+    *passes = CSOUND_OPT_DEFAULT;
   }
   max_len = 256; /* should be the same as in csoundCore.h */
   csoundCreateConfigurationVariable(

@@ -34,8 +34,6 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async);
 int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async);
 void merge_state(CSOUND *csound, ENGINE_STATE *engineState,
                  TYPE_TABLE* typetable, OPDS *ids);
-void xturnoff_instance(CSOUND *csound, cs_float instr, int32_t insno, INSDS *ip,
-                  int32_t mode, int32_t allow_release);
 void csoundInputMessage(CSOUND *csound, const char *message);
 int32_t csoundReadScore(CSOUND *csound, const char *message);
 int32_t csound_score_event(CSOUND *csound, char type,
@@ -54,6 +52,13 @@ enum {INPUT_MESSAGE=1, READ_SCORE, SCORE_EVENT, SCORE_EVENT_ABS,
 #define API_MAX_QUEUE 1024
 /* ARG LIST ALIGNMENT */
 #define ARG_ALIGN 8
+
+typedef struct {
+  cs_float instr;
+  uintptr_t target_address;
+  uint64_t activation_order;
+  int32_t insno, mode, allow_release;
+} kill_instance_args_t;
 
 /* Each slot has one producer and the single kperf consumer. Positions reserve
    capacity; ready publishes the complete payload. A delayed producer can defer
@@ -233,24 +238,19 @@ void message_dequeue(CSOUND *csound) {
         break;
       case KILL_INSTANCE:
         {
-          cs_float instr;
-          int32_t mode, insno, rls;
-          INSDS *ip, *target;
-          memcpy(&instr, msg->args, sizeof(cs_float));
-          memcpy(&insno, msg->args + ARG_ALIGN,
-                 sizeof(int32_t));
-          memcpy(&target, msg->args + ARG_ALIGN*2, sizeof(INSDS *));
-          memcpy(&mode, msg->args + ARG_ALIGN*3, sizeof(int32_t));
-          memcpy(&rls, msg->args + ARG_ALIGN*4, sizeof(int32_t));
-          /* The saved address may have been freed. Search live nodes before
-             dereferencing it. Keep the legacy API's address-based selection:
-             a fresh instrument lookup could stop a different note. This check
-             does not distinguish a new note that reuses the same address. */
-          ip = csound->actanchor.nxtact;
-          while (ip != NULL && ip != target)
+          kill_instance_args_t args;
+          INSDS *ip = csound->actanchor.nxtact;
+          memcpy(&args, msg->args, sizeof(args));
+          /* Validate the original activation in case its slot was reused.
+             A splice may have moved other matches ahead of it, so scan
+             from the chain head once the request is validated. */
+          while (ip != NULL && (uintptr_t) ip != args.target_address)
             ip = ip->nxtact;
-          if (ip != NULL && (int32_t) ip->insno == insno)
-            xturnoff_instance(csound, instr, insno, ip, mode, rls);
+          if (ip != NULL && ip->insno == args.insno &&
+              instance_activation_order(ip) == args.activation_order)
+            xturnoff_instance(csound, args.instr, args.insno,
+                              csound->actanchor.nxtact, args.mode,
+                              args.allow_release);
         }
         break;
       }
@@ -343,15 +343,17 @@ static inline int32_t score_event_enqueue(CSOUND *csound, char type,
 }
 
 static int32_t kill_instance_enqueue(CSOUND *csound, cs_float instr, int32_t insno,
-                                     INSDS *ip, int32_t mode,
+                                     const INSDS *ip, int32_t mode,
                                      int32_t allow_release) {
-  char args[ARG_ALIGN*5] = { 0 };
-  memcpy(args, &instr, sizeof(cs_float));
-  memcpy(args+ARG_ALIGN, &insno, sizeof(int32_t));
-  memcpy(args+ARG_ALIGN*2, &ip, sizeof(INSDS *));
-  memcpy(args+ARG_ALIGN*3, &mode, sizeof(int32_t));
-  memcpy(args+ARG_ALIGN*4, &allow_release, sizeof(int32_t));
-  return message_enqueue(csound, KILL_INSTANCE, args, sizeof(args));
+  const kill_instance_args_t args = {
+    .instr = instr,
+    .target_address = (uintptr_t) ip,
+    .activation_order = instance_activation_order(ip),
+    .insno = insno,
+    .mode = mode,
+    .allow_release = allow_release
+  };
+  return message_enqueue(csound, KILL_INSTANCE, &args, sizeof(args));
 }
 
 /* this is to be called from

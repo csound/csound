@@ -16,8 +16,7 @@ ksmps = 32
 nchnls = 1
 0dbfs = 1
 
-; Both tables are i-rate, but Csound resolves this call to the overload that
-; declares k[] tables: the check must look at the arrays, not the overload.
+; Both tables are i-rate, so remap must check the x values at init.
 ; A repeated x breakpoint would otherwise divide by zero and return nan.
 
 #define MODE_LINEAR  # 0 #

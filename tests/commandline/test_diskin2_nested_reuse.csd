@@ -1,5 +1,6 @@
 <CsTest>
 description = "test nested diskin2 instance reuse"
+macos_smoke = true
 
 [expect]
 exit = 0

@@ -97,10 +97,10 @@ int32_t aline(CSOUND *csound, LINE *p)
 #define EXPSEG_EXP_LIMIT (2 * FLT_MAX_EXP)
 #define EXPSEG_COUNT(time) roundf(time)
 #else
-#define EXPSEG_ABS fabs
-#define EXPSEG_FREXP frexp
-#define EXPSEG_LDEXP ldexp
-#define EXPSEG_EXP_LIMIT (2 * DBL_MAX_EXP)
+/* A double keeps slow curves and the whole sample range without help, so the
+   value stays unscaled and its exponent is always zero. */
+#define EXPSEG_FREXP(value, exponent) (*(exponent) = 0, (value))
+#define EXPSEG_LDEXP(value, exponent) (value)
 #define EXPSEG_COUNT(time) floor((time) + 0.5)
 #endif
 
@@ -126,13 +126,12 @@ int32_t aline(CSOUND *csound, LINE *p)
 #endif
 
 /* Preserve the rounding steps without spilling on targets that support it. */
-#ifdef USE_FLOAT
+#ifndef USE_FLOAT
+#define EXPSEG_ADVANCE(value, multiplier, delta, correction, exponent) \
+    ((value) *= (multiplier))
+#else
 #define EXPSEG_ORDER CS_SMOOTH_ORDER
 #define EXPSEG_ROUND(name, expression) CS_SMOOTH_ROUND(name, expression)
-#else
-#define EXPSEG_ORDER
-#define EXPSEG_ROUND(name, expression) volatile cs_double name = (expression)
-#endif
 
 /* Store a slow curve's change from one directly, then retain updates that
    fall below the spacing of val. */
@@ -167,7 +166,6 @@ int32_t aline(CSOUND *csound, LINE *p)
   }                                                                         \
 } while (0)
 
-#ifdef USE_FLOAT
 static cs_double exponential_log_ratio(cs_double start, cs_double end)
 {
   const cs_double ratio = end / start;

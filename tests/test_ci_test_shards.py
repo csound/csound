@@ -21,7 +21,7 @@ class ShardCoverageTests(unittest.TestCase):
     def setUp(self):
         """Use uneven suite sizes to exercise remainder assignment across shards."""
         self.ctest = [{"name": f"unit-{index}"} for index in range(17)]
-        self.csd = [f"test-{index}.csd" for index in range(19)]
+        self.csd = [SimpleNamespace(filename=f"test-{index}.csd") for index in range(19)]
         self.plan = shards.partition(self.ctest, self.csd, 4)
         self.plan["commit"] = "same-commit"
 
@@ -141,6 +141,57 @@ class ShardCoverageTests(unittest.TestCase):
                         reports[1][suite][0], reports[0][suite][0])
                 with self.subTest(suite=suite, change=change), self.assertRaises(ValueError):
                     self.audit(reports)
+
+
+class MacOSSmokeTests(unittest.TestCase):
+    def setUp(self):
+        self.label = {"name": "LABELS", "value": ["other", "macos-smoke"]}
+        self.ctest = [{"name": "PluginTests.Unmarked"}]
+        self.ctest += [{"name": name, "properties": [self.label]} for name in (
+            "NewSuite.Renamed", "Backends/DctTests.RoundTrip/2",
+            "Backends/FftBackendTests.Scale/2", "CpuMeterTests.MachCounters",
+            "CoreMidiErrorTests.Client", "CoreMidiOutputTests.Send", "CoreMidiInputTests.Map",
+        )]
+        self.csd = [
+            SimpleNamespace(filename="moved/renamed.csd", macos_smoke=True),
+            SimpleNamespace(filename="arrays/new.csd", macos_smoke=False),
+            SimpleNamespace(filename="untouched.csd", macos_smoke=False),
+        ]
+
+    def test_selected_tests_keep_fixtures_and_full_inventory(self):
+        self.ctest += [
+            {"name": "setup", "properties": [{"name": "FIXTURES_SETUP", "value": ["plugin"]}]},
+            {"name": "NewSuite.Load",
+             "properties": [{"name": "FIXTURES_REQUIRED", "value": ["plugin"]}, self.label]},
+        ]
+        changed = {"tests/commandline/arrays/new.csd", "tests/commandline/moved/renamed.csd",
+                   "tests/commandline/skipped.csd", "examples/untouched.csd"}
+        plan = shards.partition(self.ctest, self.csd, 1, macos_changes=changed)
+        self.assertCountEqual(plan["inventory"]["ctest"], [t["name"] for t in self.ctest])
+        self.assertCountEqual(plan["inventory"]["csd"], [t.filename for t in self.csd])
+        self.assertCountEqual(plan["shards"][0]["ctest"], [t["name"] for t in self.ctest[1:]])
+        self.assertCountEqual(plan["shards"][0]["csd"], ["moved/renamed.csd", "arrays/new.csd"])
+
+    def test_no_changes_still_selects_smoke_suite(self):
+        plan = shards.partition(self.ctest, self.csd, 1, macos_changes=set())
+        self.assertEqual(plan["csd"], ["moved/renamed.csd"])
+        self.assertIn("NewSuite.Renamed", plan["ctest"])
+        self.assertNotIn("PluginTests.Unmarked", plan["ctest"])
+        full = shards.partition(self.ctest, self.csd, 1, macos_full=True)
+        self.assertCountEqual(full["csd"], [t.filename for t in self.csd])
+        self.assertCountEqual(full["ctest"], [t["name"] for t in self.ctest])
+
+    def test_missing_apple_backend_or_csd_is_an_error(self):
+        for mode in ({"macos_changes": set()}, {"macos_full": True}):
+            with self.subTest(mode=mode):
+                for test in self.ctest[2:]:
+                    with self.subTest(test=test["name"]), self.assertRaisesRegex(ValueError, "No macOS"):
+                        shards.partition([t for t in self.ctest if t != test], self.csd, 1, **mode)
+                with self.assertRaisesRegex(ValueError, "No native CSDs"):
+                    shards.partition(self.ctest, self.csd[1:], 1, **mode)
+                unmarked = self.ctest[:-1] + [{"name": self.ctest[-1]["name"]}]
+                with self.assertRaisesRegex(ValueError, "CoreMidiInputTests"):
+                    shards.partition(unmarked, self.csd, 1, **mode)
 
 
 class TimingTests(unittest.TestCase):

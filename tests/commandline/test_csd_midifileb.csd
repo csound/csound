@@ -1,5 +1,6 @@
 <CsTest>
 description = "A MIDI file embedded in <CsMidifileB> plays"
+macos_smoke = true
 args = ["-nd"]
 
 [expect]

@@ -112,6 +112,12 @@ const Refused refused[] = {
     {"i 1 0 0 [2/*3]", "unexpected EOF"},
     {"i 1 0 0 1 /* x", "unexpected EOF"},
     {"/*", "unexpected EOF"},
+    /* A macro's text ends inside what is read by hand: a comment, the count of
+       an r, and the line of an s that a repeated section plays. */
+    {"#define M #/* x#\n$M", "unexpected EOF"},
+    {"#define M #/* x*#\n$M\ni 1 0 0", "unexpected EOF"},
+    {"#define M #r #\n$M", "unexpected EOF"},
+    {"#define M #s#\nr 2\ni 1 0 0\n$/**/M\ni 1 0 0\ns", "unexpected EOF"},
     {"r 2\n#define X #r 3#\n$X", "push-back overflow"},
     {"#define R(a) #$R(1)#\n$R(1)", "nested too deep"},
     {"m a\nn a", "marked sections nested too deeply"},

@@ -266,17 +266,80 @@ static void free_udo_arg_pool(CSOUND *csound, CS_VAR_POOL *pool)
     csoundFreeVarPool(csound, pool);
 }
 
+/* Update the existing entry in place so earlier calls still refer to it. */
+int32_t complete_udo_declaration(CSOUND *csound, OENTRY *opc, bool newStyle,
+                                 char *outtypes, char *intypes, int32_t flags)
+{
+    OPCODINFO *declInfo = (OPCODINFO *)opc->useropinfo;
+    bool defined = !(flags & UNDEFINED);
+    bool rankChanged = declInfo && (strcmp(declInfo->intypes, intypes) ||
+                                    strcmp(declInfo->outtypes, outtypes));
+    OENTRY parsedEntry = {0};
+    OPCODINFO parsedInfo = {0};
+    CS_VAR_POOL *oldIn = NULL, *oldOut = NULL;
+    if (declInfo != NULL) {
+      parsedEntry.opname = parsedInfo.name = opc->opname;
+      parsedInfo.intypes = intypes;
+      parsedInfo.outtypes = outtypes;
+      parsedInfo.in_arg_pool = csoundCreateVarPool(csound);
+      parsedInfo.out_arg_pool = csoundCreateVarPool(csound);
+      if (UNLIKELY(parse_opcode_args(csound, &parsedEntry, &parsedInfo) != 0)) {
+        csound->Free(csound, parsedEntry.intypes);
+        csound->Free(csound, parsedEntry.outypes);
+        free_udo_arg_pool(csound, parsedInfo.in_arg_pool);
+        free_udo_arg_pool(csound, parsedInfo.out_arg_pool);
+        return -3;
+      }
+      if (rankChanged) {
+        parsedInfo.intypes = csoundStrdup(csound, intypes);
+        parsedInfo.outtypes = csoundStrdup(csound, outtypes);
+      }
+    }
+    void *mutex = opcode_registry_mutex(csound);
+    if (mutex != NULL)
+      csoundLockMutex(mutex);
+    if (declInfo != NULL) {
+      if (rankChanged) {
+        csound->Free(csound, declInfo->intypes);
+        csound->Free(csound, declInfo->outtypes);
+        declInfo->intypes = parsedInfo.intypes;
+        declInfo->outtypes = parsedInfo.outtypes;
+      }
+      oldIn = declInfo->in_arg_pool;
+      oldOut = declInfo->out_arg_pool;
+      declInfo->in_arg_pool = parsedInfo.in_arg_pool;
+      declInfo->out_arg_pool = parsedInfo.out_arg_pool;
+      declInfo->inchns = parsedInfo.inchns;
+      declInfo->outchns = parsedInfo.outchns;
+      csound->Free(csound, opc->intypes);
+      csound->Free(csound, opc->outypes);
+      opc->intypes = parsedEntry.intypes;
+      opc->outypes = parsedEntry.outypes;
+      opc->dsblksiz = parsedEntry.dsblksiz;
+      declInfo->newStyle = newStyle;
+    }
+    if (defined) {
+      opc->flags &= ~UNDEFINED;
+    }
+    if (declInfo != NULL || defined)
+      ATOMIC_INCR(csound->opcode_def_generation);
+    if (mutex != NULL)
+      csoundUnlockMutex(mutex);
+    free_udo_arg_pool(csound, oldIn);
+    free_udo_arg_pool(csound, oldOut);
+    return 0;
+}
+
 /** Adds a UDO definition as an T_OPCODE or T_OPCODE0 type to the symbol table
  * used at parse time.  An OENTRY is also added at this time so that at
  * verification time the opcode can be looked up to get its signature.
  */
 int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
-                       char *outtypes, char *intypes,
-                       int32_t flags) {
+                           char *outtypes, char *intypes, int32_t flags,
+                           OENTRY **pending) {
 
     OENTRY    tmpEntry, *opc;
     OPCODINFO *inm;
-    int32_t len;
     int32_t isRedefinition = 0;
 
     if (UNLIKELY(!check_instr_name(opname))) {
@@ -284,59 +347,42 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
       return -1;
     }
 
-    len = (int32_t) strlen(intypes);
-    if (len == 1 && *intypes == '0') {
-      /* For no-input UDOs, OENTRY intypes is stored as "" not "o" */
-      opc = find_opcode_exact(csound, opname, outtypes, "");
-    } else {
-      opc = find_opcode_exact(csound, opname, outtypes, intypes);
+    /* A definition may complete a forward declaration of any array rank.
+       Two declarations or two definitions cannot overload by rank alone. */
+    OENTRIES *entries = find_opcode2(csound, opname);
+    opc = resolve_opcode_exact(csound, entries, outtypes, intypes);
+    if (opc == NULL && (strchr(intypes, '[') || strchr(outtypes, '['))) {
+      const char *in = strcmp(intypes, "0") ? intypes : "";
+      const char *out = strcmp(outtypes, "0") ? outtypes : "";
+      for (int32_t i = 0; i < entries->count; i++) {
+        OENTRY *entry = entries->entries[i];
+        if (same_overload_args(in, entry->intypes) &&
+            same_overload_args(out, entry->outypes)) {
+          if ((entry->flags & UNDEFINED) && entry->useropinfo != NULL &&
+              !(flags & UNDEFINED)) {
+            opc = entry;
+            break;
+          }
+          synterr(csound, Str("cannot overload %s by array rank alone\n"), opname);
+          csound->Free(csound, entries);
+          return -1;
+        }
+      }
     }
+    csound->Free(csound, entries);
 
     /* check if opcode is already defined */
     if (UNLIKELY(opc != NULL)) {
 
-      // check if the opcode is already declared
       if (opc->flags & UNDEFINED) {
-        OPCODINFO *declInfo = (OPCODINFO *)opc->useropinfo;
-        int32_t defined = !(flags & UNDEFINED);
-        OENTRY parsedEntry = {0};
-        if (declInfo != NULL) {
-          CS_VAR_POOL *oldIn = declInfo->in_arg_pool;
-          CS_VAR_POOL *oldOut = declInfo->out_arg_pool;
-          parsedEntry.opname = (char *)opname;
-          declInfo->in_arg_pool = csoundCreateVarPool(csound);
-          declInfo->out_arg_pool = csoundCreateVarPool(csound);
-          if (UNLIKELY(parse_opcode_args(csound, &parsedEntry, declInfo) != 0)) {
-            csound->Free(csound, parsedEntry.intypes);
-            csound->Free(csound, parsedEntry.outypes);
-            free_udo_arg_pool(csound, declInfo->in_arg_pool);
-            free_udo_arg_pool(csound, declInfo->out_arg_pool);
-            declInfo->in_arg_pool = oldIn;
-            declInfo->out_arg_pool = oldOut;
-            return -3;
-          }
-          free_udo_arg_pool(csound, oldIn);
-          free_udo_arg_pool(csound, oldOut);
+        /* Recursive calls can already use the declaration. Only a new UDO
+           needs registration before the compiler checks its body. */
+        if (pending != NULL) {
+          *pending = opc;
+          return 0;
         }
-        void *mutex = opcode_registry_mutex(csound);
-        if (mutex != NULL)
-          csoundLockMutex(mutex);
-        if (declInfo != NULL) {
-          csound->Free(csound, opc->intypes);
-          csound->Free(csound, opc->outypes);
-          opc->intypes = parsedEntry.intypes;
-          opc->outypes = parsedEntry.outypes;
-          opc->dsblksiz = parsedEntry.dsblksiz;
-          declInfo->newStyle = newStyle;
-        }
-        if (defined) {
-          opc->flags &= ~UNDEFINED;
-        }
-        if (declInfo != NULL || defined)
-          ATOMIC_INCR(csound->opcode_def_generation);
-        if (mutex != NULL)
-          csoundUnlockMutex(mutex);
-        return 0;
+        return complete_udo_declaration(csound, opc, newStyle,
+                                        outtypes, intypes, flags);
       }
 
       /* IV - Oct 31 2002: redefine old opcode if possible */

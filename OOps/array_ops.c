@@ -348,7 +348,7 @@ static int32_t array_set_common(CSOUND *csound, ARRAY_SET *p,
   }
   if (UNLIKELY(csound_array_prepare_opcode_write(
                  csound, dat, &p->h, initializing,
-                 Str("array_set: could not prepare array for writing"))
+                 Str_noop("array_set: could not prepare array for writing"))
                != OK)) {
     return NOTOK;
   }
@@ -607,7 +607,7 @@ static int32_t array_get_common(CSOUND *csound, ARRAY_GET *p,
          so a read from malformed legacy metadata cannot resize its siblings. */
       if (UNLIKELY(csound_array_prepare_opcode_write(
                      csound, dat, &p->h, initializing,
-                     Str("array_get: could not prepare array metadata"))
+                     Str_noop("array_get: could not prepare array metadata"))
                    != OK)) {
         return NOTOK;
       }
@@ -3899,7 +3899,7 @@ int32_t trim_prepare(CSOUND *csound, TRIM *p)
   }
   if (UNLIKELY(csound_array_prepare_opcode_write(
                  csound, p->tab, &p->h, 1,
-                 Str("trim: could not prepare array for writing")) != OK)) {
+                 Str_noop("trim: could not prepare array for writing")) != OK)) {
     return NOTOK;
   }
   return OK;

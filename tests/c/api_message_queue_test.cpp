@@ -9,6 +9,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -142,6 +143,186 @@ TEST_F(ApiMessageQueueTests, FullQueueReturnsAndAsyncCompileReportsFailure)
     EXPECT_EQ(overflow, 0);
     for (const auto copy : copies)
         EXPECT_EQ(copy, 1);
+}
+
+/* An async compile leaves its merge to the performance. What the merge does
+   there must not grow with the code of the new instruments: the compiling
+   thread has prepared their arguments and variable offsets. */
+class AsyncMergeTests : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        csound = csoundCreate(this, nullptr);
+        ASSERT_NE(csound, nullptr);
+        csoundCreateMessageBuffer(csound, 0);
+        ASSERT_EQ(csoundSetOption(csound, "-n -m0 -d"), CSOUND_SUCCESS);
+        ASSERT_EQ(csoundCompileOrc(csound,
+            "sr=48000\nksmps=32\nnchnls=1\n0dbfs=1\n"
+            "gkShared init 5\ngSname = \"first\"\n", 0), CSOUND_SUCCESS);
+        ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+        originalCalloc = csound->Calloc;
+    }
+    void TearDown() override
+    {
+        csound->Calloc = originalCalloc;
+        csoundDestroy(csound);
+    }
+    static void *countedCalloc(CSOUND *csound, size_t size)
+    {
+        auto *self = static_cast<AsyncMergeTests *>(csoundGetHostData(csound));
+        ++self->allocations;
+        return self->originalCalloc(csound, size);
+    }
+    // The merge's own allocations for one instrument of this many statements.
+    int mergeAllocations(int number, int statements)
+    {
+        std::string orc = "instr " + std::to_string(number) + "\n kA init 1\n";
+        for (int i = 0; i < statements; ++i)
+            orc += " kB = kA\n kA = kB\n";
+        EXPECT_EQ(csoundCompileOrc(csound, (orc + "endin\n").c_str(), 1),
+                  CSOUND_SUCCESS);
+        EXPECT_NE(csound->engineState.instrtxtp, nullptr);
+        allocations = 0;
+        csound->Calloc = countedCalloc;
+        message_dequeue(csound);
+        csound->Calloc = originalCalloc;
+        return allocations;
+    }
+    cs_float channel(const char *name)
+    {
+        int32_t error = CSOUND_SUCCESS;
+        cs_float value = csoundGetControlChannel(csound, name, &error);
+        EXPECT_EQ(error, CSOUND_SUCCESS) << name;
+        return value;
+    }
+    void perform(const char *event)
+    {
+        csoundEventString(csound, event, 1);
+        for (int i = 0; i < 4; ++i)
+            ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    }
+
+    CSOUND *csound = nullptr;
+    void *(*originalCalloc)(CSOUND *, size_t) = nullptr;
+    int allocations = 0;
+};
+
+TEST_F(AsyncMergeTests, MergeWorkDoesNotGrowWithTheInstrument)
+{
+    mergeAllocations(10, 1);  // settles one-time tables
+    const int small = mergeAllocations(11, 2);
+    const int large = mergeAllocations(12, 200);
+    EXPECT_EQ(small, large);
+}
+
+// Every kind of argument, whichever thread connects it.
+TEST_F(AsyncMergeTests, PreparedArgumentsReachTheirValues)
+{
+    const char *orc = R"(
+        struct AsyncPair one:k, two:k
+        gkNew init 7
+        giNew init 3
+        opcode asyncScale(kin, ifactor:i):(k)
+          kout = kin * ifactor
+          xout kout
+        endop
+        instr 20
+          pset 0, 0, 0, 41, 42
+          ipf = p4
+          imissing = p5
+          kloc init 11
+          Pair:AsyncPair init 13, 17
+          kindex = 0
+        again:
+          kindex += 1
+          if kindex < 4 kgoto again
+          chnset ipf, "pfield"
+          chnset imissing, "pset"
+          chnset k(ipf) + kloc, "local"
+          chnset Pair.two, "member"
+          chnset gkShared, "liveglobal"
+          chnset gkNew + giNew, "newglobal"
+          chnset kindex, "label"
+          chnset asyncScale(kloc, 2.5), "udo"
+          chnset strcmpk(gSname, "first") + 100, "string"
+          chnset k(ksmps) + 0dbfs, "header"
+          gkShared@global:k = 6
+        endin
+    )";
+    for (int round = 0; round < 3; ++round) { // later rounds redefine it
+        ASSERT_EQ(csoundCompileOrc(csound, orc, 1), CSOUND_SUCCESS);
+        ASSERT_NO_FATAL_FAILURE(perform("i 20 0 0.1 19"));
+        EXPECT_EQ(channel("pfield"), 19);
+        EXPECT_EQ(channel("pset"), 42);
+        EXPECT_EQ(channel("local"), 30);
+        EXPECT_EQ(channel("member"), 17);
+        EXPECT_EQ(channel("liveglobal"), 6);
+        EXPECT_EQ(channel("newglobal"), 10);
+        EXPECT_EQ(channel("label"), 4);
+        EXPECT_EQ(channel("udo"), 27.5);
+        EXPECT_EQ(channel("string"), 100);
+        EXPECT_EQ(channel("header"), 33);
+    }
+}
+
+// Compiled one after the other before either is merged: the second has to
+// find the first one's variable, not the copy it was compiled against.
+TEST_F(AsyncMergeTests, CompilesQueuedTogetherShareTheirGlobals)
+{
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "gkBoth init 21\ninstr 30\n gkBoth = 22\nendin\n", 1), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "gkBoth init 21\ninstr 31\n chnset gkBoth, \"both\"\nendin\n", 1),
+        CSOUND_SUCCESS);
+    csoundEventString(csound, "i 30 0 0.1", 1);
+    ASSERT_NO_FATAL_FAILURE(perform("i 31 0 0.1"));
+    EXPECT_EQ(channel("both"), 22);
+}
+
+// An instrument and the event that needs it, in the order they were sent, and
+// a replacement under a note that goes on.
+TEST_F(AsyncMergeTests, RedefinitionLeavesTheRunningNoteAlone)
+{
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "instr 40\n kn init 0\n kn += 1\n chnset kn, \"old\"\nendin\n", 1),
+        CSOUND_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(perform("i 40 0 -1"));
+    const cs_float before = channel("old");
+    EXPECT_GT(before, 0);
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "instr 40\n ka init 2\n kb init 3\n chnset ka * kb, \"new\"\nendin\n",
+        1), CSOUND_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(perform("i 40.1 0 0.1"));
+    EXPECT_EQ(channel("new"), 6);
+    EXPECT_GT(channel("old"), before);
+}
+
+// A refused compile gives back what it prepared.
+TEST_F(AsyncMergeTests, RefusedCompileKeepsNoPreparedArguments)
+{
+    auto compile = [this](int statements) {
+        std::string orc = "instr 50\n kA init 1\nagain:\n";
+        for (int i = 0; i < statements; ++i)
+            orc += " kB = kA\n kA = kB\n kgoto again\n";
+        return csoundCompileOrc(csound, (orc + "endin\n").c_str(), 1);
+    };
+    std::array<cs_float, queueCapacity> copies{};
+    for (auto &copy : copies)
+        csoundTableCopyOut(csound, 1, &copy, 1);
+    ASSERT_EQ(compile(1), CSOUND_ERROR);  // settles one-time tables
+    size_t blocks = csound_tracked_block_count(csound);
+    ASSERT_EQ(compile(1), CSOUND_ERROR);
+    const size_t small = csound_tracked_block_count(csound) - blocks;
+    blocks = csound_tracked_block_count(csound);
+    ASSERT_EQ(compile(100), CSOUND_ERROR);
+    EXPECT_EQ(csound_tracked_block_count(csound) - blocks, small);
+}
+
+// Destroyed with the merge still waiting.
+TEST_F(AsyncMergeTests, UnmergedCompileIsReleasedWithTheEngine)
+{
+    ASSERT_EQ(csoundCompileOrc(csound, "instr 60\n kA = p4\nendin\n", 1),
+              CSOUND_SUCCESS);
 }
 
 class ApiQueueRejectionTests : public ApiMessageQueueTests,

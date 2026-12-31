@@ -85,6 +85,29 @@ typedef struct {
     cs_float *out, *input, *gain, *other;
 } AUDIO_MUL_ADD;
 
+/* Private arithmetic entries replacing a gaassign must write only the active
+   samples, even if a later CSD enables sample accuracy before csoundStart. */
+enum { AOP_PRESERVE_INACTIVE = 1 << 16 };
+
+/* Private descriptors from entry.c. The table ends with a null opname. */
+extern const OENTRY audio_mul_add_entry;
+extern const OENTRY aop_preserve_inactive_entries[];
+
+static inline uint32_t aop_output_end(const OPDS *op, cs_float *out,
+                                      uint32_t offset, uint32_t count)
+{
+    uint32_t early = op->insdshead->ksmps_no_end;
+    if (UNLIKELY(offset || early)) {
+      count -= early;
+      const OENTRY *entry = op->optext ? op->optext->t.oentry : NULL;
+      if (!entry || !(entry->flags & AOP_PRESERVE_INACTIVE)) {
+        if (offset) memset(out, 0, offset * sizeof(cs_float));
+        if (early) memset(out + count, 0, early * sizeof(cs_float));
+      }
+    }
+    return count;
+}
+
 typedef struct {
     OPDS    h;
     cs_float   *r, *a, *b, *def;
@@ -258,10 +281,14 @@ int32_t outRange_i(CSOUND *csound, OUTRANGE *p);
 int32_t outRange(CSOUND *csound, OUTRANGE *p);
 int32_t hw_channels(CSOUND *csound, ASSIGN *p);
 int32_t assign(CSOUND *csound, ASSIGN *p);
+int32_t gaassign(CSOUND *csound, ASSIGN *p);
+int32_t laassign(CSOUND *csound, ASSIGN *p);
 int32_t minit(CSOUND *csound, ASSIGNM *p);
 int32_t addkk(CSOUND *csound, AOP *p);
 int32_t subkk(CSOUND *csound, AOP *p);
 int32_t mulkk(CSOUND *csound, AOP *p);
+int32_t divkk(CSOUND *csound, AOP *p);
+int32_t modkk(CSOUND *csound, AOP *p);
 int32_t mulak(CSOUND *csound, AOP *p);
 int32_t addaa(CSOUND *csound, AOP *p);
 int32_t gt_ak(CSOUND *csound, AOP *p), ge_ak(CSOUND *csound, AOP *p);

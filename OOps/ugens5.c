@@ -1509,12 +1509,13 @@ int32_t lpfreson(CSOUND *csound, LPFRESON *p)
 #define RMS_EPSILON FLT_EPSILON
 #define RMS_LOWEST_EXPONENT (3 * (FLT_MIN_EXP - FLT_MANT_DIG) - FLT_MANT_DIG)
 #else
-#define RMS_FREXP frexp
-#define RMS_LDEXP ldexp
+/* A cs_double that is a double holds the square of any practical sample and
+   its small updates, so the energy stays unscaled: every exponent is zero and
+   splitting or scaling a value leaves it as it is. */
+#define RMS_FREXP(value, exponent) (*(exponent) = 0, (value))
+#define RMS_LDEXP(value, exponent) (value)
 #define RMS_SQRT sqrt
-#define RMS_FMA fma
 #define RMS_EPSILON DBL_EPSILON
-#define RMS_LOWEST_EXPONENT (3 * (DBL_MIN_EXP - DBL_MANT_DIG) - DBL_MANT_DIG)
 #endif
 
 #if defined(USE_FLOAT) && FLT_RADIX == 2 && FLT_MANT_DIG == 24 && \
@@ -1574,8 +1575,11 @@ typedef union {
   } while (0)
 
 /* Use a register barrier to preserve each rounding step on RV32 with
-   hardware float. Volatile forces the same steps on other builds. */
-#if defined(USE_FLOAT) && defined(BARE_METAL) && defined(__GNUC__) && \
+   hardware float. Volatile forces the same steps on other float builds.
+   Doubles need no such care. */
+#ifndef USE_FLOAT
+#define RMS_ROUND(name, expression) const cs_double name = (expression)
+#elif defined(BARE_METAL) && defined(__GNUC__) && \
     !defined(__clang__) && defined(__riscv_float_abi_single) && __riscv_xlen == 32
 #define RMS_REGISTER_ROUND 1
 #define RMS_ROUND(name, expression)                                 \
@@ -1585,6 +1589,13 @@ typedef union {
 #define RMS_ROUND(name, expression) volatile cs_double name = (expression)
 #endif
 
+#ifndef USE_FLOAT
+#define RMS_UPDATE(coefficients, energy, sample) do {                 \
+    const cs_double rms_sample = (sample);                           \
+    (energy).value = (coefficients).c1 * rms_sample * rms_sample +    \
+                     (coefficients).c2 * (energy).value;             \
+  } while (0)
+#else
 #define RMS_ADD_INPUT(c1, state, input) do {                         \
     RMS_ROUND(rms_decay, (c1) * ((state)->value -                     \
                                  (state)->correction));              \
@@ -1651,6 +1662,7 @@ typedef union {
     }                                                               \
     RMS_NORMALIZE(rms_e);                                           \
   } while (0)
+#endif
 
 static RMS_ENERGY rmsAccumulate(RMS_COEFS coefficients, RMS_ENERGY energy,
                                 const cs_float *input, uint32_t n,
@@ -1691,6 +1703,27 @@ static RMS_ENERGY rmsAccumulate(RMS_COEFS coefficients, RMS_ENERGY energy,
       RMS_UPDATE(coefficients, energy, input[n]);
     }
     return energy;
+}
+
+/* Advance both detectors of a balance. */
+static void rmsAccumulatePair(RMS_COEFS coefficients,
+                              RMS_ENERGY *energy, const cs_float *input,
+                              RMS_ENERGY *reference, const cs_float *compare,
+                              uint32_t n, uint32_t end)
+{
+#ifdef USE_FLOAT
+    *energy = rmsAccumulate(coefficients, *energy, input, n, end);
+    *reference = rmsAccumulate(coefficients, *reference, compare, n, end);
+#else
+    /* One loop lets the processor overlap the two recurrences. */
+    RMS_ENERGY q = *energy, r = *reference;
+    for (; n < end; ++n) {
+      RMS_UPDATE(coefficients, q, input[n]);
+      RMS_UPDATE(coefficients, r, compare[n]);
+    }
+    *energy = q;
+    *reference = r;
+#endif
 }
 
 #define RMS_LEVEL(energy)                                           \
@@ -1857,13 +1890,9 @@ int32_t balance(CSOUND *csound, BALANCE *p)
     }
     if (UNLIKELY(offset >= nsmps))
       return OK;
-    const RMS_ENERGY q = rmsAccumulate(p->coefficients, p->energy, asig,
-                                        offset, nsmps);
-    const RMS_ENERGY r = rmsAccumulate(p->coefficients, p->reference, csig,
-                                        offset, nsmps);
-    p->energy = q;
-    p->reference = r;
-    const RMS_GAIN a = rmsBalanceGain(q, r);
+    rmsAccumulatePair(p->coefficients, &p->energy, asig, &p->reference, csig,
+                      offset, nsmps);
+    const RMS_GAIN a = rmsBalanceGain(p->energy, p->reference);
     rmsRamp(ar, asig, offset, nsmps, p->prva, a);
     p->prva = a;
     return OK;

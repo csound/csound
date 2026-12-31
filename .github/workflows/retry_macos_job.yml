@@ -1,0 +1,32 @@
+name: Retry unassigned macOS job
+
+on:
+  workflow_run:
+    workflows: [csound_builds]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.path == '.github/workflows/csound_builds.yml' &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency: retry-macos-job-${{ github.event.workflow_run.id }}
+    steps:
+      # Run only trusted default-branch code. Never check out the PR here.
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Retry a job GitHub could not schedule
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: python3 .github/scripts/retry-macos-job.py

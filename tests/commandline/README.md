@@ -46,6 +46,9 @@ Other optional fields:
   when passing application arguments. Spaces and empty arguments are preserved.
 - `stack_limit_kb`: a positive POSIX stack limit; ignored on Windows.
 - `skip`: a reason for a manual test or known blocker. Skips appear in the report.
+- Set `macos_smoke = true` to include a native test in the short Mac run even
+  when its file hasn't changed. The default is `false`. The Mac run also
+  picks up new and changed native tests. Skip rules still apply.
 - `profiles`: `native` or `wasm` overrides containing `expect` or `skip`.
   The runner selects `wasm` for `.wasm`, `.cwasm`, or `.js` executables;
   `--profile` overrides that choice. This replaces the old

@@ -9,8 +9,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -1286,6 +1288,64 @@ TEST_F(RealtimeRewindOpcodeTests, AnInitFromBeforeARewindAsksForNone)
   // And i6's note, scheduled after its rewindscore, goes with i6.
   ASSERT_TRUE(drain());
   EXPECT_EQ(scheduled, 0);
+}
+
+// With -j, notes on different threads schedule at the same time.
+TEST(ParallelEventTests, EveryEventIsPerformedOnce)
+{
+  static std::atomic<int> performed;
+  performed = 0;
+  std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
+      csoundCreate(nullptr, nullptr), csoundDestroy);
+  CSOUND *csound = engine.get();
+  ASSERT_NE(nullptr, csound);
+  for (const char *option : {"-n", "-d", "-m0", "-j4"})
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, option));
+  ASSERT_EQ(CSOUND_SUCCESS, csoundAppendOpcode(
+      csound, "count_event", sizeof(OPDS), 0, "", "",
+      +[](CSOUND *, void *) -> int32_t { ++performed; return OK; },
+      nullptr, nullptr));
+  ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
+sr = 48000
+ksmps = 16
+nchnls = 1
+instr 1
+  event "i", 2, 0, 0.0001
+endin
+instr 2
+  count_event
+endin
+)", 0));
+  constexpr int notes = 12, blocks = 1000;
+  std::string score;
+  for (int i = 0; i < notes; ++i)
+    score += "i1 0 " + std::to_string(blocks * 16 / 48000.0) + "\n";
+  score += "f0 10\n";
+  csoundEventString(csound, score.c_str(), 0);
+  ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+
+  // A list that leads back to itself would keep the threads in it for good.
+  std::mutex mutex;
+  std::condition_variable changed;
+  bool finished = false;
+  std::thread watchdog([&] {
+    std::unique_lock<std::mutex> lock(mutex);
+    if (!changed.wait_for(lock, std::chrono::seconds(60), [&] { return finished; })) {
+      std::fputs("the performance does not end\n", stderr);
+      std::abort();
+    }
+  });
+  int result = 0;
+  for (int i = 0; i < blocks + 10 && result == 0; ++i)
+    result = csoundPerformKsmps(csound);
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    finished = true;
+  }
+  changed.notify_one();
+  watchdog.join();
+  EXPECT_EQ(0, result);
+  EXPECT_EQ(notes * blocks, performed);
 }
 
 } // namespace
