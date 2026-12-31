@@ -3,11 +3,22 @@
 #include "gtest/gtest.h"
 #include <algorithm>
 #include <cstring>
+#include <cstdint>
+#include <iomanip>
 #include <limits>
 #include <string>
 #include <vector>
 
+extern "C" uint64_t pfield_string_code_bits_c(int32_t index);
+
 namespace {
+
+uint64_t code_bits(cs_float code)
+{
+    uint64_t bits = 0;
+    std::memcpy(&bits, &code, sizeof(code));
+    return bits;
+}
 
 class StringAllocations {
 public:
@@ -99,6 +110,16 @@ protected:
         return result;
     }
 };
+
+TEST_F(PfieldStringTests, CppStringCodesPassTheCReader)
+{
+    for (int32_t index = 0; index < 2; ++index) {
+        const cs_float code = csound_encode_sstrcod(index);
+        EXPECT_EQ(pfield_string_index(code), index)
+            << "C++ bits 0x" << std::hex << code_bits(code)
+            << ", C bits 0x" << pfield_string_code_bits_c(index);
+    }
+}
 
 TEST_F(PfieldStringTests, InstanceKeepsItsOwnStringsUntilTheNextEvent)
 {
