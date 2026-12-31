@@ -118,7 +118,58 @@ TEST_F(PfieldStringTests, CppStringCodesPassTheCReader)
         EXPECT_EQ(pfield_string_index(code), index)
             << "C++ bits 0x" << std::hex << code_bits(code)
             << ", C bits 0x" << pfield_string_code_bits_c(index);
+
+        uint64_t c_bits = pfield_string_code_bits_c(index);
+        cs_float c_code;
+        std::memcpy(&c_code, &c_bits, sizeof(c_code));
+        EXPECT_EQ(pfield_string_index(c_code), index);
+
+        unsigned char bytes[sizeof(code)];
+        std::memcpy(bytes, &code, sizeof(code));
+        bytes[byte_order() ? 0 : sizeof(code) - 1] ^= 0x80;
+        cs_float opposite_sign;
+        std::memcpy(&opposite_sign, bytes, sizeof(opposite_sign));
+        EXPECT_EQ(pfield_string_index(opposite_sign), index);
     }
+}
+
+TEST_F(PfieldStringTests, OtherNaNPayloadDoesNotNameAString)
+{
+    const cs_float code = csound_encode_sstrcod(2);
+    cs_float unrelated;
+#ifdef USE_DOUBLE
+    uint64_t bits;
+#else
+    uint32_t bits;
+#endif
+    std::memcpy(&bits, &code, sizeof(bits));
+#ifdef USE_DOUBLE
+    bits ^= UINT64_C(1) << 48;
+#else
+    bits ^= UINT32_C(1) << 16;
+#endif
+    std::memcpy(&unrelated, &bits, sizeof(unrelated));
+    ASSERT_TRUE(IsStringCode(unrelated));
+    EXPECT_EQ(pfield_string_index(unrelated), -1);
+
+    ASSERT_EQ(csoundCompileOrc(csound, "instr 1\nendin\n", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    INSDS *instance = create_instance(csound, 1);
+    ASSERT_NE(instance, nullptr);
+    const cs_float valid = csound_encode_sstrcod(0);
+    cs_float fields[] = {0, 1, 0, 1, unrelated, valid};
+    char text[] = "text";
+    EVTBLK event{};
+    event.opcod = 'i';
+    event.p = fields;
+    event.pcnt = 5;
+    event.strarg = text;
+    event.scnt = 1;
+    EXPECT_EQ(get_string_arg_from_evt(csound, unrelated, &event), nullptr);
+    EXPECT_STREQ(get_string_arg_from_evt(csound, valid, &event), "text");
+    EXPECT_EQ(init_instance(csound, instance, &event), CSOUND_SUCCESS);
+    free_instance(csound, instance);
+    instance_process_pending_turnoffs(csound);
 }
 
 TEST_F(PfieldStringTests, InstanceKeepsItsOwnStringsUntilTheNextEvent)

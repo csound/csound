@@ -51,9 +51,22 @@ int32_t pfield_string_index(cs_float code)
       return -1;
     int32_t index = csound_decode_sstrcod(code);
     /* IsStringCode alone also accepts other NaNs and, in float builds,
-       infinity. Compare the bits because NaNs never compare equal. */
+       infinity. C and C++ can give NAN opposite signs, so compare every
+       bit except the sign. NaNs never compare equal as numbers. */
     cs_float encoded = csound_encode_sstrcod(index);
-    return memcmp(&code, &encoded, sizeof(code)) == 0 ? index : -1;
+#ifdef USE_DOUBLE
+    uint64_t actual_bits, encoded_bits;
+    memcpy(&actual_bits, &code, sizeof(code));
+    memcpy(&encoded_bits, &encoded, sizeof(encoded));
+    return ((actual_bits ^ encoded_bits) &
+            UINT64_C(0x7fffffffffffffff)) == 0 ? index : -1;
+#else
+    uint32_t actual_bits, encoded_bits;
+    memcpy(&actual_bits, &code, sizeof(code));
+    memcpy(&encoded_bits, &encoded, sizeof(encoded));
+    return ((actual_bits ^ encoded_bits) &
+            UINT32_C(0x7fffffff)) == 0 ? index : -1;
+#endif
 }
 
 static char *lookup_string(char *text, int32_t count, cs_float code)
