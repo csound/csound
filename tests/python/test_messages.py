@@ -41,6 +41,15 @@ instr 1
 endin
 """
 
+CLIPPING_ORCHESTRA = """sr = 48000
+ksmps = 64
+nchnls = 1
+0dbfs = 1
+instr 1
+  out(oscili:a(2, 440))
+endin
+"""
+
 # Csound's own report of a run: what it says whatever the run did.
 REPORT = ('--Csound version', 'ksmps = 64', 'new alloc for instr 1',
           'SECTION 2', 'overall amps', 'Elapsed time')
@@ -119,6 +128,11 @@ class TestMessages(unittest.TestCase):
                 return fragments
         self.fail('no line ending for %r' % marker)
 
+    def report_tail(self, said, marker):
+        """The buffered fragments from marker to the end of the run."""
+        start = next(i for i, (_, text) in enumerate(said) if marker in text)
+        return said[start:]
+
     def performed(self, score):
         """A run of ORCHESTRA's score to its end, and what it said, as
         (type, text): the statistics come at the reset."""
@@ -165,6 +179,50 @@ class TestMessages(unittest.TestCase):
                 self.assertTrue(fragments[-1][1].endswith('\n'))
                 for attr, text in fragments:
                     self.assertEqual(attr & TYPE_MASK, DEFAULT, repr((attr, text)))
+
+    def test_overall_amps_line_has_info_newline_with_performance_error(self):
+        said = self.message_log(ORCHESTRA, 'i 1 0 0.01\ni 2 0 0.01\ne\n')
+        fragments = self.line_fragments(said, 'overall amps:')
+        self.assertTrue(fragments[-1][1].endswith('\n'))
+        for attr, text in fragments:
+            self.assertEqual(attr & TYPE_MASK, INFO, repr((attr, text)))
+        errors = self.line_fragments(said, 'errors in performance')
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0][0] & TYPE_MASK, ERROR)
+        self.assertFalse(errors[0][1].startswith('\n'))
+        self.assertTrue(errors[0][1].endswith('\n'))
+        info_only = ''.join(text for attr, text in said
+                            if (attr & TYPE_MASK) == INFO)
+        self.assertRegex(
+            info_only,
+            r'overall amps:[^\n]*\nElapsed time at end of performance:')
+        console = ''.join(text for _, text in self.report_tail(said, 'overall amps:'))
+        self.assertRegex(
+            console,
+            r'overall amps:[^\n]*\n\d+ errors in performance\n'
+            r'Elapsed time at end of performance:')
+
+    def test_overall_amps_line_has_info_newline_with_clipping(self):
+        said = self.message_log(CLIPPING_ORCHESTRA, 'i 1 0 0.01\ne\n')
+        fragments = self.line_fragments(said, 'overall amps:')
+        self.assertTrue(fragments[-1][1].endswith('\n'))
+        for attr, text in fragments:
+            self.assertEqual(attr & TYPE_MASK, INFO, repr((attr, text)))
+        out_of_range = self.line_fragments(said, 'overall samples out of range:')
+        self.assertFalse(out_of_range[0][1].startswith('\n'))
+        self.assertTrue(out_of_range[-1][1].endswith('\n'))
+        for attr, text in out_of_range:
+            self.assertEqual(attr & TYPE_MASK, ERROR, repr((attr, text)))
+        info_only = ''.join(text for attr, text in said
+                            if (attr & TYPE_MASK) == INFO)
+        self.assertRegex(
+            info_only,
+            r'overall amps:[^\n]*\nElapsed time at end of performance:')
+        console = ''.join(text for _, text in self.report_tail(said, 'overall amps:'))
+        self.assertRegex(
+            console,
+            r'overall amps:[^\n]*\n\t   overall samples out of range:'
+            r'.*\nElapsed time at end of performance:')
 
     def test_a_run_reports_itself_as_information(self):
         said = self.performed('i 1 0 0.01\ns\ni 1 0 0.01\ne\n')

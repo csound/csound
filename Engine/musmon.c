@@ -879,23 +879,25 @@ int32_t csound_cleanup(CSOUND *csound)
         for (maxp = csound->omaxamp, n = csound->nchnls; n--; )
           print_maxamp(csound, *maxp++, CSOUNDMSG_INFO);
       }
+      csound->MessageS(csound, CSOUNDMSG_INFO, "\n");
       if (csound->oparms->outformat != AE_FLOAT) {
         // only print samples out of range if there were actually any
         size_t samples_out_of_range = 0;
         for (rngp = STA(orngcnt), n = csound->nchnls; n--; )
           samples_out_of_range += *rngp++;
         if (samples_out_of_range > 0) {
-          csound->ErrorMsg(csound, Str("\n\t   overall samples out of range:"));
+          csound->ErrorMsg(csound, Str("\t   overall samples out of range:"));
           for (rngp = STA(orngcnt), n = csound->nchnls; n--; ) {
             csound->ErrorMsg(csound, "%9d", *rngp++);
           }
+          csound->ErrorMsg(csound, "\n");
         }
       }
       int32_t errors = PERF_ATOMIC_GET(csound->perferrcnt);
       if(errors > 0) {
-        csound->ErrorMsg(csound, Str("\n%d errors in performance\n"),
+        csound->ErrorMsg(csound, Str("%d errors in performance\n"),
                          errors);
-      } else  csound->MessageS(csound, CSOUNDMSG_INFO, "\n");
+      }
       
       /* Print unit test report if enabled */
       if (csound->oparms->runUnitTests) {
