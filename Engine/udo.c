@@ -2890,7 +2890,7 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
   if (UNLIKELY(!done)) /* init not done, exit */
     return OK;
 
-  p->ip->relesing = p->parent_ip->relesing;   /* IV - Nov 16 2002 */
+  p->ip->relesing = ATOMIC_GET8(p->parent_ip->relesing);   /* IV - Nov 16 2002 */
   early = p->h.insdshead->ksmps_no_end;
   offset = p->h.insdshead->ksmps_offset;
   p->ip->spin = p->parent_ip->spin;
@@ -3163,7 +3163,7 @@ int32_t useropcd_pass_by_copy(CSOUND *csound, UOPCODE *p)
   p->ip->spin = p->parent_ip->spin;
   p->ip->spout = p->parent_ip->spout;
 
-  p->ip->relesing = p->parent_ip->relesing;
+  p->ip->relesing = ATOMIC_GET8(p->parent_ip->relesing);
   tmp = p->buf->iobufp_ptrs;
   inm = p->buf->opcode_info;
 
@@ -3383,7 +3383,7 @@ int32_t useropcd_pass_by_ref(CSOUND *csound, UOPCODE *p)
     goto writeback; /* no perf code */
 
   /* IV - Nov 16 2002: update release flag */
-  p->ip->relesing = p->parent_ip->relesing;
+  p->ip->relesing = ATOMIC_GET8(p->parent_ip->relesing);
 
   /*  run each opcode  */
   OPCODE_EXECUTION execution;
@@ -3864,7 +3864,7 @@ int32_t subinstr(CSOUND *csound, SUBINST *p)
   ip->ksmps_no_end = p->h.insdshead->ksmps_no_end;
 
   /* update release flag */
-  ip->relesing = p->parent_ip->relesing;   /* IV - Nov 16 2002 */
+  ip->relesing = ATOMIC_GET8(p->parent_ip->relesing);   /* IV - Nov 16 2002 */
   /* Run one parent block, splitting it only for a smaller child block. */
   if (nsmps == ip->ksmps) {
     ip->kcounter++;

@@ -3565,8 +3565,8 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
       if (current->opcod_deact != NULL) {
         UOPCODE *udo = (UOPCODE *) current->opcod_deact;
         udo->h.perf = (SUBR) useropcd;
-        current->opcod_deact = NULL;
-        udo->ip = NULL;
+        PUBLISH(current->opcod_deact, NULL);
+        PUBLISH(udo->ip, NULL);
       }
 
       frame->stage = DEACT_AFTER_SUBINSTR;

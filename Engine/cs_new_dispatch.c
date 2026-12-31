@@ -37,6 +37,7 @@
 #include <limits.h>
 #include "csoundCore.h"
 #include "cs_par_base.h"
+#include "engine_clock.h"
 #include "interlocks.h"
 #include "entry.h"
 #include "opcode.h"
@@ -374,7 +375,9 @@ int32_t dag_publish_active_snapshot_locked(CSOUND *csound)
       int32_t filled = 0;
       int32_t same = (old_snap != NULL);
 
-      for (cur = csound->actanchor.nxtact; cur != NULL; cur = cur->nxtact) {
+      /* The init thread may be unlinking a note. */
+      for (cur = LOAD_LINK(csound->actanchor.nxtact); cur != NULL;
+           cur = LOAD_LINK(cur->nxtact)) {
         if (same &&
             (expected_count >= old_snap->count ||
              old_snap->items[expected_count] != cur))
@@ -395,9 +398,9 @@ int32_t dag_publish_active_snapshot_locked(CSOUND *csound)
       if (new_snap == NULL)
         break;
 
-      for (cur = csound->actanchor.nxtact;
+      for (cur = LOAD_LINK(csound->actanchor.nxtact);
            cur != NULL && filled < expected_count;
-           cur = cur->nxtact) {
+           cur = LOAD_LINK(cur->nxtact)) {
         new_snap->items[filled++] = cur;
       }
       if (cur == NULL) {
@@ -707,15 +710,18 @@ static void dag_collect_instance_deps(CSOUND *csound, INSDS *insds,
     /* Also inspect the UDO templates bound to this instance at init time,
        so live UDO redefinitions that bind newer notes still serialize cleanly. */
     cur = insds;
-    while (!deps->requires_order && cur->opcod_deact != NULL) {
-      UOPCODE *udo;
+    while (!deps->requires_order) {
+      /* The init thread may be ending the note, which clears these links. No
+         thread renders it then, so what is missed here does no harm. */
+      UOPCODE *udo = (UOPCODE *) LOAD_LINK(cur->opcod_deact);
       INSDS *udoIp;
+      if (udo == NULL)
+        break;
       if (steps >= 64) {
         deps->requires_order = 1;
         break;
       }
-      udo = (UOPCODE *)cur->opcod_deact;
-      udoIp = udo->ip;
+      udoIp = LOAD_LINK(udo->ip);
       steps++;
       if (udoIp == NULL || !ATOMIC_GET(udoIp->init_done)) {
         /* A call linked but not bound yet, or currently reinitializing on
@@ -822,11 +828,11 @@ int32_t dag_build(CSOUND *csound, INSDS *chain)
           break;
         }
         locked = 1;
-        cur = csound->actanchor.nxtact;
+        cur = LOAD_LINK(csound->actanchor.nxtact);
       } else
 #endif
       {
-        cur = (chain != NULL) ? chain : csound->actanchor.nxtact;
+        cur = (chain != NULL) ? chain : LOAD_LINK(csound->actanchor.nxtact);
       }
 
       pools.read_used = 0;
@@ -848,7 +854,7 @@ int32_t dag_build(CSOUND *csound, INSDS *chain)
           count_overflow = 1;
         }
         count++;
-        cur = cur->nxtact;
+        cur = LOAD_LINK(cur->nxtact);
       }
 
       if (!count_overflow && !pools.read_overflow && !pools.write_overflow) {
