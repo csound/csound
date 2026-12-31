@@ -2940,22 +2940,13 @@ msgid "\t\t   overall amps:"
 msgstr "\t\t   Gesamtamplitude:"
 
 #: Engine/musmon.c:708
-#, fuzzy
-msgid ""
-"\n"
-"\t   overall samples out of range:"
-msgstr ""
-"\n"
-"\t   Gesamtproben außerhalb des Bereichs:"
+msgid "\t   overall samples out of range:"
+msgstr "\t   Gesamtproben außerhalb des Bereichs:"
 
 #: Engine/musmon.c:713
-#, fuzzy, c-format
-msgid ""
-"\n"
-"%d errors in performance\n"
-msgstr ""
-"\n"
-"%d-Fehler in der Leistung\n"
+#, c-format
+msgid "%d errors in performance\n"
+msgstr "%d-Fehler in der Leistung\n"
 
 #: Engine/musmon.c:722
 #, fuzzy

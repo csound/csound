@@ -183,7 +183,6 @@ typedef struct instance_strings {
   struct instance_strings *next_retired;
   long retired_epoch;
   int32_t count;
-  char keep_for_init;
   char text[];
 } INSTANCE_STRINGS;
 
@@ -195,6 +194,8 @@ struct insds_private {
   REINIT_EVENT *snapshot;
   INSTANCE_STRINGS *current_strings;
   INSTANCE_STRINGS *retired_strings;
+  long strings_reclaim_epoch;
+  char strings_reclaim_checked;
 };
 
 static INSTANCE_STRINGS *load_instance_strings(struct insds_private *data)
@@ -261,19 +262,27 @@ static void free_string_list(CSOUND *csound, INSTANCE_STRINGS *strings)
 /* A control cycle also runs events before rendering and deinit after it.
    A displaced string can go once the next render pass starts. */
 static INSTANCE_STRINGS *reclaim_retired_strings_locked(
-    CSOUND *csound, struct insds_private *data, int32_t init_complete)
+    CSOUND *csound, INSDS *ip)
 {
+  struct insds_private *data = ip->private_data;
   long epoch = ATOMIC_GET(csound->performance_epoch);
-  int32_t reclaim_busy = ATOMIC_GET(csound->opcode_reclaim_busy) != 0;
+  /* Init can keep a pointer across nested ties and render passes. Retry
+     after it ends, or after the reclaimer leaves, even in the same epoch. */
+  if (ATOMIC_GET(ip->init_running) != 0 ||
+      ATOMIC_GET(csound->opcode_reclaim_busy) != 0)
+    return NULL;
+  /* Anything retired after a scan in this epoch must wait for a later
+     render pass. Repeated ties need no further list traversal. */
+  if (data->strings_reclaim_checked && data->strings_reclaim_epoch == epoch)
+    return NULL;
+  data->strings_reclaim_epoch = epoch;
+  data->strings_reclaim_checked = 1;
   INSTANCE_STRINGS **next = &data->retired_strings;
   INSTANCE_STRINGS *reclaim = NULL;
   while (*next != NULL) {
     INSTANCE_STRINGS *strings = *next;
-    if (init_complete)
-      strings->keep_for_init = 0;
     long after_render = (long)((unsigned long)strings->retired_epoch + 1UL);
-    if (strings->keep_for_init || reclaim_busy ||
-        strings->retired_epoch == epoch ||
+    if (strings->retired_epoch == epoch ||
         ((strings->retired_epoch & 1L) && after_render == epoch))
       next = &strings->next_retired;
     else {
@@ -307,7 +316,6 @@ int32_t set_instance_strings(CSOUND *csound, INSDS *ip, int32_t count,
     fresh->next_retired = NULL;
     fresh->retired_epoch = 0;
     fresh->count = count;
-    fresh->keep_for_init = 0;
     memcpy(fresh->text, text, bytes);
   }
   async_instance_lock(csound);
@@ -318,11 +326,10 @@ int32_t set_instance_strings(CSOUND *csound, INSDS *ip, int32_t count,
     set_legacy_string_pointer(ip, fresh->text);
   if (old != NULL) {
     old->retired_epoch = ATOMIC_GET(csound->performance_epoch);
-    old->keep_for_init = ATOMIC_GET(ip->init_running) != 0;
     old->next_retired = data->retired_strings;
     data->retired_strings = old;
   }
-  reclaim = reclaim_retired_strings_locked(csound, data, 0);
+  reclaim = reclaim_retired_strings_locked(csound, ip);
   async_instance_unlock(csound);
   free_string_list(csound, reclaim);
   return CSOUND_SUCCESS;
@@ -361,6 +368,7 @@ static void clear_instance_strings(CSOUND *csound, INSDS *ip)
   free_string_list(csound, strings);
   strings = data->retired_strings;
   data->retired_strings = NULL;
+  data->strings_reclaim_checked = 0;
   free_string_list(csound, strings);
 }
 
@@ -668,7 +676,7 @@ INSTANCE_INIT_RESULT instance_init_finish(CSOUND *csound, INSDS *ip)
     else if (ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_NONE)
       result = INSTANCE_INIT_COMPLETE;
     if (ip->private_data != NULL)
-      reclaim = reclaim_retired_strings_locked(csound, ip->private_data, 1);
+      reclaim = reclaim_retired_strings_locked(csound, ip);
   }
   async_instance_unlock(csound);
   free_string_list(csound, reclaim);

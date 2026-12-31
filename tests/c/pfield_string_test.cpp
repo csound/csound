@@ -1,10 +1,80 @@
 #define __BUILDING_LIBCSOUND
 #include "csoundCore.h"
 #include "gtest/gtest.h"
+#include <algorithm>
+#include <cstring>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace {
+
+class StringAllocations {
+public:
+    explicit StringAllocations(CSOUND *engine)
+        : csound(engine), previousHostData(csoundGetHostData(engine)),
+          allocate(engine->Malloc), release(engine->Free)
+    {
+        csoundSetHostData(csound, this);
+        csound->Malloc = recordAllocation;
+        csound->Free = recordFree;
+    }
+
+    ~StringAllocations()
+    {
+        csound->Malloc = allocate;
+        csound->Free = release;
+        csoundSetHostData(csound, previousHostData);
+    }
+
+    int32_t replace(INSDS *instance, const char *text)
+    {
+        capturing = true;
+        const int32_t result = set_instance_strings(
+            csound, instance, 1, text, std::strlen(text) + 1);
+        capturing = false;
+        return result;
+    }
+
+    bool freed(size_t index) const { return records.at(index).freed; }
+    size_t count() const { return records.size(); }
+    size_t live() const
+    {
+        return std::count_if(records.begin(), records.end(),
+                             [](const Record &record) { return !record.freed; });
+    }
+
+private:
+    struct Record {
+        void *pointer;
+        bool freed;
+    };
+
+    static void *recordAllocation(CSOUND *engine, size_t bytes)
+    {
+        auto *state = static_cast<StringAllocations *>(csoundGetHostData(engine));
+        void *pointer = state->allocate(engine, bytes);
+        if (state->capturing && pointer != nullptr)
+            state->records.push_back({pointer, false});
+        return pointer;
+    }
+
+    static void recordFree(CSOUND *engine, void *pointer)
+    {
+        auto *state = static_cast<StringAllocations *>(csoundGetHostData(engine));
+        for (auto &record : state->records)
+            if (record.pointer == pointer)
+                record.freed = true;
+        state->release(engine, pointer);
+    }
+
+    CSOUND *csound;
+    void *previousHostData;
+    void *(*allocate)(CSOUND *, size_t);
+    void (*release)(CSOUND *, void *);
+    bool capturing = false;
+    std::vector<Record> records;
+};
 
 class PfieldStringTests : public ::testing::Test {
 protected:
@@ -201,6 +271,127 @@ TEST_F(PfieldStringTests, ReplacedStringStaysReadableUntilOuterInitEnds)
 
     free_instance(csound, instance);
     instance_process_pending_turnoffs(csound);
+}
+
+TEST_F(PfieldStringTests, AReplacementBatchStaysAliveUntilTheNextRender)
+{
+    ASSERT_EQ(csoundCompileOrc(csound, "instr 1\nendin\n", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    INSDS *instance = create_instance(csound, 1);
+    ASSERT_NE(instance, nullptr);
+    StringAllocations allocations(csound);
+    const cs_float code = csound_encode_sstrcod(0);
+    std::vector<const char *> held;
+
+    ATOMIC_SET(csound->performance_epoch, 1L);
+    for (size_t i = 0; i < 512; ++i) {
+        const std::string text = "snapshot " + std::to_string(i);
+        ASSERT_EQ(instance_init_begin(csound, instance), CSOUND_SUCCESS);
+        ASSERT_EQ(allocations.replace(instance, text.c_str()), CSOUND_SUCCESS);
+        EXPECT_EQ(instance_init_finish(csound, instance), INSTANCE_INIT_COMPLETE);
+        held.push_back(lookup(instance, code));
+    }
+    ASSERT_EQ(512u, allocations.count());
+    EXPECT_EQ(512u, allocations.live());
+    for (size_t i = 0; i < held.size(); ++i) {
+        const std::string text = "snapshot " + std::to_string(i);
+        EXPECT_STREQ(held[i], text.c_str());
+    }
+
+    /* Deinit after this render can still use every displaced string. */
+    ATOMIC_SET(csound->performance_epoch, 2L);
+    ASSERT_EQ(allocations.replace(instance, "after render"), CSOUND_SUCCESS);
+    EXPECT_EQ(513u, allocations.live());
+    EXPECT_STREQ(held.front(), "snapshot 0");
+    EXPECT_STREQ(held.back(), "snapshot 511");
+
+    ATOMIC_SET(csound->performance_epoch, 3L);
+    ASSERT_EQ(allocations.replace(instance, "next render"), CSOUND_SUCCESS);
+    for (size_t i = 0; i < held.size(); ++i)
+        EXPECT_TRUE(allocations.freed(i)) << i;
+    EXPECT_FALSE(allocations.freed(512));
+    EXPECT_FALSE(allocations.freed(513));
+    EXPECT_EQ(2u, allocations.live());
+    EXPECT_STREQ(lookup(instance, code), "next render");
+
+    free_instance(csound, instance);
+    ATOMIC_SET(csound->performance_epoch, 4L);
+    instance_process_pending_turnoffs(csound);
+    EXPECT_EQ(0u, allocations.live());
+}
+
+TEST_F(PfieldStringTests, OuterInitKeepsStringsAcrossRenderEpochs)
+{
+    ASSERT_EQ(csoundCompileOrc(csound, "instr 1\nendin\n", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    INSDS *instance = create_instance(csound, 1);
+    ASSERT_NE(instance, nullptr);
+    StringAllocations allocations(csound);
+    const cs_float code = csound_encode_sstrcod(0);
+
+    ATOMIC_SET(csound->performance_epoch, 1L);
+    ASSERT_EQ(allocations.replace(instance, "outer"), CSOUND_SUCCESS);
+    const char *held = lookup(instance, code);
+    ASSERT_EQ(instance_init_begin(csound, instance), CSOUND_SUCCESS);
+    ASSERT_EQ(allocations.replace(instance, "nested"), CSOUND_SUCCESS);
+    ASSERT_EQ(instance_init_begin(csound, instance), CSOUND_SUCCESS);
+
+    ATOMIC_SET(csound->performance_epoch, 3L);
+    ASSERT_EQ(allocations.replace(instance, "inner"), CSOUND_SUCCESS);
+    EXPECT_EQ(instance_init_finish(csound, instance), INSTANCE_INIT_DEFERRED);
+    EXPECT_EQ(3u, allocations.live());
+    EXPECT_STREQ(held, "outer");
+
+    ATOMIC_SET(csound->performance_epoch, 5L);
+    ASSERT_EQ(allocations.replace(instance, "after nested"), CSOUND_SUCCESS);
+    EXPECT_EQ(4u, allocations.live());
+    EXPECT_STREQ(held, "outer");
+    EXPECT_EQ(instance_init_finish(csound, instance), INSTANCE_INIT_COMPLETE);
+    EXPECT_TRUE(allocations.freed(0));
+    EXPECT_TRUE(allocations.freed(1));
+    EXPECT_FALSE(allocations.freed(2));
+    EXPECT_FALSE(allocations.freed(3));
+    EXPECT_EQ(2u, allocations.live());
+    EXPECT_STREQ(lookup(instance, code), "after nested");
+
+    free_instance(csound, instance);
+    ATOMIC_SET(csound->performance_epoch, 6L);
+    instance_process_pending_turnoffs(csound);
+    EXPECT_EQ(0u, allocations.live());
+}
+
+TEST_F(PfieldStringTests, BusyReclamationRetriesWithinTheSameEpoch)
+{
+    ASSERT_EQ(csoundCompileOrc(csound, "instr 1\nendin\n", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    INSDS *instance = create_instance(csound, 1);
+    ASSERT_NE(instance, nullptr);
+    StringAllocations allocations(csound);
+    const cs_float code = csound_encode_sstrcod(0);
+
+    ATOMIC_SET(csound->performance_epoch, 1L);
+    ASSERT_EQ(allocations.replace(instance, "first"), CSOUND_SUCCESS);
+    const char *held = lookup(instance, code);
+    ASSERT_EQ(allocations.replace(instance, "before busy"), CSOUND_SUCCESS);
+    ATOMIC_SET(csound->performance_epoch, 3L);
+    ATOMIC_SET(csound->opcode_reclaim_busy, 1);
+    ASSERT_EQ(allocations.replace(instance, "busy"), CSOUND_SUCCESS);
+    EXPECT_FALSE(allocations.freed(0));
+    EXPECT_STREQ(held, "first");
+
+    ATOMIC_SET(csound->opcode_reclaim_busy, 0);
+    ASSERT_EQ(allocations.replace(instance, "retry"), CSOUND_SUCCESS);
+    EXPECT_TRUE(allocations.freed(0));
+    EXPECT_FALSE(allocations.freed(1));
+    EXPECT_FALSE(allocations.freed(2));
+    EXPECT_FALSE(allocations.freed(3));
+    EXPECT_EQ(3u, allocations.live());
+    EXPECT_STREQ(lookup(instance, code), "retry");
+
+    free_instance(csound, instance);
+    ATOMIC_SET(csound->performance_epoch, 4L);
+    instance_process_pending_turnoffs(csound);
+    EXPECT_EQ(0u, allocations.live());
 }
 
 TEST_F(PfieldStringTests, SubinstrumentReadsItsOwnSecondString)

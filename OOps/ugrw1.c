@@ -402,14 +402,57 @@ static int32_t printksset_init(CSOUND *csound, PRINTKS *p, char *sarg)
     return OK;
 }
 
+/* Keep a copy of the format in space reserved to fit about twice its size
+   (at least 256 bytes), so changes to a format of similar or smaller size
+   during performance do not need to allocate again. */
+static int32_t printksset_saveformat(CSOUND *csound, PRINTKS *p,
+                                     const char *sarg)
+{
+    size_t len = strlen(sarg);
+    if (p->old == NULL || p->oldsize < len + 1) {
+      size_t size = 2 * len + 1;
+      char *buf;
+      if (size < 256)
+        size = 256;
+      buf = (char *) csound->ReAlloc(csound, p->old, size);
+      if (UNLIKELY(buf == NULL))
+        return NOTOK;
+      p->old = buf;
+      p->oldsize = size;
+    }
+    memcpy(p->old, sarg, len + 1);
+    return OK;
+}
+
+/* Followup (async realtime): an init-time turnoff (e.g. turnoff2i) can run
+   deinit_pass on the event-insertion thread while the audio thread is still
+   inside printks_S, because Engine sets retired_epoch and clears actflg only
+   after deinit_pass returns. Freeing p->old here can then race an in-flight
+   printks_S. No lock-free, non-leaking fix fits in this file alone: deferring
+   the free still has to outlast render users, and not freeing it leaks when
+   free_inactive_instances reclaims INSDS. Engine should defer opcode buffer
+   deinit past its retirement check, or the saved format should live inline
+   in PRINTKS with no deinit so INSDS reclamation governs its lifetime.
+   Open PR #3842 addresses the Engine side with put_off_deactivation /
+   note_is_rendered, deferring deactivation while another thread renders
+   the note until between blocks on the performance side.
+   */
+int32_t printksset_deinit(CSOUND *csound, PRINTKS *p)
+{
+    csound->Free(csound, p->old);
+    p->old = NULL;
+    p->oldsize = 0;
+    return OK;
+}
+
 /* printks keeps a copy of its format, to see when it changes. */
 int32_t printksset_S(CSOUND *csound, PRINTKS *p){
     char *sarg = ((STRINGDAT*)p->ifilcod)->data;
     int32_t err = printksset_init(csound, p, sarg);
     if (UNLIKELY(err != OK)) return err;
-    /* An earlier note of this instance, or a reinit, made one. */
-    csound->Free(csound, p->old);
-    p->old = csoundStrdup(csound, sarg);
+    /* An earlier note of this instance, or a reinit, may have made room. */
+    if (UNLIKELY(printksset_saveformat(csound, p, sarg) != OK))
+      return csoundInitError(csound, Str("memory allocation failure\n"));
     return OK;
 }
 
@@ -633,8 +676,9 @@ int32_t printks_S(CSOUND *csound, PRINTKS *p)
       if (UNLIKELY(printksset_(p, sarg) != OK))
         return csound->PerfError(csound, &(p->h),
                                  Str("format too long in formatted printing\n"));
-      csound->Free(csound, p->old);
-      p->old = csoundStrdup(csound, sarg);
+      if (UNLIKELY(printksset_saveformat(csound, p, sarg) != OK))
+        return csound->PerfError(csound, &(p->h),
+                                 Str("memory allocation failure\n"));
     }
     return printks(csound, p);
 }
