@@ -2267,9 +2267,17 @@ TEST(HostLineEvents, AWorkBufferFailureLetsACallbackSendALine)
     failingSize = padded.size() + note.size() + 1;
     failingReallocSize = padded.size() + note.size() + 1;
     failingReallocPtr = host.csound->line_event_work;
-    host.perform(8);
+    bool sawMemoryError = false;
+    for (int i = 0; i < 8; i++) {
+      const int result = csoundPerformKsmps(host.csound);
+      if (result == CSOUND_MEMORY)
+        sawMemoryError = true;
+      else
+        ASSERT_EQ(0, result) << state.text();
+    }
     host.csound->Calloc = callocThatWorks;
     host.csound->ReAlloc = reallocThatWorks;
+    EXPECT_TRUE(sawMemoryError) << "the allocation error was not propagated";
     EXPECT_TRUE((failingSize.load() == 0) != (failingReallocSize.load() == 0))
         << "the allocation was not made";
     EXPECT_TRUE(state.reentered.load()) << state.text();

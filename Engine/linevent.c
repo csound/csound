@@ -559,7 +559,7 @@ static char *take_lines(CSOUND *csound, int32_t *lost)
           init_landing_pop(&landing);
         api_call_end(&call);
         if (allocErr)
-          return NULL;
+          csoundLongJmp(csound, CSOUND_MEMORY);
         csound->line_event_work = work;
         csound->line_event_work_size = len + 1;
         continue;
