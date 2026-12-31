@@ -3228,13 +3228,13 @@ void deinit_pass(CSOUND *csound, INSDS *ip) {
     int32_t error;
 
     if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME)) {
-      op = dds->optext->t.oentry->opname;
+      op = text_entry(&dds->optext->t)->opname;
       csound->Message(csound, "deinit %s:\n", op);
     }
     error = opcode_execution_invoke(csound, dds, dds->deinit,
                                     opcode_execution_phase(csound));
     if(error) {
-      op = dds->optext->t.oentry->opname;
+      op = text_entry(&dds->optext->t)->opname;
       csound->ErrorMsg(csound, Str("%s deinit error\n"), op);
     }
   }
@@ -3975,8 +3975,9 @@ int32_t csoundPerfError(CSOUND *csound, OPDS *h, const char *s, ...)
                ip->insno, child, t->linenum);
   }
   else{
-    const char *opname = t->opcod != NULL ? t->opcod : t->oentry != NULL
-                                                 ? t->oentry->opname : "?";
+    const OENTRY *entry = text_entry(t);
+    const char *opname = t->opcod != NULL ? t->opcod : entry != NULL
+                                                 ? entry->opname : "?";
     char *name = strip_extension(csound, opname);
     snprintf(buf, 512, Str("PERF ERROR in instr %d (opcode %s) line %d: "),
              ip->insno, name, t->linenum);

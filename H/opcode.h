@@ -129,6 +129,16 @@ void instr_table_unlock(CSOUND *csound, const INSTR_TABLE_HOLD *hold);
 /* For csoundLongJmp(): an allocation may fail under the lock. */
 void live_tables_unwind(CSOUND *csound);
 
+/* The entry of a compiled opcode. A merge can give one that a note runs the
+   entry with a performance pass (restore_perf_getters). */
+static inline OENTRY *text_entry(const TEXT *text) {
+#ifdef HAVE_ATOMIC_BUILTIN
+  return __atomic_load_n(&text->oentry, __ATOMIC_ACQUIRE);
+#else
+  return text->oentry;
+#endif
+}
+
 /* A UDO's entry can be in use by other compiles when a merge settles its
    rate. */
 static inline SUBR entry_perf(const OENTRY *entry) {

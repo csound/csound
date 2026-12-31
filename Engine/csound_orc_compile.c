@@ -391,10 +391,16 @@ static int32_t statement_performs(const OPTXT *op) {
   const TEXT *text = &op->t;
   if (text->outlist != NULL && text->outlist->count > 0 &&
       text->outlist->arg[0][0] == '#') {
+    int32_t used = 0;
     for (const OPTXT *user = op->nxtop; user != NULL; user = user->nxtop) {
-      if (takes_input(&user->t, text->outlist->arg[0]))
-        return statement_performs(user);
+      if (takes_input(&user->t, text->outlist->arg[0])) {
+        if (statement_performs(user))
+          return 1;
+        used = 1;
+      }
     }
+    if (used)
+      return 0;
   }
   return !opcode_is_init_only_value_consumer(text->oentry);
 }
@@ -436,7 +442,8 @@ static void restore_perf_getters(CSOUND *csound, INSTRTXT *instrument) {
                                       ":Complex;[]m");
       }
       if (follows != NULL && performance_reads(op)) {
-        text->oentry = follows;
+        /* a note on another thread may look at it */
+        PUBLISH(text->oentry, follows);
         restored = 1;
       }
     }

@@ -2648,7 +2648,7 @@ int32_t csoundGetSizeOfMYFLT(void) {
  * is pointed to by 'p'.
  */
 char *csoundGetOpcodeName(void *p) {
-  return ((OPDS *)p)->optext->t.oentry->opname;
+  return text_entry(&((OPDS *)p)->optext->t)->opname;
 }
 
 /** Returns the CS_TYPE for an opcode's arg pointer */

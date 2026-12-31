@@ -1419,8 +1419,8 @@ static XIN *pbr_find_xin(INSDS *lcurip) {
   }
 
   for (op = (OPDS *)lcurip->nxti; op != NULL; op = op->nxti) {
-    const char *opname = op->optext != NULL && op->optext->t.oentry != NULL ?
-      op->optext->t.oentry->opname : NULL;
+    const OENTRY *entry = op->optext != NULL ? text_entry(&op->optext->t) : NULL;
+    const char *opname = entry != NULL ? entry->opname : NULL;
     if (opname != NULL && strcmp(opname, "xin") == 0) {
       return (XIN *)op;
     }
@@ -1432,7 +1432,7 @@ static XIN *pbr_find_xin(INSDS *lcurip) {
 static XOUT *udo_find_xout(INSDS *instance)
 {
   for (OPDS *op = instance->nxti; op != NULL; op = op->nxti) {
-    if (strcmp(op->optext->t.oentry->opname, "xout") == 0)
+    if (strcmp(text_entry(&op->optext->t)->opname, "xout") == 0)
       return (XOUT *)op;
   }
   return NULL;
@@ -2178,7 +2178,7 @@ int32_t user_opcode_rebind_args(CSOUND *csound, UOPCODE *p) {
      at init, so they need the same update.  Every UDO call has an init
      function (useropcdset), so the init chain lists all of them. */
   for (op = (OPDS *)p->ip->nxti; op != NULL; op = op->nxti) {
-    if (op->optext->t.oentry->useropinfo != NULL &&
+    if (text_entry(&op->optext->t)->useropinfo != NULL &&
         user_opcode_rebind_args(csound, (UOPCODE *)op) != OK) {
       return NOTOK;
     }
