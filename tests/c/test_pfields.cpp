@@ -7,8 +7,12 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <chrono>
+#include <vector>
 #include "gtest/gtest.h"
-#include "csound.h"
+
+#define __BUILDING_LIBCSOUND
+#include "csoundCore.h"
 
 class PfieldTests : public ::testing::Test {
 public:
@@ -118,4 +122,82 @@ TEST_F (PfieldTests, testAlwaysOn)
   ASSERT_TRUE (result == 0);
   result = csoundPerformKsmps(csound);
   ASSERT_TRUE (result == 0);
+}
+
+static void checkStrgetDuringReinit(CSOUND *csound, bool realtime,
+                                     bool afterStart)
+{
+  csoundCreateMessageBuffer(csound, 0);
+  ASSERT_EQ(csoundSetOption(csound, "-n -d -m0"), 0);
+  if (realtime || afterStart)
+    ASSERT_EQ(csoundSetOption(csound, "--daemon"), 0);
+  if (realtime) {
+#if !CSOUND_SPINLOCK_AVAILABLE || (!defined(MSVC) && !defined(HAVE_ATOMIC_BUILTIN))
+    GTEST_SKIP() << "Realtime mode requires native spinlocks and atomics";
+#endif
+    ASSERT_EQ(csoundSetOption(csound, "--realtime"), 0);
+  }
+  ASSERT_EQ(csoundCompileOrc(csound, R"(
+    sr = 1000
+    ksmps = 10
+    nchnls = 1
+    instr 1
+      kOnce init 0
+      igoto done
+      if kOnce == 0 then
+        kOnce = 1
+        reinit readString
+      endif
+      kgoto done
+    readString:
+      SText strget p5
+      chnset SText, "reinit"
+      rireturn
+    done:
+    endin
+  )", 0), 0);
+  const char *event = "i 1 0 .1 \"first\" \"after init\"";
+  if (!afterStart)
+    csoundEventString(csound, event, 0);
+  ASSERT_EQ(csoundStart(csound), 0);
+  // A line event sent after start loses its queue storage before reinit.
+  if (afterStart)
+    csoundEventString(csound, event, 0);
+
+  // Drain the worker queue after note init and again after reinit.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    while (realtime && alloc_queue_has_pending(csound)) {
+      ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+      csoundSleep(1);
+    }
+  }
+  EXPECT_EQ(csound->inerrcnt, 0);
+  EXPECT_EQ(csoundErrCnt(csound), 0);
+  const int size = csoundGetChannelDatasize(csound, "reinit");
+  ASSERT_GT(size, 0);
+  std::vector<char> text(size);
+  csoundGetStringChannel(csound, "reinit", text.data());
+  EXPECT_STREQ(text.data(), "after init");
+}
+
+TEST_F(PfieldTests, StrgetReadsSecondStringDuringReinit)
+{
+  checkStrgetDuringReinit(csound, false, false);
+}
+
+TEST_F(PfieldTests, StrgetReadsSecondStringDuringRealtimeReinit)
+{
+  checkStrgetDuringReinit(csound, true, false);
+}
+
+TEST_F(PfieldTests, StrgetAfterStartDuringReinit)
+{
+  checkStrgetDuringReinit(csound, false, true);
+}
+
+TEST_F(PfieldTests, StrgetAfterStartDuringRealtimeReinit)
+{
+  checkStrgetDuringReinit(csound, true, true);
 }
