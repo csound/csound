@@ -200,11 +200,14 @@ extern "C" {
   char *csoundGetArgString(CSOUND *, cs_float);
   char *get_string_arg_from_evt(CSOUND *, cs_float, const EVTBLK *);
   int32_t pfield_string_index(cs_float);
+  /* A numeric event can contain NaN. IsStringCode also accepts float infinities. */
+  #define evtblk_is_string(evt, value) \
+    ((evt)->strarg != NULL && pfield_string_index(value) >= 0)
   int32_t evtblk_string_count(const EVTBLK *);
   size_t evtblk_strarg_size(const EVTBLK *);
   int32_t instance_string_count(const INSDS *);
   int32_t reserve_instance_strings(CSOUND *, INSDS *, int32_t, size_t);
-  int32_t save_reinit_event(CSOUND *, INSDS *);
+  int32_t inherit_reinit_event(CSOUND *, INSDS *);
   void    linevent_open(CSOUND *);
   void    linevent_close(CSOUND *);
   void    sf_open_in(CSOUND *);
@@ -251,7 +254,7 @@ extern "C" {
     OPCODE_PHASE phase;
     INSDS *instrument;
     OPDS *initOpcode;
-    const EVTBLK *event;
+    const struct init_event_scope *event;
     AUXCH **auxiliary;
     FDCH **files;
     /* Native opcode object callbacks: descriptors physically inside this

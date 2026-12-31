@@ -2596,7 +2596,7 @@ int32_t pinit(CSOUND *csound, PINIT *p)
       int isStringOutput = (outType != NULL &&
                            strcmp(outType->varTypeName, "S") == 0);
 
-      if (IsStringCode(event->p[n+start])) {
+      if (evtblk_is_string(event, event->p[n+start])) {
         // Source is string
         if (isStringOutput) {
           // String to string - safe assignment

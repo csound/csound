@@ -957,9 +957,10 @@ static int32_t events_match(CSOUND *csound,
      evt1->pcnt == evt2->pcnt) {
     int i;
     for(i = 4; i < evt1->pcnt+1; i++) {
-      if(IsStringCode(evt1->p[i]) != IsStringCode(evt2->p[i]))
+      int32_t isString = evtblk_is_string(evt1, evt1->p[i]);
+      if (isString != evtblk_is_string(evt2, evt2->p[i]))
         return 0;
-      if(IsStringCode(evt2->p[i])) {
+      if (isString) {
         char *str1 = get_string_arg_from_evt(csound, evt1->p[i],evt1);
         char *str2 = get_string_arg_from_evt(csound, evt2->p[i],evt2);
         if (str1 == NULL || str2 == NULL || strcmp(str1, str2)) return 0;
@@ -1011,7 +1012,7 @@ static void remove_rt_event(CSOUND *csound, EVTBLK *evt, int32_t cont) {
 
       csound->Message(csound, Str("unscheduled event: %c"), evtn->opcod);
       for(i = 1; i < evtn->pcnt+1; i++) {
-        if (IsStringCode(evtn->p[i])) {
+        if (evtblk_is_string(evtn, evtn->p[i])) {
           char *text = get_string_arg_from_evt(csound, evtn->p[i], evtn);
           csound->Message(csound, "%s ", text != NULL ? text : "");
         }

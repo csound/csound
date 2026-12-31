@@ -142,7 +142,7 @@ int32_t strget_init(CSOUND *csound, STRGET_OP *p)
     /* The note keeps its strings after the init event ends. */
     const char *ss = csoundGetArgString(csound, *p->indx);
     if (ss == NULL)
-      return OK;
+      ss = "";  /* A tie may have removed the string from the note. */
     size_t len = strlen(ss);
     if (len >= p->r->size) {
       char *temp = csound->ReAlloc(csound, p->r->data, len + 1);
