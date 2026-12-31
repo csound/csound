@@ -424,6 +424,15 @@ static int32_t printksset_saveformat(CSOUND *csound, PRINTKS *p,
     return OK;
 }
 
+/* Followup (async realtime): an init-time turnoff (e.g. turnoff2i) can run
+   deinit_pass on the event-insertion thread while the audio thread is still
+   inside printks_S, because Engine sets retired_epoch and clears actflg only
+   after deinit_pass returns. Freeing p->old here can then race an in-flight
+   printks_S. No lock-free, non-leaking fix fits in this file alone: deferring
+   the free still has to outlast render users, and not freeing it leaks when
+   free_inactive_instances reclaims INSDS. Engine should defer opcode buffer
+   deinit past its retirement check, or the saved format should live inline
+   in PRINTKS with no deinit so INSDS reclamation governs its lifetime. */
 int32_t printksset_deinit(CSOUND *csound, PRINTKS *p)
 {
     csound->Free(csound, p->old);
