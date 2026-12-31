@@ -2993,22 +2993,13 @@ msgid "\t\t   overall amps:"
 msgstr "\t\t   общая амплитуда:"
 
 #: Engine/musmon.c:708
-#, fuzzy
-msgid ""
-"\n"
-"\t   overall samples out of range:"
-msgstr ""
-"\n"
-"\t   общая выборка вне диапазона:"
+msgid "\t   overall samples out of range:"
+msgstr "\t   общая выборка вне диапазона:"
 
 #: Engine/musmon.c:713
-#, fuzzy, c-format
-msgid ""
-"\n"
-"%d errors in performance\n"
-msgstr ""
-"\n"
-"%d ошибки в работе\n"
+#, c-format
+msgid "%d errors in performance\n"
+msgstr "%d ошибки в работе\n"
 
 #: Engine/musmon.c:722
 #, fuzzy
