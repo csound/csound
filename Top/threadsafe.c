@@ -241,15 +241,16 @@ void message_dequeue(CSOUND *csound) {
           kill_instance_args_t args;
           INSDS *ip = csound->actanchor.nxtact;
           memcpy(&args, msg->args, sizeof(args));
-          /* The original note may have ended and its slot may now hold a
-             different note of the same instrument. Only a live match for
-             the original activation can start the turnoff scan. */
+          /* Validate the original activation in case its slot was reused.
+             A splice may have moved other matches ahead of it, so scan
+             from the chain head once the request is validated. */
           while (ip != NULL && (uintptr_t) ip != args.target_address)
             ip = ip->nxtact;
           if (ip != NULL && ip->insno == args.insno &&
               instance_activation_order(ip) == args.activation_order)
-            xturnoff_instance(csound, args.instr, args.insno, ip,
-                              args.mode, args.allow_release);
+            xturnoff_instance(csound, args.instr, args.insno,
+                              csound->actanchor.nxtact, args.mode,
+                              args.allow_release);
         }
         break;
       }

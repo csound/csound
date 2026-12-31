@@ -127,6 +127,22 @@ TEST_F(NoteChainTests, QueuedKillAppliesBothFiltersAfterGap)
     expectChain({finite, gap, other});
 }
 
+TEST_F(NoteChainTests, QueuedKillVisitsMatchesBeforeSplicedTarget)
+{
+    auto *target = note(FL(1.25));
+    auto *other = note(FL(1.75));
+    auto *gap = note(2);
+    ASSERT_NE(target, nullptr);
+    ASSERT_NE(gap, nullptr);
+    ASSERT_EQ(csoundKillInstance(csound, 1, nullptr, 0, 0, 1), CSOUND_SUCCESS);
+
+    // Splice the captured note past the other matching note before the drain.
+    link_active_after(csound, target, gap);
+    expectChain({other, gap, target});
+    ASSERT_EQ(csoundPerformKsmps(csound), CSOUND_SUCCESS);
+    expectChain({gap});
+}
+
 class QueuedKillTests : public NoteChainTests,
                         public ::testing::WithParamInterface<cs_float> {};
 

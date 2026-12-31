@@ -3383,9 +3383,8 @@ void xturnoff_now(CSOUND *csound, INSDS *ip)
   xturnoff_now_internal(csound, ip, 0);
 }
 
-/* Shared by turnoff2 and the synchronous and queued kill paths. A queued
-   request starts at its validated target. Matches can be separated by any
-   number of other instruments. */
+/* Shared by turnoff2 and the synchronous and queued kill paths.
+   Matches can be separated by any number of other instruments. */
 void xturnoff_instance(CSOUND *csound, cs_float instr, int32_t insno, INSDS *ip,
                        int32_t mode, int32_t allow_release)
 {
