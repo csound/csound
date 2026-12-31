@@ -2528,43 +2528,40 @@ int32_t inRange(CSOUND *csound, INRANGE *p)
 /*     ival    pfld indx */
 int32_t pcount(CSOUND *csound, PFIELD *p)
 {
-  if(csound->init_event != NULL)
-     *p->ians = (cs_float) csound->init_event->pcnt;
-  else *p->ians = 3;
+  const EVTBLK *event = opcode_execution_event(csound);
+  *p->ians = event != NULL ? (cs_float)event->pcnt : FL(3.0);
   return OK;
 }
 
 int32_t pvalue(CSOUND *csound, PFIELD *p)
 {
-  if (UNLIKELY(csound->init_event == NULL ||
+  const EVTBLK *event = opcode_execution_event(csound);
+  if (UNLIKELY(event == NULL ||
                !(*p->index >= FL(1.0) &&
-                 (cs_double)*p->index < (cs_double)csound->init_event->pcnt + 1.0))) {
+                 (cs_double)*p->index < (cs_double)event->pcnt + 1.0))) {
     return csound->InitError(csound, "%s\n", Str("invalid p field index"));
   }
   int32_t n = (int32_t)(*p->index);
-  *p->ians = csound->init_event->p[n];
+  *p->ians = event->p[n];
   return OK;
 }
 
-char *get_string_arg_from_evt(CSOUND *csound, cs_float p, EVTBLK *evt);
-
 int32_t pvaluestr(CSOUND *csound, PFIELDSTR *p)
 {
-  if (UNLIKELY(csound->init_event == NULL ||
+  const EVTBLK *event = opcode_execution_event(csound);
+  if (UNLIKELY(event == NULL ||
                !(*p->index >= FL(1.0) &&
-                 (cs_double)*p->index < (cs_double)csound->init_event->pcnt + 1.0))) {
+                 (cs_double)*p->index < (cs_double)event->pcnt + 1.0))) {
     return csound->InitError(csound, "%s\n", Str("invalid p field index"));
   }
   int32_t n = (int32_t)(*p->index);
-  cs_float value = csound->init_event->p[n];
-  if (UNLIKELY(!IsStringCode(value)))
-    return csound->InitError(csound, Str("pindex: p-field %d is not a string\n"), n);
-
+  cs_float value = event->p[n];
   /* The value and its string storage must come from the same event, including
      in subinstruments where pindex reads the host's p-fields. */
-  char *str = csound->Strdup(csound,
-                           get_string_arg_from_evt(csound, value,
-                                                   csound->init_event));
+  const char *src = get_string_arg_from_evt(csound, value, event);
+  if (UNLIKELY(src == NULL))
+    return csound->InitError(csound, Str("pindex: p-field %d is not a string\n"), n);
+  char *str = csound->Strdup(csound, src);
   if (p->ians->data!=NULL) csound->Free(csound, p->ians->data);
   p->ians->data = str;
   p->ians->size = strlen(str) + 1;
@@ -2573,10 +2570,11 @@ int32_t pvaluestr(CSOUND *csound, PFIELDSTR *p)
 
 int32_t pinit(CSOUND *csound, PINIT *p)
 {
-  if(csound->init_event != NULL) {
+  const EVTBLK *event = opcode_execution_event(csound);
+  if(event != NULL) {
     int32_t n;
     int32_t nargs = p->OUTOCOUNT;
-    int32_t pargs = csound->init_event->pcnt;
+    int32_t pargs = event->pcnt;
     int32_t start = (int32_t)(*p->start);
     /* Check for out-of-range start values */
     if (UNLIKELY(start < 1 || start > pargs)) {
@@ -2598,25 +2596,23 @@ int32_t pinit(CSOUND *csound, PINIT *p)
       int isStringOutput = (outType != NULL &&
                            strcmp(outType->varTypeName, "S") == 0);
 
-      if (IsStringCode(csound->init_event->p[n+start])) {
+      if (IsStringCode(event->p[n+start])) {
         // Source is string
         if (isStringOutput) {
           // String to string - safe assignment
           STRINGDAT *strOut = (STRINGDAT *)p->inits[n];
-          if (strOut->data != NULL) {
-            csound->Free(csound, strOut->data);
-            strOut->data = NULL;
-            strOut->size = 0;
-          }
           const char *srcStr = get_string_arg_from_evt(
-              csound, csound->init_event->p[n+start], csound->init_event);
-          if (srcStr != NULL) {
-            strOut->data = csound->Strdup(csound, srcStr);
-            strOut->size = strlen(strOut->data) + 1;
-          }
+              csound, event->p[n+start], event);
+          if (UNLIKELY(srcStr == NULL))
+            return csound->InitError(csound, Str("passign: p-field %d is not a string\n"),
+                                     n + start);
+          if (strOut->data != NULL)
+            csound->Free(csound, strOut->data);
+          strOut->data = csound->Strdup(csound, srcStr);
+          strOut->size = strlen(strOut->data) + 1;
         } else {
           // String to numeric - store string code directly
-          *p->inits[n] = csound->init_event->p[n+start];
+          *p->inits[n] = event->p[n+start];
         }
       } else {
         // Source is numeric
@@ -2629,12 +2625,12 @@ int32_t pinit(CSOUND *csound, PINIT *p)
             strOut->size = 0;
           }
           char numStr[32];
-          snprintf(numStr, sizeof(numStr), "%.6f", csound->init_event->p[n+start]);
+          snprintf(numStr, sizeof(numStr), "%.6f", event->p[n+start]);
           strOut->data = csound->Strdup(csound, numStr);
           strOut->size = strlen(strOut->data) + 1;
         } else {
           // Numeric to numeric - direct assignment
-          *p->inits[n] = csound->init_event->p[n+start];
+          *p->inits[n] = event->p[n+start];
         }
       }
     }
@@ -2645,9 +2641,10 @@ int32_t pinit(CSOUND *csound, PINIT *p)
 
 int32_t painit(CSOUND *csound, PAINIT *p)
 {
- if(csound->init_event != NULL) {
+  const EVTBLK *event = opcode_execution_event(csound);
+ if(event != NULL) {
   int32_t n;
-  int32_t    pargs = csound->init_event->pcnt;
+  int32_t    pargs = event->pcnt;
   int32_t    start = (int32_t)(*p->start);
   int32_t    k = (int32_t)(*p->end);
   if (*p->end!=FL(0.0)) {
@@ -2657,7 +2654,7 @@ int32_t painit(CSOUND *csound, PAINIT *p)
                        p->h.insdshead) != OK))
     return csound_array_init_resize_error(csound);
   for (n=0; n<=pargs-start; n++) {
-    ((cs_float*)p->inits->data)[n] = csound->init_event->p[n+start];
+    ((cs_float*)p->inits->data)[n] = event->p[n+start];
   }
   } else return csoundInitError(csound, Str("no pfields available\n"));
   return OK;

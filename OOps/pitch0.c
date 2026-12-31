@@ -215,7 +215,7 @@ static cs_float read_pfield(const cs_float *fields, int32_t count, cs_float inde
 
 int32_t pfun(CSOUND *csound, PFUN *p)
 {
-    const EVTBLK *event = csound->init_event;
+    const EVTBLK *event = opcode_execution_event(csound);
     if (event == NULL)
       return csoundInitError(csound, Str("no pfields available\n"));
     *p->ans = read_pfield(event->p, event->pcnt, *p->pnum);
@@ -235,7 +235,7 @@ int32_t pfunk(CSOUND *csound, PFUNK *p)
 
 int32_t pfunk_init(CSOUND *csound, PFUNK *p)
 {
-    const EVTBLK *event = csound->init_event;
+    const EVTBLK *event = opcode_execution_event(csound);
     if (event == NULL)
       return csoundInitError(csound, Str("no pfields available\n"));
 

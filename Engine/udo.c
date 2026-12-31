@@ -2466,6 +2466,8 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
 
   /* Set the local rate before choosing argument storage or initializing
      converters and body opcodes. */
+  if (UNLIKELY(save_reinit_event(csound, lcurip) != OK))
+    return csoundInitError(csound, "%s\n", Str("cannot save reinit p-fields"));
   if (UNLIKELY(instance_init_begin(csound, lcurip) != CSOUND_SUCCESS)) {
     return csound->InitError(csound,
                              Str("UDO %s instance is being turned off\n"),
@@ -3740,22 +3742,31 @@ static int32_t subinstrset_(CSOUND *csound, SUBINST *p, int32_t instno, int32_t 
                (unsigned int)(csound->engineState.instrtxtp[instno]->pmax + 1)))
     return csoundInitError(csound, "%s\n", Str("subinstr: too many p-fields"));
   {
-    int32_t str_cnt = 0, len = 0;
-    char *argstr;
+    int32_t str_cnt = 0;
+    size_t bytes = 0;
     for (n = 1; (uint32_t) n < p->INOCOUNT; n++) {
       if (IS_STR_ARG(p->ar[inarg_ofs + n])) {
-        (pfield + n)->value = csound_encode_sstrcod(str_cnt);
-        argstr = ((STRINGDAT *)p->ar[inarg_ofs + n])->data;
-        if (str_cnt == 0)
-          p->ip->strarg = csound->Calloc(csound, strlen(argstr) + 1);
-        else
-          p->ip->strarg = csound->ReAlloc(csound, p->ip->strarg,
-                                          len + strlen(argstr) + 1);
-        strcpy(p->ip->strarg + len, argstr);
-        len += strlen(argstr) + 1;
-        str_cnt++;
+        const char *text = ((STRINGDAT *)p->ar[inarg_ofs + n])->data;
+        size_t length = strlen(text) + 1;
+        if (UNLIKELY(length > SIZE_MAX - bytes))
+          return CSOUND_MEMORY;
+        bytes += length;
+        (pfield + n)->value = csound_encode_sstrcod(str_cnt++);
       } else {
         (pfield + n)->value = *p->ar[inarg_ofs + n];
+      }
+    }
+    if (UNLIKELY(reserve_instance_strings(csound, p->ip, str_cnt, bytes) != OK))
+      return csoundInitError(csound, "%s\n", Str("subinstr: cannot store string p-fields"));
+    if (str_cnt > 0) {
+      char *next = p->ip->strarg;
+      for (n = 1; (uint32_t) n < p->INOCOUNT; n++) {
+        if (IS_STR_ARG(p->ar[inarg_ofs + n])) {
+          const char *text = ((STRINGDAT *)p->ar[inarg_ofs + n])->data;
+          size_t length = strlen(text) + 1;
+          memcpy(next, text, length);
+          next += length;
+        }
       }
     }
   }
@@ -3765,6 +3776,8 @@ static int32_t subinstrset_(CSOUND *csound, SUBINST *p, int32_t instno, int32_t 
     csound->AuxAlloc(csound, (int32) csound->nspout * sizeof(cs_float), &p->saved_spout);
 
   /* do init pass for this instr */
+  if (UNLIKELY(save_reinit_event(csound, p->ip) != OK))
+    return csoundInitError(csound, "%s\n", Str("cannot save reinit p-fields"));
   if (UNLIKELY(instance_init_begin(csound, p->ip) != CSOUND_SUCCESS)) {
     return csound->InitError(csound,
                              Str("subinstrument %d is being turned off\n"),

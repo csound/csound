@@ -159,6 +159,105 @@ void *csoundQueryInstanceVariable(CSOUND *csound, const INSDS *owner,
     return NULL;
 }
 
+/* Under the instance lock a pooled note belongs to at most one of the
+   live and reuse lists. Both use nxtinactive so a held-note search can
+   step directly to the next voice without loading its private data.
+   nxtact remains available to render callbacks after retirement. */
+struct insds_private {
+  INSDS **prev_live;  /* link pointing here, including the definition's head */
+  uint64_t allocation_order;
+  uint64_t activation_order;
+  char *strings;
+  size_t string_capacity;
+  int32_t string_count;
+  int32_t has_reinit;
+  EVTBLK *reinit_event;
+  size_t reinit_capacity;
+};
+
+int32_t instance_string_count(const INSDS *ip)
+{
+  return ip->private_data == NULL ? 0 : ip->private_data->string_count;
+}
+
+/* Keep the allocation across pooled notes, but expose only the current
+   event's strings. A tie can replace them without taking a new instance. */
+int32_t reserve_instance_strings(CSOUND *csound, INSDS *ip, int32_t count,
+                                 size_t bytes)
+{
+  struct insds_private *data = ip->private_data;
+  if (UNLIKELY(count < 0 || count > UINT16_MAX + 1))
+    return CSOUND_ERROR;
+  if (bytes > data->string_capacity) {
+    char *strings = csound->ReAlloc(csound, data->strings, bytes);
+    if (UNLIKELY(strings == NULL))
+      return CSOUND_MEMORY;
+    data->strings = strings;
+    data->string_capacity = bytes;
+  }
+  data->string_count = count;
+  ip->strarg = count == 0 ? NULL : data->strings;
+  return CSOUND_SUCCESS;
+}
+
+static int32_t copy_instance_strings(CSOUND *csound, INSDS *ip,
+                                     const EVTBLK *evt)
+{
+  if (evt->strarg == NULL)
+    return reserve_instance_strings(csound, ip, 0, 0);
+  int32_t count = evtblk_string_count(evt);
+  if (UNLIKELY(count == 0))
+    return CSOUND_ERROR;
+  for (int32_t i = 0; i < evt->pcnt; i++) {
+    if (UNLIKELY(pfield_string_index(evt->p[i + 1]) >= count))
+      return CSOUND_ERROR;
+  }
+  size_t bytes = evtblk_strarg_size(evt);
+  int32_t result = reserve_instance_strings(csound, ip, count, bytes);
+  if (result == CSOUND_SUCCESS && bytes != 0)
+    memcpy(ip->strarg, evt->strarg, bytes);
+  return result;
+}
+
+/* pindex and passign read the host event, even inside a subinstrument.
+   Keep its original p-fields (including those past pmax) and strings
+   together, only for bodies that can start a reinit pass. */
+int32_t save_reinit_event(CSOUND *csound, INSDS *ip)
+{
+  struct insds_private *data = ip->private_data;
+  if (data == NULL || !data->has_reinit)
+    return OK;
+  const EVTBLK *src = opcode_execution_event(csound);
+  if (src == NULL || src->p == NULL) {
+    if (data->reinit_event != NULL)
+      data->reinit_event->p = NULL;
+    return OK;
+  }
+  size_t strings = evtblk_strarg_size(src);
+  if (UNLIKELY(src->pcnt < 0 || strings > SIZE_MAX - sizeof(EVTBLK) ||
+               (size_t)src->pcnt + 1 >
+                 (SIZE_MAX - sizeof(EVTBLK) - strings) / sizeof(cs_float)))
+    return CSOUND_MEMORY;
+  size_t fields = ((size_t)src->pcnt + 1) * sizeof(cs_float);
+  size_t bytes = sizeof(EVTBLK) + fields + strings;
+  if (bytes > data->reinit_capacity) {
+    EVTBLK *event = csound->ReAlloc(csound, data->reinit_event, bytes);
+    if (UNLIKELY(event == NULL))
+      return CSOUND_MEMORY;
+    data->reinit_event = event;
+    data->reinit_capacity = bytes;
+  }
+  EVTBLK *dst = data->reinit_event;
+  *dst = *src;
+  dst->pinstance = NULL;
+  dst->p = (cs_float *)(dst + 1);
+  memcpy(dst->p, src->p, fields);
+  dst->strarg = strings == 0 ? NULL : (char *)dst->p + fields;
+  if (strings != 0)
+    memcpy(dst->strarg, src->strarg, strings);
+  return OK;
+}
+
 /* Run after all callbacks have finished and before reusing the INSDS. Do not
    call during reinit, which can leave other opcodes using their entries. */
 void reset_instance_variables(INSDS *owner)
@@ -171,6 +270,18 @@ void reset_instance_variables(INSDS *owner)
 void free_instance_variables(CSOUND *csound, INSDS *owner)
 {
     INSTANCE_VARIABLE *entry = owner->instance_variables;
+    if (owner->private_data != NULL && owner->private_data->reinit_event != NULL) {
+      csound->Free(csound, owner->private_data->reinit_event);
+      owner->private_data->reinit_event = NULL;
+      owner->private_data->reinit_capacity = 0;
+    }
+    if (owner->private_data != NULL && owner->private_data->strings != NULL) {
+      csound->Free(csound, owner->private_data->strings);
+      owner->private_data->strings = NULL;
+      owner->private_data->string_capacity = 0;
+      owner->private_data->string_count = 0;
+      owner->strarg = NULL;
+    }
     owner->instance_variables = NULL;
     while (entry != NULL) {
       INSTANCE_VARIABLE *next = entry->next;
@@ -191,16 +302,6 @@ static int32_t instance_has_perf_refs(const CSOUND *csound, const INSDS *ip)
   long current = ATOMIC_GET(csound->performance_epoch);
   return (retired & 1L) && retired == current;
 }
-
-/* Under the instance lock a pooled note belongs to at most one of the
-   live and reuse lists. Both use nxtinactive so a held-note search can
-   step directly to the next voice without loading its private data.
-   nxtact remains available to render callbacks after retirement. */
-struct insds_private {
-  INSDS **prev_live;  /* link pointing here, including the definition's head */
-  uint64_t allocation_order;
-  uint64_t activation_order;
-};
 
 static void instance_list_lock(CSOUND *csound)
 {
@@ -574,6 +675,8 @@ static INSDS *take_inactive_instance(CSOUND *csound, INSTRTXT *tp)
   if (current->fdchp != NULL)
     fdchclose(csound, current);
   reset_instance_variables(current);
+  current->strarg = NULL;
+  current->private_data->string_count = 0;
   return current;
 }
 
@@ -861,6 +964,10 @@ static int32_t copy_evtblk_for_queue(CSOUND *csound, ALLOC_DATA *data,
 
   if (src->strarg != NULL) {
     size_t bytes = evtblk_strarg_size(src);
+    if (UNLIKELY(bytes == 0)) {
+      free_queued_evtblk(csound, data);
+      return CSOUND_ERROR;
+    }
     dst->strarg = (char *) csound->Malloc(csound, bytes);
     if (UNLIKELY(dst->strarg == NULL)) {
       free_queued_evtblk(csound, data);
@@ -1166,6 +1273,8 @@ void opcode_execution_enter(CSOUND *csound, OPCODE_EXECUTION *execution,
   execution->phase = phase;
   execution->instrument = ip;
   execution->initOpcode = initOpcode;
+  execution->event = outer != NULL && outer->csound == csound ?
+    outer->event : NULL;
   execution->auxiliary = NULL;
   execution->files = NULL;
   execution->ownedBase = NULL;
@@ -1224,6 +1333,13 @@ INSDS *opcode_execution_instrument(CSOUND *csound)
   OPCODE_EXECUTION *execution = opcode_execution_of(csound);
   return execution != NULL && execution->instrument != NULL
            ? execution->instrument : csound->curip;
+}
+
+/* Parallel reinit passes can read different events at the same time. */
+const EVTBLK *opcode_execution_event(CSOUND *csound)
+{
+  OPCODE_EXECUTION *execution = opcode_execution_of(csound);
+  return execution != NULL ? execution->event : csound->init_event;
 }
 
 void opcode_execution_sample_bounds(CSOUND *csound, const INSDS *ip,
@@ -1591,12 +1707,15 @@ static int32_t init_pass(CSOUND *csound, INSDS *ip) {
   if (csound->oparms->realtime)
     csoundLockMutex(csound->init_pass_threadlock);
   opcode_execution_enter(csound, &execution, OPCODE_INIT, ip, (OPDS *)ip);
+  execution.event = initEvent;
   int32_t landed = init_landing_push(csound, &landing);
   ip->init_pass++;
   if (landed && setjmp(landing.target)) {
     csound->init_event = initEvent;
     error = NOTOK;
   }
+  else if (UNLIKELY(save_reinit_event(csound, ip) != OK))
+    error = csound->InitError(csound, "%s\n", Str("cannot save reinit p-fields"));
   while (error == 0 && (execution.initOpcode = execution.initOpcode->nxti)) {
     if (landed && init_jump_pending(csound)) {
       error = NOTOK;
@@ -1635,8 +1754,10 @@ static int32_t run_reinit_pass(CSOUND *csound, INSDS *ip, OPDS *ids,
   if (csound->oparms->realtime)
     csoundLockMutex(csound->init_pass_threadlock);
   const CSOUND *outer = note_init_enter(csound);
+  EVTBLK *saved = ip->private_data != NULL ? ip->private_data->reinit_event : NULL;
   ip->reinitflag = 1;
   opcode_execution_enter(csound, &execution, OPCODE_INIT, ip, ids);
+  execution.event = saved != NULL && saved->p != NULL ? saved : NULL;
   execution.reinit = &reinit;
   int32_t landed = init_landing_push(csound, &landing);
   ip->init_pass++;
@@ -1849,14 +1970,10 @@ uintptr_t event_insert_thread(void *p) {
 
         case ALLOC_DATA_SCORE_EVENT:
         {
-          int32_t result = -1;
           csoundSpinLock(&csound->alloc_spinlock);
           if (!queued_before_rewind(csound, &data))
-            result = insert(csound, data.insno, &data.blk);
+            insert(csound, data.insno, &data.blk);
           csoundSpinUnLock(&csound->alloc_spinlock);
-          /* insert() copies p-fields and keeps strarg for INSDS::strarg. */
-          if (result == 0)
-            data.blk.strarg = NULL;
           free_queued_evtblk(csound, &data);
           break;
         }
@@ -2444,7 +2561,6 @@ int32_t insert_new(CSOUND *csound, int32_t insno, EVTBLK *newevtp,
   ip->m_sust       = 0;
   ip->nxtolap      = NULL;
   ip->opcod_iobufs = NULL;
-  ip->strarg       = newevtp->strarg;  /* copy strarg so it does not get lost */
 
   /* new code for sample-accurate timing, not for tied notes */
   /* VL 18 Dec 24 - needs to be set before init pass to propagate to UDOS */
@@ -2470,14 +2586,21 @@ int32_t insert_new(CSOUND *csound, int32_t insno, EVTBLK *newevtp,
     ip->no_end = 0;
   }
 
-  // current event needs to be reset here
+  EVTBLK *previous = csound->init_event;
   csound->init_event = newevtp;
   if (!tie)
     link_live_instance(csound, ip);
   outer = note_init_enter(csound);
-  error = csound->oparms->realtime ? realtime_init_pass(csound, ip) :
-    init_pass(csound, ip);
+  error = copy_instance_strings(csound, ip, newevtp);
+  if (LIKELY(error == CSOUND_SUCCESS))
+    error = csound->oparms->realtime ? realtime_init_pass(csound, ip) :
+      init_pass(csound, ip);
+  else {
+    csound->ErrorMsg(csound, Str("cannot copy string p-fields for instr %d\n"), insno);
+    csound->inerrcnt++;
+  }
   note_init_leave(outer);
+  csound->init_event = previous;
   initResult = instance_init_finish(csound, ip);
   ATOMIC_SET(ip->init_done, 0);
   if (initResult == INSTANCE_INIT_TURNOFF) {
@@ -2543,7 +2666,6 @@ int32_t insert_new(CSOUND *csound, int32_t insno, EVTBLK *newevtp,
       csound->ErrorMsg(csound,
                        Str("cannot publish active chain snapshot for instr %d: "
                            "out of memory\n"), insno);
-      ip->strarg = NULL;
       if (csound->oparms->realtime)
         instance_init_request_turnoff(csound, ip);
       else
@@ -4167,6 +4289,8 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
                         ep->opname,(void*) opds->init);
     }
     if (ep->perf != NULL) {  /* perf */
+      if (strcmp(ep->opname, "reinit") == 0)
+        ip->private_data->has_reinit = 1;
       prvpds = prvpds->nxtp = opds; /* link into pchain */
       opds->perf = ep->perf;  /*     perf   */
       if (UNLIKELY(odebug))
@@ -4413,7 +4537,6 @@ int32_t init_instance(CSOUND *csound, INSDS *ip,
   }
 
   csound->inerrcnt = 0;
-  ip->strarg = newevtp->strarg;
   csound->init_event = newevtp;
   if (UNLIKELY(instance_init_begin(csound, ip) != CSOUND_SUCCESS)) {
     csound->init_event = initevt;
@@ -4421,7 +4544,9 @@ int32_t init_instance(CSOUND *csound, INSDS *ip,
                              Str("cannot initialize instrument %d while "
                                  "it is being turned off\n"), ip->insno);
   }
-  error = init_pass(csound, ip);
+  error = copy_instance_strings(csound, ip, newevtp);
+  if (LIKELY(error == CSOUND_SUCCESS))
+    error = init_pass(csound, ip);
   initResult = instance_init_finish(csound, ip);
   if (initResult == INSTANCE_INIT_COMPLETE && error == 0) {
     ATOMIC_SET(ip->init_done, 1);

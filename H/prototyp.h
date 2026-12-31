@@ -198,6 +198,13 @@ extern "C" {
   int32_t csoundLoadAndInitModule(CSOUND *, const char *);
   void    csoundNotifyFileOpened(CSOUND *, const char *, int32_t, int32_t, int32_t);
   char *csoundGetArgString(CSOUND *, cs_float);
+  char *get_string_arg_from_evt(CSOUND *, cs_float, const EVTBLK *);
+  int32_t pfield_string_index(cs_float);
+  int32_t evtblk_string_count(const EVTBLK *);
+  size_t evtblk_strarg_size(const EVTBLK *);
+  int32_t instance_string_count(const INSDS *);
+  int32_t reserve_instance_strings(CSOUND *, INSDS *, int32_t, size_t);
+  int32_t save_reinit_event(CSOUND *, INSDS *);
   void    linevent_open(CSOUND *);
   void    linevent_close(CSOUND *);
   void    sf_open_in(CSOUND *);
@@ -244,6 +251,7 @@ extern "C" {
     OPCODE_PHASE phase;
     INSDS *instrument;
     OPDS *initOpcode;
+    const EVTBLK *event;
     AUXCH **auxiliary;
     FDCH **files;
     /* Native opcode object callbacks: descriptors physically inside this
@@ -263,6 +271,7 @@ extern "C" {
   int32_t opcode_execution_init_depth(CSOUND *, INSTRTXT *);
   OPCODE_PHASE opcode_execution_phase(CSOUND *);
   INSDS *opcode_execution_instrument(CSOUND *);
+  const EVTBLK *opcode_execution_event(CSOUND *);
   void opcode_execution_sample_bounds(CSOUND *, const INSDS *,
                                       uint32_t *, uint32_t *);
   OPDS **opcode_execution_init_cursor(CSOUND *);
