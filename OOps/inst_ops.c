@@ -510,9 +510,11 @@ int32_t play_instr(CSOUND *csound, LINEVENT2 *p) {
         }
         return OK;
       }
-      else return csound->InitError(csound,
-                                    Str("could not initialise instr %d\n"),
-                                    res);
+      /* No handle reached the caller. Release the instance and its
+         reference to the instrument through the normal turnoff path. */
+      free_instance(csound, ip);
+      return csound->InitError(csound, Str("could not initialise instr %d\n"),
+                               res);
     } else return csound->InitError(csound,
                                     Str("could not instantiate instr %d\n"),
                                     res);
@@ -705,7 +707,7 @@ int32_t isactive(CSOUND *csound, INSTRACT *p) {
     stat:{b,B} isreleasing inst:Instr
 */
 int32_t isreleasing(CSOUND *csound, INSTRACT *p) {
-  *p->rb = p->in->instance->relesing != 0 ? 1 : 0;
+  *p->rb = ATOMIC_GET8(p->in->instance->relesing) != 0 ? 1 : 0;
   return OK;
 }
 
@@ -723,7 +725,7 @@ int32_t release_set(CSOUND *csound, REL *p)
 int32_t release(CSOUND *csound, REL *p)
 {
     IGN(csound);
-    if (p->h.insdshead->relesing)
+    if (ATOMIC_GET8(p->h.insdshead->relesing))
       *p->r = FL(1.0); /* TRUE */
     else
       *p->r = FL(0.0); /* FALSE */
@@ -734,7 +736,7 @@ int32_t release_bool(CSOUND *csound, REL *p)
 {
     IGN(csound);
     int32_t *r = (int32_t *) p->r;
-    if (p->h.insdshead->relesing)
+    if (ATOMIC_GET8(p->h.insdshead->relesing))
       *r = 1; /* TRUE */
     else
       *r = 0; /* FALSE */

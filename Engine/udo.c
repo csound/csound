@@ -22,6 +22,7 @@
 */
 
 #include "udo.h"
+#include "rendered_note.h"
 #include "opcode.h"
 #include "Opcodes/biquad.h"
 #include "csound_data_structures.h"
@@ -1129,7 +1130,7 @@ static void pbr_collect_rewire_entries(CSOUND *csound,
                            &builder->init_capacity, current_offset, i,
                            ar_index, arg, ttp->outlist->arg[i]);
         }
-        if (ep->perf != NULL) {
+        if (entry_perf(ep) != NULL) {
           pbr_append_entry(csound, &builder->perf_entries, &builder->perf_count,
                            &builder->perf_capacity, current_offset, i,
                            ar_index, arg, ttp->outlist->arg[i]);
@@ -1172,7 +1173,7 @@ static void pbr_collect_rewire_entries(CSOUND *csound,
                            actual_outcount + i, ar_index,
                            arg, ttp->inlist->arg[i]);
         }
-        if (ep->perf != NULL) {
+        if (entry_perf(ep) != NULL) {
           pbr_append_entry(csound, &builder->perf_entries, &builder->perf_count,
                            &builder->perf_capacity, current_offset,
                            actual_outcount + i, ar_index,
@@ -2221,7 +2222,9 @@ int32_t user_opcode_rebind_args(CSOUND *csound, UOPCODE *p) {
 int32_t set_udo_perf(CSOUND *csound, OENTRY *entry, SUBR perf) {
   SUBR old = entry_perf(entry);
   if (old == perf) return 0;
-#ifdef HAVE_ATOMIC_BUILTIN
+#if defined(MSVC)
+  PUBLISH(entry->perf, (void *)perf);
+#elif defined(HAVE_ATOMIC_BUILTIN)
   __atomic_store_n(&entry->perf, perf, __ATOMIC_RELAXED);
 #else
   entry->perf = perf;
@@ -2248,11 +2251,7 @@ int32_t csound_publish_latest_udos(CSOUND *csound, const INSTRTXT *body) {
           strcmp(head->outtypes, cur->outtypes) != 0 ||
           inargs_match(head->intypes, cur->intypes) != 0)
         continue;
-#ifdef HAVE_ATOMIC_BUILTIN
-      __atomic_store_n(&cur->latest, head, __ATOMIC_RELEASE);
-#else
-      cur->latest = head;
-#endif
+      PUBLISH(cur->latest, head);
       if (newer || entry_perf(head->oentry) != NULL)
         raised |= set_udo_perf(csound, cur->oentry, entry_perf(head->oentry));
     }
@@ -2297,7 +2296,7 @@ static void publish_note_timing(CSOUND *csound, INSDS *parent,
   if (!inherited->scheduled || child->offbet != inherited->offbet)
     parent->offbet = child->offbet;
   if (!inherited->scheduled || child->offtim != inherited->offtim)
-    parent->offtim = child->offtim;
+    publish_note_end(parent, child->offtim);
   if (!inherited->scheduled || child->relesing != inherited->releasing)
     ATOMIC_SET8(parent->relesing, child->relesing);
   parent->p3 = child->p3;
@@ -2332,11 +2331,7 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
     /* Find the latest OPCODINFO for this UDO signature, in case it was
        redefined after this instrument was compiled. A definition that
        another thread is compiling does not count until it is merged. */
-#ifdef HAVE_ATOMIC_BUILTIN
-    inm = __atomic_load_n(&inm->latest, __ATOMIC_ACQUIRE);
-#else
-    inm = inm->latest;
-#endif
+    inm = LOAD_LINK(inm->latest);
   }
   instno = inm->instno;
   tp = csound->engineState.instrtxtp[instno];

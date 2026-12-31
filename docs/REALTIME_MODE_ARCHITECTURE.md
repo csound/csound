@@ -255,7 +255,11 @@ until the engine is reset.
 
 Two compiles that were queued together cannot see each other's globals. A merge
 refuses the whole compile, with an error, if a global it declares is live with
-another type, or if it declares an array with other dimensions than the live one.
+another type. An explicit array type must match the rank of the live array,
+even if the same parse first introduced the array implicitly. A performance-only
+array read passed to a UDO also requires a performance pass. The compiler
+records those calls so the merge can check them against intervening UDO
+redefinitions before publishing any part of the compile.
 
 Redefining a UDO can give it performance code that it lacked when its callers
 were compiled. A merge then marks those callers, and `csound->udoPerfChanges`
@@ -294,7 +298,12 @@ share:
   A host can still send an event between two blocks while another thread
   compiles, so `instr_table_lock()` takes the short tables lock there.
 - **When a note ends.** `offtim`, `offbet`, `xtratim`, and `relesing` can be set
-  by the note's init and by a turnoff at the same moment.
+  by the note's init and by a turnoff at the same moment. Publish changes to a
+  live note's end with `publish_note_end()` under the lock. A renderer uses
+  `note_end_time()` and reads the release flag with `ATOMIC_GET8()`. An immediate
+  turnoff stops counting the note at once. If another thread is rendering
+  it, leave the release duration and the note's resources intact until that
+  thread has finished the block.
 
 Whoever claims a note for a turnoff also owns its place in the chain of note
 ends. It ends the note, or puts it back in the chain before it lets go of the

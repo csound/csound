@@ -118,9 +118,10 @@ static inline int32_t next_label(CSOUND *csound)
    to nothing. */
 int32_t is_udo_of_parse(const TYPE_TABLE *, const OENTRY *);
 
-/* Diagnostic only; called after execution-rate resolution. */
 struct udo_rates;
-const OENTRY *entry_with_rate(const struct udo_rates *, OENTRY *, OENTRY *);
+int32_t entry_performs(const struct udo_rates *, const OENTRY *);
+
+/* Diagnostic only, called after execution-rate resolution. */
 void csound_orc_dump_templates(CSOUND *, ENGINE_STATE *,
                                const struct udo_rates *);
 

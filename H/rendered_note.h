@@ -4,6 +4,51 @@
 #include "csoundCore.h"
 #include "prototyp.h"
 
+/* A turnoff can change the end while a block is rendering. Take one
+   snapshot per note. On targets without a native atomic double, the
+   instance lock already serializes the writers. */
+static inline cs_double note_end_time(CSOUND *csound, INSDS *ip)
+{
+  cs_double end;
+#if defined(MSVC)
+  IGN(csound);
+#ifdef USE_FLOAT
+  LONG bits = InterlockedCompareExchange((volatile LONG *)&ip->offtim, 0, 0);
+#else
+  LONG64 bits = InterlockedCompareExchange64((volatile LONG64 *)&ip->offtim, 0, 0);
+#endif
+  memcpy(&end, &bits, sizeof(end));
+#elif defined(HAVE_ATOMIC_BUILTIN) && !defined(CSOUND_SPLIT_ENGINE_CLOCK)
+  IGN(csound);
+  __atomic_load(&ip->offtim, &end, __ATOMIC_RELAXED);
+#else
+  instance_list_lock(csound);
+  end = ip->offtim;
+  instance_list_unlock(csound);
+#endif
+  return end;
+}
+
+/* Under the instance lock for a published note. */
+static inline void publish_note_end(INSDS *ip, cs_double end)
+{
+#if defined(MSVC)
+#ifdef USE_FLOAT
+  LONG bits;
+  memcpy(&bits, &end, sizeof(bits));
+  InterlockedExchange((volatile LONG *)&ip->offtim, bits);
+#else
+  LONG64 bits;
+  memcpy(&bits, &end, sizeof(bits));
+  InterlockedExchange64((volatile LONG64 *)&ip->offtim, bits);
+#endif
+#elif defined(HAVE_ATOMIC_BUILTIN) && !defined(CSOUND_SPLIT_ENGINE_CLOCK)
+  __atomic_store(&ip->offtim, &end, __ATOMIC_RELAXED);
+#else
+  ip->offtim = end;
+#endif
+}
+
 /* Under --realtime and with -j, each thread that performs shows the note that it
    renders. Another one that wants to init or end that note clears its init_done
    and then looks here, and the performing thread sets this and then reads

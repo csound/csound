@@ -2435,11 +2435,12 @@ static void set_xtratim(CSOUND *csound, INSDS *ip)
 {
   if (UNLIKELY(ip->relesing))
     return;
-  ip->offtim = (engine_time_samples(csound) +
-                ip->ksmps * (cs_double) ip->xtratim)/csound->esr;
+  publish_note_end(ip, (engine_time_samples(csound) +
+                        ip->ksmps * (cs_double) ip->xtratim)/csound->esr);
   ip->offbet = engine_beat(csound) + (csound->curBeat_inc * (cs_double) ip->xtratim);
   ATOMIC_SET8(ip->relesing, 1);
-  PERF_ATOMIC_ADD(counting_definition_locked(csound, ip)->pending_release, 1);
+  if (ip->linked)
+    PERF_ATOMIC_ADD(counting_definition_locked(csound, ip)->pending_release, 1);
 }
 
 static int32_t reserve_cpu_power(CSOUND *csound, const INSTRTXT *tp)
@@ -2536,12 +2537,12 @@ static void schedule_note_end(CSOUND *csound, INSDS *ip, int32_t tie)
   }
   if (ip->p3.value > FL(0.0) && ip->offtim > 0.0) { /* if still finite time, */
     cs_double p2 = (cs_double) ip->p2.value + csound->timeOffs;
-    ip->offtim = p2 + (cs_double) ip->p3.value;
+    cs_double end = p2 + (cs_double) ip->p3.value;
     if (O->sampleAccurate && !tie && ip->xtratim == 0)
       /* ceil for sample-accurate ending */
-      ip->offtim = CEIL(ip->offtim*csound->ekr) / csound->ekr;
+      end = CEIL(end*csound->ekr) / csound->ekr;
     else /* normal : round */
-      ip->offtim = FLOOR(ip->offtim * csound->ekr +0.5)/csound->ekr;
+      end = FLOOR(end * csound->ekr +0.5)/csound->ekr;
     if (O->Beatmode) {
       cs_double beats = ((p2*csound->esr - engine_time_samples(csound)) /
                          csound->ibeatTime) + engine_beat(csound);
@@ -2549,7 +2550,8 @@ static void schedule_note_end(CSOUND *csound, INSDS *ip, int32_t tie)
                             csound->ibeatTime);
     }
     if (O->realtime) // compensate for possible late starts
-      ip->offtim += (engine_time_samples(csound)/csound->esr - p2);
+      end += (engine_time_samples(csound)/csound->esr - p2);
+    publish_note_end(ip, end);
     first = link_note_end_locked(csound, ip);    /*   put in turnoff list */
     instance_list_unlock(csound);
     if (first)
@@ -2557,7 +2559,7 @@ static void schedule_note_end(CSOUND *csound, INSDS *ip, int32_t tie)
   }
   else {
     ip->offbet = -1.0;
-    ip->offtim = -1.0;                        /*   else mark indef     */
+    publish_note_end(ip, -1.0);              /*   else mark indef     */
     instance_list_unlock(csound);
   }
 }
@@ -2760,7 +2762,7 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
     ip->p2.value     = (cs_float) (engine_time_samples(csound)/csound->esr - csound->timeOffs);
   /* a tied note is in the active chain already */
   instance_list_lock(csound);
-  ip->offtim       = (cs_double) ip->p3.value;         /* & duplicate p3 for now */
+  publish_note_end(ip, (cs_double) ip->p3.value); /* duplicate p3 for now */
   ip->m_chnbp      = (MCHNBLK*) NULL;
   ip->xtratim      = 0;
   ATOMIC_SET8(ip->relesing, 0);
@@ -3475,11 +3477,15 @@ static void uncount_note(CSOUND *csound, INSDS *ip)
   cs_float load = FL(0.0);
   instance_list_lock(csound);
   if (!note_is_over(ip)) {
-    INSTRTXT *counting = counting_definition_locked(csound, ip);
-    PERF_ATOMIC_ADD(counting->active, -1);
-    if (ip->xtratim > 0)
-      PERF_ATOMIC_ADD(counting->pending_release, -1);
-    load = counting->cpuload;
+    /* An instance created by a handle (including a failed play) never
+       reserved a score slot or CPU load. It still needs the over flag. */
+    if (ip->linked) {
+      INSTRTXT *counting = counting_definition_locked(csound, ip);
+      PERF_ATOMIC_ADD(counting->active, -1);
+      if (ip->xtratim > 0 && ip->relesing)
+        PERF_ATOMIC_ADD(counting->pending_release, -1);
+      load = counting->cpuload;
+    }
     if (ip->private_data != NULL)
       ATOMIC_SET(ip->private_data->over, 1);
   }
@@ -3498,10 +3504,6 @@ static int32_t put_off_deactivation(CSOUND *csound, INSDS *ip)
   if (!note_is_rendered(csound, ip) || opcode_execution_renders(csound, ip))
     return 0;
   uncount_note(csound, ip);
-  instance_list_lock(csound);
-  ip->xtratim = 0;                      /* counted above */
-  ATOMIC_SET8(ip->relesing, 0);
-  instance_list_unlock(csound);
   async_instance_lock(csound);
   enqueue_init_turnoff_locked(csound, ip);
   async_instance_unlock(csound);
@@ -3759,6 +3761,16 @@ static int32_t xturnoff_internal(CSOUND *csound, INSDS *ip, TURNOFF_MODE mode)
     /* no extra time needed: deactivate immediately */
     if (put_off_deactivation(csound, ip))
       return 1;
+    if (mode == TURNOFF_FORCE_DEACTIVATE) {
+      /* An envelope can still be using the release duration until the
+         renderer has let go. A deferred note was already uncounted. */
+      instance_list_lock(csound);
+      if (!note_is_over(ip) && ip->linked && ip->xtratim > 0 && ip->relesing)
+        PERF_ATOMIC_ADD(counting_definition_locked(csound, ip)->pending_release, -1);
+      ip->xtratim = 0;
+      ATOMIC_SET8(ip->relesing, 0);
+      instance_list_unlock(csound);
+    }
     deact_internal(csound, ip);
     if (csound->oparms->numThreads > 1) {
       PERF_ATOMIC_ADD(csound->dag_changed, 1);
@@ -3778,21 +3790,16 @@ void xturnoff(CSOUND *csound, INSDS *ip)  /* turnoff a particular insalloc  */
 /* Removes alloc from list of active MIDI notes. */
 static void xturnoff_now_internal(CSOUND *csound, INSDS *ip, int32_t force)
 {
-  if (!force && !instance_is_on(ip))
-    return;
-  instance_list_lock(csound);
-  /* under the lock: a thread that puts the note in its release has it claimed
-     only while it holds this one */
-  if (!force && instance_turnoff_claim(csound, ip, 0) !=
-                  TURNOFF_DEACTIVATE) {
+  if (!force) {
+    if (!instance_is_on(ip))
+      return;
+    /* A thread putting a note in release holds the claim under this lock. */
+    instance_list_lock(csound);
+    TURNOFF_DECISION decision = instance_turnoff_claim(csound, ip, 0);
     instance_list_unlock(csound);
-    return;
+    if (decision != TURNOFF_DEACTIVATE)
+      return;
   }
-  if (ip->xtratim > 0 && ip->relesing)
-    PERF_ATOMIC_ADD(counting_definition_locked(csound, ip)->pending_release, -1);
-  ip->xtratim = 0;
-  ATOMIC_SET8(ip->relesing, 0);
-  instance_list_unlock(csound);
   if (!xturnoff_internal(csound, ip, TURNOFF_FORCE_DEACTIVATE) && !force)
     instance_turnoff_complete(csound, ip, 1);
 }

@@ -5779,6 +5779,43 @@ endin
     }
 }
 
+TEST(ParcsTests, SharedWritersWaitForAllPredecessorsAcrossBlocks)
+{
+#ifndef PARCS
+    GTEST_SKIP() << "Requires PARCS";
+#else
+    auto engine = std::unique_ptr<CSOUND, decltype(&csoundDestroy)>(
+        csoundCreate(nullptr, nullptr), csoundDestroy);
+    CSOUND *csound = engine.get();
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    ASSERT_EQ(csoundSetOption(csound, "-n -d -m0 -j4"), 0);
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        ksmps = 32
+        gkFirst init 0
+        gkSecond init 0
+        instr 1
+          gkFirst += 1
+        endin
+        instr 2
+          gkSecond += 1
+        endin
+        instr 3
+          chnset gkFirst + gkSecond, "sum"
+        endin
+    )"), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    std::string score;
+    for (int i = 0; i < 128; ++i)
+        score += "i1 0 1\ni2 0 1\n";
+    csoundEventString(csound, (score + "i3 0 1\n").c_str(), 0);
+    for (int block = 1; block <= 16; ++block) {
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        EXPECT_EQ(csoundGetControlChannel(csound, "sum", nullptr), block * 256);
+    }
+#endif
+}
+
 TEST(ParcsTests, SharedGlobalsTablesAndChannelsDeterministic)
 {
     struct Case {

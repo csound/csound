@@ -314,7 +314,7 @@ UGEN* csoundUgenNew(UGEN_FACTORY* factory, char* opName,
     opds = ugen->opcodeMem;
     opds->insdshead = insds;
     opds->init = oentry->init;
-    opds->perf = oentry->perf;
+    opds->perf = entry_perf(oentry);
     opds->deinit = oentry->deinit;
     opds->optext = optxt;
 

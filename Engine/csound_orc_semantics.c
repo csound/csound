@@ -2794,9 +2794,6 @@ int32_t add_arg(CSOUND* csound, char* varName, char* annotation,
     var = csoundCreateVariable(csound, csound->typePool,
 				 type, lvarName, typeArg);
     csoundAddVariable(csound, pool, var);
-    if (annotation != NULL && type == &CS_VAR_TYPE_ARRAY &&
-        pool == typeTable->globalPool)
-      typeTable->typedArrays = cs_cons(csound, var, typeTable->typedArrays);
   } else {
     // for explicit non-array types, we'll allow variable redeclaration
     if (annotation != NULL) {
@@ -2805,8 +2802,8 @@ int32_t add_arg(CSOUND* csound, char* varName, char* annotation,
       // check for optional type
       t = check_optional_type(csound, annotation);
       type = resolve_type_annotation(csound, csound->typePool, t, &varInit, &typeArg);
+      csound->Free(csound, t);
       if (type == NULL) {
-        csound->Free(csound, t);
         csound->Free(csound, lvarName);
         return 0;
       }
@@ -2842,7 +2839,6 @@ int32_t add_arg(CSOUND* csound, char* varName, char* annotation,
             }
             csound->Free(csound, previousType);
             csound->Free(csound, newType);
-            csound->Free(csound, t);
             csound->Free(csound, lvarName);
             return 0;
           }
@@ -2878,7 +2874,6 @@ int32_t add_arg(CSOUND* csound, char* varName, char* annotation,
       var = csoundCreateVariable(csound, csound->typePool,
 				   type, lvarName, typeArg);
       csoundAddVariable(csound, pool, var);
-      csound->Free(csound, t);
     } else {
       // apply shadowing rule for implicit vars
       // for backwards compatibility
@@ -2906,6 +2901,11 @@ int32_t add_arg(CSOUND* csound, char* varName, char* annotation,
     }
   }
  end:
+  /* An explicit declaration also fixes the rank of an array introduced
+     earlier in this parse with an implicit type. */
+  if (annotation != NULL && pool == typeTable->globalPool &&
+      var != NULL && var->varType == &CS_VAR_TYPE_ARRAY)
+    typeTable->typedArrays = cs_cons(csound, var, typeTable->typedArrays);
   csound->Free(csound, lvarName);
   return 1;
 }

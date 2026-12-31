@@ -139,7 +139,12 @@ static inline OENTRY *text_entry(const TEXT *text) {
 /* A UDO's entry can be in use by other compiles when a merge settles its
    rate. */
 static inline SUBR entry_perf(const OENTRY *entry) {
-#ifdef HAVE_ATOMIC_BUILTIN
+#if defined(MSVC)
+  /* Interlocked loads require writable storage. Built-ins can live in
+     read-only memory and only a UDO can change its callback. */
+  if (entry->useropinfo == NULL) return entry->perf;
+  return (SUBR) LOAD_LINK(entry->perf);
+#elif defined(HAVE_ATOMIC_BUILTIN)
   return __atomic_load_n(&entry->perf, __ATOMIC_RELAXED);
 #else
   return entry->perf;

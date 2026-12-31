@@ -1,7 +1,6 @@
 #define __BUILDING_LIBCSOUND
 #include "csoundCore.h"
 #include "rendered_note.h"
-#include "rendered_note.h"
 #include "gtest/gtest.h"
 #include <array>
 #include <climits>
@@ -52,6 +51,30 @@ TEST(ApiMessageQueueStorageTests, SetupUsesTwoTrackedBlocksAfterReset)
 namespace {
 using namespace std::chrono_literals;
 constexpr int queueCapacity = 1024;
+
+int32_t noteCount(const int32_t &counter)
+{
+#ifdef MSVC
+    return InterlockedCompareExchange((volatile LONG *)&counter, 0, 0);
+#else
+    return PERF_ATOMIC_GET(counter);
+#endif
+}
+
+bool initPending(CSOUND *csound)
+{
+    return csound->realtime_locks_initialized && alloc_queue_has_pending(csound);
+}
+
+int linkedNotes(CSOUND *csound, int number)
+{
+    int count = 0;
+    instance_list_lock(csound);
+    for (INSDS *ip = csound->actanchor.nxtact; ip; ip = ip->nxtact)
+        count += ip->insno == number;
+    instance_list_unlock(csound);
+    return count;
+}
 
 class ApiMessageQueueTests : public ::testing::Test {
 protected:
@@ -288,8 +311,11 @@ TEST_F(AsyncMergeTests, CallersPassARedefinedUdoTheCurrentString)
           chnset strlenk(Sname), "length"
         endop
     )", 1), CSOUND_SUCCESS);
-    // a note that adds a digit to the string in each cycle, beside each caller
-    for (const char *note : {"i1 0 0.005", "i2 0 0.005"}) {
+    // This caller is compiled while the replacement is still queued.
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "instr 4\n namedLeaf gSnames[0]\nendin\n", 1), CSOUND_SUCCESS);
+    // A note that adds a digit to the string in each cycle, beside each caller.
+    for (const char *note : {"i1 0 0.005", "i2 0 0.005", "i4 0 0.005"}) {
         csoundEventString(csound, "i3 0 0.005", 1);
         perform(note);
         const cs_float length = channel("length");
@@ -426,6 +452,20 @@ TEST_F(AsyncMergeTests, QueuedArrayKeepsTheDeclaredDimensions)
     EXPECT_EQ(channel("grid"), 3);
 }
 
+TEST_F(AsyncMergeTests, AnnotationOfAnImplicitArrayAlsoRequiresItsRank)
+{
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "giBus@global:i[][] init 2, 3\n", 1), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "giBus[] init 2\ngiBus@global:i[] init 2\n"
+        "chnset 1, \"changed\"\n", 1), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    EXPECT_EQ(csoundGetControlChannel(csound, "changed", nullptr), 0);
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "chnset lenarray(giBus, 2), \"columns\"\n", 0), CSOUND_SUCCESS);
+    EXPECT_EQ(channel("columns"), 3);
+}
+
 TEST_F(AsyncMergeTests, StructOfARefusedCompileCanBeDefinedAgain)
 {
     for (int async : {0, 1}) {
@@ -531,13 +571,11 @@ TEST(PublicationTests, TurnoffsLoseNoNotesThatStartBesideThem)
         } while (started() < i - 20 &&
                  std::chrono::steady_clock::now() < deadline);
     }
-    while (started() < notes && std::chrono::steady_clock::now() < deadline)
+    while ((started() < notes || initPending(csound)) &&
+           std::chrono::steady_clock::now() < deadline)
         ASSERT_EQ(csoundPerformKsmps(csound), 0);
     ASSERT_EQ(started(), notes);
-    int linked = 0;
-    for (INSDS *ip = csound->actanchor.nxtact; ip != nullptr; ip = ip->nxtact)
-        linked += ip->insno == 2;
-    EXPECT_EQ(linked, notes);
+    EXPECT_EQ(linkedNotes(csound, 2), notes);
     csoundDestroy(csound);
 }
 
@@ -572,11 +610,12 @@ TEST(PublicationTests, NotesTurnedOffAsTheyStartLeaveTheEndList)
         } while (started() < i - 20 &&
                  std::chrono::steady_clock::now() < deadline);
     }
-    while (csound->actanchor.nxtact != nullptr &&
-           (started() < notes || csound->actanchor.nxtact->nxtact != nullptr) &&
+    while ((started() < notes || initPending(csound) || linkedNotes(csound, 1)) &&
            std::chrono::steady_clock::now() < deadline)
         ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    ASSERT_FALSE(initPending(csound));
     EXPECT_EQ(started(), notes);
+    EXPECT_EQ(linkedNotes(csound, 1), 0);
     // a note left there would be linked again when its instance is reused
     EXPECT_EQ(csound->frstoff, nullptr);
     csoundDestroy(csound);
@@ -620,7 +659,8 @@ TEST(PublicationTests, HeldNotesStartAgainAsTheyAreTurnedOff)
             } while (channel("started") < i - 20 && waiting());
         }
         const INSTRTXT *tp = csound->engineState.instrtxtp[1];
-        while ((channel("started") < notes || tp->active > 0) && waiting())
+        while ((channel("started") < notes || initPending(csound) ||
+                noteCount(tp->active) > 0) && waiting())
             ASSERT_EQ(csoundPerformKsmps(csound), 0);
         EXPECT_EQ(channel("started"), notes) << release;
         EXPECT_EQ(channel("lost"), 0) << release;
@@ -696,9 +736,11 @@ TEST(PublicationTests, PausedNoteSoundsInItsRelease)
     const INSTRTXT *tp = csound->engineState.instrtxtp[1];
     const auto ready = [&] {
         int found = 0;
+        instance_list_lock(csound);
         for (INSDS *ip = tp->instance; ip != nullptr; ip = ip->nxtinstance)
             if (ATOMIC_GET(ip->init_done) && found++ == 0)
                 pause.note = ip;
+        instance_list_unlock(csound);
         return found == 2;
     };
     for (int i = 0; i < 2000 && !ready(); ++i) {
@@ -831,11 +873,11 @@ TEST(PublicationTests, NotesTurnedOffByTwoThreadsEndOnce)
         for (int i = 0; i < 10; ++i)
             csoundEventString(csound,
                 ("i1." + std::to_string(100 + i) + " 0 -1").c_str(), 0);
-        ASSERT_TRUE(performUntil([&] { return tp->active == 10; })) << round;
+        ASSERT_TRUE(performUntil([&] { return noteCount(tp->active) == 10; })) << round;
         csoundEventString(csound, "i3 0 0.001", 0);
         csoundEventString(csound, "i2 0 0.001", 0);
         ASSERT_TRUE(performUntil([&] {
-            return ATOMIC_GET(csound->alloc_queue_items) == 0 &&
+            return !alloc_queue_has_pending(csound) &&
                    csound->actanchor.nxtact == nullptr;
         })) << round;
         ASSERT_EQ(tp->active, 0) << round;
@@ -943,14 +985,24 @@ TEST(PublicationTests, NotesInReinitAreReleasedByAnotherThread)
                                          " 0 -1 " + std::to_string(i);
                 csoundEventString(csound, note.c_str(), 0);
             }
-            for (int i = 0; i < 2000 && tp->active < 40; ++i)
+            for (int i = 0; i < 2000 && noteCount(tp->active) < 40; ++i)
                 perform(1);
-            ASSERT_EQ(tp->active, 40);
+            ASSERT_EQ(noteCount(tp->active), 40);
             perform(3);
             csoundEventString(csound, "i2 0 0.002", 0);
-            for (int i = 0; i < 2000 && tp->active > 0; ++i)
+            // Race turnoff against reinit as above. During release, give
+            // the worker time to finish before consuming another block.
+            for (int i = 0; i < 2000 && noteCount(tp->active) > 0; ++i) {
                 perform(1);
-            ASSERT_EQ(tp->active, 0);
+                if (noteCount(tp->pending_release) > 0) {
+                    const auto deadline = std::chrono::steady_clock::now() + 2s;
+                    while (initPending(csound) &&
+                           std::chrono::steady_clock::now() < deadline)
+                        std::this_thread::sleep_for(100us);
+                    ASSERT_FALSE(initPending(csound));
+                }
+            }
+            ASSERT_EQ(noteCount(tp->active), 0);
             cs_float *released = nullptr;
             ASSERT_EQ(csoundGetTable(csound, &released, 1), 40);
             // a block can go by while a reinit is queued
@@ -1048,7 +1100,11 @@ TEST(PublicationTests, PausedNoteEndsWithItsError)
 // uses, but the note counts no more and nothing else can pick it.
 TEST(PublicationTests, NoteThatAnotherThreadRendersEndsBetweenBlocks)
 {
-    for (const char *mode : {"--realtime", "-j2"}) {
+    for (const char *mode : {"--realtime",
+#ifdef PARCS
+                             "-j2",
+#endif
+                             }) {
         SCOPED_TRACE(mode);
         CSOUND *csound = csoundCreate(nullptr, nullptr);
         ASSERT_NE(csound, nullptr);
@@ -1064,9 +1120,12 @@ TEST(PublicationTests, NoteThatAnotherThreadRendersEndsBetweenBlocks)
         ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
         const INSTRTXT *tp = csound->engineState.instrtxtp[1];
         const auto start = [&](const char *event) {
-            const int before = tp->instcnt;
+            const int before = noteCount(tp->instcnt);
             csoundEventString(csound, event, 0);
-            for (int i = 0; i < 2000 && tp->instcnt == before; ++i) {
+            for (int i = 0; i < 2000; ++i) {
+                if (noteCount(tp->instcnt) != before &&
+                    !initPending(csound))
+                    break;
                 ASSERT_EQ(csoundPerformKsmps(csound), 0);
                 csoundSleep(1);
             }
@@ -1083,12 +1142,16 @@ TEST(PublicationTests, NoteThatAnotherThreadRendersEndsBetweenBlocks)
         ASSERT_NE(csound->renderedNotes, nullptr);
         xturnoff(csound, note);
         ASSERT_EQ(tp->pending_release, 1);
+        const int duration = note->xtratim;
+        ASSERT_GT(duration, 0);
         const long epoch = csound->performance_epoch;
         csound->performance_epoch = epoch | 1L;
         rendered_note_set(csound, 0, note);
         xturnoff_now(csound, note);
         EXPECT_EQ(note->actflg, 1);
         EXPECT_EQ(note->init_done, 0);
+        EXPECT_EQ(note->xtratim, duration);
+        EXPECT_EQ(note->relesing, 1);
         EXPECT_EQ(csound->actanchor.nxtact, note);
         EXPECT_EQ(tp->active, 1);
         EXPECT_EQ(tp->pending_release, 0);
@@ -1100,6 +1163,8 @@ TEST(PublicationTests, NoteThatAnotherThreadRendersEndsBetweenBlocks)
         csound->performance_epoch = epoch;
         ASSERT_EQ(csoundPerformKsmps(csound), 0);
         EXPECT_EQ(note->actflg, 0);
+        EXPECT_EQ(note->xtratim, 0);
+        EXPECT_EQ(note->relesing, 0);
         EXPECT_EQ(csound->actanchor.nxtact, other);
         EXPECT_EQ(tp->active, 1);
         EXPECT_EQ(tp->pending_release, 0);
@@ -1114,13 +1179,18 @@ TEST(PublicationTests, NoteThatAnotherThreadRendersEndsBetweenBlocks)
 
 TEST(PublicationTests, NotesEndBesideTheThreadThatRendersThem)
 {
-    for (const char *mode : {"--realtime", "-j4"}) {
+    for (const char *mode : {"--realtime --sample-accurate",
+#ifdef PARCS
+                             "-j4", "--realtime -j4",
+#endif
+                             }) {
         SCOPED_TRACE(mode);
         CSOUND *csound = csoundCreate(nullptr, nullptr);
         ASSERT_NE(csound, nullptr);
         csoundCreateMessageBuffer(csound, 0);
         csoundSetOption(csound, (std::string("-n -m0 -d ") + mode).c_str());
-        const std::string calls = " a1 Tone 1\n a2 Tone 1\n a3 Tone 1\n"
+        const std::string calls = " kEnv linsegr 1, 1, 1, 0.1, 0\n"
+            " a1 Tone 1\n a2 Tone 1\n a3 Tone 1\n"
             " a4 Tone 1\nendin\n";
         ASSERT_EQ(csoundCompileOrc(csound, ("ksmps = 16\nmaxalloc 2, 6, 1\n"
             "opcode Tone, a, k\n kIn xin\n aOut oscili kIn, 200\n"
@@ -1130,14 +1200,8 @@ TEST(PublicationTests, NotesEndBesideTheThreadThatRendersThem)
             "instr 4\n turnoff2 1, 0, 0\nendin\n").c_str(), 0),
             CSOUND_SUCCESS);
         ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
-        const auto count = [&](int insno) {
-            int notes = 0;
-            for (INSDS *ip = csound->actanchor.nxtact; ip; ip = ip->nxtact)
-                notes += ip->insno == insno;
-            return notes;
-        };
         for (int round = 0; round < 3000; ++round) {
-            if (csound->alloc_queue_items < 100) {
+            if (ATOMIC_GET(csound->alloc_queue_items) < 100) {
                 for (int i = 1; i <= 12; ++i) {
                     const std::string p1 = "." + std::to_string(i) + " 0 -1";
                     csoundEventString(csound, ("i1" + p1).c_str(), 0);
@@ -1149,16 +1213,19 @@ TEST(PublicationTests, NotesEndBesideTheThreadThatRendersThem)
             }
             for (int i = 0; i < 12; ++i)
                 ASSERT_EQ(csoundPerformKsmps(csound), 0);
-            ASSERT_LE(csound->engineState.instrtxtp[2]->active, 6);
+            ASSERT_LE(noteCount(csound->engineState.instrtxtp[2]->active), 6);
         }
-        for (int i = 0; i < 2000 && (count(1) != 0 || i < 50); ++i) {
+        for (int i = 0; i < 2000; ++i) {
+            if (i >= 50 && !initPending(csound) && linkedNotes(csound, 1) == 0)
+                break;
             if (i % 10 == 0) csoundEventString(csound, "i3 0 0.001", 0);
             ASSERT_EQ(csoundPerformKsmps(csound), 0);
             csoundSleep(1);
         }
+        ASSERT_FALSE(initPending(csound));
         EXPECT_EQ(csound->engineState.instrtxtp[1]->active, 0);
-        EXPECT_EQ(count(1), 0);
-        EXPECT_EQ(csound->engineState.instrtxtp[2]->active, count(2));
+        EXPECT_EQ(linkedNotes(csound, 1), 0);
+        EXPECT_EQ(csound->engineState.instrtxtp[2]->active, linkedNotes(csound, 2));
         EXPECT_EQ(csound->perferrcnt, 0);
         csoundDestroy(csound);
     }
@@ -1269,6 +1336,51 @@ TEST(PublicationTests, AbandonedUdoLeavesTheRateOfTheOneInService)
         EXPECT_EQ(csoundCompileOrc(csound, reader, 0), CSOUND_SUCCESS);
         csoundDestroy(csound);
     }
+}
+
+TEST_F(AsyncMergeTests, QueuedReaderRequiresTheMergedUdoToPerform)
+{
+    const char *performing =
+        "opcode Show, 0, S\n SText xin\n kLen = strlenk(SText)\nendop\n";
+    const char *reader =
+        "instr 2\n STexts[] init 2\n kIndex = 1\n Show STexts[kIndex]\nendin\n"
+        "chnset 1, \"published\"\n";
+    ASSERT_EQ(csoundCompileOrc(csound, performing, 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "opcode Show, 0, S\n SText xin\n iLen = strlen(SText)\nendop\n", 1),
+        CSOUND_SUCCESS);
+    // Both calls are accepted before the init-only body enters service.
+    ASSERT_EQ(csoundCompileOrc(csound, reader, 1), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    EXPECT_EQ(csoundGetControlChannel(csound, "published", nullptr), 0);
+    EXPECT_FALSE(instr_is_defined(csound, 2));
+    ASSERT_EQ(csoundCompileOrc(csound, performing, 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundCompileOrc(csound, reader, 1), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    EXPECT_EQ(channel("published"), 1);
+}
+
+TEST_F(AsyncMergeTests, FailedPlayReleasesItsDefinition)
+{
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        instr Played
+          chnset 1, "attempt"
+          iValue table 0, 98765
+        endin
+        instr 9
+          iNote:Instr = play(Played, -1)
+        endin
+        instr 10
+          remove "Played"
+        endin
+    )", 0), CSOUND_SUCCESS);
+    int number = csound->StringArg2Insno(csound, (void *) "Played", 1);
+    ASSERT_GT(number, 0);
+    perform("i9 0 0.01");
+    ASSERT_EQ(channel("attempt"), 1);
+    EXPECT_EQ(csound->engineState.instrtxtp[number]->active, 0);
+    perform("i10 0 0.01");
+    EXPECT_FALSE(instr_is_defined(csound, number));
 }
 
 TEST(PublicationTests, PlayedInstanceKeepsItsDefinition)
@@ -1627,10 +1739,8 @@ TEST(PublicationTests, NotesEndBesideMergesThatGrowTheInstrumentTable)
     EXPECT_EQ(refused, 0);
     const auto deadline = std::chrono::steady_clock::now() + 20s;
     const auto notes = [&] {
-        int linked = 0;
-        for (INSDS *ip = csound->actanchor.nxtact; ip != nullptr; ip = ip->nxtact)
-            linked += ip->insno == 1;
-        return linked + csound->engineState.instrtxtp[1]->active;
+        return linkedNotes(csound, 1) +
+               noteCount(csound->engineState.instrtxtp[1]->active);
     };
     // the notes that are still in the queue as well
     int quiet = 0;
@@ -1894,9 +2004,8 @@ constexpr const char *asyncCompileOptions[] = {"-n -m4 -d",
 void finishPerformance(CSOUND *csound)
 {
     auto waiting = [csound] {
-        return csound->msg_queue_read != csound->msg_queue_write ||
-               csound->alloc_queue_items > 0 ||
-               csound->alloc_queue_active > 0 ||
+        return ATOMIC_GET(csound->msg_queue_read) != ATOMIC_GET(csound->msg_queue_write) ||
+               initPending(csound) ||
                csound->OrcTrigEvts != nullptr; // the init thread was busy
     };
     for (int i = 0; i < 5000 && waiting(); ++i) {
@@ -1955,7 +2064,7 @@ TEST(AsyncCompileTests, NotesStartWhileUdosAreRedefined)
         int notes = 0;
         for (int i = 0; working > 0 || i < 20; ++i) {
             // the init thread can refuse notes when it has too many to do
-            if (i % 10 == 0 && csound->alloc_queue_items < 16 &&
+            if (i % 10 == 0 && ATOMIC_GET(csound->alloc_queue_items) < 16 &&
                 csound->OrcTrigEvts == nullptr) {
                 csoundEventString(csound, i % 20 ? "i 70 0 0.01" : "i 71 0 0.01",
                                   0);
@@ -2751,7 +2860,7 @@ TEST(PublicationTests, NotesEndAfterTheirReinit)
         };
         const auto active = [&] {
             const INSTRTXT *tp = csound->engineState.instrtxtp[number];
-            return static_cast<int>(tp->active);
+            return noteCount(tp->active);
         };
         for (const char *name : {"reinit", "off", "blocks", "released"})
             csoundSetControlChannel(csound, name, 0);

@@ -52,7 +52,8 @@ static inline int32_t node_perf_instance(CSOUND *csound, INSDS *insds,
   if (!note_render_begin(csound, insds, index))
     return 0;
   execution->instrument = insds;
-  if (insds->offtim > 0 && time_end > insds->offtim) {
+  cs_double end = note_end_time(csound, insds);
+  if (end > 0 && time_end > end) {
     /* this is the last cycle of performance */
     insds->ksmps_no_end = insds->no_end;
   }
@@ -275,13 +276,13 @@ static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
                                       OPCODE_EXECUTION *execution) {
   if (note_render_begin(csound, ip, 0)) { /* if init-pass has been done */
     execution->instrument = ip;
-    if (UNLIKELY(csound->oparms->sampleAccurate && ip->offtim > 0 &&
-                 time_end > ip->offtim)) {
+    cs_double end = csound->oparms->sampleAccurate ? note_end_time(csound, ip) : 0;
+    if (UNLIKELY(end > 0 && time_end > end)) {
       /* this is the last cycle of performance */
       if (csoundGetDebug(csound) & DEBUG_RUNTIME)
         csound->Message(csound, "last cycle %d: %f %f %d\n",
                         ip->insno, csound->icurTimeSamples / csound->esr,
-                        ip->offtim, ip->no_end);
+                        end, ip->no_end);
       ip->ksmps_no_end = ip->no_end;
     }
     int32_t error = 0;

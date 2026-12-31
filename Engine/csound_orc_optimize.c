@@ -681,16 +681,18 @@ static void dump_name(CSOUND *csound, ORC_DUMP *dump, char *name)
     else csound->Message(csound, "%s", name);
 }
 
-static void dump_entry(CSOUND *csound, ORC_DUMP *dump, const OENTRY *entry)
+static void dump_entry(CSOUND *csound, ORC_DUMP *dump, const OENTRY *entry,
+                       const struct udo_rates *rates)
 {
+    int32_t performs = entry_performs(rates, entry);
     dump->operations++;
     dump->init += entry->init != NULL;
-    dump->perf += entry->perf != NULL;
+    dump->perf += performs;
     dump->deinit += entry->deinit != NULL;
     csound->Message(csound, "  op %s out=%s in=%s phase=%s%s%s ",
                     entry->opname, entry->outypes ? entry->outypes : "",
                     entry->intypes ? entry->intypes : "",
-                    entry->init ? "i" : "", entry->perf ? "p" : "",
+                    entry->init ? "i" : "", performs ? "p" : "",
                     entry->deinit ? "d" : "");
 }
 
@@ -786,7 +788,7 @@ static void dump_tree(CSOUND *csound, TREE *root, CS_VAR_POOL *localPool,
                 root->type == IGOTO_TOKEN || root->type == KGOTO_TOKEN ||
                 root->type == S_ADDIN || root->type == S_SUBIN ||
                 root->type == S_MULIN || root->type == S_DIVIN) && root->markup) {
-        dump_entry(csound, &dump, (OENTRY *)root->markup);
+        dump_entry(csound, &dump, (OENTRY *)root->markup, NULL);
         dump_tree_args(csound, &dump, root->left, 1);
         csound->Message(csound, " <- ");
         dump_tree_args(csound, &dump, root->right, 1);
@@ -826,8 +828,7 @@ void csound_orc_dump_templates(CSOUND *csound, ENGINE_STATE *state,
           csound->Message(csound, "\n");
           continue;
         }
-        OENTRY copy;
-        dump_entry(csound, &dump, entry_with_rate(rates, op->t.oentry, &copy));
+        dump_entry(csound, &dump, op->t.oentry, rates);
         dump_args(csound, &dump, op->t.outlist);
         csound->Message(csound, " <- ");
         dump_args(csound, &dump, op->t.inlist);

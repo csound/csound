@@ -58,7 +58,8 @@ static int32_t opcode_uses_expression_types_only(const char* name)
      !strcmp(name, "typeof") || !strcmp(name, "typecheck"));
 }
 
-int32_t opcode_is_init_only_value_consumer(const OENTRY* entry)
+int32_t opcode_is_init_only_value_consumer(const OENTRY *entry,
+                                            const struct udo_rates *rates)
 {
   const char* name;
 
@@ -72,7 +73,7 @@ int32_t opcode_is_init_only_value_consumer(const OENTRY* entry)
   }
   /* A two-phase opcode may use init only for setup. Keep its expressions in
      performance context so k-indexed reads follow the array rate contract. */
-  return entry_perf(entry) == NULL;
+  return !entry_performs(rates, entry);
 }
 
 static TREE* tree_tail(TREE* node) {
@@ -2150,7 +2151,7 @@ TREE* expand_statement(CSOUND* csound, TREE* current, TYPE_TABLE* typeTable)
   int32_t initContext =
     (current->value != NULL && current->value->lexeme != NULL &&
      strcmp(current->value->lexeme, "init") == 0) ||
-    (opcode_is_init_only_value_consumer(statementEntry) &&
+    (opcode_is_init_only_value_consumer(statementEntry, NULL) &&
      !is_udo_of_parse(typeTable, statementEntry));
 
   current->next = NULL;

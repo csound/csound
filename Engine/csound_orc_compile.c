@@ -183,6 +183,7 @@ typedef struct {
 typedef struct udo_rates {
   UDO_RATE *nodes;
   size_t count;
+  CONS_CELL *requiresPerf; /* UDO calls fed by performance-only array reads */
 } UDO_RATES;
 
 typedef struct {
@@ -203,15 +204,12 @@ static UDO_RATE *find_udo_rate(const UDO_RATES *rates, OENTRY *entry) {
                  compare_udo_rates);
 }
 
-/* The entry as it will be once the compilation is in effect. */
-const OENTRY *entry_with_rate(const UDO_RATES *rates, OENTRY *entry,
-                              OENTRY *copy) {
-  UDO_RATE *rate =
-    udo_called_definition(entry) != NULL ? find_udo_rate(rates, entry) : NULL;
-  if (rate == NULL) return entry;
-  *copy = *entry;
-  copy->perf = rate->perf;
-  return copy;
+/* A merge may change the shared callback. Never copy the whole entry to
+   substitute the rate of a definition private to this compilation. */
+int32_t entry_performs(const UDO_RATES *rates, const OENTRY *entry) {
+  OPCODINFO *udo = rates != NULL ? udo_called_definition(entry) : NULL;
+  UDO_RATE *rate = udo != NULL ? find_udo_rate(rates, udo->oentry) : NULL;
+  return (rate != NULL ? rate->perf : entry_perf(entry)) != NULL;
 }
 
 static int32_t udo_calls_perf_definition(const UDO_RATES *rates,
@@ -220,12 +218,11 @@ static int32_t udo_calls_perf_definition(const UDO_RATES *rates,
 
   while ((optxt = optxt->nxtop) != NULL) {
     OPCODINFO *called = udo_called_definition(optxt->t.oentry);
-    OENTRY copy;
     if (called == NULL || called == body->opcode_info ||
         called->oentry == NULL) {
       continue;
     }
-    if (entry_perf(entry_with_rate(rates, called->oentry, &copy)) != NULL) {
+    if (entry_performs(rates, called->oentry)) {
       return 1;
     }
   }
@@ -402,27 +399,34 @@ static int32_t statement_performs(const OPTXT *op) {
     if (used)
       return 0;
   }
-  return !opcode_is_init_only_value_consumer(text->oentry);
+  return !opcode_is_init_only_value_consumer(text->oentry, NULL);
 }
 
 static int32_t performance_reads(const OPTXT *getter) {
   const char *value = getter->t.outlist->arg[0];
   for (const OPTXT *op = getter->nxtop; op != NULL; op = op->nxtop) {
     if (takes_input(&op->t, value) &&
-        !opcode_is_init_only_value_consumer(op->t.oentry) &&
+        !opcode_is_init_only_value_consumer(op->t.oentry, NULL) &&
         statement_performs(op))
       return 1;
   }
   return 0;
 }
 
+/* Resolve each overload at most once per merge, even if thousands of
+   instruments need to follow the same UDO redefinition. */
+typedef struct {
+  OENTRY *member, *string, *complexValue;
+} PERF_GETTERS;
+
 /* A getter that nothing needed after init when it was compiled reads in
    performance too once a UDO that takes its value has a performance pass. Both
    entries have the same init pass and data. */
-static void restore_perf_getters(CSOUND *csound, INSTRTXT *instrument) {
-  int32_t restored;
+static void restore_perf_getters(CSOUND *csound, INSTRTXT *instrument,
+                                 PERF_GETTERS *getters) {
+  int32_t restored, pending;
   do {
-    restored = 0;
+    restored = pending = 0;
     for (OPTXT *op = instrument->nxtop; op != NULL; op = op->nxtop) {
       TEXT *text = &op->t;
       const char *name = text->oentry != NULL ? text->oentry->opname : NULL;
@@ -430,24 +434,37 @@ static void restore_perf_getters(CSOUND *csound, INSTRTXT *instrument) {
       if (name == NULL || text->outlist == NULL || text->outlist->count != 1)
         continue;
       if (strcmp(name, "##member_get_init") == 0) {
-        follows = find_opcode(csound, "##member_get");
+        if (getters->member == NULL)
+          getters->member = find_opcode(csound, "##member_get");
+        follows = getters->member;
       }
       else if (strcmp(name, "##array_get_init") == 0) {
-        const CS_VARIABLE *value = csoundFindVariableWithName(
-          csound, instrument->varPool, text->outlist->arg[0]);
-        if (value != NULL && value->varType == &CS_VAR_TYPE_S)
-          follows = find_opcode_exact(csound, "##array_get", "S", "S[]m");
-        else if (value != NULL && value->varType == &CS_VAR_TYPE_COMPLEX)
-          follows = find_opcode_exact(csound, "##array_get", ":Complex;",
-                                      ":Complex;[]m");
+        /* finish_templates has already bound the result variable. */
+        const ARG *out = text->outArgs;
+        const CS_VARIABLE *value =
+          out != NULL && out->type == ARG_LOCAL ? out->argPtr : NULL;
+        if (value != NULL && value->varType == &CS_VAR_TYPE_S) {
+          if (getters->string == NULL)
+            getters->string = find_opcode_exact(csound, "##array_get", "S", "S[]m");
+          follows = getters->string;
+        }
+        else if (value != NULL && value->varType == &CS_VAR_TYPE_COMPLEX) {
+          if (getters->complexValue == NULL)
+            getters->complexValue = find_opcode_exact(csound, "##array_get",
+                                                       ":Complex;", ":Complex;[]m");
+          follows = getters->complexValue;
+        }
       }
-      if (follows != NULL && performance_reads(op)) {
-        /* a note on another thread may look at it */
-        PUBLISH(text->oentry, follows);
-        restored = 1;
+      if (follows == NULL) continue;
+      if (!performance_reads(op)) {
+        pending = 1;
+        continue;
       }
+      PUBLISH(text->oentry, follows);
+      restored = 1;
     }
-  } while (restored);
+    /* A restored member getter can itself consume an earlier getter. */
+  } while (restored && pending);
 }
 
 /* Puts a compilation's UDOs into service. Until then nothing that the engine
@@ -484,7 +501,7 @@ static int32_t publish_udos(CSOUND *csound, ENGINE_STATE *engineState,
    have separate init and performance assignments. */
 static void verify_array_read_phases(CSOUND *csound,
                                       ENGINE_STATE *engineState,
-                                      const UDO_RATES *rates) {
+                                      UDO_RATES *rates) {
   INSTRTXT *instrument;
 
   for (instrument = engineState->instxtanchor.nxtinstxt;
@@ -494,18 +511,23 @@ static void verify_array_read_phases(CSOUND *csound,
 
     while ((optxt = optxt->nxtop) != NULL) {
       TEXT *text = &optxt->t;
-      OENTRY *entry = text->oentry, copy;
+      OENTRY *entry = text->oentry;
       TEXT *source = NULL;
       int32_t i;
 
       if (entry == NULL) continue;
-      if (opcode_is_init_only_value_consumer(
-            entry_with_rate(rates, entry, &copy)) &&
-          perfReads != NULL && text->inlist != NULL) {
+      if (perfReads != NULL && text->inlist != NULL) {
         for (i = 0; i < text->inlist->count; i++) {
           source = cs_hash_table_get(csound, perfReads,
                                       text->inlist->arg[i]);
           if (source == NULL) continue;
+          if (!opcode_is_init_only_value_consumer(entry, rates)) {
+            /* Recheck just these calls at merge, without rebuilding the
+               per-instrument temporary maps on the performance thread. */
+            if (engineState != &csound->engineState && udo_called_definition(entry))
+              rates->requiresPerf = cs_cons(csound, text, rates->requiresPerf);
+            break;
+          }
           if (strcmp(source->oentry->opname, "##array_get.K") == 0) {
             synterr(csound,
                     Str("init-only opcode %s cannot take a performance-only "
@@ -2454,12 +2476,8 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
     }
   }
 
-  {
-    /* again: a UDO that these call may have been redefined by a merge since */
-    UDO_RATES *rates = &((LATER_COMPILE *)engineState)->udoRates;
-    classify_udo_rates(csound, engineState, rates);
-    raised = publish_udos(csound, engineState, rates);
-  }
+  raised = publish_udos(csound, engineState,
+                        &((LATER_COMPILE *)engineState)->udoRates);
 
   /* inserts after all instruments are merged so
      that we get the correct number */
@@ -2471,17 +2489,18 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
                                        engineState->instxtanchor.nxtinstxt);
   end = current_state->maxinsno;
   end = end < current_state->maxopcno ? current_state->maxopcno : end;
+  PERF_GETTERS getters = {0};
   if (raised) {
     raise_udo_callers(csound);
     for (i = 0; i <= end; i++) {
       if (current_state->instrtxtp[i] != NULL)
-        restore_perf_getters(csound, current_state->instrtxtp[i]);
+        restore_perf_getters(csound, current_state->instrtxtp[i], &getters);
     }
   } else {
     /* a UDO may have got a performance pass since these were parsed */
     for (current = engineState->instxtanchor.nxtinstxt; current != NULL;
          current = current->nxtinstxt)
-      restore_perf_getters(csound, current);
+      restore_perf_getters(csound, current, &getters);
   }
   /* now we need to patch up instr order */
   {
@@ -2636,13 +2655,35 @@ static char *node2string(int32_t type) {
   }
 }
 
+/* Check the body that a new note will run. An older entry can keep its
+   performance callback for held notes even after a newer body is init-only. */
+static int32_t udo_rates_conflict(CSOUND *csound, const UDO_RATES *rates) {
+  for (CONS_CELL *cell = rates->requiresPerf; cell != NULL; cell = cell->next) {
+    const TEXT *call = cell->value;
+    OPCODINFO *udo = udo_called_definition(call->oentry);
+    const UDO_RATE *own = find_udo_rate(rates, udo->oentry);
+    if ((own != NULL ? own->perf : entry_perf(udo->latest->oentry)) == NULL) {
+      csound->ErrorMsg(csound, Str("UDO %s is now init-only and cannot take a "
+                                   "performance-only array read, line %d: "
+                                   "orchestra not merged\n"), udo->name, call->linenum);
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static int32_t merge_engine_state(CSOUND *csound, ENGINE_STATE *engineState,
                                   TYPE_TABLE *typetable) {
   int32_t result = CSOUND_SUCCESS;
   /* The compilation owns the struct types it defined until here. In service
      they stay for good. If it is refused, they go unless another has them, so
      that a corrected definition can take the name. */
-  if (UNLIKELY(globals_conflict(csound, engineState, typetable))) {
+  UDO_RATES *rates = &((LATER_COMPILE *)engineState)->udoRates;
+  /* A dependency may have changed while this compilation was queued.
+     Reclassify before publishing any part of the edit. */
+  classify_udo_rates(csound, engineState, rates);
+  if (UNLIKELY(globals_conflict(csound, engineState, typetable) ||
+               udo_rates_conflict(csound, rates))) {
     discard_compile_state(csound, engineState);
     release_provisional_structs(csound, &typetable->retainedStructs);
     result = CSOUND_ERROR;
@@ -2807,7 +2848,7 @@ static int32_t specialize_init_getters(CSOUND *csound,
 
     for (op = instrument->nxtop; op != NULL; op = op->nxtop) {
       TEXT *text = &op->t;
-      OENTRY *entry = text->oentry, copy;
+      OENTRY *entry = text->oentry;
       int32_t unavailable;
       int32_t getter;
       int32_t i;
@@ -2821,8 +2862,8 @@ static int32_t specialize_init_getters(CSOUND *csound,
           use = cs_hash_table_get(csound, getters, name);
           if (use != NULL) {
             use->uses++;
-            if (!opcode_is_init_only_value_consumer(
-                  entry_with_rate(rates, entry, &copy))) use->blocked = 1;
+            if (!opcode_is_init_only_value_consumer(entry, rates))
+              use->blocked = 1;
           }
           if (getter && perfValues != NULL &&
               cs_hash_table_get(csound, perfValues, name) != NULL) {
@@ -3736,6 +3777,7 @@ static void discard_prepared(CSOUND *csound, ENGINE_STATE *engineState) {
   later->prepared = NULL;
   later->liveArgs = NULL;
   later->preparedCount = later->liveArgCount = 0;
+  cs_cons_free(csound, later->udoRates.requiresPerf);
   csound->Free(csound, later->udoRates.nodes);
   later->udoRates = (UDO_RATES){0};
 }

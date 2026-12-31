@@ -23,6 +23,7 @@
 */
 
 #include "csoundCore.h" 
+#include "rendered_note.h"
 #include "engine_clock.h"
 #include "udo.h"   
 #include "goto_ops.h" 
@@ -177,7 +178,7 @@ int32_t ihold(CSOUND *csound, LINK *p)  /* make this note indefinit duration */
   if (!p->h.insdshead->reinitflag) {  /* no-op at reinit                   */
     instance_list_lock(csound);
     p->h.insdshead->offbet = -1.0;
-    p->h.insdshead->offtim = -1.0;
+    publish_note_end(p->h.insdshead, -1.0);
     instance_list_unlock(csound);
   }
   return OK;
