@@ -561,6 +561,22 @@ static const char *next_arg_type(const char *start, const char **type,
   return t;
 }
 
+/* Compare element types and distinguish scalars from arrays of any rank. */
+int32_t same_overload_args(const char *found, const char *required)
+{
+  if (found == NULL || required == NULL) return 0;
+  while (*found && *required) {
+    const char *a, *b;
+    size_t alen, blen, adims, bdims;
+    found = next_arg_type(found, &a, &alen, &adims);
+    required = next_arg_type(required, &b, &blen, &bdims);
+    if (found == NULL || required == NULL) return 0;
+    if ((adims == 0) != (bdims == 0) || alen != blen ||
+        memcmp(a, b, alen) != 0) return 0;
+  }
+  return !*found && !*required;
+}
+
 /** Return the argument count, or -1 for a malformed type string. */
 int32_t args_required(const char* argString)
 {

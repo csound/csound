@@ -39,6 +39,7 @@ extern "C" {
 #include "pstream.h"
 #include "csound_standard_types.h"
 #include "inst_ops.h"
+#include "interlocks.h"
 #include "opcode.h"
 #include "aops.h"
 }
@@ -5871,6 +5872,75 @@ TEST_F(UdoRedefinitionTests, ShorterBody)
 TEST_F(UdoRedefinitionTests, SameOpcodesOtherArguments)
 {
     redefineUnderNotes(ShortBody, FL(15.0), SwappedBody, FL(25.0));
+}
+
+TEST_F(UdoRedefinitionTests, FailedRankChangeKeepsForwardDeclaration)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "declare RetryRank(x:i[]):i\n"));
+    // Both forms omit xout. A body with the original rank can also fail
+    // inside xout, before the compiler checks the rest of the definition.
+    for (const char *body : {"opcode RetryRank(x:i[][]):i\nendop\n",
+                             "opcode RetryRank, i, i[][]\n  iGrid[][] xin\nendop\n",
+                             "opcode RetryRank(x:i[]):i\n  xout \"wrong type\"\nendop\n"}) {
+        SCOPED_TRACE(body);
+        ASSERT_NE(CSOUND_SUCCESS, csoundCompileOrc(csound, body));
+        OENTRY *entry = find_opcode_new(csound, "RetryRank", "i", "i[]");
+        ASSERT_NE(nullptr, entry);
+        EXPECT_TRUE(entry->flags & UNDEFINED);
+        EXPECT_STREQ("i[]", entry->intypes);
+        auto *info = static_cast<OPCODINFO *>(entry->useropinfo);
+        ASSERT_NE(nullptr, info);
+        EXPECT_STREQ("i[]", info->intypes);
+    }
+
+    ASSERT_NO_FATAL_FAILURE(start(R"(
+opcode RetryRank(x:i[]):i
+  xout x[0]
+endop
+)", R"(
+instr 1
+  values:i[] fillarray 42
+  chnset RetryRank(values), "out"
+endin
+)"));
+    ASSERT_NO_FATAL_FAILURE(event("i 1 0 0.001"));
+    EXPECT_EQ(FL(42.0), channel("out"));
+}
+
+TEST_F(UdoRedefinitionTests, ArrayRankAloneCannotRedefineAnOpcode)
+{
+    // Completing a declaration may change rank. Later replacements must
+    // match the definition, even when the declaration used another rank.
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "declare Extent(x:i[][]):i\n"));
+    ASSERT_NO_FATAL_FAILURE(start(R"(
+opcode Extent(x:i[]):i
+  xout lenarray(x, 1)
+endop
+)", R"(
+instr 1
+  matrix:i[][] init 2, 3
+  chnset Extent(matrix), "out"
+endin
+)"));
+    ASSERT_NO_FATAL_FAILURE(event("i 1 0 0.001"));
+    EXPECT_EQ(FL(2.0), channel("out"));
+
+    ASSERT_NE(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
+opcode Extent(x:i[][]):i
+  xout lenarray(x, 2)
+endop
+)"));
+    csoundSetControlChannel(csound, "out", FL(0.0));
+    ASSERT_NO_FATAL_FAILURE(event("i 1 0 0.001"));
+    EXPECT_EQ(FL(2.0), channel("out"));
+
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
+opcode Extent(x:i[]):i
+  xout lenarray(x, 2)
+endop
+)"));
+    ASSERT_NO_FATAL_FAILURE(event("i 1 0 0.001"));
+    EXPECT_EQ(FL(3.0), channel("out"));
 }
 
 /* A reinit keeps the UDO instance, and so the body it was made from, whatever
