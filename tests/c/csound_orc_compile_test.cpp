@@ -9291,3 +9291,30 @@ endin
 )"));
     }
 }
+
+TEST_F(OrcCompileTests, InstrumentWithNoOpcodesPlays)
+{
+    const char *orc = R"(
+opcode Nothing,0,0
+endop
+instr 1
+endin
+instr 2
+lonely:
+endin
+instr 3
+  Nothing
+endin
+)";
+    csoundSetOption(csound, "-n");
+    ASSERT_EQ(0, csoundCompileOrc(csound, orc));
+    ASSERT_EQ(0, csoundStart(csound));
+    /* twice: the second notes reuse the instances of the first */
+    for (int32_t round = 0; round < 2; round++) {
+        csoundEventString(csound, "i1 0 .001\ni2 0 .001\ni3 0 .001\n", 0);
+        for (int32_t block = 0; block < 100; block++)
+            ASSERT_EQ(0, csoundPerformKsmps(csound));
+        for (int32_t instr = 1; instr <= 3; instr++)
+            EXPECT_EQ(0, csound->engineState.instrtxtp[instr]->active);
+    }
+}

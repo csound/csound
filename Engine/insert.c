@@ -723,11 +723,14 @@ static void link_perf_chain(CSOUND *csound, INSDS *ip)
 {
   const INSTRTXT *tp = ip->instr;
   const OPTXT *optxt = (const OPTXT *) tp;
-  char *next = (char *) ip->lclbas + tp->varPool->poolSize +
-    tp->varPool->varCount * CS_FLOAT_ALIGN(CS_VAR_TYPE_OFFSET);
+  char *next;
   OPDS *last = (OPDS *) ip;
 
   ip->private_data->udo_perf_changes = ATOMIC_GET(csound->udoPerfChanges);
+  if (ip->lclbas == NULL)       /* set with the first opcode: there is none */
+    return;
+  next = (char *) ip->lclbas + tp->varPool->poolSize +
+    tp->varPool->varCount * CS_FLOAT_ALIGN(CS_VAR_TYPE_OFFSET);
   while ((optxt = optxt->nxtop) != NULL) {
     const OENTRY *ep = optxt->t.oentry;
     OPDS *opds = (OPDS *) next;
