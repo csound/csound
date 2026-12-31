@@ -376,6 +376,44 @@ TEST_F(AsyncMergeTests, GettersFollowTheirOwnConsumersAcrossMerges)
     EXPECT_EQ(initReads(), 1); // strlen still runs only at init
 }
 
+// Between a reader's parse and its merge, the UDO that it calls performs and
+// then does not any more. The entry it was parsed with keeps that performance
+// pass, but its reads must stay at init, where the body in service takes them.
+TEST_F(AsyncMergeTests, GettersStayAtInitForAnInitOnlyBody)
+{
+    const std::string initOnly =
+        "opcode Take(Sname:S):void\n chnset strlen(Sname), \"length\"\nendop\n";
+    ASSERT_EQ(csoundCompileOrc(csound,
+        ("gSwords[] fillarray \"one\", \"three\"\n" + initOnly).c_str(), 0),
+        CSOUND_SUCCESS);
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "opcode Wrap(Sname:S):void\n Take Sname\nendop\n"
+        "instr 4\n Take gSwords[1]\nendin\n"
+        "instr 5\n Wrap gSwords[1]\nendin\n", 1), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "opcode Take(Sname:S):void\n kLen = strlenk(Sname)\nendop\n", 0),
+        CSOUND_SUCCESS);
+    ASSERT_EQ(csoundCompileOrc(csound, initOnly.c_str(), 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    // another UDO that gets a performance pass has all the callers looked at
+    for (const char *body : {" i1 = 1\n", " k1 = 1\n printk 1, k1\n"})
+        ASSERT_EQ(csoundCompileOrc(csound,
+            (std::string("opcode Other():void\n") + body + "endop\n").c_str(), 0),
+            CSOUND_SUCCESS);
+    for (int number : {4, 5}) {
+        SCOPED_TRACE(number);
+        ASSERT_TRUE(instr_is_defined(csound, number));
+        int reads = 0;
+        for (auto *op = csound->engineState.instrtxtp[number]->nxtop; op;
+             op = op->nxtop)
+            reads += !strcmp(op->t.oentry->opname, "##array_get_init");
+        EXPECT_EQ(reads, 1);
+        csoundSetControlChannel(csound, "length", 0);
+        perform(number == 4 ? "i4 0 0.001" : "i5 0 0.001");
+        EXPECT_EQ(channel("length"), 5);
+    }
+}
+
 // The notes of the old definition count as the new one's until they end.
 TEST_F(AsyncMergeTests, RedefinitionKeepsTheCountsOfItsNotes)
 {
@@ -1408,6 +1446,31 @@ TEST_F(AsyncMergeTests, QueuedReaderRequiresTheMergedUdoToPerform)
         CSOUND_SUCCESS);
     // Both calls are accepted before the init-only body enters service.
     ASSERT_EQ(csoundCompileOrc(csound, reader, 1), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    EXPECT_EQ(csoundGetControlChannel(csound, "published", nullptr), 0);
+    EXPECT_FALSE(instr_is_defined(csound, 2));
+    ASSERT_EQ(csoundCompileOrc(csound, performing, 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundCompileOrc(csound, reader, 1), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    EXPECT_EQ(channel("published"), 1);
+}
+
+// The queued UDO calls the entry of the body that performed, which keeps its
+// performance pass for held notes. A new note runs the init-only body.
+TEST_F(AsyncMergeTests, QueuedReaderRequiresTheUdoItsWrapperCallsToPerform)
+{
+    const char *performing =
+        "opcode Show, 0, S\n SText xin\n kLen = strlenk(SText)\nendop\n";
+    const char *initOnly =
+        "opcode Show, 0, S\n SText xin\n iLen = strlen(SText)\nendop\n";
+    const char *reader =
+        "opcode Wrap, 0, S\n SText xin\n Show SText\nendop\n"
+        "instr 2\n STexts[] init 2\n kIndex = 1\n Wrap STexts[kIndex]\nendin\n"
+        "chnset 1, \"published\"\n";
+    ASSERT_EQ(csoundCompileOrc(csound, performing, 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundCompileOrc(csound, reader, 1), CSOUND_SUCCESS);
+    // in service before the queued one, which was parsed first
+    ASSERT_EQ(csoundCompileOrc(csound, initOnly, 0), CSOUND_SUCCESS);
     ASSERT_EQ(csoundPerformKsmps(csound), 0);
     EXPECT_EQ(csoundGetControlChannel(csound, "published", nullptr), 0);
     EXPECT_FALSE(instr_is_defined(csound, 2));

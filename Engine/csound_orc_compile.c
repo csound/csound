@@ -204,12 +204,23 @@ static UDO_RATE *find_udo_rate(const UDO_RATES *rates, OENTRY *entry) {
                  compare_udo_rates);
 }
 
+/* Whether a new note's call of the entry performs. An older entry of a UDO
+   keeps its performance pass for held notes, also once the body in service,
+   which the call runs, is init-only. */
+static int32_t called_entry_performs(const OENTRY *entry) {
+  const OPCODINFO *udo = udo_called_definition(entry);
+  const OPCODINFO *latest = udo != NULL ? LOAD_LINK(udo->latest) : NULL;
+  if (latest != NULL && latest != udo && latest->oentry != NULL)
+    entry = latest->oentry;
+  return entry_perf(entry) != NULL;
+}
+
 /* A merge may change the shared callback. Never copy the whole entry to
    substitute the rate of a definition private to this compilation. */
 int32_t entry_performs(const UDO_RATES *rates, const OENTRY *entry) {
   OPCODINFO *udo = rates != NULL ? udo_called_definition(entry) : NULL;
   UDO_RATE *rate = udo != NULL ? find_udo_rate(rates, udo->oentry) : NULL;
-  return (rate != NULL ? rate->perf : entry_perf(entry)) != NULL;
+  return rate != NULL ? rate->perf != NULL : called_entry_performs(entry);
 }
 
 static int32_t udo_calls_perf_definition(const UDO_RATES *rates,
@@ -350,7 +361,7 @@ static void classify_udo_rates(CSOUND *csound, ENGINE_STATE *engineState,
 static int32_t body_calls_perf_udo(const INSTRTXT *body) {
   for (const OPTXT *op = body->nxtop; op != NULL; op = op->nxtop) {
     if (udo_called_definition(op->t.oentry) != NULL &&
-        entry_perf(op->t.oentry) != NULL)
+        called_entry_performs(op->t.oentry))
       return 1;
   }
   return 0;
@@ -522,8 +533,8 @@ static void restore_perf_getters(INSTRTXT *instrument) {
   for (size_t i = def->getterCount; i > 0; i--) {
     GETTER_USE *use = &def->getterUses[i - 1];
     if (use->getter != NULL) {
-      if ((use->consumer && !entry_perf(use->consumer)) ||
-          (use->statement && !entry_perf(use->statement)) ||
+      if ((use->consumer && !called_entry_performs(use->consumer)) ||
+          (use->statement && !called_entry_performs(use->statement)) ||
           (use->nested && !entry_perf(use->nested->oentry)))
         continue;
 #if defined(HAVE_ATOMIC_BUILTIN) && !defined(MSVC)
