@@ -169,7 +169,7 @@ typedef struct instr {
   struct insds *lst_instance; /* last allocated instance */
   struct insds *act_instance; /* Chain of free (inactive) instances */
   /* (pointer to next one is INSDS.nxtact) */
-  struct instr *nxtinstxt; /* Next instrument in orch (num order) */
+  struct instr *nxtinstxt; /* After merge, instruments by number then UDOs */
   int32_t active;          /* To count activations for control */
   int32_t pending_release; /* To count instruments in release phase */
   int32_t maxalloc;

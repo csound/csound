@@ -26,6 +26,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -287,6 +288,9 @@ endin
         OENTRIES *original = definition->entries;
         ASSERT_NE(nullptr, original);
         ASSERT_EQ(1, original->count);
+        auto *old = static_cast<OPCODINFO *>(original->entries[0]->useropinfo);
+        ASSERT_NE(nullptr, old);
+        const int oldSlot = old->instno;
         ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
         csoundReadScore(csound, "i 1 0 10\n");
         ASSERT_EQ(0, csoundPerformKsmps(csound));
@@ -308,6 +312,12 @@ endin
         EXPECT_EQ(original->entries[0], definition->entries->entries[1]);
         EXPECT_NE(original->entries[0], definition->entries->entries[0]);
         ASSERT_EQ(0, csoundPerformKsmps(csound));
+        EXPECT_EQ(oldSlot, old->instno);
+        EXPECT_EQ(old->ip, csound->engineState.instrtxtp[oldSlot]);
+        ASSERT_NE(nullptr, old->latest);
+        ASSERT_NE(old, old->latest);
+        EXPECT_NE(oldSlot, old->latest->instno);
+        EXPECT_EQ(old->latest->ip, csound->engineState.instrtxtp[old->latest->instno]);
         EXPECT_EQ(FL(0.25), csoundGetSpout(csound)[0]);
         csoundReadScore(csound, "i 2 0 10\n");
         ASSERT_EQ(0, csoundPerformKsmps(csound));
@@ -366,6 +376,9 @@ endin
     ASSERT_EQ(2u, frames.size());
     for (int i = 0; i < 4; ++i) ASSERT_EQ(0, csoundPerformKsmps(csound));
     ASSERT_EQ(1, udo->active); // One frame is active, one is reusable.
+    std::vector<std::pair<OPCODINFO *, int>> slots;
+    for (auto *info = csound->opcodeInfo; info; info = info->prv)
+        slots.emplace_back(info, info->instno);
 
     std::string additional = addUdo ? R"(
 opcode Added,a,a
@@ -375,6 +388,17 @@ endop
 )" : "";
     additional += "instr " + std::to_string(instrument) + "\nkx=(2+3)*4\nendin\n";
     ASSERT_EQ(0, csoundCompileOrc(csound, additional.c_str()));
+    // Only slots now occupied by the numbered instrument range may move.
+    const auto &state = csound->engineState;
+    for (const auto &slot : slots) {
+        auto *info = slot.first;
+        if (slot.second > state.maxinsno) {
+            EXPECT_EQ(slot.second, info->instno);
+        }
+        ASSERT_GT(info->instno, state.maxinsno);
+        ASSERT_LE(info->instno, state.maxopcno);
+        EXPECT_EQ(info->ip, state.instrtxtp[info->instno]);
+    }
     for (INSDS *ip : frames) {
         EXPECT_EQ(udo->opcode_info->instno, ip->insno);
         EXPECT_EQ(udo, csound->engineState.instrtxtp[ip->insno]);

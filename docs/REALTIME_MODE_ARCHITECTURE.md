@@ -216,6 +216,14 @@ registers a UDO definition at once, but the merge alone sets its body
 `publish_udos()`. A definition with no body is not in service: calls go through
 `OPCODINFO.latest`, the newest merged one.
 
+Each UDO registration has its own slot above the numbered instruments.
+A merge appends new slots, including reservations for pending definitions.
+A replacement gets its own slot. Bound calls keep their existing definition
+and new calls follow the latest merged definition. If the numbered instrument
+range grows into a UDO slot, the engine moves that UDO and updates its active
+and reusable instances. Cleanup still visits UDOs in registration list order,
+independently of their slot numbers.
+
 Host threads may compile on one instance at the same time. Each parse keeps its
 text, its macros, and its error count to itself; the macros it defines or
 removes reach later parses when it is over. What they share has two locks:

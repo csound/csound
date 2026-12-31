@@ -2205,30 +2205,31 @@ static void insert_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,
 
 static void insert_opcodes(CSOUND *csound, OPCODINFO *opcodeInfo,
                            ENGINE_STATE *engineState) {
-  if (opcodeInfo) {
-    int32_t num = engineState->maxinsno; /* store after any other instruments */
-    OPCODINFO *inm = opcodeInfo;
-    while (inm) {
-      /* we may need to expand the instrument array */
-      if (UNLIKELY(++num > engineState->maxopcno)) {
-        /* Numbered instruments may have grown past the old UDO capacity. */
-        int32_t last = engineState->maxopcno > engineState->maxinsno
-                         ? engineState->maxopcno : engineState->maxinsno;
+  /* Registrations are prepended. Keep assigned slots, including those
+     reserved for parses whose bodies have not yet been merged. */
+  int32_t last = engineState->maxinsno;
+  for (OPCODINFO *inm = opcodeInfo; inm != NULL; inm = inm->prv)
+    if (inm->instno > last) last = inm->instno;
+
+  for (OPCODINFO *inm = opcodeInfo; inm != NULL; inm = inm->prv) {
+    /* New registrations start at zero. Only growth of the numbered
+       instruments can displace a UDO that already has a slot. */
+    if (inm->instno <= engineState->maxinsno) {
+      int32_t num = ++last;
+      if (UNLIKELY(num > engineState->maxopcno))
         resize_instrtxtp(csound, engineState, engineState->maxinsno,
-                         last + MAXINSNO);
-      }
-      /* A live compile can relocate UDOs. Active and reusable frames must
-         follow their template so deactivation and p-field lookup stay valid. */
-      if (inm->instno != num && inm->ip != NULL) {
+                         num + MAXINSNO - 1);
+      if (inm->ip != NULL) {
         for (INSDS *ip = inm->ip->instance; ip != NULL; ip = ip->nxtinstance)
           ip->insno = (int16_t) num;
       }
       inm->instno = num;
-      if(csound->GetDebug(csound) & DEBUG_COMPILER)
-        csound->Message(csound, Str("UDO INSTR NUM: %d\n"), num);
-      set_definition(csound, engineState, num, inm->ip);
-      inm = inm->prv;
     }
+    if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
+      csound->Message(csound, Str("UDO INSTR NUM: %d\n"), inm->instno);
+    /* A previously reserved slot can now have a body. */
+    if (engineState->instrtxtp[inm->instno] != inm->ip)
+      set_definition(csound, engineState, inm->instno, inm->ip);
   }
 }
 
@@ -2549,14 +2550,14 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
 
   /* inserts after all instruments are merged so
      that we get the correct number */
-  insert_opcodes(csound, csound->opcodeInfo, current_state);
+  OPCODINFO *opcodes = newest_udo(csound);
+  insert_opcodes(csound, opcodes, current_state);
   /* connect the ARGs prepare_templates() made before the merge */
   finish_templates(csound, engineState, current_state);
   /* The chain still contains just this merge's definitions. */
   raised |= csound_publish_latest_udos(csound,
                                        engineState->instxtanchor.nxtinstxt);
   end = current_state->maxinsno;
-  end = end < current_state->maxopcno ? current_state->maxopcno : end;
   if (raised) {
     raise_udo_callers(csound);
   } else {
@@ -2569,7 +2570,6 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   {
     INSTRTXT sentinel;
     INSTRTXT *prev = &(current_state->instxtanchor);
-    prev->nxtinstxt = NULL;
     for (i = 0; i <= end; i++) {
       current = current_state->instrtxtp[i];
       if (current != NULL) {
@@ -2588,6 +2588,15 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
       prev->nxtinstxt = current;
       prev = current;
     }
+    /* Preserve the traversal order used by free_inactive_instances():
+       numbered instruments first, then UDOs in registration list order. */
+    for (OPCODINFO *info = opcodes; info != NULL; info = info->prv) {
+      if (info->ip == NULL) continue;
+      if (raised) restore_perf_getters(info->ip);
+      prev->nxtinstxt = info->ip;
+      prev = info->ip;
+    }
+    prev->nxtinstxt = NULL;
   }
   finish_instr_references(csound, engineState, 1);
   named_instr_publish_numbers(csound);

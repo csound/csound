@@ -2027,12 +2027,21 @@ TEST_F(AsyncMergeTests, OverlappingCompilesKeepTheirOwnUdoBodies)
     TREE *second = csoundParseOrc(csound, orc(62, 9).c_str());
     ASSERT_NE(first, nullptr);
     ASSERT_NE(second, nullptr);
+    auto *pending = csound->opcodeInfo;
     ASSERT_EQ(csoundCompileTree(csound, first, 1), CSOUND_SUCCESS);
     ASSERT_NO_FATAL_FAILURE(perform("i 61 0 -1"));
+    // The later parse has a slot but cannot publish its body yet.
+    const int reserved = pending->instno;
+    ASSERT_GT(reserved, csound->engineState.maxinsno);
+    ASSERT_LE(reserved, csound->engineState.maxopcno);
+    EXPECT_EQ(csound->engineState.instrtxtp[reserved], nullptr);
     EXPECT_EQ(channel("out61"), 103);
     ASSERT_EQ(csoundCompileTree(csound, second, 1), CSOUND_SUCCESS);
     ASSERT_NO_FATAL_FAILURE(perform("i 62 0 0.1"));
     EXPECT_EQ(channel("out62"), 109);
+    EXPECT_EQ(pending->instno, reserved);
+    ASSERT_NE(pending->ip, nullptr);
+    EXPECT_EQ(csound->engineState.instrtxtp[reserved], pending->ip);
     // a reinit wires the running body to its caller again
     csoundSetControlChannel(csound, "out61", 0);
     csoundSetControlChannel(csound, "again", 1);
