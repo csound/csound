@@ -2608,18 +2608,26 @@ static CS_VAR_POOL *get_var_pool(CSOUND *csound, TYPE_TABLE* typeTable,
     return NULL;
 }
 
-static void remove_var_binding(CSOUND *csound, CS_VAR_POOL *pool, char *name) {
-  if (pool != csound->engineState.varPool) {
-    cs_hash_table_remove_owned(csound, pool->table, name);
-    return;
-  }
+/* Frees the name of an opcode reference for a variable of the orchestra's own.
+   Another thread may have done so since it was found, or merged a variable with
+   that name, which stays: the lookup and the removal are one step. */
+static void remove_opcode_ref(CSOUND *csound, TYPE_TABLE *typeTable,
+                              char *name) {
   void *mutex = opcode_registry_mutex(csound);
   if (mutex != NULL)
     csoundLockMutex(mutex);
-  int32_t state = live_tables_lock(csound);
-  cs_hash_table_remove_owned(csound, pool->table, name);
-  live_tables_unlock(csound, state);
-  opcode_def_namespace_changed(csound, name);
+  CS_VAR_POOL *pool = get_var_pool(csound, typeTable, name);
+  if (pool != NULL && csoundFindVariableWithName(csound, pool, name)->varType ==
+                        &CS_VAR_TYPE_OPCODEREF) {
+    if (pool == csound->engineState.varPool) {
+      int32_t state = live_tables_lock(csound);
+      cs_hash_table_remove_owned(csound, pool->table, name);
+      live_tables_unlock(csound, state);
+      opcode_def_namespace_changed(csound, name);
+    }
+    else
+      cs_hash_table_remove_owned(csound, pool->table, name);
+  }
   if (mutex != NULL)
     csoundUnlockMutex(mutex);
 }
@@ -2724,8 +2732,7 @@ int32_t add_arg(CSOUND* csound, char* varName, char* annotation,
          || pool == typeTable->globalPool) {
         // remove var from pool
         if(var)
-          remove_var_binding(csound, get_var_pool(csound, typeTable,
-                                                  var->varName), var->varName);
+          remove_opcode_ref(csound, typeTable, var->varName);
       }
       // check to see if annotation is optional type
       char *nm = check_optional_type(csound, annotation);
@@ -2941,8 +2948,7 @@ void add_array_arg(CSOUND* csound, char* varName, char* annotation,
          || pool == typeTable->globalPool) {
         // remove var from pool
         if(var)
-          remove_var_binding(csound, get_var_pool(csound, typeTable,
-                                                  var->varName), var->varName);
+          remove_opcode_ref(csound, typeTable, var->varName);
       }
       varType = csoundGetTypeWithVarTypeName(csound->typePool, annotation);
     } else {
@@ -2954,8 +2960,7 @@ void add_array_arg(CSOUND* csound, char* varName, char* annotation,
            pool = typeTable->globalPool;
        // remove var from pool
        if(var)
-         remove_var_binding(csound, get_var_pool(csound, typeTable,
-                                                 var->varName), var->varName);
+         remove_opcode_ref(csound, typeTable, var->varName);
       }
       if (*t == 'g') t++;
 
