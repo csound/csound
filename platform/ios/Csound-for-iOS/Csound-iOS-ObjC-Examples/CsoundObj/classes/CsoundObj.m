@@ -43,6 +43,8 @@ void InterruptionListener(void *inClientData, UInt32 inInterruption);
   id  mMessageListener;
 }
 
+@property (assign, readwrite) CsoundObjDiskRenderResult diskRenderResult;
+
 - (void)runCsound:(NSString *)csdFilePath;
 - (void)runCsoundToDisk:(NSArray *)paths;
 
@@ -59,6 +61,7 @@ void InterruptionListener(void *inClientData, UInt32 inInterruption);
     listeners = [[NSMutableArray alloc] init];
     _midiInEnabled = NO;
     _useAudioInput = NO;
+    _diskRenderResult = CsoundObjDiskRenderResultNone;
   }
     
   return self;
@@ -121,7 +124,8 @@ void InterruptionListener(void *inClientData, UInt32 inInterruption);
 - (void)record:(NSString *)csdFilePath toFile:(NSString *)outputFile
 {
   mCsData.shouldRecord = false;
-    
+  self.diskRenderResult = CsoundObjDiskRenderResultNone;
+
   [self performSelectorInBackground:@selector(runCsoundToDisk:)
 			 withObject:[NSMutableArray arrayWithObjects:csdFilePath,
                                                     outputFile, nil]];
@@ -446,22 +450,40 @@ OSStatus  Csound_Render(void *inRefCon,
                             (char*)[[paths objectAtIndex:1]
                                      cStringUsingEncoding:NSASCIIStringEncoding]
                            };
-    int ret = csoundCompile(cs, 4, argv);
-      
-    
-        
+    int compileResult = csoundCompile(cs, 4, argv);
+
     [self setupBindings];
     [self notifyListenersOfStartup];
-        
+
     [self updateAllValuesToCsound];
-        
-      
-    if(!ret) {
-      ret = csoundStart(cs);
-      while(!ret) ret = csoundPerformKsmps(cs);
+
+    int startResult = 0;
+    int performResult = 0;
+    int errcnt = 0;
+    if (compileResult == 0) {
+      startResult = csoundStart(cs);
+      if (startResult == 0) {
+        do {
+          performResult = csoundPerformKsmps(cs);
+        } while (performResult == 0);
+        errcnt = csoundErrCnt(cs);
+      }
     }
     csoundDestroy(cs);
-        
+
+    if (compileResult != 0) {
+      NSLog(@"Csound disk render compile failed: %d", compileResult);
+      self.diskRenderResult = CsoundObjDiskRenderResultCompileFailed;
+    } else if (startResult != 0) {
+      NSLog(@"Csound disk render start failed: %d", startResult);
+      self.diskRenderResult = CsoundObjDiskRenderResultStartFailed;
+    } else if (performResult > 0 && errcnt == 0) {
+      self.diskRenderResult = CsoundObjDiskRenderResultSucceeded;
+    } else {
+      NSLog(@"Csound disk render performance failed: perform=%d errors=%d", performResult, errcnt);
+      self.diskRenderResult = CsoundObjDiskRenderResultPerformanceFailed;
+    }
+
     [self cleanupBindings];
     [self notifyListenersOfCompletion];
   }
