@@ -2305,9 +2305,10 @@ static int32_t globals_conflict(CSOUND *csound, const ENGINE_STATE *state,
        var = var->next) {
     const CS_VARIABLE *live = csoundFindVariableWithName(
       csound, csound->engineState.varPool, var->varName);
-    /* varpool_merge() has the variable shadow an opcode */
+    /* varpool_merge() has the variable shadow an opcode, in service or earlier
+       in this orchestra */
     if (live == NULL || live->varType == &CS_VAR_TYPE_OPCODEREF ||
-        var->varType == &CS_VAR_TYPE_OPCODEREF ||
+        csoundFindVariableWithName(csound, state->varPool, var->varName) != var ||
         (live->varType == var->varType && live->subType == var->subType &&
          !array_dimensions_conflict(typeTable, live, var)))
       continue;
