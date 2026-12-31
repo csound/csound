@@ -2572,11 +2572,11 @@ TEST(HostLineEvents, AFailedFirstParseInAScoreErrorLeavesNoLock)
 /* One option stops through csoundLongJmp(), the other through csoundDie(). */
 TEST(HostLineEvents, ARefusedOptionInAScoreErrorGivesItsError)
 {
-    DeadlockWatchdog watchdog;
     int32_t (*const options[])(CSOUND *) = {
         [](CSOUND *csound) { return csoundSetOption(csound, "-b"); },
         [](CSOUND *csound) { return csoundSetOption(csound, "-istdout"); }};
     for (auto option : options) {
+        DeadlockWatchdog watchdog;
         FreshInstance fresh;
         ScoreErrorCall state{option};
         failInsideScoreError(fresh.csound, state);
@@ -2654,7 +2654,6 @@ void failAcrossInstances(CSOUND *first, CSOUND *second, CrossErrorState &state)
    own calls around it. */
 TEST(HostLineEvents, AnErrorDoesNotPassAnotherInstancesCall)
 {
-    DeadlockWatchdog watchdog;
     const struct {
         const char *name;
         int32_t (*enter)(CSOUND *);
@@ -2671,6 +2670,7 @@ TEST(HostLineEvents, AnErrorDoesNotPassAnotherInstancesCall)
          }, true}};
     for (const auto &call : calls) {
         SCOPED_TRACE(call.name);
+        DeadlockWatchdog watchdog; /* one each: a sanitizer's build is slow */
         FreshInstance first, second;
         CrossErrorState state{first.csound, second.csound, call.enter,
                               [](CSOUND *csound) { parseUnfinishedIfdef(csound); }};
