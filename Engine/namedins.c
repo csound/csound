@@ -190,6 +190,8 @@ int32 csoundStringArg2Insno(CSOUND *csound, void *p, int32_t is_string)
     int32    insno;
 
     if (is_string) {
+      if (UNLIKELY(p == NULL))
+        return NOT_AN_INSTRUMENT;
       if (UNLIKELY((insno = named_instr_find(csound, (char*) p)) <= 0)) {
         csound->Message(csound, Str("WARNING: instr %s not found\n"), (char*) p);
         return NOT_AN_INSTRUMENT;
@@ -213,6 +215,8 @@ int32 csoundStringArg2Insno_p(CSOUND *csound, char *s)
 {
     int32    insno;
 
+    if (UNLIKELY(s == NULL))
+      return NOT_AN_INSTRUMENT;
     if (UNLIKELY(!(insno = named_instr_find(csound, s)))) {
       csound->ErrorMsg(csound, Str("instr %s not found"), s);
       return NOT_AN_INSTRUMENT;
@@ -229,6 +233,8 @@ int32 string_arg_to_opcno(CSOUND *csound, void *p, int32_t is_string, int32_t fo
 {
     int32    insno = 0;
 
+    if (UNLIKELY(is_string && p == NULL))
+      return NOT_AN_INSTRUMENT;
     if (!force_opcode) {        /* try instruments first, if enabled */
       if (is_string) {
         insno = named_instr_find(csound, (char*) p);
@@ -295,15 +301,18 @@ char *csoundStringArg2Name(CSOUND *csound, char *s, void *p, const char *baseNam
 {
     if (is_string) {
       /* opcode string argument */
+      if (p == NULL)
+        p = (char *)"";
       if (s == NULL)
         s = csound->Malloc(csound, strlen((char*) p) + 1);
       strcpy(s, (char*) p);
     }
     else if (IsStringCode(*((cs_float*) p))) {
       /* p-field string, unquote and copy */
-      char  *s2 = csoundGetArgString(csound, *((cs_float*)p));
+      const char *s2 = csoundGetArgString(csound, *((cs_float*)p));
       int32_t   i = 0;
-      //printf("strarg2name: %g %s\n", *((cs_float*)p), s2);
+      if (s2 == NULL)
+        s2 = "";
       if (s == NULL)
         s = csound->Malloc(csound, strlen(s2) + 1);
       if (*s2 == '"')

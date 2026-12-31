@@ -198,6 +198,8 @@ extern "C" {
   int32_t csoundLoadAndInitModule(CSOUND *, const char *);
   void    csoundNotifyFileOpened(CSOUND *, const char *, int32_t, int32_t, int32_t);
   char *csoundGetArgString(CSOUND *, cs_float);
+  int32_t instance_string_count(const INSDS *);
+  int32_t reserve_instance_strings(CSOUND *, INSDS *, int32_t, size_t);
   void    linevent_open(CSOUND *);
   void    linevent_close(CSOUND *);
   void    sf_open_in(CSOUND *);

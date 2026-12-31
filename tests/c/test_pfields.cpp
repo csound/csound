@@ -124,15 +124,18 @@ TEST_F (PfieldTests, testAlwaysOn)
   ASSERT_TRUE (result == 0);
 }
 
-static void checkStrgetDuringReinit(CSOUND *csound, bool realtime)
+static void checkStrgetDuringReinit(CSOUND *csound, bool realtime,
+                                     bool afterStart)
 {
   csoundCreateMessageBuffer(csound, 0);
   ASSERT_EQ(csoundSetOption(csound, "-n -d -m0"), 0);
+  if (realtime || afterStart)
+    ASSERT_EQ(csoundSetOption(csound, "--daemon"), 0);
   if (realtime) {
 #if !CSOUND_SPINLOCK_AVAILABLE || (!defined(MSVC) && !defined(HAVE_ATOMIC_BUILTIN))
     GTEST_SKIP() << "Realtime mode requires native spinlocks and atomics";
 #endif
-    ASSERT_EQ(csoundSetOption(csound, "--realtime --daemon"), 0);
+    ASSERT_EQ(csoundSetOption(csound, "--realtime"), 0);
   }
   ASSERT_EQ(csoundCompileOrc(csound, R"(
     sr = 1000
@@ -153,8 +156,13 @@ static void checkStrgetDuringReinit(CSOUND *csound, bool realtime)
     done:
     endin
   )", 0), 0);
-  csoundEventString(csound, "i 1 0 .1 \"first\" \"after init\"", 0);
+  const char *event = "i 1 0 .1 \"first\" \"after init\"";
+  if (!afterStart)
+    csoundEventString(csound, event, 0);
   ASSERT_EQ(csoundStart(csound), 0);
+  // A line event sent after start loses its queue storage before reinit.
+  if (afterStart)
+    csoundEventString(csound, event, 0);
 
   // Drain the worker queue after note init and again after reinit.
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -176,10 +184,20 @@ static void checkStrgetDuringReinit(CSOUND *csound, bool realtime)
 
 TEST_F(PfieldTests, StrgetReadsSecondStringDuringReinit)
 {
-  checkStrgetDuringReinit(csound, false);
+  checkStrgetDuringReinit(csound, false, false);
 }
 
 TEST_F(PfieldTests, StrgetReadsSecondStringDuringRealtimeReinit)
 {
-  checkStrgetDuringReinit(csound, true);
+  checkStrgetDuringReinit(csound, true, false);
+}
+
+TEST_F(PfieldTests, StrgetAfterStartDuringReinit)
+{
+  checkStrgetDuringReinit(csound, false, true);
+}
+
+TEST_F(PfieldTests, StrgetAfterStartDuringRealtimeReinit)
+{
+  checkStrgetDuringReinit(csound, true, true);
 }

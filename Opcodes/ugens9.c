@@ -49,6 +49,8 @@ static int32_t cvset_(CSOUND *csound, CONVOLVE *p, int32_t stringname)
   }
   else cvfilnam = ((STRINGDAT *)p->ifilno)->data;
 
+  if (UNLIKELY(cvfilnam == NULL))
+    return csound->InitError(csound, "%s\n", Str("convolve: missing file name"));
   if ((mfp = p->mfp) == NULL || strcmp(mfp->filename, cvfilnam) != 0) {
     /* if file not already readin */
     if (UNLIKELY((mfp = csound->LoadMemoryFile(csound, cvfilnam,
@@ -443,6 +445,8 @@ static int32_t pconvset_(CSOUND *csound, PCONVOLVE *p, int32_t stringname)
     sfname = allocatedName =
       csound->StringArg2Name(csound, NULL, p->ifilno, "soundin.", 0);
 
+  if (UNLIKELY(sfname == NULL))
+    return csound->InitError(csound, "%s\n", Str("pconvolve: missing file name"));
   if (UNLIKELY(channel < 1 && channel != ALLCHNLS)) {
     if (allocatedName != NULL)
       csound->Free(csound, allocatedName);

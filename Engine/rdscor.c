@@ -26,22 +26,19 @@
 
 char* csoundGetArgString(CSOUND *csound, cs_float p)
 {
-    int32 n;
-    char *ss;
-    INSDS* ip = opcode_execution_instrument(csound);
-    while (ip->opcod_iobufs != NULL) {
+    INSDS *ip = opcode_execution_instrument(csound);
+    while (ip != NULL && ip->opcod_iobufs != NULL)
       ip = ((OPCOD_IOBUFS*)ip->opcod_iobufs)->parent_ip;
-    }
-    ss = ip->strarg;  /* look at this instr's strarg */
-    if (ss == NULL)   /* none: no string behind the code */
+    if (ip == NULL || ip->strarg == NULL)
       return NULL;
-
-    n = csound_decode_sstrcod(p);
-    while (n-- > 0) {
-      ss += strlen(ss)+1;
-    }
-    //printf(" *** -> %s\n", ss);
-    return ss;
+    /* A tie may have replaced the list with a shorter one. */
+    int32_t index = csound_decode_sstrcod(p);
+    if (index < 0 || index >= instance_string_count(ip))
+      return NULL;
+    char *text = ip->strarg;
+    while (index-- > 0)
+      text += strlen(text) + 1;
+    return text;
 }
 
 char* get_string_arg_from_evt(CSOUND *csound, cs_float p, EVTBLK *evt)
@@ -231,6 +228,8 @@ int32_t rdscor(CSOUND *csound, EVTBLK *e) /* read next score-line from scorefile
                             csound->scstr->body[0] != '\0';
   size_t capacity = prepare_pfields(csound, e, has_score);
   e->pinstance = NULL;
+  e->strarg = NULL;
+  e->scnt = 0;
   if (!has_score) {
     e->opcod = 'f';             /*     return an 'f 0 3600'    */
     e->p[1] = FL(0.0);
@@ -316,7 +315,11 @@ int32_t rdscor(CSOUND *csound, EVTBLK *e) /* read next score-line from scorefile
       }
       e->pcnt = (int32_t) (pp - e->p);                   /* count the pfields */
       if (csound->sstrlen) {        /* if string arg present, save it */
-        e->strarg = csound->sstrbuf; csound->sstrbuf = NULL;
+        /* Like p[], the score reader's buffer can be reused once the
+           queue or the note has copied it. Other callers take ownership. */
+        e->strarg = csound->sstrbuf;
+        if (e != &csound->evt)
+          csound->sstrbuf = NULL;
         e->scnt = csound->scnt;
         csound->sstrlen = 0;
       }

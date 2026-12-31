@@ -819,7 +819,10 @@ static int32_t ktriginstr_(CSOUND *csound, TRIGINSTR *p, int32_t stringname)
       evt.p[1] = (cs_float) instr_num(csound, ref);
     }
     else if (IsStringCode(*p->args[0])) {
-      unquote(name, csoundGetArgString(csound, *p->args[0]), 512);
+      char *text = csoundGetArgString(csound, *p->args[0]);
+      if (UNLIKELY(text == NULL))
+        return NOTOK;
+      unquote(name, text, 512);
       evt.p[1] = csound->StringArg2Insno(csound,name, 1);
       evt.strarg = NULL;
       /* evt.strarg = name; */
