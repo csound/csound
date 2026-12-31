@@ -3,6 +3,9 @@
 
 #include "csoundCore.h"
 #include "prototyp.h"
+#if defined(MSVC)
+#include <intrin.h>
+#endif
 
 /* A turnoff can change the end while a block is rendering. Take one
    snapshot per note. On targets without a native atomic double, the
@@ -66,7 +69,7 @@ static inline void rendered_note_set(CSOUND *csound, int32_t thread, INSDS *ip)
 {
   INSDS *volatile *slot = &csound->renderedNotes[thread * RENDERED_NOTE_STRIDE];
 #if defined(MSVC)
-  _InterlockedExchangePointer((void *volatile *) slot, ip);
+  ATOMIC_SET_SIZE(*slot, ip);
 #elif defined(HAVE_ATOMIC_BUILTIN)
   __atomic_store_n(slot, ip, __ATOMIC_SEQ_CST);
 #else
@@ -78,8 +81,7 @@ static inline INSDS *rendered_note_get(CSOUND *csound, int32_t thread)
 {
   INSDS *volatile *slot = &csound->renderedNotes[thread * RENDERED_NOTE_STRIDE];
 #if defined(MSVC)
-  return (INSDS *) _InterlockedCompareExchangePointer((void *volatile *) slot,
-                                                      NULL, NULL);
+  return (INSDS *) ATOMIC_GET_SIZE(*slot);
 #elif defined(HAVE_ATOMIC_BUILTIN)
   return __atomic_load_n(slot, __ATOMIC_SEQ_CST);
 #else
@@ -100,16 +102,26 @@ static inline void rendered_notes_destroy(CSOUND *csound)
   csound->renderedNotes = NULL;
 }
 
+/* C++ under MSVC does not take an int32_t for a long. */
+static inline int32_t note_init_done(INSDS *ip)
+{
+#if defined(MSVC)
+  return _InterlockedExchangeAdd((volatile long *) &ip->init_done, 0);
+#else
+  return PERF_ATOMIC_GET(ip->init_done);
+#endif
+}
+
 /* Whether a note is ready to be rendered. Call note_render_end() after it. */
 static inline int32_t note_render_begin(CSOUND *csound, INSDS *ip,
                                         int32_t thread)
 {
-  if (PERF_ATOMIC_GET(ip->init_done) == 0)
+  if (note_init_done(ip) == 0)
     return 0;
   if (csound->renderedNotes == NULL)
     return 1;
   rendered_note_set(csound, thread, ip);
-  if (PERF_ATOMIC_GET(ip->init_done) != 0)
+  if (note_init_done(ip) != 0)
     return 1;
   rendered_note_set(csound, thread, NULL);
   return 0;
