@@ -373,6 +373,63 @@ int32_t complete_udo_declaration(CSOUND *csound, OENTRY *opc, bool newStyle,
                          typeTable, NULL);
 }
 
+/* Finds the entry a definition or declaration with this signature replaces or
+   completes, NULL if none. A definition may complete a forward declaration of
+   any array rank. Two declarations or two definitions cannot overload by rank
+   alone: returns 0 for those. */
+static int32_t find_udo_entry(CSOUND *csound, char *opname, const char *outtypes,
+                              const char *intypes, int32_t flags, OENTRY **found)
+{
+    OENTRIES *entries = find_opcode2(csound, opname);
+    int32_t allowed = 1;
+    *found = resolve_opcode_exact(csound, entries, outtypes, intypes);
+    if (*found == NULL && (strchr(intypes, '[') || strchr(outtypes, '['))) {
+      const char *in = strcmp(intypes, "0") ? intypes : "";
+      const char *out = strcmp(outtypes, "0") ? outtypes : "";
+      for (int32_t i = 0; i < entries->count; i++) {
+        OENTRY *entry = entries->entries[i];
+        if (same_overload_args(in, LOAD_LINK(entry->intypes)) &&
+            same_overload_args(out, LOAD_LINK(entry->outypes))) {
+          if ((ATOMIC_GET(entry->flags) & UNDEFINED) &&
+              entry->useropinfo != NULL &&
+              !(flags & UNDEFINED))
+            *found = entry;
+          else allowed = 0;
+          break;
+        }
+      }
+    }
+    csound->Free(csound, entries);
+    return allowed;
+}
+
+typedef struct {
+    const OENTRY *entry;
+    OPCODINFO *info;
+    int32_t flags, isRedefinition;
+    int32_t outdated;      /* another parse changed what the lookup finds */
+} UDO_REGISTRATION;
+
+/* Called under the registry mutex. Other parses register too, so what this one
+   found before it built the entry may not hold any more. */
+static int32_t register_definition(CSOUND *csound, void *data)
+{
+    UDO_REGISTRATION *definition = data;
+    const OPCODINFO *info = definition->info;
+    OENTRY *current;
+    if (!find_udo_entry(csound, info->name, info->outtypes, info->intypes,
+                        definition->flags, &current) ||
+        (current != NULL &&
+         (!definition->isRedefinition ||
+          ((ATOMIC_GET(current->flags) & UNDEFINED) &&
+           current->useropinfo != NULL)))) {
+      definition->outdated = 1;
+      return CSOUND_ERROR;
+    }
+    return register_udo_entry(csound, definition->entry,
+                              definition->isRedefinition, definition->info);
+}
+
 /** Adds a UDO definition as an T_OPCODE or T_OPCODE0 type to the symbol table
  * used at parse time.  An OENTRY is also added at this time so that at
  * verification time the opcode can be looked up to get its signature.
@@ -390,30 +447,10 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
       return -1;
     }
 
-    /* A definition may complete a forward declaration of any array rank.
-       Two declarations or two definitions cannot overload by rank alone. */
-    OENTRIES *entries = find_opcode2(csound, opname);
-    opc = resolve_opcode_exact(csound, entries, outtypes, intypes);
-    if (opc == NULL && (strchr(intypes, '[') || strchr(outtypes, '['))) {
-      const char *in = strcmp(intypes, "0") ? intypes : "";
-      const char *out = strcmp(outtypes, "0") ? outtypes : "";
-      for (int32_t i = 0; i < entries->count; i++) {
-        OENTRY *entry = entries->entries[i];
-        if (same_overload_args(in, LOAD_LINK(entry->intypes)) &&
-            same_overload_args(out, LOAD_LINK(entry->outypes))) {
-          if ((ATOMIC_GET(entry->flags) & UNDEFINED) &&
-              entry->useropinfo != NULL &&
-              !(flags & UNDEFINED)) {
-            opc = entry;
-            break;
-          }
-          synterr(csound, Str("cannot overload %s by array rank alone\n"), opname);
-          csound->Free(csound, entries);
-          return -1;
-        }
-      }
+    if (!find_udo_entry(csound, opname, outtypes, intypes, flags, &opc)) {
+      synterr(csound, Str("cannot overload %s by array rank alone\n"), opname);
+      return -1;
     }
-    csound->Free(csound, entries);
 
     /* check if opcode is already defined */
     if (UNLIKELY(opc != NULL)) {
@@ -489,8 +526,9 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
     tmpEntry.outypes = parsedEntry.outypes;
     tmpEntry.flags |= flags;
 
-    if (UNLIKELY(register_udo_entry(csound, &tmpEntry, isRedefinition, inm)
-                 != CSOUND_SUCCESS)) {
+    UDO_REGISTRATION definition = {&tmpEntry, inm, flags, isRedefinition, 0};
+    if (UNLIKELY(with_opcode_registry_lock(csound, register_definition,
+                                           &definition) != CSOUND_SUCCESS)) {
       /* The entry may already be linked if publishing its OpcodeDef failed. */
       if (inm->oentry != NULL)
         return -3;
@@ -503,7 +541,9 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
       free_udo_arg_pool(csound, inm->in_arg_pool);
       free_udo_arg_pool(csound, inm->out_arg_pool);
       csound->Free(csound, inm);
-      return -3;
+      return !definition.outdated ? -3 :
+        add_udo_definition(csound, newStyle, opname, outtypes, intypes, flags,
+                           typeTable, pending);
     }
     return 0;
 }

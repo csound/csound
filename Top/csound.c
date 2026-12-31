@@ -1936,11 +1936,11 @@ static int32_t register_opcode_entries(CSOUND *csound, void *data) {
   return result;
 }
 
+/* Called under the registry mutex. */
 int32_t register_udo_entry(CSOUND *csound, const OENTRY *entry, int32_t prepend,
                            OPCODINFO *info) {
   OPCODE_REGISTRATION registration = {entry, 1, prepend, info};
-  return with_opcode_registry_lock(csound, register_opcode_entries,
-                                   &registration);
+  return register_opcode_entries(csound, &registration);
 }
 
  int32_t csoundAppendOpcode(CSOUND *csound,

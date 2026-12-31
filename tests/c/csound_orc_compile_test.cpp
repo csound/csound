@@ -6324,6 +6324,37 @@ TEST_F(UdoRedefinitionTests, OnlyOneOfTwoParsesCompletesADeclaration)
     EXPECT_STREQ(grid, declaration->intypes);
 }
 
+/* Either parse can be first, but the other must see what it registered. The
+   threads start up to a few microseconds apart, to meet at the registration. */
+TEST_F(UdoRedefinitionTests, ParsesAtOnceCannotOverloadByArrayRankAlone)
+{
+    int32_t accepted[3] = {};
+    for (int i = 0; i < 1000; i++) {
+        const std::string keyword = i % 4 < 2 ? "opcode " : "declare ";
+        const std::string body = i % 4 < 2 ? "  xout 1\nendop\n" : "";
+        const std::string name = keyword + "RaceRank" + std::to_string(i);
+        const std::string texts[] = {name + "(x:i[]):i\n" + body,
+                                     name + "(x:i[][]):i\n" + body};
+        TREE *trees[2] = {};
+        std::atomic<int> ready{0};
+        auto parse = [&](int index) {
+            ready++;
+            while (ready < 2) {}
+            if (index == i % 2)
+                for (std::atomic<int> spin{0}; spin < i / 4 % 50 * 20; spin++) {}
+            trees[index] = csoundParseOrc(csound, texts[index].c_str());
+        };
+        std::thread other(parse, 1);
+        parse(0);
+        other.join();
+        accepted[(trees[0] != nullptr) + (trees[1] != nullptr)]++;
+        for (TREE *tree : trees)
+            if (tree != nullptr) csoundDeleteTree(csound, tree);
+    }
+    EXPECT_EQ(1000, accepted[1]) << accepted[0] << " pairs rejected, "
+                                 << accepted[2] << " pairs accepted";
+}
+
 /* An annotated call checks the signature while a definition of another rank
    completes the declaration. ThreadSanitizer reports a plain read there. */
 TEST_F(UdoRedefinitionTests, AnnotatedCallDuringARankChangingCompletion)
