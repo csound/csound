@@ -566,17 +566,19 @@ void instance_init_request_turnoff(CSOUND *csound, INSDS *ip)
   async_instance_unlock(csound);
 }
 
-#ifdef PARCS
-/* For a performance error. With -j, a turnoff on another thread may have ended
-   the note while this one rendered it: that may have caused the error. */
-static void instance_perf_request_turnoff(CSOUND *csound, INSDS *ip)
+/* For a note that another thread may have ended meanwhile: ending it again would
+   count it twice. A paused note is not on, but still in the chain. If another
+   thread puts the note in its release, this waits until it has: that one holds
+   the list lock for as long. */
+static void request_turnoff_unless_ended(CSOUND *csound, INSDS *ip)
 {
+  instance_list_lock(csound);
   async_instance_lock(csound);
-  if (instance_is_on(ip))
+  if (instance_is_on(ip) || ip->prvact != NULL)
     request_turnoff_locked(csound, ip);
   async_instance_unlock(csound);
+  instance_list_unlock(csound);
 }
-#endif
 
 void instance_process_pending_turnoffs(CSOUND *csound)
 {
@@ -2030,6 +2032,7 @@ uintptr_t event_insert_thread(void *p) {
         case ALLOC_DATA_REINIT_PASS: {
           INSDS *ip = data.ip;
           int32_t error = NOTOK;
+          INSTANCE_INIT_RESULT initResult;
           csoundSpinLock(&csound->alloc_spinlock);
           /* A rewind of the score turns notes off, and passes over one in
              reinit, which is not active: one queued before the rewind, or
@@ -2043,7 +2046,7 @@ uintptr_t event_insert_thread(void *p) {
           }
           if (error == 0)
             ATOMIC_SET8(ip->actflg, 1);
-          (void)instance_init_finish(csound, ip);
+          initResult = instance_init_finish(csound, ip);
           if (error == 0) {
 #ifdef PARCS
             if (csound->oparms->numThreads > 1 &&
@@ -2062,7 +2065,13 @@ uintptr_t event_insert_thread(void *p) {
             /* a note turned off meanwhile still sounds if it has a release */
             instance_publish_ready(csound, ip);
           }
-          if (error != 0)
+          /* If the reinit failed the note is not on, so no other thread ends it,
+             unless a turnoff was waiting for the reinit. */
+          if (error == CSOUND_MEMORY || initResult == INSTANCE_INIT_TURNOFF) {
+            if (error != 0)
+              request_turnoff_unless_ended(csound, ip);
+          }
+          else if (error != 0)
             instance_init_request_turnoff(csound, ip);
           csoundSpinUnLock(&csound->alloc_spinlock);
           break;
@@ -2103,7 +2112,7 @@ uintptr_t event_insert_thread(void *p) {
 #endif
           }
           if (error != 0)
-            instance_init_request_turnoff(csound, ip);
+            request_turnoff_unless_ended(csound, ip);
           csoundSpinUnLock(&csound->alloc_spinlock);
           break;
         }
@@ -2801,7 +2810,7 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
   }
   if (UNLIKELY(csound->inerrcnt || ip->p3.value == FL(0.0))) {
     if (csound->oparms->realtime)
-      instance_init_request_turnoff(csound, ip);
+      request_turnoff_unless_ended(csound, ip);
     else
       xturnoff_now(csound, ip);
     return csound->inerrcnt;
@@ -2831,7 +2840,7 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
                            "out of memory\n"), insno);
       ip->strarg = NULL;
       if (csound->oparms->realtime)
-        instance_init_request_turnoff(csound, ip);
+        request_turnoff_unless_ended(csound, ip);
       else
         xturnoff_now(csound, ip);
       return CSOUND_MEMORY;
@@ -3130,7 +3139,7 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
 
   if (UNLIKELY(csound->inerrcnt)) {
     if (csound->oparms->realtime)
-      instance_init_request_turnoff(csound, ip);
+      request_turnoff_unless_ended(csound, ip);
     else
       xturnoff_now(csound, ip);
     return csound->inerrcnt;
@@ -3145,7 +3154,7 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
                        Str("cannot publish active chain snapshot for instr %d: "
                            "out of memory\n"), insno);
       if (csound->oparms->realtime)
-        instance_init_request_turnoff(csound, ip);
+        request_turnoff_unless_ended(csound, ip);
       else
         xturnoff_now(csound, ip);
       return CSOUND_MEMORY;
@@ -4031,7 +4040,7 @@ int32_t csoundPerfError(CSOUND *csound, OPDS *h, const char *s, ...)
 #ifdef PARCS
   if (csound->multiThreadedThreadInfo != NULL) {
     /* Keep the active and turnoff lists out of worker callbacks. */
-    instance_perf_request_turnoff(csound, ip);
+    request_turnoff_unless_ended(csound, ip);
     PERF_ATOMIC_SET(csound->parcs_perf_error, 1);
   } else
 #endif
