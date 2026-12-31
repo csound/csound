@@ -55,8 +55,6 @@ static int32_t index_is_krate(CSOUND* csound, TREE* indices,
 
 char *csound_orcget_text ( void *scanner );
 uint64_t csound_orcget_locn(void *);
-int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
-                           char *outtypes, char *intypes, int32_t flags);
 
 const char* SYNTHESIZED_ARG = "_synthesized";
 
@@ -4218,8 +4216,6 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
     return NULL;
   TREE* newRight;
   TREE* transformed;
-  TREE* top;
-  char *udo_name = NULL;
   CONS_CELL* activeLoopStack = NULL;
 
   CONS_CELL* parentLabelList = typeTable->labelList;
@@ -4256,22 +4252,18 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
       typeTable->localPool = typeTable->instr0LocalPool;
 
       break;
-    case UDO_TOKEN:
+    case UDO_TOKEN: {
+      TREE *top = current->left;
+      char *udo_name = top->value->lexeme;
+      bool newStyle = top->left->type != UDO_ANS_TOKEN;
+      OENTRY *pending = NULL;
       if (csoundGetDebug(csound) & DEBUG_SEMANTICS)
 	csound->Message(csound, "UDO found\n");
       typeTable->localPool = csoundParserCreateVarPool(csound);
       current->markup = typeTable->localPool;
-      top = current->left;
-      if (top->left != NULL && top->left->type == UDO_ANS_TOKEN) {
+      if (!newStyle) {
         top->left->markup = csoundParserStrdup(csound, top->left->value->lexeme);
         top->right->markup = csoundParserStrdup(csound, top->right->value->lexeme);
-        if (add_udo_definition(csound, false, top->value->lexeme,
-                               top->left->value->lexeme,
-                               top->right->value->lexeme, 0) != 0) {
-          anchor = NULL;
-          goto cleanup;
-        }
-        udo_name = top->value->lexeme;
       } else {
         if(UNLIKELY(csoundGetDebug(csound) & DEBUG_SEMANTICS))
 	 csound->Message(csound, "New-style UDO found\n");
@@ -4300,12 +4292,11 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
         }
         top->left->markup = csoundParserStrdup(csound, outArgString);
         top->right->markup = csoundParserStrdup(csound, inArgString);
-        if (add_udo_definition(csound, true, current->left->value->lexeme,
-                               outArgString, inArgString, 0) != 0) {
-          anchor = NULL;
-          goto cleanup;
-        }
-        udo_name = current->left->value->lexeme;
+      }
+      if (add_udo_definition(csound, newStyle, udo_name, top->left->markup,
+                             top->right->markup, 0, &pending) != 0) {
+        anchor = NULL;
+        goto cleanup;
       }
       current->markup = typeTable->localPool;
       typeTable->udoHasXout = 0;
@@ -4313,7 +4304,7 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
       if (current->right != NULL) {
 
         typeTable->udoOutTypes = top->left->markup;
-        if (top->left->type != UDO_ANS_TOKEN) typeTable->udoName = udo_name;
+        if (newStyle) typeTable->udoName = udo_name;
         newRight = verify_tree(csound, current->right, typeTable);
         typeTable->udoOutTypes = NULL;
         typeTable->udoName = NULL;
@@ -4327,7 +4318,7 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
         newRight = NULL;
       }
 
-      if (top->left != NULL && top->left->type == UDO_ANS_TOKEN) {
+      if (!newStyle) {
         if(!verify_xin_xout(csound, current, typeTable)) {
           synterr(csound, Str("%s UDO\n"), udo_name);
           anchor = NULL;
@@ -4337,7 +4328,7 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
 
       /* A new-style UDO's outputs are given only by xout: without one, the
          caller's variables keep what they held. */
-      if (top->left->type != UDO_ANS_TOKEN && strcmp(top->left->markup, "0") &&
+      if (newStyle && strcmp(top->left->markup, "0") &&
           !typeTable->udoHasXout) {
         char* outputs = csoundFormatTypeList(csound, top->left->markup);
         synterr(csound, Str("UDO %s has outputs %s and no xout, line %d\n"),
@@ -4348,9 +4339,17 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
         goto cleanup;
       }
 
+      /* Keep the declaration intact until the body and xin/xout pass. */
+      if (pending && (csound->synterrcnt ||
+                      complete_udo_declaration(csound, pending, newStyle,
+                                               top->left->markup,
+                                               top->right->markup, 0) != 0)) {
+        anchor = NULL;
+        goto cleanup;
+      }
       typeTable->localPool = typeTable->instr0LocalPool;
-
       break;
+    }
 
     case T_DECLARE: {
       char* outArgStringDecl = get_out_types_from_tree(csound,
@@ -4363,7 +4362,7 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
         goto cleanup;
       }
       if (add_udo_definition(csound, false, current->value->lexeme,
-                             outArgStringDecl, inArgStringDecl, UNDEFINED) != 0) {
+                             outArgStringDecl, inArgStringDecl, UNDEFINED, NULL) != 0) {
         anchor = NULL;
         goto cleanup;
       }
