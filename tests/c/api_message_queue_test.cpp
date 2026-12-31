@@ -1011,7 +1011,189 @@ TEST(PublicationTests, NoteThatEndedBeforeItsErrorEndsOnce)
     EXPECT_EQ(tp->active, 0);
     csoundDestroy(csound);
 }
+
+TEST(PublicationTests, PausedNoteEndsWithItsError)
+{
+    CSOUND *csound = csoundCreate(nullptr, nullptr);
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -m0 -d -j2");
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        ksmps = 64
+        instr 1
+          kValues[] init 5
+          kIndex init 0
+          kIndex += 1
+          if kIndex == 3 then
+            pause this, 1
+          endif
+          kValue = kValues[kIndex]
+        endin
+    )", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    csoundEventString(csound, "i1 0 -1", 0);
+    for (int i = 0; i < 50; ++i)
+        csoundPerformKsmps(csound);
+    EXPECT_EQ(csound->engineState.instrtxtp[1]->active, 0);
+    int errors = 0;
+    for (; csoundGetMessageCnt(csound) > 0; csoundPopFirstMessage(csound))
+        errors += strstr(csoundGetFirstMessage(csound), "PERF ERROR") != nullptr;
+    EXPECT_EQ(errors, 1);
+    csoundDestroy(csound);
+}
 #endif
+
+// Both parses find the reference to the opcode, and one of them removes it.
+TEST(PublicationTests, TwoParsesTakeTheNameOfAnOpcode)
+{
+    std::string opcodes = "ksmps = 48\n", globals;
+    for (int i = 0; i < 400; ++i) {
+        const std::string name = "taken" + std::to_string(i);
+        opcodes += "opcode " + name + ", 0, i\n iIn xin\nendop\n";
+        globals += name + "@global:i = 1\n";
+    }
+    for (int round = 0; round < 8; ++round) {
+        CSOUND *csound = csoundCreate(nullptr, nullptr);
+        ASSERT_NE(csound, nullptr);
+        csoundCreateMessageBuffer(csound, 0);
+        csoundSetOption(csound, "-n -m0 -d");
+        ASSERT_EQ(csoundCompileOrc(csound, opcodes.c_str(), 0), CSOUND_SUCCESS);
+        ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+        std::atomic<int> ready{0};
+        TREE *trees[2] = {nullptr, nullptr};
+        std::vector<std::thread> parsers;
+        for (TREE *&tree : trees)
+            parsers.emplace_back([&] {
+                ++ready;
+                while (ready < 2) {}
+                tree = csoundParseOrc(csound, globals.c_str());
+            });
+        for (std::thread &parser : parsers) parser.join();
+        for (TREE *tree : trees) {
+            EXPECT_NE(tree, nullptr);
+            if (tree != nullptr) csoundDeleteTree(csound, tree);
+        }
+        csoundDestroy(csound);
+    }
+}
+
+// Each parse is done before the other compile merges its global.
+TEST(PublicationTests, OpcodeReferenceDoesNotTakeTheMemoryOfAnotherGlobal)
+{
+    CSOUND *csound = csoundCreate(nullptr, nullptr);
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -m0 -d");
+    ASSERT_EQ(csoundCompileOrc(csound, "ksmps = 48\n", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    TREE *value = csoundParseOrc(csound, "both@global:i = 5\n"
+        "instr 1\n chnset both, \"both\"\nendin\n");
+    TREE *reference = csoundParseOrc(csound,
+        "both@global:OpcodeDef = opcoderef(\"abs\")\n");
+    ASSERT_NE(value, nullptr);
+    ASSERT_NE(reference, nullptr);
+    EXPECT_EQ(csoundCompileTree(csound, value, 0), CSOUND_SUCCESS);
+    EXPECT_NE(csoundCompileTree(csound, reference, 0), CSOUND_SUCCESS);
+    csoundDeleteTree(csound, value);
+    csoundDeleteTree(csound, reference);
+    csoundEventString(csound, "i1 0 0.01", 0);
+    for (int i = 0; i < 4; ++i)
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    EXPECT_EQ(csoundGetControlChannel(csound, "both", nullptr), 5);
+    csoundDestroy(csound);
+}
+
+// Its caller reads an array for init only, until a redefinition is merged that
+// performs. One that was only parsed, or did not compile, changes nothing.
+TEST(PublicationTests, AbandonedUdoLeavesTheRateOfTheOneInService)
+{
+    const std::string performing = "opcode Show, 0, S\n SText xin\n"
+        " kCount init 0\n kCount += strlenk(SText)\n"
+        " chnset kCount, \"count\"\nendop\n";
+    const char *reader = "instr 2\n STexts[] init 2\n STexts[1] = \"text\"\n"
+        " kIndex = 1\n Show STexts[kIndex]\nendin\n";
+    for (int kind = 0; kind < 3; ++kind) {
+        SCOPED_TRACE(kind);
+        CSOUND *csound = csoundCreate(nullptr, nullptr);
+        ASSERT_NE(csound, nullptr);
+        csoundCreateMessageBuffer(csound, 0);
+        csoundSetOption(csound, "-n -m0 -d");
+        ASSERT_EQ(csoundCompileOrc(csound, "ksmps = 48\nopcode Show, 0, S\n"
+            " SText xin\n chnset strlen(SText), \"length\"\nendop\n", 0),
+            CSOUND_SUCCESS);
+        ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+        if (kind == 1) {
+            TREE *tree = csoundParseOrc(csound, performing.c_str());
+            ASSERT_NE(tree, nullptr);
+            csoundDeleteTree(csound, tree);
+        }
+        else if (kind == 2) {
+            ASSERT_NE(csoundCompileOrc(csound, (performing +
+                "instr 3\n a1 nosuch 1\nendin\n").c_str(), 0), CSOUND_SUCCESS);
+        }
+        EXPECT_NE(csoundCompileOrc(csound, reader, 0), CSOUND_SUCCESS);
+        ASSERT_EQ(csoundCompileOrc(csound, "instr 1\n STexts[] init 2\n"
+            " STexts[1] = \"text\"\n Show STexts[1]\nendin\n", 0),
+            CSOUND_SUCCESS);
+        csoundEventString(csound, "i1 0 0.01", 0);
+        for (int i = 0; i < 20; ++i)
+            ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        EXPECT_EQ(csoundGetControlChannel(csound, "length", nullptr), 4);
+        ASSERT_EQ(csoundCompileOrc(csound, performing.c_str(), 0),
+                  CSOUND_SUCCESS);
+        csoundEventString(csound, "i1 0 0.01", 0);
+        for (int i = 0; i < 20; ++i)
+            ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        EXPECT_GT(csoundGetControlChannel(csound, "count", nullptr), 4);
+        EXPECT_EQ(csoundCompileOrc(csound, reader, 0), CSOUND_SUCCESS);
+        csoundDestroy(csound);
+    }
+}
+
+TEST(PublicationTests, PlayedInstanceKeepsItsDefinition)
+{
+    for (const char *mode : {"-n", "-n --realtime", "-n -j2"}) {
+        SCOPED_TRACE(mode);
+        CSOUND *csound = csoundCreate(nullptr, nullptr);
+        ASSERT_NE(csound, nullptr);
+        csoundCreateMessageBuffer(csound, 0);
+        csoundSetOption(csound, (std::string(mode) + " -m0 -d").c_str());
+        const std::string played = "instr Played\n"
+            " chnset chnget:k(\"blocks\") + 1, \"blocks\"\nendin\n";
+        ASSERT_EQ(csoundCompileOrc(csound, ("ksmps = 48\n" + played +
+            "instr 9\n iNote:Instr = play(Played, -1)\nendin\n"
+            "instr 10\n remove \"Played\"\nendin\n").c_str(), 0),
+            CSOUND_SUCCESS);
+        ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+        const int number = csound->StringArg2Insno(csound, (void *) "Played", 1);
+        csoundEventString(csound, "i9 0 -1", 0);
+        for (int i = 0; i < 2000 &&
+             csoundGetControlChannel(csound, "blocks", nullptr) == 0; ++i) {
+            ASSERT_EQ(csoundPerformKsmps(csound), 0);
+            csoundSleep(1);
+        }
+        ASSERT_GT(csoundGetControlChannel(csound, "blocks", nullptr), 0);
+        // it cannot be deleted either
+        const INSTRTXT *old = csound->engineState.instrtxtp[number];
+        csoundEventString(csound, "i10 0 0.01", 0);
+        for (int i = 0; i < 50; ++i) {
+            ASSERT_EQ(csoundPerformKsmps(csound), 0);
+            csoundSleep(1);
+        }
+        EXPECT_EQ(csound->engineState.instrtxtp[number], old);
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_EQ(csoundCompileOrc(csound, played.c_str(), 0),
+                      CSOUND_SUCCESS);
+            for (int k = 0; k < 50; ++k)
+                ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        }
+        int retired = 0;
+        for (int i = 0; i < csound->dead_instr_no; ++i)
+            retired += csound->dead_instr_pool[i] == old;
+        EXPECT_EQ(retired, 1);
+        csoundDestroy(csound);
+    }
+}
 
 TEST(PublicationTests, EventsFindNamesBesideCompiles)
 {
