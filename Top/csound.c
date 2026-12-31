@@ -1148,6 +1148,7 @@ static CS_NORETURN void jump_to_landing(CSOUND *csound, int32_t n);
 
 static CS_NORETURN void api_call_jump(API_CALL *call, int32_t n)
 {
+  line_event_unlock_on_jump(call->csound);
   api_call_unwind(call);
   if (call->forwardJumpDepth >= 0) {
     CSOUND *csound = call->csound;
@@ -1186,6 +1187,7 @@ void csoundLongJmp(CSOUND *csound, int32_t retval) {
   CSOUND_WASI_COMPILE_JUMP *compile = csoundWasiCompileJumpContext(csound);
   if (compile != NULL && compile->enabled) {
     opcode_execution_restore(compile->execution);
+    line_event_unlock_on_jump(csound);
     longjmp(compile->target, retval == 0 ? 1 : retval);
   }
   /* A worker cannot unwind the control caller's stack or safely recover a
@@ -1235,6 +1237,7 @@ static void jump_to_landing(CSOUND *csound, int32_t n) {
 
   if (call != NULL)
     api_call_jump(call, n);
+  line_event_unlock_on_jump(csound);
   opcode_execution_unwind(csound);
   longjmp(csound->exitjmp, n);
 }
@@ -1244,6 +1247,7 @@ void jump_on(CSOUND *csound, int32_t n) {
   compile_tables_unwind(csound, call, NULL);
   if (call != NULL)
     api_call_jump(call, n);
+  line_event_unlock_on_jump(csound);
   opcode_execution_unwind(csound);
   longjmp(csound->exitjmp, n);
 }
