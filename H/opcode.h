@@ -24,6 +24,7 @@
 
 #include "csoundCore.h"
 #include "aops.h"
+#include "engine_clock.h"
 
 typedef struct _opinfo {
   OPDS h;
@@ -132,11 +133,7 @@ void live_tables_unwind(CSOUND *csound);
 /* The entry of a compiled opcode. A merge can give one that a note runs the
    entry with a performance pass (restore_perf_getters). */
 static inline OENTRY *text_entry(const TEXT *text) {
-#ifdef HAVE_ATOMIC_BUILTIN
-  return __atomic_load_n(&text->oentry, __ATOMIC_ACQUIRE);
-#else
-  return text->oentry;
-#endif
+  return (OENTRY *) LOAD_LINK(text->oentry);
 }
 
 /* A UDO's entry can be in use by other compiles when a merge settles its
