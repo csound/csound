@@ -326,6 +326,56 @@ TEST_F(AsyncMergeTests, CallersPassARedefinedUdoTheCurrentString)
     }
 }
 
+// A nested read needs both the UDO taking its value and the enclosing
+// statement to run at performance time. They may change in separate merges.
+TEST_F(AsyncMergeTests, GettersFollowTheirOwnConsumersAcrossMerges)
+{
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        struct Book title:S
+        struct Shelf book:Book
+        shelves@global:Shelf[] init 1
+        gSwords[] init 2
+        opcode CopyName(Sname:S):S
+          xout Sname
+        endop
+        opcode ShowName(Sname:S):void
+          iLen = strlen(Sname)
+        endop
+        opcode OtherName(Sname:S):void
+          iLen = strlen(Sname)
+        endop
+        instr 5, 6
+          ShowName CopyName(shelves[0].book.title)
+          OtherName CopyName(gSwords[0])
+          OtherName gSwords[1]
+          iLen = strlen(CopyName(gSwords[0]))
+          kChoose init 0
+          ShowName (kChoose == 1 ? CopyName(gSwords[0]) : CopyName(gSwords[1]))
+          ShowName (p4 == 1 ? CopyName(gSwords[0]) : CopyName(gSwords[1]))
+        endin
+    )", 0), CSOUND_SUCCESS);
+    const auto initReads = [&] {
+        int count = 0;
+        for (auto *op = csound->engineState.instrtxtp[5]->nxtop; op; op = op->nxtop) {
+            const char *name = op->t.oentry->opname;
+            if (!strcmp(name, "##member_get_init") || !strcmp(name, "##array_get_init"))
+                ++count;
+        }
+        return count;
+    };
+    ASSERT_EQ(initReads(), 9);
+    const auto merge = [&](const char *source) {
+        ASSERT_EQ(csoundCompileOrc(csound, source, 1), CSOUND_SUCCESS);
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    };
+    merge("opcode OtherName(Sname:S):void\n kLen = strlenk(Sname)\nendop\n");
+    EXPECT_EQ(initReads(), 8);
+    merge("opcode CopyName(Sname:S):S\n kLen = strlenk(Sname)\n xout Sname\nendop\n");
+    EXPECT_EQ(initReads(), 7); // both branches still feed an init-only statement
+    merge("opcode ShowName(Sname:S):void\n kLen = strlenk(Sname)\nendop\n");
+    EXPECT_EQ(initReads(), 1); // strlen still runs only at init
+}
+
 // The notes of the old definition count as the new one's until they end.
 TEST_F(AsyncMergeTests, RedefinitionKeepsTheCountsOfItsNotes)
 {

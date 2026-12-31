@@ -209,7 +209,7 @@ int32_t delete_instr(CSOUND *csound, DELETEIN *p)
         csound->Free(csound, t);
         t = s;
       }
-      csound->Free(csound, ip);
+      free_instr_template(csound, ip);
       return OK;
     }
   return NOTOK;
@@ -276,7 +276,7 @@ int32_t delete_instrdef_opcode(CSOUND *csound, DELETE_INSTRDEF *p)
         csound->Free(csound, t);
         t = s;
       }
-      csound->Free(csound, ip);
+      free_instr_template(csound, ip);
       return OK;
     }
   return NOTOK;

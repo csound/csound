@@ -375,96 +375,157 @@ static void raise_udo_callers(CSOUND *csound) {
   } while (raised);
 }
 
-static int32_t takes_input(const TEXT *text, const char *name) {
-  for (int32_t i = 0; text->inlist != NULL && i < text->inlist->count; i++) {
-    if (strcmp(text->inlist->arg[i], name) == 0)
-      return 1;
-  }
-  return 0;
-}
+/* A getter can start performing when both its immediate consumer and the
+   enclosing statement perform. Only UDO rates and other init getters can
+   change after compilation. Keep their guards on the owning definition. */
+typedef struct getter_use {
+  TEXT *getter;
+  OENTRY *perform;
+  const OENTRY *consumer, *statement; /* UDO calls whose rate can change */
+  const TEXT *nested;                /* next getter in a chain of reads */
+} GETTER_USE;
 
-/* The temporaries of an expression lead to the statement that it is in. */
-static int32_t statement_performs(const OPTXT *op) {
-  const TEXT *text = &op->t;
-  if (text->outlist != NULL && text->outlist->count > 0 &&
-      text->outlist->arg[0][0] == '#') {
-    int32_t used = 0;
-    for (const OPTXT *user = op->nxtop; user != NULL; user = user->nxtop) {
-      if (takes_input(&user->t, text->outlist->arg[0])) {
-        if (statement_performs(user))
-          return 1;
-        used = 1;
-      }
-    }
-    if (used)
-      return 0;
-  }
-  return !opcode_is_init_only_value_consumer(text->oentry, NULL);
-}
-
-static int32_t performance_reads(const OPTXT *getter) {
-  const char *value = getter->t.outlist->arg[0];
-  for (const OPTXT *op = getter->nxtop; op != NULL; op = op->nxtop) {
-    if (takes_input(&op->t, value) &&
-        !opcode_is_init_only_value_consumer(op->t.oentry, NULL) &&
-        statement_performs(op))
-      return 1;
-  }
-  return 0;
-}
-
-/* Resolve each overload at most once per merge, even if thousands of
-   instruments need to follow the same UDO redefinition. */
+/* The compiler follows only generated temporaries. A user variable can
+   have separate init and performance assignments. */
 typedef struct {
-  OENTRY *member, *string, *complexValue;
-} PERF_GETTERS;
+  TEXT *text;
+  CONS_CELL *users;
+  size_t visited;
+} GETTER_EXPR;
 
-/* A getter that nothing needed after init when it was compiled reads in
-   performance too once a UDO that takes its value has a performance pass. Both
-   entries have the same init pass and data. */
-static void restore_perf_getters(CSOUND *csound, INSTRTXT *instrument,
-                                 PERF_GETTERS *getters) {
-  int32_t restored, pending;
-  do {
-    restored = pending = 0;
-    for (OPTXT *op = instrument->nxtop; op != NULL; op = op->nxtop) {
-      TEXT *text = &op->t;
-      const char *name = text->oentry != NULL ? text->oentry->opname : NULL;
-      OENTRY *follows = NULL;
-      if (name == NULL || text->outlist == NULL || text->outlist->count != 1)
-        continue;
-      if (strcmp(name, "##member_get_init") == 0) {
-        if (getters->member == NULL)
-          getters->member = find_opcode(csound, "##member_get");
-        follows = getters->member;
-      }
-      else if (strcmp(name, "##array_get_init") == 0) {
-        /* finish_templates has already bound the result variable. */
-        const ARG *out = text->outArgs;
-        const CS_VARIABLE *value =
-          out != NULL && out->type == ARG_LOCAL ? out->argPtr : NULL;
-        if (value != NULL && value->varType == &CS_VAR_TYPE_S) {
-          if (getters->string == NULL)
-            getters->string = find_opcode_exact(csound, "##array_get", "S", "S[]m");
-          follows = getters->string;
-        }
-        else if (value != NULL && value->varType == &CS_VAR_TYPE_COMPLEX) {
-          if (getters->complexValue == NULL)
-            getters->complexValue = find_opcode_exact(csound, "##array_get",
-                                                       ":Complex;", ":Complex;[]m");
-          follows = getters->complexValue;
-        }
-      }
-      if (follows == NULL) continue;
-      if (!performance_reads(op)) {
-        pending = 1;
-        continue;
-      }
-      PUBLISH(text->oentry, follows);
-      restored = 1;
+static int32_t is_init_getter(const TEXT *text) {
+  const char *name = text->oentry != NULL ? text->oentry->opname : NULL;
+  return name != NULL && text->outlist != NULL && text->outlist->count == 1 &&
+    (!strcmp(name, "##member_get_init") || !strcmp(name, "##array_get_init"));
+}
+
+static void record_getter_use(CSOUND *csound, COMPILED_INSTR *def,
+                              size_t *capacity, GETTER_USE use,
+                              GETTER_EXPR *expr, size_t visit) {
+  /* Branches can meet again at the same statement. */
+  if (expr->visited == visit) return;
+  expr->visited = visit;
+  if (expr->users != NULL) {
+    for (CONS_CELL *user = expr->users; user != NULL; user = user->next)
+      record_getter_use(csound, def, capacity, use, user->value, visit);
+    return;
+  }
+  const TEXT *text = expr->text;
+  if (udo_called_definition(text->oentry) != NULL) {
+    if (text->oentry != use.consumer)
+      use.statement = text->oentry;
+  } else if (opcode_is_init_only_value_consumer(text->oentry, NULL))
+    return;
+
+  if (def->getterCount == *capacity) {
+    *capacity = *capacity == 0 ? 4 : *capacity * 2;
+    def->getterUses = csound->ReAlloc(csound, def->getterUses,
+                                      *capacity * sizeof(GETTER_USE));
+  }
+  def->getterUses[def->getterCount++] = use;
+}
+
+static OENTRY *getter_performance_entry(CSOUND *csound, INSTRTXT *instrument,
+                                        const TEXT *getter) {
+  if (!strcmp(getter->oentry->opname, "##member_get_init"))
+    return find_opcode(csound, "##member_get");
+
+  const CS_VARIABLE *value = csoundFindVariableWithName(
+      csound, instrument->varPool, getter->outlist->arg[0]);
+  if (value != NULL && value->varType == &CS_VAR_TYPE_S)
+    return find_opcode_exact(csound, "##array_get", "S", "S[]m");
+  if (value != NULL && value->varType == &CS_VAR_TYPE_COMPLEX)
+    return find_opcode_exact(csound, "##array_get", ":Complex;", ":Complex;[]m");
+  return NULL;
+}
+
+/* Link each temporary to its consumers once, while the template is private.
+   Keep only the phase checks needed at merge. */
+static void prepare_getter_uses(CSOUND *csound, INSTRTXT *instrument) {
+  COMPILED_INSTR *def = (COMPILED_INSTR *)instrument;
+  size_t count = 0, inputs = 0, capacity = 0, visit = 0;
+  OPTXT *first = instrument->nxtop;
+  while (first != NULL && !is_init_getter(&first->t))
+    first = first->nxtop;
+  if (first == NULL) return;
+
+  for (OPTXT *op = first; op != NULL; op = op->nxtop) {
+    count++;
+    if (op->t.inlist != NULL) inputs += op->t.inlist->count;
+  }
+  if (inputs == 0) return;
+  GETTER_EXPR *expr = csound->Calloc(csound, count * sizeof(*expr));
+  size_t n = 0;
+  for (OPTXT *op = first; op != NULL; op = op->nxtop)
+    expr[n++].text = &op->t;
+
+  /* Both branches of a ternary write the same temporary. Walking backwards
+     gives each writer exactly the uses that follow it, even for self-copies.
+     The lists share tails, so allocate their cells together. */
+  CS_HASH_TABLE *users = cs_hash_table_create(csound);
+  CONS_CELL *links = csound->Malloc(csound, inputs * sizeof(*links));
+  CONS_CELL *link = links;
+  while (n > 0) {
+    GETTER_EXPR *node = &expr[--n];
+    TEXT *text = node->text;
+    if (text->outlist != NULL && text->outlist->count > 0 &&
+        text->outlist->arg[0][0] == '#')
+      node->users = cs_hash_table_get(csound, users, text->outlist->arg[0]);
+    for (int32_t i = 0; text->inlist != NULL && i < text->inlist->count; i++) {
+      char *name = text->inlist->arg[i];
+      if (name == NULL || name[0] != '#') continue;
+      link->next = cs_hash_table_get(csound, users, name);
+      if (link->next != NULL && link->next->value == node) continue;
+      link->value = node;
+      cs_hash_table_put(csound, users, name, link++);
     }
-    /* A restored member getter can itself consume an earlier getter. */
-  } while (restored && pending);
+  }
+  cs_hash_table_free(csound, users);
+
+  for (size_t i = 0; i < count; i++) {
+    TEXT *getter = expr[i].text;
+    if (!is_init_getter(getter)) continue;
+    OENTRY *perform = NULL;
+    for (CONS_CELL *u = expr[i].users; u != NULL; u = u->next) {
+      GETTER_EXPR *user = u->value;
+      TEXT *text = user->text;
+      GETTER_USE use = {0};
+      if (udo_called_definition(text->oentry) != NULL)
+        use.consumer = text->oentry;
+      else if (is_init_getter(text))
+        use.nested = text;
+      else if (opcode_is_init_only_value_consumer(text->oentry, NULL))
+        continue;
+      if (perform == NULL) {
+        perform = getter_performance_entry(csound, instrument, getter);
+        if (perform == NULL) break;
+      }
+      use.getter = getter;
+      use.perform = perform;
+      record_getter_use(csound, def, &capacity, use, user, ++visit);
+    }
+  }
+  csound->Free(csound, links);
+  csound->Free(csound, expr);
+}
+
+/* Users always follow their inputs. Walking backwards lets a promoted
+   member getter promote its own inputs in the same pass. */
+static void restore_perf_getters(INSTRTXT *instrument) {
+  COMPILED_INSTR *def = (COMPILED_INSTR *)instrument;
+  for (size_t i = def->getterCount; i > 0; i--) {
+    GETTER_USE *use = &def->getterUses[i - 1];
+    if (use->getter != NULL) {
+      if ((use->consumer && !entry_perf(use->consumer)) ||
+          (use->statement && !entry_perf(use->statement)) ||
+          (use->nested && !entry_perf(use->nested->oentry)))
+        continue;
+      PUBLISH(use->getter->oentry, use->perform);
+      use->getter = NULL;
+    }
+    /* Promotion is permanent. Drop completed uses from the end. */
+    if (i == def->getterCount) def->getterCount--;
+  }
 }
 
 /* Puts a compilation's UDOs into service. Until then nothing that the engine
@@ -1676,6 +1737,13 @@ static void free_arg_list(CSOUND *csound, ARG *current) {
   }
 }
 
+/* The template's private tail also belongs to discarded compiles and
+   definitions explicitly removed with the remove opcode. */
+void free_instr_template(CSOUND *csound, INSTRTXT *ip) {
+  csound->Free(csound, ((COMPILED_INSTR *)ip)->getterUses);
+  csound->Free(csound, ip);
+}
+
 void free_instrtxt(CSOUND *csound, INSTRTXT *instrtxt) {
   INSTRTXT *ip = instrtxt;
   INSDS *active = ip->instance;
@@ -1717,7 +1785,7 @@ void free_instrtxt(CSOUND *csound, INSTRTXT *instrtxt) {
     }
     csoundFreeVarPool(csound, ip->varPool);
   }
-  csound->Free(csound, ip);
+  free_instr_template(csound, ip);
   if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
     csound->Message(csound, Str("-- deleted instr from deadpool\n"));
 }
@@ -2489,18 +2557,13 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
                                        engineState->instxtanchor.nxtinstxt);
   end = current_state->maxinsno;
   end = end < current_state->maxopcno ? current_state->maxopcno : end;
-  PERF_GETTERS getters = {0};
   if (raised) {
     raise_udo_callers(csound);
-    for (i = 0; i <= end; i++) {
-      if (current_state->instrtxtp[i] != NULL)
-        restore_perf_getters(csound, current_state->instrtxtp[i], &getters);
-    }
   } else {
     /* a UDO may have got a performance pass since these were parsed */
     for (current = engineState->instxtanchor.nxtinstxt; current != NULL;
          current = current->nxtinstxt)
-      restore_perf_getters(csound, current, &getters);
+      restore_perf_getters(current);
   }
   /* now we need to patch up instr order */
   {
@@ -2519,6 +2582,8 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
         continue;
       if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
         csound->Message(csound, "instr %d:%p\n", i, current);
+      /* The same definition can have several instrument numbers. */
+      if (raised) restore_perf_getters(current);
       current->nxtinstxt = NULL;
       prev->nxtinstxt = current;
       prev = current;
@@ -2611,7 +2676,7 @@ static void discard_instr_chain(CSOUND *csound, INSTRTXT *instrument) {
     if (instrument->varPool != NULL)
       discard_compile_var_pool(csound, instrument->varPool);
     csound->Free(csound, instrument->insname);
-    csound->Free(csound, instrument);
+    free_instr_template(csound, instrument);
     instrument = next;
   }
 }
@@ -3214,6 +3279,9 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
                     *orc_error_count());
     goto invalid;
   }
+
+  for (ip = engineState->instxtanchor.nxtinstxt; ip != NULL; ip = ip->nxtinstxt)
+    prepare_getter_uses(csound, ip);
 
   if (engineState != &csound->engineState) {
     /* any compilation other than the first one */

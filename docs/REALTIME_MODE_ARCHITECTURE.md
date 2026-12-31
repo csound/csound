@@ -263,10 +263,15 @@ redefinitions before publishing any part of the compile.
 
 Redefining a UDO can give it performance code that it lacked when its callers
 were compiled. A merge then marks those callers, and `csound->udoPerfChanges`
-tells a reused note to link its performance chain again. A getter that read an
-element of a string array for the call at init only follows it in performance
-from then on. A note that is playing keeps the chain it has until it ends, also
-when an event continues it.
+tells a reused note to link its performance chain again. A note that is
+playing keeps its current chain until it ends, even across a tie.
+
+An array or member read used only at init may now be needed in performance.
+After specializing getters, the compiler records their consumers, enclosing
+statements and replacement entries on the instrument definition. The merge
+checks those entries after publishing the new UDO rates. It walks the uses
+backwards so a member read can enable its own inputs in the same pass.
+Instrument aliases share these records, which retire with the definition.
 
 The init worker takes `init_pass_threadlock` before `alloc_spinlock` where
 both are needed. It releases the allocation lock around user init code,
