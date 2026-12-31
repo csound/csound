@@ -83,8 +83,8 @@ static inline void *opcode_registry_mutex(CSOUND *csound) {
    between. In plain mode it is the one a performance holds for each block, so
    a compile that asks for it waits long: only a few times in each, please.
    An allocation may fail under it. The jump then gives back each hold taken
-   since the call or the init pass that it lands in began, and leaves those of
-   the callers. */
+   since the call, the init pass or the score read that it lands in began, of
+   any instance, and leaves those of the callers. */
 typedef struct tables_hold {
   CSOUND *csound;
   void *mutex;

@@ -1,4 +1,5 @@
 #include "csoundCore.h"
+#include "opcode.h"
 #include "gtest/gtest.h"
 #include <algorithm>
 #include <atomic>
@@ -2702,5 +2703,68 @@ TEST(HostLineEvents, AFailedLineDoesNotPassAnotherInstancesCall)
     ASSERT_EQ(CSOUND_SUCCESS,
               csoundSpinTryLock(&first.csound->line_event_spinlock));
     csoundSpinUnLock(&first.csound->line_event_spinlock);
+}
+
+/* A callback made while the first instance holds its registry mutex enters
+   the second one, whose callback parses for the first. */
+struct HeldLockState {
+    CSOUND *first, *second;
+    int32_t (*enter)(CSOUND *second);
+    int step = 0;
+    bool kept = false;     /* the lock, when the callback has returned */
+};
+HeldLockState *heldLock;
+
+void enterUnderLock(CSOUND *csound, int32_t, const char *format, va_list args)
+{
+    char text[1024];
+    vsnprintf(text, sizeof text, format, args);
+    HeldLockState &state = *heldLock;
+    if (csound == state.first && state.step == 0 &&
+        strstr(text, "conflicting redefinition") != nullptr) {
+        state.step = 1;
+        const TABLES_HOLD *const held = compile_tables_current();
+        EXPECT_NE(nullptr, held) << "the message is no longer said under it";
+        state.enter(state.second);
+        state.kept = compile_tables_current() == held;
+    }
+    else if (csound == state.second && state.step == 1) {
+        state.step = 2;
+        parseUnfinishedIfdef(state.first);
+    }
+}
+
+TEST(HostLineEvents, AnErrorInAnotherInstancesCallKeepsTheLocksAroundIt)
+{
+    int32_t (*const calls[])(CSOUND *) = {
+        [](CSOUND *csound) {
+            csoundEventString(csound, "nonsense\n", 0);
+            return 0;
+        },
+        compileUnfinishedIfdef};
+    for (auto enter : calls) {
+        DeadlockWatchdog watchdog;
+        FreshInstance first, second;
+        ASSERT_EQ(CSOUND_SUCCESS,
+                  csoundCompileOrc(first.csound, "struct Held a:i\n", 0));
+        HeldLockState state{first.csound, second.csound, enter};
+        heldLock = &state;
+        for (CSOUND *csound : {first.csound, second.csound})
+            csoundSetMessageCallback(csound, enterUnderLock);
+        EXPECT_NE(CSOUND_SUCCESS,
+                  csoundCompileOrc(first.csound, "struct Held a:i, b:i\n", 0));
+        for (CSOUND *csound : {first.csound, second.csound})
+            csoundSetMessageCallback(csound, nullptr);
+        EXPECT_EQ(2, state.step);
+        EXPECT_TRUE(state.kept) << "the lock was given back too early";
+        EXPECT_EQ(nullptr, compile_tables_current());
+        int32_t later = -99;
+        std::thread other([&] {
+            later = csoundCompileOrc(first.csound, "instr 9\nendin\n", 0);
+        });
+        other.join();
+        EXPECT_EQ(CSOUND_SUCCESS, later);
+        heldLock = nullptr;
+    }
 }
 } // namespace

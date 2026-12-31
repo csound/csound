@@ -129,9 +129,12 @@ CSOUND *jump_leaves(CSOUND *csound) {
   owner = innermost_frame_of();
   if (owner == NULL || owner == csound)
     return csound;
-  /* what csound took since that frame began */
+  /* What csound took since that frame began. The jump gives back the holds on
+     the tables, but knows only its own instance's when it goes to exitjmp. */
   live_tables_unwind(csound);
-  compile_tables_unwind(csound, api_call_current(), init_landing_current());
+  if (!score_read_runs() && api_call_current() == NULL &&
+      init_landing_current() == NULL)
+    compile_tables_unwind(csound, NULL, NULL);
   line_event_unlock_if_owned(csound);
   return owner;
 }

@@ -607,7 +607,9 @@ void compile_tables_unwind(CSOUND *csound, const void *call,
                            const void *landing) {
   /* a WASI worker's compile takes its jumps itself */
   const void *compile = compile_jump_of(csound);
-  while (tables_hold != NULL && tables_hold->csound == csound &&
+  /* a call or a landing tells its holds apart, whichever instance's they are */
+  const int32_t any = call != NULL || landing != NULL;
+  while (tables_hold != NULL && (any || tables_hold->csound == csound) &&
          (call == NULL || tables_hold->call == call) &&
          (landing == NULL || tables_hold->landing == landing) &&
          (compile == NULL || tables_hold->compile == compile))
