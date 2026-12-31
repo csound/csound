@@ -963,6 +963,56 @@ TEST(PublicationTests, NotesInReinitAreReleasedByAnotherThread)
 }
 #endif
 
+// A muted MIDI channel has the instrument number -1.
+TEST(PublicationTests, InstrumentsOutsideTheTableHaveNoName)
+{
+    CSOUND *csound = csoundCreate(nullptr, nullptr);
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -m0 -d");
+    ASSERT_EQ(csoundCompileOrc(csound, "instr named\nendin\n", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    char name[16];
+    instr_copy_name(csound, 1, name, sizeof(name));
+    EXPECT_STREQ(name, "named");
+    for (const int number : {-1, 1 << 24}) {
+        name[0] = 'x';
+        instr_copy_name(csound, number, name, sizeof(name));
+        EXPECT_STREQ(name, "");
+        instr_set_muted(csound, number, 1);
+    }
+    csoundDestroy(csound);
+}
+
+#ifdef PARCS
+// One thread turns a note off while another one renders it and reports an error.
+TEST(PublicationTests, NoteThatEndedBeforeItsErrorEndsOnce)
+{
+    CSOUND *csound = csoundCreate(nullptr, nullptr);
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -m0 -d -j2");
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        ksmps = 48
+        instr 1
+          k1 oscil 1, 1
+        endin
+    )", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    csoundEventString(csound, "i1 0 -1", 0);
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    const INSTRTXT *tp = csound->engineState.instrtxtp[1];
+    ASSERT_EQ(tp->active, 1);
+    INSDS *note = tp->instance;
+    xturnoff_now(csound, note);
+    ASSERT_EQ(tp->active, 0);
+    csoundPerfError(csound, note->nxtp, "late");
+    csoundPerformKsmps(csound);
+    EXPECT_EQ(tp->active, 0);
+    csoundDestroy(csound);
+}
+#endif
+
 TEST(PublicationTests, EventsFindNamesBesideCompiles)
 {
     CSOUND *csound = csoundCreate(nullptr, nullptr);
