@@ -260,6 +260,7 @@ extern "C" {
     struct opcodinfo *prv;
     struct opcodinfo *latest; /* the newest in service with this signature */
     volatile long parse; /* the one that defined it */
+    struct opcodinfo *newer; /* reverse traversal under the registry mutex */
   } OPCODINFO;
 
 

@@ -359,10 +359,15 @@ static int32_t body_calls_perf_udo(const INSTRTXT *body) {
 /* A redefinition can give an init-only UDO a performance pass. The bodies in
    service that call it, directly or through others, need one then as well. */
 static void raise_udo_callers(CSOUND *csound) {
-  int32_t raised;
+  /* A chain may be declared in either order. Alternate directions so a
+     callee-first chain need not wait one full scan per level. */
+  OPCODINFO *start = csound->opcodeInfo;
+  int32_t raised, forward = 0;
   do {
     raised = 0;
-    for (OPCODINFO *info = csound->opcodeInfo; info != NULL; info = info->prv) {
+    for (OPCODINFO *info = start; info != NULL;
+         info = forward ? info->newer : info->prv) {
+      start = info;
       OPCODINFO *latest = info->latest; /* the body that calls of it run */
       if (latest->ip == NULL || entry_perf(info->oentry) != NULL)
         continue;
@@ -372,6 +377,7 @@ static void raise_udo_callers(CSOUND *csound) {
         raised = 1;
       }
     }
+    forward = !forward;
   } while (raised);
 }
 
@@ -520,7 +526,12 @@ static void restore_perf_getters(INSTRTXT *instrument) {
           (use->statement && !entry_perf(use->statement)) ||
           (use->nested && !entry_perf(use->nested->oentry)))
         continue;
+#if defined(HAVE_ATOMIC_BUILTIN) && !defined(MSVC)
+      /* See the release fence in enginestate_merge(). */
+      __atomic_store_n(&use->getter->oentry, use->perform, __ATOMIC_RELAXED);
+#else
       PUBLISH(use->getter->oentry, use->perform);
+#endif
       use->getter = NULL;
     }
     /* Promotion is permanent. Drop completed uses from the end. */
@@ -2558,9 +2569,13 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   raised |= csound_publish_latest_udos(csound,
                                        engineState->instxtanchor.nxtinstxt);
   end = current_state->maxinsno;
-  if (raised) {
-    raise_udo_callers(csound);
-  } else {
+  if (raised) raise_udo_callers(csound);
+#if defined(HAVE_ATOMIC_BUILTIN) && !defined(MSVC)
+  /* All replacement entries and UDO rates are ready. One release fence
+     before the pointer stores pairs with each acquire in text_entry(). */
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+  if (!raised) {
     /* a UDO may have got a performance pass since these were parsed */
     for (current = engineState->instxtanchor.nxtinstxt; current != NULL;
          current = current->nxtinstxt)

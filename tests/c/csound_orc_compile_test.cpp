@@ -1093,8 +1093,10 @@ TEST_F(OrcCompileTests, UdoRateChainsIgnoreDeclarationOrder)
         csoundReset(csound);
         const int count = 64;
         std::string source;
-        for (int i = 0; i < count; ++i)
+        for (int index = 0; index < count; ++index) {
+            int i = callerFirst ? index : count - 1 - index;
             source += "declare RateChain" + std::to_string(i) + "(input:i):(i)\n";
+        }
         for (int index = 0; index < count; ++index) {
             int i = callerFirst ? index : count - 1 - index;
             source += "opcode RateChain" + std::to_string(i) + "(input:i):i\n";
@@ -1110,11 +1112,21 @@ TEST_F(OrcCompileTests, UdoRateChainsIgnoreDeclarationOrder)
             source += "endop\n";
         }
         ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, source.c_str()));
+        std::vector<OENTRY *> entries;
         for (int i = 0; i < count; ++i) {
             auto name = "RateChain" + std::to_string(i);
             OENTRY *entry = find_opcode_new(csound, name.c_str(), "i", "i");
             ASSERT_NE(nullptr, entry) << name;
             EXPECT_EQ(performance, entry->perf != nullptr) << name;
+            entries.push_back(entry);
+        }
+        if (!performance) {
+            // A later merge must reach the same callers, including the old leaf entry.
+            const std::string edit = "opcode RateChain" + std::to_string(count - 1) +
+                "(input:i):i\nprintks \"\", 1\nxout input\nendop\n";
+            ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, edit.c_str()));
+            for (auto *entry : entries)
+                EXPECT_NE(nullptr, entry->perf) << entry->opname;
         }
     }
 }

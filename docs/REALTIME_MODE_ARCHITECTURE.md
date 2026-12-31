@@ -270,7 +270,10 @@ records those calls so the merge can check them against intervening UDO
 redefinitions before publishing any part of the compile.
 
 Redefining a UDO can give it performance code that it lacked when its callers
-were compiled. A merge then marks those callers, and `csound->udoPerfChanges`
+were compiled. The merge scans UDO registrations in alternating directions
+until no more callers gain a performance pass. This lets a change travel up
+a chain whether callers or callees were declared first. The registry mutex
+protects the link to the next newer registration. `csound->udoPerfChanges`
 tells a reused note to link its performance chain again. A note that is
 playing keeps its current chain until it ends, even across a tie.
 
@@ -280,6 +283,10 @@ statements and replacement entries on the instrument definition. The merge
 checks those entries after publishing the new UDO rates. It walks the uses
 backwards so a member read can enable its own inputs in the same pass.
 Instrument aliases share these records, which retire with the definition.
+With GNU atomic builtins the merge uses one release fence before storing
+the replacement pointers. Each acquire in `text_entry()` that sees a new
+pointer also sees the work that prepared its entry. Readers can observe
+individual replacements while the merge is in progress.
 
 The init worker takes `init_pass_threadlock` before `alloc_spinlock` where
 both are needed. It releases the allocation lock around user init code,
