@@ -1115,22 +1115,29 @@ TEST(PublicationTests, NoteThatEndedBeforeItsErrorEndsOnce)
     csoundDestroy(csound);
 }
 
+static int32_t pauseAndFail(CSOUND *csound, void *data)
+{
+    OPDS *h = static_cast<OPDS *>(data);
+    ATOMIC_SET8(h->insdshead->actflg, 0);
+    return csound->PerfError(csound, h, "%s", "fails while paused");
+}
+
 TEST(PublicationTests, PausedNoteEndsWithItsError)
 {
     CSOUND *csound = csoundCreate(nullptr, nullptr);
     ASSERT_NE(csound, nullptr);
     csoundCreateMessageBuffer(csound, 0);
     csoundSetOption(csound, "-n -m0 -d -j2");
+    ASSERT_EQ(csoundAppendOpcode(csound, "test_pause_and_fail", sizeof(OPDS), 0,
+                                 "", "", nullptr, pauseAndFail, nullptr), 0);
     ASSERT_EQ(csoundCompileOrc(csound, R"(
         ksmps = 64
         instr 1
-          kValues[] init 5
           kIndex init 0
           kIndex += 1
           if kIndex == 3 then
-            pause this, 1
+            test_pause_and_fail
           endif
-          kValue = kValues[kIndex]
         endin
     )", 0), CSOUND_SUCCESS);
     ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
@@ -1205,8 +1212,8 @@ TEST(PublicationTests, NoteThatAnotherThreadRendersEndsBetweenBlocks)
         EXPECT_EQ(csound->actanchor.nxtact, note);
         EXPECT_EQ(tp->active, 1);
         EXPECT_EQ(tp->pending_release, 0);
-        EXPECT_FALSE(turnoff_selects(csound, note, 1, 0, 0));
-        EXPECT_TRUE(turnoff_selects(csound, other, 1, 0, 0));
+        EXPECT_FALSE(turnoff_selects(csound, note, 1, 1, 0, 0));
+        EXPECT_TRUE(turnoff_selects(csound, other, 1, 1, 0, 0));
         xturnoff_now(csound, note);
         EXPECT_EQ(tp->active, 1);
         rendered_note_set(csound, 0, nullptr);

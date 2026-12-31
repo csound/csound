@@ -48,6 +48,7 @@ typedef struct type_table {
     CS_VAR_POOL* foundInstrs; /* its own variables for other trees' provisional instrs */
     CONS_CELL* typedArrays; /* CS_VARIABLE* of the arrays in globalPool with a declared type */
     long parse; /* the number of this one */
+    const OENTRY* pendingUdo; /* the declaration that the UDO being verified completes */
 } TYPE_TABLE;
 
 /* Parser nodes can be detached or share children during rewriting. Track

@@ -40,8 +40,16 @@ extern "C" {
 #include "pstream.h"
 #include "csound_standard_types.h"
 #include "inst_ops.h"
+#include "interlocks.h"
 #include "opcode.h"
 #include "aops.h"
+#include "csound_orc.h"
+int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
+                           char *outtypes, char *intypes, int32_t flags,
+                           const TYPE_TABLE *typeTable, OENTRY **pending);
+int32_t complete_udo_declaration(CSOUND *csound, OENTRY *opc, bool newStyle,
+                                 char *outtypes, char *intypes,
+                                 const TYPE_TABLE *typeTable);
 }
 
 extern "C" size_t csound_tracked_block_count(CSOUND *csound);
@@ -6198,6 +6206,120 @@ TEST_F(UdoRedefinitionTests, ShorterBody)
 TEST_F(UdoRedefinitionTests, SameOpcodesOtherArguments)
 {
     redefineUnderNotes(ShortBody, FL(15.0), SwappedBody, FL(25.0));
+}
+
+TEST_F(UdoRedefinitionTests, FailedRankChangeKeepsForwardDeclaration)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "declare RetryRank(x:i[]):i\n"));
+    // Both forms omit xout. A body with the original rank can also fail
+    // inside xout, before the compiler checks the rest of the definition.
+    for (const char *body : {"opcode RetryRank(x:i[][]):i\nendop\n",
+                             "opcode RetryRank, i, i[][]\n  iGrid[][] xin\nendop\n",
+                             "opcode RetryRank(x:i[]):i\n  xout \"wrong type\"\nendop\n"}) {
+        SCOPED_TRACE(body);
+        ASSERT_NE(CSOUND_SUCCESS, csoundCompileOrc(csound, body));
+        OENTRY *entry = find_opcode_new(csound, "RetryRank", "i", "i[]");
+        ASSERT_NE(nullptr, entry);
+        EXPECT_TRUE(entry->flags & UNDEFINED);
+        EXPECT_STREQ("i[]", entry->intypes);
+        auto *info = static_cast<OPCODINFO *>(entry->useropinfo);
+        ASSERT_NE(nullptr, info);
+        EXPECT_STREQ("i[]", info->intypes);
+    }
+
+    ASSERT_NO_FATAL_FAILURE(start(R"(
+opcode RetryRank(x:i[]):i
+  xout x[0]
+endop
+)", R"(
+instr 1
+  values:i[] fillarray 42
+  chnset RetryRank(values), "out"
+endin
+)"));
+    ASSERT_NO_FATAL_FAILURE(event("i 1 0 0.001"));
+    EXPECT_EQ(FL(42.0), channel("out"));
+}
+
+TEST_F(UdoRedefinitionTests, ArrayRankAloneCannotRedefineAnOpcode)
+{
+    // Completing a declaration may change rank. Later replacements must
+    // match the definition, even when the declaration used another rank.
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "declare Extent(x:i[][]):i\n"));
+    ASSERT_NO_FATAL_FAILURE(start(R"(
+opcode Extent(x:i[]):i
+  xout lenarray(x, 1)
+endop
+)", R"(
+instr 1
+  matrix:i[][] init 2, 3
+  chnset Extent(matrix), "out"
+endin
+)"));
+    ASSERT_NO_FATAL_FAILURE(event("i 1 0 0.001"));
+    EXPECT_EQ(FL(2.0), channel("out"));
+
+    ASSERT_NE(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
+opcode Extent(x:i[][]):i
+  xout lenarray(x, 2)
+endop
+)"));
+    csoundSetControlChannel(csound, "out", FL(0.0));
+    ASSERT_NO_FATAL_FAILURE(event("i 1 0 0.001"));
+    EXPECT_EQ(FL(2.0), channel("out"));
+
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
+opcode Extent(x:i[]):i
+  xout lenarray(x, 2)
+endop
+)"));
+    ASSERT_NO_FATAL_FAILURE(event("i 1 0 0.001"));
+    EXPECT_EQ(FL(3.0), channel("out"));
+}
+
+/* Two threads can verify a body for the same declaration at once. The first one
+   done completes it; the other replaces that, if its rank agrees. */
+TEST_F(UdoRedefinitionTests, OnlyOneOfTwoParsesCompletesADeclaration)
+{
+    char out[] = "i", declared[] = "i[]", grid[] = "i[][]", name[] = "Shared";
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "declare Shared(x:i[]):i\n"));
+    OENTRY *declaration = find_opcode_new(csound, name, out, declared);
+    ASSERT_NE(nullptr, declaration);
+    auto *info = static_cast<OPCODINFO *>(declaration->useropinfo);
+    const std::string signature = declaration->intypes;
+    const char *before = declaration->intypes;
+
+    TYPE_TABLE parses[3] = {};
+    OENTRY *pending[3] = {};
+    for (int i = 0; i < 3; i++) {
+        parses[i].parse = ATOMIC_INCR(csound->parses);
+        ASSERT_EQ(0, add_udo_definition(csound, true, name, out, i < 2 ? grid : declared,
+                                        0, &parses[i], &pending[i]));
+        ASSERT_EQ(declaration, pending[i]);
+        // A recursive call is one of the parse, which has not claimed it yet.
+        EXPECT_FALSE(is_udo_of_parse(&parses[i], declaration));
+        parses[i].pendingUdo = pending[i];
+        EXPECT_TRUE(is_udo_of_parse(&parses[i], declaration));
+        EXPECT_TRUE(declaration->flags & UNDEFINED);
+    }
+
+    ASSERT_EQ(0, complete_udo_declaration(csound, declaration, true, out, grid, &parses[0]));
+    EXPECT_FALSE(declaration->flags & UNDEFINED);
+    EXPECT_STREQ(grid, declaration->intypes);
+    EXPECT_STREQ(grid, info->intypes);
+    EXPECT_EQ(parses[0].parse, info->parse);
+    EXPECT_EQ(signature, before);              // another thread may still read it
+
+    ASSERT_EQ(0, complete_udo_declaration(csound, declaration, true, out, grid, &parses[1]));
+    EXPECT_EQ(parses[0].parse, info->parse);
+    ASSERT_NE(info, csound->opcodeInfo);
+    EXPECT_EQ(parses[1].parse, csound->opcodeInfo->parse);
+    EXPECT_STREQ(grid, csound->opcodeInfo->intypes);
+
+    OPCODINFO *newest = csound->opcodeInfo;
+    EXPECT_NE(0, complete_udo_declaration(csound, declaration, true, out, declared, &parses[2]));
+    EXPECT_EQ(newest, csound->opcodeInfo);
+    EXPECT_STREQ(grid, declaration->intypes);
 }
 
 /* A reinit keeps the UDO instance, and so the body it was made from, whatever

@@ -364,15 +364,7 @@ static int32_t splice_before_instance(CSOUND *csound,
   }
   if(nxtp == NULL) return CSOUND_ERROR;
   if(nxtp == ip || prvp == ip) return CSOUND_SUCCESS;
-  if(ip->prvact != NULL) {
-    PUBLISH(ip->prvact->nxtact, ip->nxtact);
-    if (ip->nxtact != NULL)
-      ip->nxtact->prvact = ip->prvact;
-  }
-  PUBLISH(ip->nxtact, nxtp);
-  ip->prvact = prvp;
-  PUBLISH(prvp->nxtact, ip);
-  nxtp->prvact = ip;
+  link_active_after(csound, ip, prvp);
   return CSOUND_SUCCESS;
 }
 
@@ -389,16 +381,7 @@ static int32_t splice_after_instance(CSOUND *csound,
     nxtp = nxtp->nxtact;
   if(nxtp == NULL) return CSOUND_ERROR;
   if(nxtp == ip || nxtp->nxtact == ip) return CSOUND_SUCCESS;
-  if(ip->prvact != NULL) {
-    PUBLISH(ip->prvact->nxtact, ip->nxtact);
-    if (ip->nxtact != NULL)
-      ip->nxtact->prvact = ip->prvact;
-  }
-  PUBLISH(ip->nxtact, nxtp->nxtact);
-  if (ip->nxtact != NULL)
-    ip->nxtact->prvact = ip;
-  PUBLISH(nxtp->nxtact, ip);
-  ip->prvact = nxtp;
+  link_active_after(csound, ip, nxtp);
   return CSOUND_SUCCESS;
 }
 
@@ -458,9 +441,7 @@ int32_t play_instr(CSOUND *csound, LINEVENT2 *p) {
         while ((prvp = nxtp) &&
                (nxtp = prvp->nxtact) != NULL)
           ;
-        PUBLISH(ip->nxtact, nxtp);
-        ip->prvact = prvp;
-        PUBLISH(prvp->nxtact, ip);
+        link_active_after(csound, ip, prvp);
         instance_list_unlock(csound);
 #ifdef PARCS
         if (csound->oparms->numThreads > 1 &&

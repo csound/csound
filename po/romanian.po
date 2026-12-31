@@ -2996,22 +2996,13 @@ msgid "\t\t   overall amps:"
 msgstr "\t\t   amplitudini generale:"
 
 #: Engine/musmon.c:708
-#, fuzzy
-msgid ""
-"\n"
-"\t   overall samples out of range:"
-msgstr ""
-"\n"
-"\t   eșantioanele totale în afara intervalului:"
+msgid "\t   overall samples out of range:"
+msgstr "\t   eșantioanele totale în afara intervalului:"
 
 #: Engine/musmon.c:713
-#, fuzzy, c-format
-msgid ""
-"\n"
-"%d errors in performance\n"
-msgstr ""
-"\n"
-"Erori %d în performanță\n"
+#, c-format
+msgid "%d errors in performance\n"
+msgstr "Erori %d în performanță\n"
 
 #: Engine/musmon.c:722
 #, fuzzy

@@ -1,5 +1,6 @@
 <CsTest>
 description = "a global sliceview and its source are ordered across realtime threads"
+macos_smoke = true
 args = []
 [expect]
 exit = 0

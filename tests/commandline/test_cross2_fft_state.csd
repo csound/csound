@@ -1,5 +1,6 @@
 <CsTest>
 description = "cross2 rounded FFT size and overlap bounds"
+macos_smoke = true
 
 [expect]
 exit = 0

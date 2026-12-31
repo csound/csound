@@ -11,7 +11,6 @@ extern "C" {
 #include "csound_orc_compile.h"
 #include "csound_orc_semantics.h"
 OENTRY *resolve_opcode(CSOUND *, OENTRIES *, char *, char *);
-OENTRY *resolve_opcode_exact(CSOUND *, OENTRIES *, const char *, const char *);
 }
 
 class OpcodeSignatureTests : public ::testing::Test {
@@ -159,6 +158,31 @@ TEST_F(OpcodeSignatureTests, PreserveArrayRankAndInputRateRules) {
     EXPECT_EQ(0, check_in_args(csound, "k[]", "i[][]"));
     EXPECT_EQ(0, check_in_args(csound, "a", "a[]"));
     EXPECT_EQ(0, check_out_args(csound, "a[]", "a"));
+}
+
+TEST_F(OpcodeSignatureTests, ExactArrayCallsIgnoreRankWithoutSplitting) {
+    OENTRY generic = {}, typed = {};
+    char any[] = ".[]i", input[] = ":Voice;[]i", output[] = "k[]", anyOut[] = ".[]";
+    char actual[] = "[[:Voice;]i", result[] = "k[][]";
+    generic.intypes = any;
+    typed.intypes = input;
+    generic.outypes = anyOut;
+    typed.outypes = output;
+    OENTRIES *entries = static_cast<OENTRIES *>(
+        csound->Calloc(csound, sizeof(OENTRIES) + 2 * sizeof(OENTRY *)));
+    entries->count = 2;
+    entries->entries[0] = &generic;
+    entries->entries[1] = &typed;
+    {
+        SignatureMemory memory(csound);
+        EXPECT_EQ(&typed, resolve_opcode(csound, entries, result, actual));
+        EXPECT_EQ(output, resolve_opcode_get_outarg(csound, entries, actual));
+        EXPECT_EQ(0u, memory.allocations);
+        // A request for a specific registry entry still needs the full signature.
+        EXPECT_EQ(nullptr, resolve_opcode_exact(csound, entries, result, actual));
+        EXPECT_EQ(&typed, resolve_opcode_exact(csound, entries, output, input));
+    }
+    csound->Free(csound, entries);
 }
 
 TEST_F(OpcodeSignatureTests, FailedMatchesReleaseAllTokens) {

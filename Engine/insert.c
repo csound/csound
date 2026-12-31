@@ -63,12 +63,11 @@ typedef struct {
 } PAUSED_NOTE;
 #define NOTE_IS_RENDERED INT32_MIN
 
-static int32_t insert_new(CSOUND *csound, int32_t insno, EVTBLK *newevtp,
-                          PAUSED_NOTE *paused);
+static int32_t insert_note(CSOUND *csound, int32_t insno, EVTBLK *newevtp,
+                           int32_t order, PAUSED_NOTE *paused);
 static int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn,
                            MEVENT *mep);
 static int32_t insert(CSOUND *csound, int32_t insno, EVTBLK *newevtp);
-static void maxalloc_turnoff(CSOUND *csound, int32_t insno);
 static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
                           int32_t link);
 
@@ -209,12 +208,14 @@ static int32_t instance_has_perf_refs(const CSOUND *csound, const INSDS *ip)
 /* The allocation, reuse and live lists share the instance lock. Whoever links
    or unlinks an active note takes it as well: a note's opcode can turn off
    another while the init thread, or one of -j's, changes the links beside it.
-   Following them needs no lock. The live links are independent of performance
-   order and of the retired successor a render callback may still be following. */
+   Following them needs no lock. A pooled note belongs to at most one of the
+   live and reuse lists. Both use nxtinactive so a held-note search can step
+   directly to the next voice without loading its private data. nxtact remains
+   available to render callbacks after retirement. */
 struct insds_private {
-  INSDS *next_live;
   INSDS **prev_live;  /* link pointing here, including the definition's head */
   uint64_t allocation_order;
+  uint64_t activation_order;
   long udo_perf_changes;  /* csound->udoPerfChanges when nxtp was linked */
   int32_t end_linked;    /* in the csound->frstoff chain */
   int32_t ready;         /* renders again once a turnoff leaves it on */
@@ -377,10 +378,10 @@ void link_live_instance(CSOUND *csound, INSDS *ip)
   INSDS **head = &((COMPILED_INSTR *)ip->instr)->live_instances;
 
   instance_list_lock(csound);
-  node->next_live = *head;
+  ip->nxtinactive = *head;
   node->prev_live = head;
   if (*head != NULL)
-    (*head)->private_data->prev_live = &node->next_live;
+    (*head)->private_data->prev_live = &ip->nxtinactive;
   *head = ip;
   instance_list_unlock(csound);
 }
@@ -390,10 +391,10 @@ static void unlink_live_instance_locked(INSDS *ip)
   struct insds_private *node = ip->private_data;
   if (node->prev_live == NULL)
     return;
-  *node->prev_live = node->next_live;
-  if (node->next_live != NULL)
-    node->next_live->private_data->prev_live = node->prev_live;
-  node->next_live = NULL;
+  *node->prev_live = ip->nxtinactive;
+  if (ip->nxtinactive != NULL)
+    ip->nxtinactive->private_data->prev_live = node->prev_live;
+  ip->nxtinactive = NULL;
   node->prev_live = NULL;
 }
 
@@ -420,7 +421,7 @@ INSDS *find_held_instance(CSOUND *csound, const INSTRTXT *tp, int32_t insno,
     tp = instr_definition_locked(csound, insno);
   for (ip = tp == NULL ? NULL : ((const COMPILED_INSTR *)tp)->live_instances;
        ip != NULL;
-       ip = ip->private_data->next_live) {
+       ip = ip->nxtinactive) {
     if (ip->offtim < 0.0 && ip->p1.value == p1 && !note_is_over(ip) &&
         (insno == 0 || ip->insno == insno)) {
       /* A queued reinit temporarily clears actflg. */
@@ -2019,7 +2020,7 @@ static int32_t insert_queued_note(CSOUND *csound, ALLOC_DATA *data)
     while (!queued_before_rewind(csound, data)) {
       result = data->type == ALLOC_DATA_MIDI_EVENT ?
         insert_midi(csound, data->insno, data->chn, &data->mep) :
-        insert_new(csound, data->insno, &data->blk, &paused);
+        insert_note(csound, data->insno, &data->blk, 0, &paused);
       if (result != NOTE_IS_RENDERED)
         break;
       result = -1;
@@ -2497,34 +2498,32 @@ int32_t insert_event(CSOUND *csound, int32_t insno, EVTBLK *newevtp) {
   else return insert(csound, insno, newevtp);
 }
 
-void maxalloc_turnoff(CSOUND *csound, int32_t insno) {
-  INSTRTXT  *tp = csound->engineState.instrtxtp[insno];
-
-  //turnoff mode: 0 do not turn off, 1 turnoff oldest, 2 turnoff newest
-  if (tp->turnoff_mode > 0) {
-    INSDS *ip, *ip2;
-    ip = &(csound->actanchor);
-    ip2 = NULL;
-    while ((ip = LOAD_LINK(ip->nxtact)) != NULL && (int32_t) ip->insno != insno);
-
-    for (; ip != NULL && (int32_t) ip->insno == insno;
-         ip = LOAD_LINK(ip->nxtact)) {
-      if (note_is_over(ip))
-        continue;
-      ip2 = ip;
-      if (tp->turnoff_mode == 1) //turnoff oldest
-        break;
-    }
-    if (ip2 != NULL) {
-      xturnoff_now(csound, ip2);
-      if (!ip2->actflg) {  /* if current note was deactivated: */
-        while (ip2->pds != NULL && ip2->pds->nxtp != NULL)
-          ip2->pds = ip2->pds->nxtp;            /* loop to last opds */
-      }
-    }
+/* Add a new note or move an existing one, under the instance lock. Reuse starts
+   a fresh note, while splice and ties preserve its age even when performance
+   order changes. The performance follows nxtact with no lock. */
+void link_active_after(CSOUND *csound, INSDS *ip, INSDS *previous)
+{
+  if (previous == ip || previous == ip->prvact)
+    return;
+  if (ip->prvact != NULL) {
+    PUBLISH(ip->prvact->nxtact, ip->nxtact);
+    if (ip->nxtact != NULL)
+      ip->nxtact->prvact = ip->prvact;
   }
+  else
+    ip->private_data->activation_order = ++csound->activation_serial;
+
+  ip->prvact = previous;
+  PUBLISH(ip->nxtact, previous->nxtact);
+  if (ip->nxtact != NULL)
+    ip->nxtact->prvact = ip;
+  PUBLISH(previous->nxtact, ip);
 }
 
+uint64_t instance_activation_order(const INSDS *ip)
+{
+  return ip->private_data->activation_order;
+}
 
 /* Sets when a note ends, once its init is done. The performance may have
    turned it off since, or put it in release with an end of its own. */
@@ -2579,12 +2578,43 @@ static int32_t hold_instance(CSOUND *csound, INSDS *ip)
   return held;
 }
 
-/* insert new event
+/* The active chain can be reordered by splice, play and fractional p1.
+   Mode 1 selects the oldest eligible activation, mode 2 the newest. */
+static INSDS *select_by_age(INSDS *selected, INSDS *candidate, int32_t mode)
+{
+  if (selected == NULL)
+    return candidate;
+  uint64_t order = instance_activation_order(candidate);
+  uint64_t current = instance_activation_order(selected);
+  if (mode == 1 ? order < current : order > current)
+    return candidate;
+  return selected;
+}
+
+static void maxalloc_turnoff(CSOUND *csound, int32_t insno)
+{
+  int32_t mode = csound->engineState.instrtxtp[insno]->turnoff_mode;
+  INSDS *ip, *selected = NULL;
+  if (mode == 0)
+    return;
+
+  /* Only counted notes can free a maxalloc slot. */
+  for (ip = LOAD_LINK(csound->actanchor.nxtact); ip != NULL;
+       ip = LOAD_LINK(ip->nxtact)) {
+    if (ip->insno == insno && ip->linked && instance_is_on(ip) &&
+        !note_is_over(ip))
+      selected = select_by_age(selected, ip, mode);
+  }
+  if (selected != NULL)
+    xturnoff_now(csound, selected);
+}
+
+/* Order 0 sorts by instrument and p1, 1 appends, 2 prepends.
    For a held note that another thread renders right now, this stops it, sets
    paused and gives NOTE_IS_RENDERED. Call again once that is over.
 */
-static int32_t insert_new(CSOUND *csound, int32_t insno,
-                   EVTBLK *newevtp, PAUSED_NOTE *paused)
+static int32_t insert_note(CSOUND *csound, int32_t insno, EVTBLK *newevtp,
+                           int32_t order, PAUSED_NOTE *paused)
 {
   INSTRTXT  *tp;
   INSDS     *ip;
@@ -2746,7 +2776,8 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
   if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
     csound->Message(csound, "psave beg at %p\n", (void*) flp);
   if (n > newevtp->pcnt) n = newevtp->pcnt; /* IV - Oct 20 2002 */
-  for (i = 1; i < n + 1; i++) {
+  /* A tied note has this p1, which a turnoff on another thread may read. */
+  for (i = tie ? 2 : 1; i < n + 1; i++) {
     CS_VAR_MEM* pfield = pfields + i;
     pfield->varType = &CS_VAR_TYPE_P;
     pfield->value = fep[i];
@@ -2807,21 +2838,21 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
     if(ip->instance_id == 0)
       ip->instance_id = csound->instance_count;
     instance_list_lock(csound);
-    {
-      INSDS *prvp, *nxtp;
-      nxtp = &(csound->actanchor);
-      // standard splice: instrument number and p1 ascending order
-      while ((prvp = nxtp) && (nxtp = prvp->nxtact) != NULL) {
-        if (nxtp->insno > insno ||
-            (nxtp->insno == insno && nxtp->p1.value > newevtp->p[1])) {
-          nxtp->prvact = ip;
-          break;
-        }
-      }
-      ip->nxtact = nxtp;
-      ip->prvact = prvp;
-      PUBLISH(prvp->nxtact, ip);
+    INSDS *previous = &csound->actanchor;
+    if (order == 1) {
+      while (previous->nxtact != NULL)
+        previous = previous->nxtact;
     }
+    else if (order != 2) {
+      INSDS *next;
+      while ((next = previous->nxtact) != NULL) {
+        if (next->insno > insno ||
+            (next->insno == insno && next->p1.value > newevtp->p[1]))
+          break;
+        previous = next;
+      }
+    }
+    link_active_after(csound, ip, previous);
     instance_list_unlock(csound);
 #ifdef PARCS
     if (csound->oparms->numThreads > 1)
@@ -2893,9 +2924,14 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
 }
 
 
+int32_t insert_new(CSOUND *csound, int32_t insno, EVTBLK *newevtp,
+                   int32_t order) {
+  return insert_note(csound, insno, newevtp, order, NULL);
+}
+
 int32_t insert(CSOUND *csound, int32_t insno,
                      EVTBLK *newevtp) {
-  return insert_new(csound, insno, newevtp, NULL);
+  return insert_new(csound, insno, newevtp, 0);
 }
 
 
@@ -3134,16 +3170,10 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
   else
     PUBLISH(*ipp, ip);
 
-  nxtp = &(csound->actanchor);          /* now splice into activ lst */
-  while ((prvp = nxtp) && (nxtp = prvp->nxtact) != NULL) {
-    if (nxtp->insno > insno) {
-      nxtp->prvact = ip;
-      break;
-    }
-  }
-  ip->nxtact       = nxtp;
-  ip->prvact       = prvp;
-  PUBLISH(prvp->nxtact, ip);
+  prvp = &csound->actanchor;            /* now splice into activ lst */
+  while ((nxtp = prvp->nxtact) != NULL && nxtp->insno <= insno)
+    prvp = nxtp;
+  link_active_after(csound, ip, prvp);
   instance_list_unlock(csound);
 #ifdef PARCS
   if (csound->oparms->numThreads > 1)
@@ -3814,10 +3844,12 @@ void xturnoff_now(CSOUND *csound, INSDS *ip)
 
 /* Whether the modes of turnoff2 pick a note. Its init may still be setting
    its end on another thread. */
-int32_t turnoff_selects(CSOUND *csound, const INSDS *ip, cs_float p1,
+int32_t turnoff_selects(CSOUND *csound, INSDS *ip, int32_t insno, cs_float p1,
                         int32_t mode, int32_t allow_release)
 {
   int32_t selects;
+  if (ip->insno != insno || !instance_is_on(ip))
+    return 0;
   instance_list_lock(csound);
   selects = !note_is_over(ip) && !((mode & 8) && ip->offtim >= 0.0) &&
     !((mode & 4) && ip->p1.value != p1) &&
@@ -3826,40 +3858,30 @@ int32_t turnoff_selects(CSOUND *csound, const INSDS *ip, cs_float p1,
   return selects;
 }
 
+/* Shared by turnoff2 and the synchronous and queued kill paths.
+   Matches can be separated by any number of other instruments. */
 void xturnoff_instance(CSOUND *csound, cs_float instr, int32_t insno, INSDS *ip,
-                  int32_t mode, int32_t allow_release) {
-  INSDS *ip2 = NULL, *nip;
-  do {
-    /* This loop does not terminate in mode=0 */
-    nip = LOAD_LINK(ip->nxtact);
-    if (!turnoff_selects(csound, ip, instr, mode, allow_release)) {
-      ip = nip;
+                       int32_t mode, int32_t allow_release)
+{
+  INSDS *next, *selected = NULL;
+  int32_t which = mode & 3;
+  for (; ip != NULL; ip = next) {
+    /* Either turnoff can unlink the current note. */
+    next = LOAD_LINK(ip->nxtact);
+    if (!turnoff_selects(csound, ip, insno, instr, mode, allow_release))
       continue;
-    }
-    if (!(mode & 3)) {
-      if (allow_release) {
-        xturnoff(csound, ip);
-      }
-      else {
-        nip = LOAD_LINK(ip->nxtact);
-        xturnoff_now(csound, ip);
-      }
-    }
-    else {
-      ip2 = ip;
-      if ((mode & 3) == 1)
-        break;
-    }
-    ip = nip;
-  } while (ip != NULL && (int32_t) ip->insno == insno);
-
-  if (ip2 != NULL) {
-    if (allow_release) {
-      xturnoff(csound, ip2);
-    }
-    else {
-      xturnoff_now(csound, ip2);
-    }
+    if (which != 0)
+      selected = select_by_age(selected, ip, which);
+    else if (allow_release)
+      xturnoff(csound, ip);
+    else
+      xturnoff_now(csound, ip);
+  }
+  if (selected != NULL) {
+    if (allow_release)
+      xturnoff(csound, selected);
+    else
+      xturnoff_now(csound, selected);
   }
 }
 

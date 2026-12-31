@@ -10,7 +10,7 @@ mkdir $NDK_MODULE_PATH
 cd $NDK_MODULE_PATH
 
 # LIBSNDFILE
-LIBSNDFILE_REPO=http://bitbucket.org/kunstmusik/libsndfile-android.git
+LIBSNDFILE_REPO=https://bitbucket.org/kunstmusik/libsndfile-android.git
 if [ -e libsndfile-android ]; then
   echo "libsndfile-android already exists, doing a pull to get the latest";
   cd libsndfile-android;

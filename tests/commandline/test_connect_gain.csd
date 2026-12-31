@@ -1,5 +1,6 @@
 <CsTest>
 description = "test connect i-rate gain (omit, unity, non-unity, fan-in, duplicate)"
+macos_smoke = true
 
 [expect]
 exit = 0

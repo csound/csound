@@ -148,8 +148,8 @@ static int32_t udo_has_intrinsic_perf(CSOUND *csound,
                                       INSTRTXT *ip, OPCODINFO *opinfo) {
   OPTXT *optxt = (OPTXT *) ip;
   if (opinfo != NULL &&
-      (udo_pool_has_perf_types(opinfo->in_arg_pool) ||
-       udo_pool_has_perf_types(opinfo->out_arg_pool))) {
+      (udo_pool_has_perf_types(LOAD_LINK(opinfo->in_arg_pool)) ||
+       udo_pool_has_perf_types(LOAD_LINK(opinfo->out_arg_pool)))) {
     return 1;
   }
   while ((optxt = optxt->nxtop) != NULL) {
@@ -815,6 +815,22 @@ static const char *next_arg_type(const char *start, const char **type,
     t += 2;
   }
   return t;
+}
+
+/* Compare element types and distinguish scalars from arrays of any rank. */
+int32_t same_overload_args(const char *found, const char *required)
+{
+  if (found == NULL || required == NULL) return 0;
+  while (*found && *required) {
+    const char *a, *b;
+    size_t alen, blen, adims, bdims;
+    found = next_arg_type(found, &a, &alen, &adims);
+    required = next_arg_type(required, &b, &blen, &bdims);
+    if (found == NULL || required == NULL) return 0;
+    if ((adims == 0) != (bdims == 0) || alen != blen ||
+        memcmp(a, b, alen) != 0) return 0;
+  }
+  return !*found && !*required;
 }
 
 /** Return the argument count, or -1 for a malformed type string. */
@@ -2269,8 +2285,8 @@ static OPCODINFO *find_opcode_info(CSOUND *csound, OPCODINFO *infoList,
 
   while (opinfo != NULL) {
     if (UNLIKELY(strcmp(opinfo->name, opname) == 0 &&
-                 inargs_match(opinfo->intypes, inargs) == 0 &&
-                 strcmp(opinfo->outtypes, outargs) == 0)) {
+                 inargs_match(LOAD_LINK(opinfo->intypes), inargs) == 0 &&
+                 strcmp(LOAD_LINK(opinfo->outtypes), outargs) == 0)) {
       /* A concurrent definition may claim a forward declaration. */
       if (ATOMIC_GET(opinfo->parse) == typeTable->parse) return opinfo;
       if (newest == NULL) newest = opinfo;
@@ -3708,7 +3724,7 @@ static ARG *create_arg_list(CSOUND *csound, INSTRTXT *tp, const ARGLST *list,
 
 static void check_intypes(CSOUND *csound, const TEXT *ttp) {
   if (ttp->inlist != NULL && ttp->inlist->count &&
-      ttp->oentry->intypes == NULL)
+      LOAD_LINK(ttp->oentry->intypes) == NULL)
     csoundDie(csound, Str("Malformed opcode type string for %s\n"),
               ttp->oentry->opname);
 }
@@ -3785,7 +3801,8 @@ static void instr_prep(CSOUND *csound, INSTRTXT *tp, ENGINE_STATE *engineState)
     ttp->inArgs = NULL;
     check_intypes(csound, ttp);
     ttp->inArgs = create_arg_list(csound, tp, ttp->inlist,
-                                  ttp->oentry->intypes, engineState, NULL);
+                                  LOAD_LINK(ttp->oentry->intypes),
+                                  engineState, NULL);
     if (ttp->oentry == pset)
       set_pset_data(csound, tp, ttp);
     if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
@@ -3827,7 +3844,8 @@ static void prepare_templates(CSOUND *csound, ENGINE_STATE *engineState) {
       args->outArgs = create_arg_list(csound, tp, optxt->t.outlist, NULL,
                                       NULL, later);
       args->inArgs = create_arg_list(csound, tp, optxt->t.inlist,
-                                     optxt->t.oentry->intypes, NULL, later);
+                                     LOAD_LINK(optxt->t.oentry->intypes),
+                                     NULL, later);
     }
     csoundRecalculateVarPoolMemory(csound, tp->varPool);
   }

@@ -32,6 +32,7 @@
 #include "namedins.h"
 #include "interlocks.h"
 #include "csound_orc_semantics.h"
+#include "engine_clock.h"
 #include "csound_standard_types.h"
 #include "csound_orc_compile.h"
 #include "opcode.h"
@@ -298,17 +299,90 @@ static int32_t restore_declared_pools(CSOUND *csound, void *data)
     return result;
 }
 
+typedef struct {
+    OENTRY *entry;
+    char *outtypes, *intypes;
+    bool newStyle;
+    long parse;
+    int32_t claimed;
+} UDO_COMPLETION;
+
+/* Called under the registry mutex. The declaration keeps its entry, so calls
+   compiled before still refer to it. Other threads can be reading the old
+   signature and pools: they stay allocated until reset. */
+static int32_t complete_declaration(CSOUND *csound, void *data)
+{
+    UDO_COMPLETION *definition = data;
+    OENTRY *opc = definition->entry, parsedEntry = {0};
+    OPCODINFO *declInfo = opc->useropinfo, parsedInfo = {0};
+    /* Only a definition changes the flag, and it holds the mutex as well. */
+    if (!(opc->flags & UNDEFINED)) return OK;
+    int32_t rankChanged = strcmp(declInfo->intypes, definition->intypes) ||
+                          strcmp(declInfo->outtypes, definition->outtypes);
+    if (!rankChanged) {
+      if (restore_declared_pools(csound, declInfo) != OK) return NOTOK;
+    }
+    else {
+      parsedEntry.opname = parsedInfo.name = opc->opname;
+      parsedInfo.intypes = csoundStrdup(csound, definition->intypes);
+      parsedInfo.outtypes = csoundStrdup(csound, definition->outtypes);
+      parsedInfo.in_arg_pool = csoundCreateVarPool(csound);
+      parsedInfo.out_arg_pool = csoundCreateVarPool(csound);
+      if (UNLIKELY(parse_opcode_args(csound, &parsedEntry, &parsedInfo) != OK)) {
+        csound->Free(csound, parsedEntry.intypes);
+        csound->Free(csound, parsedEntry.outypes);
+        csound->Free(csound, parsedInfo.intypes);
+        csound->Free(csound, parsedInfo.outtypes);
+        free_udo_arg_pool(csound, parsedInfo.in_arg_pool);
+        free_udo_arg_pool(csound, parsedInfo.out_arg_pool);
+        return NOTOK;
+      }
+    }
+    int32_t state = live_tables_lock(csound);
+    if (rankChanged) {
+      /* The rank leaves the argument counts and the block size as they were. */
+      PUBLISH(declInfo->intypes, parsedInfo.intypes);
+      PUBLISH(declInfo->outtypes, parsedInfo.outtypes);
+      PUBLISH(declInfo->in_arg_pool, parsedInfo.in_arg_pool);
+      PUBLISH(declInfo->out_arg_pool, parsedInfo.out_arg_pool);
+      PUBLISH(opc->intypes, parsedEntry.intypes);
+      PUBLISH(opc->outypes, parsedEntry.outypes);
+    }
+    declInfo->newStyle = definition->newStyle;
+    ATOMIC_SET(declInfo->parse, definition->parse);
+    ATOMIC_SET(opc->flags, opc->flags & ~UNDEFINED);
+    ATOMIC_INCR(csound->opcode_def_generation);
+    live_tables_unlock(csound, state);
+    definition->claimed = 1;
+    return OK;
+}
+
+/* Makes a declaration the definition of this parse. Only one parse can: when
+   another did so since, this definition replaces that one as any other does. */
+int32_t complete_udo_declaration(CSOUND *csound, OENTRY *opc, bool newStyle,
+                                 char *outtypes, char *intypes,
+                                 const TYPE_TABLE *typeTable)
+{
+    UDO_COMPLETION definition = {opc, outtypes, intypes, newStyle,
+                                 typeTable->parse, 0};
+    if (UNLIKELY(with_opcode_registry_lock(csound, complete_declaration,
+                                           &definition) != OK))
+      return -3;
+    return definition.claimed ? 0 :
+      add_udo_definition(csound, newStyle, opc->opname, outtypes, intypes, 0,
+                         typeTable, NULL);
+}
+
 /** Adds a UDO definition as an T_OPCODE or T_OPCODE0 type to the symbol table
  * used at parse time.  An OENTRY is also added at this time so that at
  * verification time the opcode can be looked up to get its signature.
  */
 int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
-                       char *outtypes, char *intypes,
-                       int32_t flags, const TYPE_TABLE *typeTable) {
+                           char *outtypes, char *intypes, int32_t flags,
+                           const TYPE_TABLE *typeTable, OENTRY **pending) {
 
     OENTRY    tmpEntry, *opc;
     OPCODINFO *inm;
-    int32_t len;
     int32_t isRedefinition = 0;
 
     if (UNLIKELY(!check_instr_name(opname))) {
@@ -316,39 +390,46 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
       return -1;
     }
 
-    len = (int32_t) strlen(intypes);
-    if (len == 1 && *intypes == '0') {
-      /* For no-input UDOs, OENTRY intypes is stored as "" not "o" */
-      opc = find_opcode_exact(csound, opname, outtypes, "");
-    } else {
-      opc = find_opcode_exact(csound, opname, outtypes, intypes);
+    /* A definition may complete a forward declaration of any array rank.
+       Two declarations or two definitions cannot overload by rank alone. */
+    OENTRIES *entries = find_opcode2(csound, opname);
+    opc = resolve_opcode_exact(csound, entries, outtypes, intypes);
+    if (opc == NULL && (strchr(intypes, '[') || strchr(outtypes, '['))) {
+      const char *in = strcmp(intypes, "0") ? intypes : "";
+      const char *out = strcmp(outtypes, "0") ? outtypes : "";
+      for (int32_t i = 0; i < entries->count; i++) {
+        OENTRY *entry = entries->entries[i];
+        if (same_overload_args(in, LOAD_LINK(entry->intypes)) &&
+            same_overload_args(out, LOAD_LINK(entry->outypes))) {
+          if ((ATOMIC_GET(entry->flags) & UNDEFINED) &&
+              entry->useropinfo != NULL &&
+              !(flags & UNDEFINED)) {
+            opc = entry;
+            break;
+          }
+          synterr(csound, Str("cannot overload %s by array rank alone\n"), opname);
+          csound->Free(csound, entries);
+          return -1;
+        }
+      }
     }
+    csound->Free(csound, entries);
 
     /* check if opcode is already defined */
     if (UNLIKELY(opc != NULL)) {
 
-      /* An exact declaration already owns the argument pools and signature.
-         Keep them alive for readers. Only one parse can claim the declaration,
-         so a second definition gets its own entry below. */
-      int32_t state = live_tables_lock(csound);
-      OPCODINFO *declInfo = (opc->flags & UNDEFINED) ? opc->useropinfo : NULL;
-      live_tables_unlock(csound, state);
-      if (declInfo != NULL) {
-        if (with_opcode_registry_lock(csound, restore_declared_pools, declInfo)
-            != OK)
-          return -3;
-        state = live_tables_lock(csound);
-        if (opc->flags & UNDEFINED) {
-          if (!(flags & UNDEFINED)) {
-            declInfo->newStyle = newStyle;
-            ATOMIC_SET(declInfo->parse, typeTable->parse);
-            ATOMIC_SET(opc->flags, opc->flags & ~UNDEFINED);
-            ATOMIC_INCR(csound->opcode_def_generation);
-          }
-          live_tables_unlock(csound, state);
+      if ((ATOMIC_GET(opc->flags) & UNDEFINED) && opc->useropinfo != NULL) {
+        /* Recursive calls can already use the declaration. Only a new UDO
+           needs registration before the compiler checks its body. */
+        if (pending != NULL) {
+          *pending = opc;
           return 0;
         }
-        live_tables_unlock(csound, state);
+        if (flags & UNDEFINED)
+          return with_opcode_registry_lock(csound, restore_declared_pools,
+                                           opc->useropinfo) == OK ? 0 : -3;
+        return complete_udo_declaration(csound, opc, newStyle,
+                                        outtypes, intypes, typeTable);
       }
 
       /* IV - Oct 31 2002: redefine old opcode if possible */
@@ -431,7 +512,9 @@ int32_t is_udo_of_parse(const TYPE_TABLE *typeTable, const OENTRY *entry)
 {
     return entry != NULL && entry->init == (SUBR) useropcdset &&
       entry->useropinfo != NULL &&
-      ATOMIC_GET(((OPCODINFO *) entry->useropinfo)->parse) == typeTable->parse;
+      (entry == typeTable->pendingUdo ||
+       ATOMIC_GET(((OPCODINFO *) entry->useropinfo)->parse) ==
+         typeTable->parse);
 }
 
 /* A parse and its compile stay on one thread, and count the errors they find

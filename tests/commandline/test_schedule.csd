@@ -1,5 +1,6 @@
 <CsTest>
 description = "Test pfields on all forms of schedule"
+macos_smoke = true
 
 [expect]
 exit = 0

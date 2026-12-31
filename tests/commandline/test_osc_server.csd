@@ -1,5 +1,6 @@
 <CsTest>
 description = "test OSC in udp server"
+macos_smoke = true
 args = ["-odac", "-d", "-+rtaudio=dummy"]
 
 [expect]
