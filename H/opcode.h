@@ -140,9 +140,6 @@ static inline OENTRY *text_entry(const TEXT *text) {
    rate. */
 static inline SUBR entry_perf(const OENTRY *entry) {
 #if defined(MSVC)
-  /* Interlocked loads require writable storage. Built-ins can live in
-     read-only memory and only a UDO can change its callback. */
-  if (entry->useropinfo == NULL) return entry->perf;
   return (SUBR) LOAD_LINK(entry->perf);
 #elif defined(HAVE_ATOMIC_BUILTIN)
   return __atomic_load_n(&entry->perf, __ATOMIC_RELAXED);

@@ -113,8 +113,17 @@ static inline void engine_set_beat(CSOUND *csound, cs_double beat)
 /* A list that one thread adds to and the performance walks with no lock: the
    line readers and the active notes. A node is linked once it is complete. */
 #if defined(MSVC)
-#define LOAD_LINK(link) \
-  _InterlockedCompareExchangePointer((void *volatile *) &(link), NULL, NULL)
+/* An interlocked load writes, and faults on read-only storage such as that of
+   the built-in opcode entries. A volatile read is an acquire on x86 and x64. */
+static __forceinline void *load_link(void *const volatile *link)
+{
+  void *node = *link;
+#if defined(_M_ARM64)
+  __dmb(_ARM64_BARRIER_ISHLD);
+#endif
+  return node;
+}
+#define LOAD_LINK(link) load_link((void *const volatile *) &(link))
 #define PUBLISH(link, node) \
   _InterlockedExchangePointer((void *volatile *) &(link), (node))
 #elif defined(HAVE_ATOMIC_BUILTIN)
