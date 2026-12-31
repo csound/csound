@@ -207,6 +207,8 @@ static INSTANCE_STRINGS *exchange_instance_strings(struct insds_private *data,
 #endif
 }
 
+/* INSDS::strarg keeps a mutable pointer for plugin compatibility. */
+/* NOLINTNEXTLINE(readability-non-const-parameter) */
 static void set_legacy_string_pointer(INSDS *ip, char *text)
 {
 #ifdef MSVC
