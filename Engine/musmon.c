@@ -164,8 +164,7 @@ static int32_t turnoff_waits(CSOUND *csound, const EVTBLK *evt,
     *waiting = 0;                     /* refused when it is processed */
     return 0;
   }
-  active = find_held_instance(csound, csound->engineState.instrtxtp[insno],
-                              0, p1, &defer) != NULL;
+  active = find_held_instance(csound, NULL, insno, p1, &defer) != NULL;
   if (alloc_queue_holds_note(csound, insno, p1, !active, waiting, ticket) ||
       defer)
     return 1;
@@ -1106,8 +1105,7 @@ static void section_amps(CSOUND *csound, int32_t enable_msgs)
 /* turn off an indef copy of instr insno, whose p1 is p1 */
 static void indef_off(CSOUND *csound, int32_t insno, cs_float p1)
 {
-  INSDS *ip = find_held_instance(csound, csound->engineState.instrtxtp[insno],
-                                insno, p1, NULL);
+  INSDS *ip = find_held_instance(csound, NULL, insno, p1, NULL);
   if (ip != NULL) {
     if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
       csound->Message(csound, "turning off inf copy of instr %d\n", insno);

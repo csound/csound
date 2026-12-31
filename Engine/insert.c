@@ -269,23 +269,36 @@ int32_t instr_is_defined(CSOUND *csound, cs_double insno)
   return defined;
 }
 
+/* The definition in service; under the lock of the table. A MIDI channel with
+   no instrument has the number -1. */
+static INSTRTXT *instr_definition_locked(CSOUND *csound, int32_t insno)
+{
+  const ENGINE_STATE *state = &csound->engineState;
+  return state->instrtxtp != NULL && insno >= 0 && insno <= state->maxinsno ?
+    state->instrtxtp[insno] : NULL;
+}
+
 void instr_set_muted(CSOUND *csound, int32_t insno, int16 muted)
 {
-  instance_list_lock(csound);
-  if (csound->engineState.instrtxtp[insno] != NULL)
-    csound->engineState.instrtxtp[insno]->muted = muted;
-  instance_list_unlock(csound);
+  INSTR_TABLE_HOLD hold;
+  INSTRTXT *tp;
+  instr_table_lock(csound, &hold);
+  tp = instr_definition_locked(csound, insno);
+  if (tp != NULL)
+    tp->muted = muted;
+  instr_table_unlock(csound, &hold);
 }
 
 /* An instrument's name, cut to fit; empty if it has none. */
 void instr_copy_name(CSOUND *csound, int32_t insno, char *name, size_t size)
 {
   const INSTRTXT *tp;
-  instance_list_lock(csound);
-  tp = csound->engineState.instrtxtp[insno];
+  INSTR_TABLE_HOLD hold;
+  instr_table_lock(csound, &hold);
+  tp = instr_definition_locked(csound, insno);
   snprintf(name, size, "%s", tp != NULL && tp->insname != NULL ?
                                tp->insname : "");
-  instance_list_unlock(csound);
+  instr_table_unlock(csound, &hold);
 }
 
 /* The definition that counts a note: the one in service, which takes over the
@@ -365,8 +378,9 @@ static void unlink_live_instance_locked(INSDS *ip)
   node->prev_live = NULL;
 }
 
-/* A definition can have several instrument numbers. Only indef_off requires
-   the number to match as well as p1. Read p1 and offtim here because init
+/* A definition can have several instrument numbers. An insno other than 0 has
+   to match as well as p1. With no tp, this looks up the one in service: a merge
+   may move the table until the lock is held. Read p1 and offtim here because init
    can change either. The realtime turnoff poll supplies defer so it can
    retry on the next cycle if the list is busy or a match is in init. */
 INSDS *find_held_instance(CSOUND *csound, const INSTRTXT *tp, int32_t insno,
@@ -383,7 +397,10 @@ INSDS *find_held_instance(CSOUND *csound, const INSTRTXT *tp, int32_t insno,
   }
   else
     instance_list_lock(csound);
-  for (ip = ((const COMPILED_INSTR *)tp)->live_instances; ip != NULL;
+  if (tp == NULL)
+    tp = instr_definition_locked(csound, insno);
+  for (ip = tp == NULL ? NULL : ((const COMPILED_INSTR *)tp)->live_instances;
+       ip != NULL;
        ip = ip->private_data->next_live) {
     if (ip->offtim < 0.0 && ip->p1.value == p1 &&
         (insno == 0 || ip->insno == insno)) {
