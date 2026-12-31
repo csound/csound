@@ -98,6 +98,9 @@ extern "C" {
   void  add_tmpfile(CSOUND *, char *);
   void  xturnoff(CSOUND *, INSDS *);
   void  xturnoff_now(CSOUND *, INSDS *);
+  void xturnoff_instance(CSOUND *, cs_float, int32_t, INSDS *, int32_t, int32_t);
+  void link_active_after(CSOUND *, INSDS *ip, INSDS *previous);
+  uint64_t instance_activation_order(const INSDS *ip);
   void  deinit_pass(CSOUND *, INSDS *);
   int32_t reinit_pass(CSOUND *, INSDS *, OPDS *);
   INSDS *instance(CSOUND *, int32_t);
@@ -170,6 +173,7 @@ extern "C" {
   void diskin2_async_shutdown(CSOUND *csound);
   int32_t insert_midi_event(CSOUND *, int32_t,  MCHNBLK*, MEVENT*);
   int32_t insert_event(CSOUND *, int32_t,  EVTBLK*);
+  int32_t insert_new(CSOUND *, int32_t, EVTBLK *, int32_t order);
   void free_inactive_instances(CSOUND*);
   void beat_expire(CSOUND *, cs_double);
   void time_expire(CSOUND *, cs_double);

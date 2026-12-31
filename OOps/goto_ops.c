@@ -207,8 +207,7 @@ int32_t instr_num(CSOUND *csound, INSTREF *reference);
 /* turnoff2 opcode */
 int32_t turnoff2(CSOUND *csound, TURNOFF2 *p, int32_t isStringArg)
 {
-  cs_float p1;                     /* Shoud e a float */
-  INSDS *ip, *ip2, *nip;
+  cs_float p1;
   int32_t   mode, insno, allow_release;
 
   if (isStringArg == 1) {
@@ -242,56 +241,15 @@ int32_t turnoff2(CSOUND *csound, TURNOFF2 *p, int32_t isStringArg)
     if(p->h.init == NULL)
       return csoundPerfError(csound, &(p->h),
                              Str("turnoff2: invalid mode parameter\n"));
-    else csoundInitError(csound,
-                         Str("turnoff2: invalid mode parameter\n"));
+    else return csoundInitError(csound,
+                                Str("turnoff2: invalid mode parameter\n"));
   }
-  ip = &(csound->actanchor);
-  ip2 = NULL;
-  /*     if ((mode & 4) && !ip->p1){ */
-  /*       return csoundPerfError(csound, &(p->h), */
-  /*                              Str("turnoff2: invalid instrument number")); */
-  /*     }   */
-  while ((ip = ip->nxtact) != NULL && (int32_t) ip->insno != insno);
-  if (ip == NULL)
-    return OK;
-  do {                        /* This loop does not terminate in mode=0 */
-    nip = ip->nxtact;
-    if (((mode & 8) && ip->offtim >= 0.0) ||
-        ((mode & 4) && ip->p1.value != p1) ||
-        (allow_release && ip->relesing)) {
-      ip = nip;
-      continue;
-    }
-    if (!(mode & 3)) {
-      if (allow_release) {
-        xturnoff(csound, ip);
-      }
-      else {
-        nip = ip->nxtact;
-        xturnoff_now(csound, ip);
-      }
-    }
-    else {
-      ip2 = ip;
-      if ((mode & 3) == 1)
-        break;
-    }
-    ip = nip;
-  } while (ip != NULL && (int32_t) ip->insno == insno);
-  if (ip2 != NULL) {
-    if (allow_release) {
-      xturnoff(csound, ip2);
-    }
-    else {
-      xturnoff_now(csound, ip2);
-    }
-
-
-
-    if (!p->h.insdshead->actflg) {  /* if current note was deactivated: */
-      while (CS_PDS->nxtp != NULL)
-        CS_PDS = CS_PDS->nxtp;            /* loop to last opds */
-    }
+  xturnoff_instance(csound, p1, insno, csound->actanchor.nxtact,
+                    mode, allow_release);
+  /* Mode 0 can also stop its caller. An init-time call has no perf cursor. */
+  if (!ATOMIC_GET8(p->h.insdshead->actflg) && CS_PDS != NULL) {
+    while (CS_PDS->nxtp != NULL)
+      CS_PDS = CS_PDS->nxtp;
   }
   return OK;
 }

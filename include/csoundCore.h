@@ -560,7 +560,8 @@ typedef struct {
     volatile int32_t async_ref_count;
     /* Private named storage. Use Create/QueryInstanceVariable to access it. */
     void *instance_variables;
-    /* Reuse list; never overwrite a retired active-chain successor. */
+    /* Engine-owned next link for the live or reuse list, never both.
+       A render callback may still need a retired note's nxtact. */
     struct insds * nxtinactive;
     /* Render interval in which this instance left the active chain. */
     volatile long retired_epoch;
@@ -2269,6 +2270,7 @@ struct CSOUND_ {
 #ifdef CSOUND_SPLIT_ENGINE_CLOCK
   ENGINE_CLOCK_WORDS kcounter_words, global_kcounter_words, icurTimeSamples_words;
 #endif
+  uint64_t activation_serial;                                /* last note added to the performance chain */
   /*struct CSOUND_ **self;*/
   /**@}*/
 #endif /* __BUILDING_LIBCSOUND */
