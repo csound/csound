@@ -3703,10 +3703,14 @@ static void xturnoff_now_internal(CSOUND *csound, INSDS *ip, int32_t force)
 {
   if (!force && !instance_is_on(ip))
     return;
-  if (!force && instance_turnoff_claim(csound, ip, 0) !=
-                  TURNOFF_DEACTIVATE)
-    return;
   instance_list_lock(csound);
+  /* under the lock: a thread that puts the note in its release has it claimed
+     only while it holds this one */
+  if (!force && instance_turnoff_claim(csound, ip, 0) !=
+                  TURNOFF_DEACTIVATE) {
+    instance_list_unlock(csound);
+    return;
+  }
   if (ip->xtratim > 0 && ip->relesing)
     PERF_ATOMIC_ADD(counting_definition_locked(csound, ip)->pending_release, -1);
   ip->xtratim = 0;
