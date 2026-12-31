@@ -212,3 +212,14 @@ INSTANTIATE_TEST_SUITE_P(MacroSources, MacroDiagnosticLineTests,
       "$TEST(\r\n$VALUE\r\n)\r\n",
     "#define TEST(x) #iTmp = ($x)#\n$TEST(\\\n1\\\n)\n",
     "#define TEST(x) #iTmp = ($x)#\r\n$TEST(\\\r\n1\\\r\n)\r\n"));
+
+INSTANTIATE_TEST_SUITE_P(ConditionalSources, MacroDiagnosticLineTests,
+  ::testing::Values(
+    "#ifndef TEST\niTmp = 1\n#end\n",
+    "#ifndef TEST\niTmp = 1\n#endif ; comment\n",
+    "#ifndef TEST\r\niTmp = 1\r\n#end\r\n",
+    "#ifndef TEST\n#define TEST # 1 #\n#end\niTmp = $TEST\n",
+    "#ifdef TEST\niTmp = 1\n#else\niTmp = 2\n#end\n",
+    "#ifndef TEST\niTmp = 1\n#else\niTmp = 2\n#end\n",
+    "#ifdef TEST\niTmp = 1\n#end\n",
+    "#ifndef TEST\n#ifndef OTHER\niTmp = 1\n#end\niTmp = 2\n#end\n"));

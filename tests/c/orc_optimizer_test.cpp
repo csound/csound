@@ -66,9 +66,9 @@ std::string optimizerDumps(const std::string &log) {
     }
     return result;
 }
-std::string header(int block) {
+std::string header(int block, int channels = 1) {
     return "sr=48000\nksmps=" + std::to_string(block) +
-           "\nnchnls=1\n0dbfs=1\nseed 12345\n";
+           "\nnchnls=" + std::to_string(channels) + "\n0dbfs=1\nseed 12345\n";
 }
 enum class RenderStage { Compilation, Startup, Performance };
 struct RenderStep {
@@ -80,23 +80,26 @@ struct Render {
     std::vector<cs_float> samples;
     std::vector<RenderStep> steps;
 };
-Render render(int passes, int block, const std::string &body) {
+Render render(int passes, int block, const std::string &body, int instruments = 1) {
     auto cs = engine(passes);
     Render result;
     auto record = [&](RenderStage stage, int32_t status) {
         result.steps.push_back({stage, status, messages(cs.get())});
         return status;
     };
-    std::string source = header(block) + body;
+    std::string source = header(block, instruments) + body;
     if (record(RenderStage::Compilation,
                csoundCompileOrc(cs.get(), source.c_str(), 0)) != 0) return result;
     if (record(RenderStage::Startup, csoundStart(cs.get())) != 0) return result;
-    csoundEventString(cs.get(), "i 1 0 1", 0);
+    for (int n = 1; n <= instruments; ++n) {
+        const auto event = "i " + std::to_string(n) + " 0 1";
+        csoundEventString(cs.get(), event.c_str(), 0);
+    }
     for (int i = 0; i < 8; ++i) {
         if (record(RenderStage::Performance, csoundPerformKsmps(cs.get())) != 0)
             break;
         const cs_float *out = csoundGetSpout(cs.get());
-        result.samples.insert(result.samples.end(), out, out + block);
+        result.samples.insert(result.samples.end(), out, out + block * instruments);
     }
     return result;
 }
@@ -314,7 +317,7 @@ endin
     }
 }
 
-TEST(OrcOptimizer, ControlsArePerEngineAndResetToLegacyDefault) {
+TEST(OrcOptimizer, ControlsArePerEngineAndResetToDefault) {
     auto off = engine(0), on = engine(1, true);
     auto controls = [](CSOUND *cs) {
         return static_cast<int32_t *>(csoundQueryGlobalVariable(cs, "__orc_optimizer"));
@@ -328,7 +331,7 @@ TEST(OrcOptimizer, ControlsArePerEngineAndResetToLegacyDefault) {
     csoundSetDebug(off.get(), DEBUG_OPTIMIZER);
     csoundReset(off.get());
     ASSERT_NE(nullptr, controls(off.get()));
-    EXPECT_EQ(1, controls(off.get())[0]);
+    EXPECT_EQ(CSOUND_OPT_LEGACY | CSOUND_OPT_COPY_REMOVAL, controls(off.get())[0]);
     EXPECT_EQ(0, csoundGetDebug(off.get()) & DEBUG_OPTIMIZER);
 }
 
@@ -491,9 +494,9 @@ TEST(OrcOptimizer, ParseCompileDeleteAndInvalidInput) {
     }
 }
 
-std::string copyDump(int passes, const char *body) {
+std::string copyDump(int passes, const char *body, int channels = 1) {
     auto cs = engine(passes, true);
-    const std::string source = header(16) + body;
+    const std::string source = header(16, channels) + body;
     EXPECT_EQ(0, csoundCompileOrc(cs.get(), source.c_str(), 0));
     const auto log = optimizerDumps(messages(cs.get()));
     const auto begin = log.find("ORC-OPT after");
@@ -512,6 +515,8 @@ TEST(OrcOptimizer, ScalarCopyWritesTheLocalDestination) {
         const auto after = copyDump(passes, body);
         EXPECT_NE(std::string::npos, after.find("[iValue:i] <- [p4:p,1:c]"));
         EXPECT_EQ(std::string::npos, after.find("[iValue:i] <- [t1:i]"));
+        const auto typed = copyDump(passes, "instr 1\nvalue:i=p4+1\nendin\n");
+        EXPECT_NE(std::string::npos, typed.find("[value:i] <- [p4:p,1:c]"));
         for (int block : {1, 16, 64})
             identical(render(1, block, body), render(passes, block, body));
     }
@@ -1293,6 +1298,331 @@ TREE *firstInstrument(TREE *tree) {
     for (TREE *scope = tree->next; scope; scope = scope->next)
         if (scope->type == INSTR_TOKEN) return scope;
     return nullptr;
+}
+
+// Use one instrument and output channel per case. This keeps each case's
+// state and samples separate without starting an engine for every expression.
+struct CopyCases {
+    std::string body;
+    int count = 0;
+
+    void add(const std::string &code, const char *output = "aOut") {
+        body += "instr " + std::to_string(++count) + "\n" + code +
+                "\noutch p1," + output + "\nendin\n";
+    }
+    std::string dump(int passes) const {
+        return copyDump(passes, body.c_str(), count);
+    }
+    Render run(int passes, int block) const {
+        return render(passes, block, body, count);
+    }
+};
+
+TEST(OrcOptimizer, CopiesWritePerformanceResultsDirectly) {
+    const std::string setup =
+        "kA init 3\nkB init 7\naA init 0.75\naB init 0.3\n"
+        "kA += 0.5\naA += kA*0.01\n";
+    CopyCases cases;
+    for (const std::string op : {"+", "-", "*", "/", "%"}) {
+        cases.add(setup + "kOut=kA" + op + "kB\naOut=a(kOut)");
+        cases.add(setup + "aOut=kA" + op + "aB");
+        cases.add(setup + "aOut=aA" + op + "kB");
+        cases.add(setup + "aOut=aA" + op + "aB");
+    }
+    cases.add(setup + "level:k=kA*kB\naOut=a(level)");
+    cases.add(setup + "mix:a=aA*aB", "mix");
+    cases.add(setup + "aOut=-aA");
+    for (int passes : {1, 4, 5, 63}) {
+        const auto dump = cases.dump(passes);
+        size_t copies = 0;
+        for (const char *dest : {"kOut:k", "aOut:a", "level:k", "mix:a"})
+            copies += occurrences(dump, std::string("[") + dest + "] <- [t");
+        EXPECT_EQ(passes == 1 ? cases.count : 0, copies) << dump;
+    }
+    for (int block : {1, 16, 64, 257}) {
+        SCOPED_TRACE(block);
+        const auto before = cases.run(1, block);
+        ASSERT_EQ(8u * block * cases.count, before.samples.size());
+        for (int i = 0; i < cases.count; ++i)
+            EXPECT_NE(FL(0), before.samples[i]) << "silent instrument " << i + 1;
+        identical(before, cases.run(5, block));
+    }
+}
+
+TEST(OrcOptimizer, PerformanceCopiesKeepInPlaceInputsAndControlFlow) {
+    CopyCases cases;
+    cases.body = "struct Voice level:k\n";
+    cases.add("a1 oscili 0.5,440\na2 oscili 0.5,660\na1=a1*a2+a1\na2=a1-a2\n"
+              "a2=a2*a2\na1=a1/(a2+2)", "a1");
+    cases.add("kSum init 1\nkSum=kSum+1\nkSum=20-kSum\nkSum=kSum*kSum\n"
+              "kSum=kSum/3\nkSum=kSum%5\naOut=kSum");
+    // Feedback reads the previous block's named value.
+    cases.add("aState init 0\naIn oscili 0.5,440\naState=aState*0.5+aIn", "aState");
+    cases.add("kCount init 0\nkCount=kCount+1\nkOut init 0\n"
+              "if kCount%2==0 then\nkOut=kCount*2\nelse\nkOut=kOut-kCount\nendif\n"
+              "aOut=kOut");
+    cases.add("kSum=0\nkIndex=0\nwhile kIndex<5 do\nkSum=kSum+kIndex\n"
+              "kIndex=kIndex+1\nod\naOut=kSum");
+    // An init read, a reinit pass and a value set only at init.
+    cases.add("kValue init 3\nkCount init 0\nkCount=kCount+1\n"
+              "if kCount==3 then\nreinit again\nendif\nagain:\niSeen=i(kValue)\n"
+              "prints \"seen=%g\\n\",iSeen\nrireturn\nkValue=kValue*2\n"
+              "aOut=kValue+iSeen");
+    cases.add("kZero init 0\nkValue=1/kZero\naValue init 1\naValue=aValue/kZero",
+              "aValue");
+    cases.add("kValues[] init 4\nkValues[1]=kValues[0]+2\n"
+              "kOut=kValues[1]*3\naOut=kOut");
+    cases.add("voice:Voice init 2\nvoice.level=voice.level+1\n"
+              "kOut=voice.level*2\naOut=kOut");
+    for (int block : {1, 16, 64}) {
+        SCOPED_TRACE(block);
+        const auto before = cases.run(1, block);
+        identical(before, cases.run(5, block));
+        identical(before, cases.run(21, block));
+    }
+}
+
+TEST(OrcOptimizer, PerformanceCopiesKeepUncertainAssignments) {
+    const char *bodies[] = {
+        // Shared storage. An audio global mixes notes with different bounds.
+        "gkValue init 1\ninstr 1\ngkValue=gkValue+1\nendin\n",
+        "gaValue init 0\ninstr 1\naInput init 1\ngaValue=aInput*2\nendin\n",
+        "value@global:k init 0\ninstr 1\nkInput init 1\nvalue=kInput+1\nendin\n",
+        // The copy also converts the rate or runs at another time.
+        "instr 1\nkInput init 1\naValue=kInput+1\nendin\n",
+        "instr 1\niInput=p4\nkValue=iInput+1\nendin\n",
+        "instr 1\nkInput init 1\nkValue init 0\nkValue=kInput\nendin\n",
+        // apow can stop part way through a block. Comparisons are not listed.
+        "instr 1\naInput init 1\naValue=aInput^2\nendin\n",
+        "instr 1\naInput init 1\naValue=aInput>0.5\nendin\n",
+        // Elements, members and the branches of a ternary.
+        "instr 1\nkInput init 1\nkValues[] init 2\nkValues[0]=kInput+1\nendin\n",
+        "struct Voice level:k\ninstr 1\nkInput init 1\nvoice:Voice init 2\n"
+        "voice.level=kInput+1\nendin\n",
+        "instr 1\nkInput init 1\nkValue=(kInput>0 ? kInput+1 : kInput-1)\nendin\n",
+        "instr 1\nkA,kB init 1\nkA,kB = kB+1,kA+1\nendin\n",
+        // Rate settings check the operations before them, even at i-rate.
+        "opcode Local,k,i\niSize xin\niHalf=iSize*2\nkValue init iHalf\n"
+        "xout kValue\nendop\ninstr 1\nkValue Local 2\nendin\n"
+    };
+    for (const char *body : bodies) {
+        SCOPED_TRACE(body);
+        EXPECT_EQ(copyDump(1, body), copyDump(5, body));
+    }
+}
+
+TEST(OrcOptimizer, PerformanceCopiesKeepUdoArgumentAliases) {
+    const std::string bodies[] = {
+        // Pass by reference: these names can share the caller's variables.
+        "opcode Work(first:a, second:a, gain:k):a\n%"
+        "result:a=first*gain\nfirst=second+result\nsecond=first*second\n"
+        "gain=gain+1\nresult=result-first*gain\nxout result\nendop\n",
+        "opcode Work,a,aak\n%aFirst,aSecond,kGain xin\n"
+        "aResult=aFirst*kGain\naFirst=aSecond+aResult\naSecond=aFirst*aSecond\n"
+        "kGain=kGain+1\naResult=aResult-aFirst*kGain\nxout aResult\nendop\n"
+    };
+    for (auto opcode : bodies) {
+        const auto at = opcode.find('%');
+        opcode.erase(at, 1);
+        for (const char *rate : {"", "setksmps 1\n", "setksmps 8\n", "oversample 2\n"}) {
+            auto definition = opcode;
+            definition.insert(at, rate);
+            CopyCases cases;
+            cases.body = "gaBus init 0\n" + definition;
+            const std::string setup =
+                "kGain init 0.5\na1 oscili 0.5,440\na2 oscili 0.3,660\n";
+            for (const char *call : {
+                    "aOut = Work(a1,a2,kGain)", "aOut = Work(a1,a1,kGain)",
+                    "a1 = Work(a1,a2,kGain)\naOut = a1",
+                    "a1 = Work(a1,a1,kGain)\naOut = a1",
+                    "gaBus = a1\naOut = Work(gaBus,a2,kGain)+gaBus",
+                    "aOut = Work(a1,a2,2)+a1*a2+kGain"}) {
+                cases.add(setup + call);
+            }
+            SCOPED_TRACE(definition);
+            EXPECT_GE(occurrences(cases.dump(1), "op =.a"),
+                      occurrences(cases.dump(5), "op =.a") + 4);
+            identical(cases.run(1, 16), cases.run(5, 16));
+        }
+    }
+}
+
+TEST(OrcOptimizer, PerformanceCopiesKeepSampleAccurateBounds) {
+    for (const bool plain : {false, true}) for (int local : {0, 1, 8}) {
+        SCOPED_TRACE(local);
+        const std::string name = plain ? "result" : "aResult";
+        SCOPED_TRACE(name);
+        std::vector<cs_float> rendered[2];
+        for (int candidate : {0, 1}) {
+            auto cs = engine(candidate ? 5 : 1, true);
+            ASSERT_EQ(0, csoundSetOption(cs.get(), "--sample-accurate"));
+            const auto source = header(64) + "instr 1\n" +
+                (local ? "setksmps " + std::to_string(local) + "\n" : "") +
+                "aInput init 0.5\nkGain init 0.5\n" + name +
+                (plain ? ":a" : "") + " init 9\n" + name + "=aInput*kGain\n"
+                "out " + name + "\nendin\n";
+            ASSERT_EQ(0, csoundCompileOrc(cs.get(), source.c_str(), 0));
+            const auto dump = optimizerDumps(messages(cs.get()));
+            ASSERT_NE(std::string::npos, dump.find("ORC-OPT after"));
+            const auto after = dump.substr(dump.find("ORC-OPT after"));
+            EXPECT_EQ(candidate != 0, after.find("[" + name + ":a] <- [t") ==
+                                      std::string::npos);
+            ASSERT_EQ(0, csoundStart(cs.get()));
+            // Start at sample 3 and stop at sample 54 of the first block.
+            csoundEventString(cs.get(), "i 1 0.0000625 0.0010625", 0);
+            for (int n = 0; n < 3; ++n) {
+                ASSERT_EQ(0, csoundPerformKsmps(cs.get()));
+                const cs_float *out = csoundGetSpout(cs.get());
+                rendered[candidate].insert(rendered[candidate].end(), out, out + 64);
+            }
+        }
+        EXPECT_EQ(rendered[0], rendered[1]);
+        if (!plain && local == 0)
+            for (int i = 0; i < 64; ++i)
+                EXPECT_EQ(i >= 3 && i < 54 ? FL(0.25) : FL(0), rendered[1][i]);
+    }
+}
+
+TEST(OrcOptimizer, AudioCopiesKeepTheirBoundsWhenALaterCsdChangesOptions) {
+    // out masks inactive samples. Read the destination itself to distinguish
+    // an ordinary assignment (preserve) from a sample-accurate one (clear).
+    for (bool late : {false, true}) for (int pass : {1, 5, 37, 63}) {
+        SCOPED_TRACE(late);
+        SCOPED_TRACE(pass);
+        auto cs = engine(pass);
+        if (!late) {
+            ASSERT_EQ(0, csoundSetOption(cs.get(), "--sample-accurate"));
+        }
+        const auto first = "<CsoundSynthesizer>\n<CsInstruments>\n" + header(64) +
+            "instr 1\naInput init 0.5\nkGain init 0.5\naOther init 0.25\n"
+            "aResult init 0\nresult:a init 0\n"
+            "vaset 7,0,aResult\nvaset 8,63,aResult\nvaset 9,0,result\n"
+            "aResult=aInput*kGain+aOther\nresult=kGain+aOther\n"
+            "kHead vaget 0,aResult\nkTail vaget 63,aResult\nkPlain vaget 0,result\n"
+            "chnset kHead,\"head\"\nchnset kTail,\"tail\"\nchnset kPlain,\"plain\"\n"
+            "out aResult\nendin\n</CsInstruments>\n<CsScore>\n"
+            "i 1 0.0000625 0.0010625\nf 0 1\n</CsScore>\n</CsoundSynthesizer>\n";
+        const char *second = "<CsoundSynthesizer>\n<CsOptions>\n--sample-accurate\n"
+            "</CsOptions>\n<CsInstruments>\ninstr 2\nendin\n</CsInstruments>\n"
+            "</CsoundSynthesizer>\n";
+        ASSERT_EQ(0, csoundCompileCSD(cs.get(), first.c_str(), 1, 0));
+        ASSERT_EQ(0, csoundCompileCSD(cs.get(), second, 1, 0));
+        ASSERT_EQ(0, csoundStart(cs.get()));
+        ASSERT_EQ(0, csoundPerformKsmps(cs.get()));
+        EXPECT_EQ(late ? 7 : 0, csoundGetControlChannel(cs.get(), "head", nullptr));
+        EXPECT_EQ(late ? 8 : 0, csoundGetControlChannel(cs.get(), "tail", nullptr));
+        EXPECT_EQ(9, csoundGetControlChannel(cs.get(), "plain", nullptr));
+        EXPECT_EQ(FL(0.5), csoundGetSpout(cs.get())[4]);
+    }
+}
+
+TEST(OrcOptimizer, PerformanceCopiesKeepAnOverloadedProducer) {
+    for (int pass : {1, 5}) {
+        auto cs = engine(pass, true);
+        OENTRY op = {};
+        op.opname = const_cast<char *>("##add.kk");
+        op.dsblksiz = sizeof(CopyOverload);
+        op.outypes = const_cast<char *>("k");
+        op.intypes = const_cast<char *>("kk");
+        op.perf = copyOverload;
+        ASSERT_EQ(0, csoundPrependOpcodes(cs.get(), &op, 1));
+        const auto source = header(16) + "instr 1\nkInput init 1\nkValue=kInput+1\n"
+            "chnset kValue,\"value\"\nendin\n";
+        ASSERT_EQ(0, csoundCompileOrc(cs.get(), source.c_str(), 0));
+        const auto log = optimizerDumps(messages(cs.get()));
+        ASSERT_NE(std::string::npos, log.find("ORC-OPT after"));
+        EXPECT_NE(std::string::npos, log.substr(log.find("ORC-OPT after")).find(
+            "[kValue:k] <- [t1:k]"));
+        ASSERT_EQ(0, csoundStart(cs.get()));
+        csoundEventString(cs.get(), "i 1 0 1", 0);
+        ASSERT_EQ(0, csoundPerformKsmps(cs.get()));
+        int32_t error = 0;
+        EXPECT_EQ(FL(42), csoundGetControlChannel(cs.get(), "value", &error));
+        EXPECT_EQ(0, error);
+    }
+}
+
+TEST(OrcOptimizer, PerformanceCopiesKeepATemporaryWithAnotherRead) {
+    for (const char rate : {'k', 'a'}) {
+        auto cs = engine(1);
+        const std::string r(1, rate);
+        const auto source = header(16) + "instr 1\n" + r + "Input init 1\n" +
+            r + "Value=" + r + "Input+" + r + "Input\n" +
+            r + "Other=" + r + "Value\nendin\n";
+        TREE *tree = csoundParseOrc(cs.get(), source.c_str());
+        ASSERT_NE(nullptr, tree);
+        TREE *scope = firstInstrument(tree);
+        ASSERT_NE(nullptr, scope);
+        ASSERT_NE(nullptr, scope->right);
+        TREE *producer = scope->right->next;
+        ASSERT_NE(nullptr, producer);
+        ASSERT_NE(nullptr, producer->left);
+        TREE *copy = producer->next;
+        ASSERT_NE(nullptr, copy);
+        TREE *otherRead = copy->next;
+        ASSERT_NE(nullptr, otherRead);
+        ASSERT_NE(nullptr, otherRead->right);
+        const std::string temporary = producer->left->value->lexeme;
+        ASSERT_EQ(0u, temporary.find("#" + r));
+        // Generated names cannot be written in orchestra source.
+        cs->Free(cs.get(), otherRead->right->value->lexeme);
+        otherRead->right->value->lexeme = csoundStrdup(cs.get(), temporary.c_str());
+        ASSERT_EQ(0, csoundSetOption(cs.get(), "--optimize-copy-removal"));
+        csound_orc_optimize(cs.get(), tree->next, static_cast<TYPE_TABLE *>(tree->markup));
+        EXPECT_EQ(copy, producer->next);
+        EXPECT_EQ(temporary, producer->left->value->lexeme);
+        csoundDeleteTree(cs.get(), tree);
+    }
+}
+
+void performanceCopyBreakpoint(CSOUND *, debug_bkpt_info_t *info, void *data) {
+    ++*static_cast<int *>(data);
+    EXPECT_EQ(10, info->currentOpcode->line);
+    int found = 0;
+    for (auto *var = info->instrVarList; var; var = var->next) {
+        // The statement before this one has run.
+        if (!strcmp(var->name, "kFirst")) {
+            EXPECT_EQ(FL(3), *static_cast<cs_float *>(var->data));
+            ++found;
+        }
+    }
+    EXPECT_EQ(1, found);
+}
+
+TEST(OrcOptimizer, PerformanceCopiesKeepDebuggerLinesAndNamedValues) {
+    // Also stop after a preceding expression whose parser line is 10.
+    for (auto [pass, consecutive] : {std::make_pair(1, false), {5, false}, {5, true}}) {
+        SCOPED_TRACE(pass);
+        SCOPED_TRACE(consecutive);
+        auto cs = engine(pass);
+        const auto source = header(16) + "instr 1\nkInput init 2\n" +
+            (consecutive ? "\nkFirst:k=kInput+1\n" : "kFirst=kInput+1\n\n") +
+            "kSecond=kFirst*2\nkThird=kSecond-1\nendin\n";
+        ASSERT_EQ(0, csoundCompileOrc(cs.get(), source.c_str(), 0));
+        ASSERT_EQ(0, csoundStart(cs.get()));
+        csoundEventString(cs.get(), "i 1 0 1", 0);
+        int hits = 0;
+        ASSERT_EQ(0, csoundDebuggerInit(cs.get()));
+        csoundSetBreakpointCallback(cs.get(), performanceCopyBreakpoint, &hits);
+        csoundSetBreakpoint(cs.get(), 10, 1, 0);
+        csoundPerformKsmps(cs.get());
+        EXPECT_EQ(1, hits);
+        csoundDebuggerClean(cs.get());
+    }
+}
+
+TEST(OrcOptimizer, FusedAudioWritesTheAssignedVariable) {
+    const char *body = "instr 1\naInput oscili 0.5,440\naOther oscili 0.3,660\n"
+        "kGain init 0.5\naResult=aInput*kGain+aOther\n"
+        "aResult=aResult*kGain+aResult\nout aResult\nendin\n";
+    // Copy removal must not hide the generated result that fusion looks for.
+    for (int passes : {36, 37, 63}) {
+        const auto dump = copyDump(passes, body);
+        EXPECT_EQ(2u, occurrences(dump, "op ##muladd.aka"));
+        EXPECT_EQ(0u, occurrences(dump, "op =.a"));
+        for (int block : {1, 16, 64, 257})
+            identical(render(1, block, body), render(passes, block, body));
+    }
 }
 
 void pruneTree(CSOUND *cs, TREE *tree) {

@@ -76,6 +76,37 @@
    for arate vectors, and "opcode.A" is for arrays of arate vectors.
 */
 
+/* The registered entries and the private variants share the same callbacks,
+   signatures and data sizes. Only the handling of inactive samples differs. */
+#define AUDIO_BINARY_ENTRIES(flags) \
+  { "##add.ka", S(AOP), flags, "a", "ka", NULL, addka }, \
+  { "##sub.ka", S(AOP), flags, "a", "ka", NULL, subka }, \
+  { "##mul.ka", S(AOP), flags, "a", "ka", NULL, mulka }, \
+  { "##div.ka", S(AOP), flags, "a", "ka", NULL, divka }, \
+  { "##mod.ka", S(AOP), flags, "a", "ka", NULL, modka }, \
+  { "##add.ak", S(AOP), flags, "a", "ak", NULL, addak }, \
+  { "##sub.ak", S(AOP), flags, "a", "ak", NULL, subak }, \
+  { "##mul.ak", S(AOP), flags, "a", "ak", NULL, (SUBR)mulak }, \
+  { "##div.ak", S(AOP), flags, "a", "ak", NULL, divak }, \
+  { "##mod.ak", S(AOP), flags, "a", "ak", NULL, modak }, \
+  { "##add.aa", S(AOP), flags, "a", "aa", NULL, (SUBR)addaa }, \
+  { "##sub.aa", S(AOP), flags, "a", "aa", NULL, subaa }, \
+  { "##mul.aa", S(AOP), flags, "a", "aa", NULL, mulaa }, \
+  { "##div.aa", S(AOP), flags, "a", "aa", NULL, divaa }, \
+  { "##mod.aa", S(AOP), flags, "a", "aa", NULL, modaa }
+
+#define AUDIO_MUL_ADD_ENTRY(flags) \
+  { "##muladd.aka", S(AUDIO_MUL_ADD), flags, "a", "aka", NULL, (SUBR)audio_mul_add }
+
+/* These descriptors are used after resolution and are never registered. */
+const OENTRY audio_mul_add_entry = AUDIO_MUL_ADD_ENTRY(0);
+const OENTRY aop_preserve_inactive_entries[] = {
+  AUDIO_BINARY_ENTRIES(AOP_PRESERVE_INACTIVE),
+  AUDIO_MUL_ADD_ENTRY(AOP_PRESERVE_INACTIVE),
+  { NULL }
+};
+#undef AUDIO_MUL_ADD_ENTRY
+
 const OENTRY opcodlst_1[] = {
   /* opcode   dspace  flags  thread  outarg  inargs  isub    ksub    asub    */
   { "",     0,      0,          "",     "",     NULL, NULL, NULL, NULL },
@@ -166,9 +197,9 @@ const OENTRY opcodlst_1[] = {
   { "##Bback", S(AOP),0,       "k", "Bk", (SUBR) B2k_back, (SUBR) B2k_back, NULL, NULL  },
   { "=.k",    S(ASSIGNM),0,        "zzzzzzzzzzzzzzzzzzzzzzzz", "z",
     NULL, (SUBR)minit, NULL, NULL },
-  { "=.a",    S(ASSIGN),0,         "a",    "a",    NULL, gaassign, NULL },
+  { "=.a",    S(ASSIGN),0,         "a",    "a",    NULL,   (SUBR)gaassign, NULL },
   { "=.y",    S(ASSIGNM),0,         "mmmmmmmmmmmmmmmmmmmmmmmm",    "y",    NULL, (SUBR) mainit2, NULL },
-  { "=.l",    S(ASSIGN),0,         "a",    "a",    NULL,   laassign, NULL },
+  { "=.l",    S(ASSIGN),0,         "a",    "a",    NULL,   (SUBR)laassign, NULL },
   { "=.up",   S(UPSAMP),0,         "a",    "k",  NULL, (SUBR)upsamp, NULL },
   { "=.down",   S(DOWNSAMP),0,    "k",    "ao",   (SUBR)downset,(SUBR)downsamp },
   { "init.C",    S(R2CXOP),0,        ":Complex;",    "iio", (SUBR) complex_assign},
@@ -275,7 +306,7 @@ const OENTRY opcodlst_1[] = {
   { "##add.ii",  S(AOP),0,          "i",    "ii",   (SUBR)addkk             },
   { "##sub.ii",  S(AOP),0,          "i",    "ii",   (SUBR)subkk             },
   { "##mul.ii",  S(AOP),0,          "i",    "ii",   (SUBR)mulkk             },
-  { "##div.ii",  S(AOP),0,          "i",    "ii",   divkk                   },
+  { "##div.ii",  S(AOP),0,          "i",    "ii",   (SUBR)divkk              },
   { "##add.CC",  S(CXOP),0,          ":Complex;",    ":Complex;:Complex;",
     (SUBR) complex_add, (SUBR) complex_add },
   { "##sub.CC",  S(CXOP),0,          ":Complex;",    ":Complex;:Complex;",
@@ -316,27 +347,14 @@ const OENTRY opcodlst_1[] = {
     (SUBR) real_div_complex, (SUBR) real_div_complex},
   { "##div.kC",  S(AOP),0,          ":Complex;",    "k:Complex;", NULL,
     (SUBR) real_div_complex},
-  { "##mod.ii",  S(AOP),0,          "i",    "ii",   modkk                   },
+  { "##mod.ii",  S(AOP),0,          "i",    "ii",   (SUBR)modkk              },
   { "##add.kk",  S(AOP),0,           "k",    "kk",   NULL,   (SUBR)addkk     },
   { "##sub.kk",  S(AOP),0,           "k",    "kk",   NULL,   (SUBR)subkk     },
   { "##mul.kk",  S(AOP),0,           "k",    "kk",   NULL,   (SUBR)mulkk     },
-  { "##div.kk",  S(AOP),0,           "k",    "kk",   NULL,   divkk           },
-  { "##mod.kk",  S(AOP),0,           "k",    "kk",   NULL,   modkk           },
-  { "##add.ka",  S(AOP),0,           "a",    "ka",   NULL,   addka   },
-  { "##sub.ka",  S(AOP),0,           "a",    "ka",   NULL,   subka   },
-  { "##mul.ka",  S(AOP),0,           "a",    "ka",   NULL,   mulka   },
-  { "##div.ka",  S(AOP),0,           "a",    "ka",   NULL,   divka   },
-  { "##mod.ka",  S(AOP),0,           "a",    "ka",   NULL,   modka   },
-  { "##add.ak",  S(AOP),0,           "a",    "ak",   NULL,   addak   },
-  { "##sub.ak",  S(AOP),0,           "a",    "ak",   NULL,   subak   },
-  { "##mul.ak",  S(AOP),0,           "a",    "ak",   NULL,   (SUBR)mulak   },
-  { "##div.ak",  S(AOP),0,           "a",    "ak",   NULL,   divak   },
-  { "##mod.ak",  S(AOP),0,           "a",    "ak",   NULL,   modak   },
-  { "##add.aa",  S(AOP),0,           "a",    "aa",   NULL,   (SUBR)addaa   },
-  { "##sub.aa",  S(AOP),0,           "a",    "aa",   NULL,   subaa   },
-  { "##mul.aa",  S(AOP),0,           "a",    "aa",   NULL,   mulaa   },
-  { "##div.aa",  S(AOP),0,           "a",    "aa",   NULL,   divaa   },
-  { "##mod.aa",  S(AOP),0,           "a",    "aa",   NULL,   modaa   },
+  { "##div.kk",  S(AOP),0,           "k",    "kk",   NULL,   (SUBR)divkk      },
+  { "##mod.kk",  S(AOP),0,           "k",    "kk",   NULL,   (SUBR)modkk      },
+  AUDIO_BINARY_ENTRIES(0),
+#undef AUDIO_BINARY_ENTRIES
   { "##addin.i", S(ASSIGN),0,       "i",    "i",    addin,  NULL    },
   { "##addin.k", S(ASSIGN),0,        "k",    "k",    NULL,   addin   },
   { "##addin.K", S(ASSIGN),0,        "a",    "k",    NULL,   addinak },
@@ -1902,19 +1920,21 @@ const OENTRY opcodlst_1[] = {
   { "instrstr.k", S(NSTRSTR),0,       "S",    "k",    NULL, nstrstr, NULL      },
   { "nstrstr", S(NSTRSTR),0,        "S",    "i",    nstrstr, NULL, NULL      },
   { "nstrstr.k", S(NSTRSTR),0,       "S",    "k",    NULL, nstrstr, NULL      },
+  /* A turnoff can deactivate any other instrument. Order it against other
+     performance tasks even when the two instruments share no channels. */
   CSOUND_DEPRECATED_OPCODE("turnoff2_i", "turnoff2i", ALIAS, "Renamed alias; maintain the shared implementation through its supported name.")
-  { "turnoff2_i.instr",S(TURNOFF2),_CW,     "",  ":InstrDef;oo",  turnoff2Instr, NULL, NULL, NULL, 2 },
-  { "turnoff2i.instr",S(TURNOFF2),_CW,     "",  ":InstrDef;oo",  turnoff2Instr, NULL     }, /* alias */
-  { "turnoff2_i.S",S(TURNOFF2),_CW,     "",     "Soo",  turnoff2S, NULL, NULL, NULL, 2     },
-  { "turnoff2i.S",S(TURNOFF2),_CW,     "",     "Soo",  turnoff2S, NULL     }, /* alias */
-  { "turnoff2_i.i",S(TURNOFF2),_CW,     "",     "ioo",  turnoff2k, NULL, NULL, NULL, 2     },
-  { "turnoff2i.i",S(TURNOFF2),_CW,     "",     "ioo",  turnoff2k, NULL     }, /* alias */
-  { "turnoff2.Instr",S(TURNOFF2),_CW,      "",     ":InstrDef;kk",  NULL, turnoff2Instr, NULL     },
-  { "turnoff2.S",S(TURNOFF2),_CW,      "",     "SOO",  NULL, turnoff2S, NULL     },
-  { "turnoff2.c",S(TURNOFF2),_CW,      "",     "iOO",  NULL, turnoff2k, NULL     },
-  { "turnoff2.k",S(TURNOFF2),_CW,      "",     "kOO",  NULL, turnoff2k, NULL     },
-  { "turnoff2.i",S(TURNOFF2),_CW,      "",     "iOO",  NULL, turnoff2k, NULL     },
-  { "turnoff2.r",S(TURNOFF2),_CW,      "",     "iOO",  NULL, turnoff2k, NULL     },
+  { "turnoff2_i.instr",S(TURNOFF2),_CW|IW,     "",  ":InstrDef;oo",  turnoff2Instr, NULL, NULL, NULL, 2 },
+  { "turnoff2i.instr",S(TURNOFF2),_CW|IW,     "",  ":InstrDef;oo",  turnoff2Instr, NULL     }, /* alias */
+  { "turnoff2_i.S",S(TURNOFF2),_CW|IW,     "",     "Soo",  turnoff2S, NULL, NULL, NULL, 2     },
+  { "turnoff2i.S",S(TURNOFF2),_CW|IW,     "",     "Soo",  turnoff2S, NULL     }, /* alias */
+  { "turnoff2_i.i",S(TURNOFF2),_CW|IW,     "",     "ioo",  turnoff2k, NULL, NULL, NULL, 2     },
+  { "turnoff2i.i",S(TURNOFF2),_CW|IW,     "",     "ioo",  turnoff2k, NULL     }, /* alias */
+  { "turnoff2.Instr",S(TURNOFF2),_CW|IW,      "",     ":InstrDef;kk",  NULL, turnoff2Instr, NULL     },
+  { "turnoff2.S",S(TURNOFF2),_CW|IW,      "",     "SOO",  NULL, turnoff2S, NULL     },
+  { "turnoff2.c",S(TURNOFF2),_CW|IW,      "",     "iOO",  NULL, turnoff2k, NULL     },
+  { "turnoff2.k",S(TURNOFF2),_CW|IW,      "",     "kOO",  NULL, turnoff2k, NULL     },
+  { "turnoff2.i",S(TURNOFF2),_CW|IW,      "",     "iOO",  NULL, turnoff2k, NULL     },
+  { "turnoff2.r",S(TURNOFF2),_CW|IW,      "",     "iOO",  NULL, turnoff2k, NULL     },
   { "turnoff3.Instr",S(TURNOFF2),_CW,      "",     ":InstrDef;",  NULL, turnoff3Instr, NULL     },
   { "turnoff3.S",S(TURNOFF2),_CW,      "",     "S",  NULL, turnoff3S, NULL     },
   { "turnoff3.c",S(TURNOFF2),_CW,      "",     "i",  NULL, turnoff3k, NULL     },
@@ -2041,6 +2061,10 @@ const OENTRY opcodlst_1[] = {
      (SUBR) strlower_opcode, (SUBR) strlower_opcode, NULL         },
   {  "getcfg",   S(GETCFG_OP),0,     "S",    "i",
      (SUBR) getcfg_opcode, NULL, NULL                      },
+  {  "getcfg",   S(GETCFG_S_OP),0,   "S",    "S",
+     (SUBR) getcfg_string_opcode, NULL, NULL               },
+  {  "getcfg",   S(GETCFG_I_OP),0,   "i",    "S",
+     (SUBR) getcfg_int_opcode, NULL, NULL                  },
   {  "strindex", S(STRINDEX_OP),0,   "i",    "SS",
      (SUBR) strindex_opcode, NULL, NULL                    },
   {  "strindexk", S(STRINDEX_OP),0,  "k",    "SS",

@@ -298,6 +298,7 @@ static int32_t udo_prepare_output_buffers(CSOUND *csound, UOPCODE *p)
 static void udo_bind_output_sources(UOPCODE *p, XOUT *xout, int32_t passByRef)
 {
   OPCODINFO *info = p->buf->opcode_info;
+  p->copies = UDO_COPIES_UNKNOWN;
   for (UDO_OUTPUT_SNAPSHOT *snapshot = p->output_snapshots;
        snapshot != NULL; snapshot = snapshot->next) {
     int32_t i = snapshot->output_index;
@@ -1808,6 +1809,7 @@ static inline void rewire_argpp(CSOUND *csound, OPDS *chain, int32_t index,
     }
 
     uop->ar[index] = target_ptr;
+    uop->copies = UDO_COPIES_UNKNOWN;
   }
 }
 
@@ -1884,8 +1886,10 @@ static cs_float *pbr_resolve_struct_target(CSOUND *csound, cs_float *argPtr,
  */
 static int32_t handle_pass_by_ref(CSOUND* csound, UOPCODE* p,
                                   INSDS* lcurip) {
-  OPCODINFO *udoinfo = (OPCODINFO*) p->h.optext->t.oentry->useropinfo;
-  PBR_REWIRE_PLAN *plan = udoinfo != NULL ? udoinfo->pbr_plan : NULL;
+  /* The plan holds offsets into one body's opcodes, so take the one of the
+     definition the instance was made from. The call was compiled against
+     another if the UDO has been redefined since. */
+  PBR_REWIRE_PLAN *plan = p->buf->opcode_info->pbr_plan;
   char *op_mem_start = pbr_get_opcode_mem_start(lcurip);
   XIN *xin;
   int32_t copyResult;
@@ -2128,6 +2132,7 @@ int32_t user_opcode_rebind_args(CSOUND *csound, UOPCODE *p) {
     return OK;
   }
 
+  p->copies = UDO_COPIES_UNKNOWN;
   udoinfo = p->buf->opcode_info;
   if (!udo_call_is_pass_by_ref(p, udoinfo)) {
     XOUT *xout = udo_find_xout(p->ip);
@@ -2306,7 +2311,12 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
     return NOTOK;
   /* look up the 'fake' instr number, and opcode name */
   inm = (OPCODINFO*) p->h.optext->t.oentry->useropinfo;
-  if (inm != NULL) {
+  if (p->ip != NULL) {
+    /* A reinit runs the instance the call already has, which keeps the
+       definition it was made from: its p-fields and variables have the sizes
+       that one gives. */
+    inm = buf->opcode_info;
+  } else if (inm != NULL) {
     /* Find the latest OPCODINFO for this UDO signature, in case it was
        redefined after this instrument was compiled. */
     OPCODINFO *latest = find_latest_useropinfo(csound, inm->name,
@@ -2438,7 +2448,8 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
     INSDS *pfield_ip = parent_ip;
     uint32 n = tp->pmax, pcnt = 0;
     while (pcnt < n) {
-      if ((i = csound->engineState.instrtxtp[pfield_ip->insno]->pmax) > pcnt) {
+      /* A held caller can be older than the latest definition of its number. */
+      if ((i = pfield_ip->instr->pmax) > pcnt) {
         if (i > n) i = n;
         /* copy next block of p-fields */
         memcpy(&(lcurip->p1) + pcnt, &(pfield_ip->p1) + pcnt,
@@ -2640,6 +2651,9 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
   if (initResult == INSTANCE_INIT_COMPLETE && csound->oparms->numThreads > 1) {
     PERF_ATOMIC_ADD(csound->dag_changed, 1);
   }
+  /* Under --realtime this is not the audio thread, which may use the answer
+     as soon as init_done is set. */
+  p->copies = UDO_COPIES_UNKNOWN;
   ATOMIC_SET(p->ip->init_done,
              initResult == INSTANCE_INIT_COMPLETE);
 
@@ -3293,14 +3307,43 @@ int32_t useropcd_pass_by_copy(CSOUND *csound, UOPCODE *p)
   return error > 0 ? error : OK;
 }
 
+/* Work out what this call copies in each block. An answer that says there is
+   nothing to do must match the tests that pbr_snapshot_colliding_inputs() and
+   pbr_sync_pass_through_outputs() make during performance. */
+static void pbr_find_copies(UOPCODE *p)
+{
+  const OPCODINFO *info = p->buf->opcode_info;
+  const PBR_REWIRE_PLAN *plan = info->pbr_plan;
+  int32_t copies = UDO_COPIES_KNOWN;
+
+  for (int32_t i = 0; i < info->inchns; i++) {
+    if (pbr_input_uses_xin_copy(p, i, p->ar[info->outchns + i])) {
+      copies |= UDO_COPIES_INPUTS;
+      break;
+    }
+  }
+  if (plan != NULL && plan->seed_entries != NULL)
+    copies |= UDO_COPIES_OUTPUTS;
+  for (int32_t i = 0; i < info->outchns; i++) {
+    if (p->buf->iobufp_ptrs[i] != NULL && p->buf->iobufp_ptrs[i] != p->ar[i])
+      copies |= UDO_COPIES_OUTPUTS;
+  }
+  for (const UDO_OUTPUT_SNAPSHOT *snapshot = p->output_snapshots;
+       snapshot != NULL; snapshot = snapshot->next) {
+    if (snapshot->active)
+      copies |= UDO_COPIES_OUTPUTS;
+  }
+  p->copies = copies;
+}
+
 /** Runs perf-time chain*/
 int32_t useropcd_pass_by_ref(CSOUND *csound, UOPCODE *p)
 {
   /* This caller slot holds the current opcode, including across nested calls. */
   INSDS *caller_ip = p->h.insdshead;
   OPDS    *saved_pds = caller_ip->pds;
-  int32_t copyResult;
-  int32_t seedResult;
+  int32_t copyResult = OK;
+  int32_t seedResult = OK;
   int32_t done;
   int32_t error = OK;
   done = ATOMIC_GET(p->ip->init_done);
@@ -3311,8 +3354,12 @@ int32_t useropcd_pass_by_ref(CSOUND *csound, UOPCODE *p)
   /* The body runs on the caller's block: take its sample-accurate bounds. */
   p->ip->ksmps_offset = caller_ip->ksmps_offset;
   p->ip->ksmps_no_end = caller_ip->ksmps_no_end;
-  pbr_snapshot_colliding_inputs(csound, p, p->ip, 0, 1, &copyResult);
-  seedResult = pbr_seed_pass_through_outputs(csound, p, p->ip, 0);
+  if (UNLIKELY(p->copies == UDO_COPIES_UNKNOWN))
+    pbr_find_copies(p);
+  if (p->copies & UDO_COPIES_INPUTS)
+    pbr_snapshot_colliding_inputs(csound, p, p->ip, 0, 1, &copyResult);
+  if (p->copies & UDO_COPIES_OUTPUTS)
+    seedResult = pbr_seed_pass_through_outputs(csound, p, p->ip, 0);
   if (UNLIKELY(copyResult != OK || seedResult != OK)) {
     return csound->PerfError(
       csound, &p->h,
@@ -3355,7 +3402,11 @@ int32_t useropcd_pass_by_ref(CSOUND *csound, UOPCODE *p)
  writeback:
   if (UNLIKELY(p->ip == NULL || !ATOMIC_GET8(p->ip->actflg)))
     goto endop;
-  if (UNLIKELY(pbr_sync_pass_through_outputs(
+  /* asked again: a body that runs an init pass of itself binds again */
+  if (UNLIKELY(p->copies == UDO_COPIES_UNKNOWN))
+    pbr_find_copies(p);
+  if ((p->copies & UDO_COPIES_OUTPUTS) &&
+      UNLIKELY(pbr_sync_pass_through_outputs(
                  csound, p, p->ip, 0) != OK ||
                pbr_writeback_pass_through_inputs(
                  csound, p, p->ip, 0) != OK)) {
@@ -3601,7 +3652,7 @@ static int32_t subinstrset_(CSOUND *csound, SUBINST *p, int32_t instno, int32_t 
   INSDS   *saved_curip = opcode_execution_instrument(csound);
   OPCODE_EXECUTION execution;
   CS_VAR_MEM   *pfield;
-  int32_t     n, init_op, inarg_ofs;
+  int32_t     n, init_op, inarg_ofs, new_instance;
   INSTANCE_INIT_RESULT initResult;
   int32_t jumped, landed;
   INIT_LANDING landing;
@@ -3620,7 +3671,8 @@ static int32_t subinstrset_(CSOUND *csound, SUBINST *p, int32_t instno, int32_t 
                                        "args greater than nchnls"));
   }
   /* IV - Oct 9 2002: copied this code from useropcdset() to fix some bugs */
-  if (!(pip->reinitflag | pip->tieflag) || p->ip == NULL) {
+  new_instance = !(pip->reinitflag | pip->tieflag) || p->ip == NULL;
+  if (new_instance) {
     /* get instance */
     INSTRTXT *tp = csound->engineState.instrtxtp[instno];
     p->ip = allocate_or_take_instance(csound, tp, instno);
@@ -3719,6 +3771,8 @@ static int32_t subinstrset_(CSOUND *csound, SUBINST *p, int32_t instno, int32_t 
                              instno);
   }
   ATOMIC_SET(p->ip->init_done, 0);
+  if (new_instance)
+    link_live_instance(csound, p->ip);
   opcode_execution_enter(csound, &execution, OPCODE_INIT, p->ip, (OPDS *)p->ip);
   p->ip->init_pass++;
   /* A jump from its instrument's init, on a thread where an init pass would

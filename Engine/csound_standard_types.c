@@ -1895,8 +1895,8 @@ int32_t csound_array_prepare_opcode_write_impl(
         return OK;
     }
     return initializing
-      ? csound->InitError(csound, "%s\n", errorMessage)
-      : csound->PerfError(csound, opds, "%s\n", errorMessage);
+      ? csound->InitError(csound, "%s\n", Str(errorMessage))
+      : csound->PerfError(csound, opds, "%s\n", Str(errorMessage));
 }
 
 static void array_free_var_mem(void* csnd, void* p) {

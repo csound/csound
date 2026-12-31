@@ -692,11 +692,8 @@ QNAN            "qnan"[ \t]*\(
                       csound->Message(csound, Str("Unmatched #end\n"));
                       csound->LongJmp(csound, 1);
                     }
+                    /* The newline after #end is counted by its own rule */
                     PARM->ifdefStack = pp->prv;
-                    csound_preset_lineno(1+csound_preget_lineno(yyscanner),
-                                         yyscanner);
-                    corfile_putc(csound, '\n', csound->expanded_orc);
-                    csound_pre_line(csound, csound->expanded_orc, yyscanner);
                     csoundFree(csound, pp);
                   }
                   else {
@@ -858,6 +855,7 @@ void do_comment(yyscan_t yyscanner)              /* Skip until * and / chars */
         goto TOP;
       }
     case EOF:
+    case '\0':
     ERR:
       return;
     default:

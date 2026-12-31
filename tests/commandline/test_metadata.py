@@ -28,6 +28,7 @@ class TestCase:
     application_args: list = field(default_factory=list)
     stack_limit_kb: int = None
     skip: str = ""
+    macos_smoke: bool = False
 
 
 def _strings(value, name):
@@ -77,7 +78,7 @@ def load_test(path, root, profile="native"):
                              "<CsoundSynthesizer>")
         data = tomllib.loads(headers[0]) if headers else {}
         allowed = {"description", "expect", "args", "application_args",
-                   "stack_limit_kb", "skip", "profiles"}
+                   "stack_limit_kb", "skip", "profiles", "macos_smoke"}
         if set(data) - allowed:
             raise ValueError(f"unknown metadata keys: {sorted(set(data) - allowed)}")
         profiles = data.pop("profiles", {})
@@ -99,6 +100,8 @@ def load_test(path, root, profile="native"):
         for key in ("args", "application_args"):
             if key in data:
                 _strings(data[key], key)
+        if "macos_smoke" in data and not isinstance(data["macos_smoke"], bool):
+            raise ValueError("macos_smoke must be a boolean")
         limit = data.get("stack_limit_kb")
         if limit is not None and (type(limit) is not int or limit <= 0):
             raise ValueError("stack_limit_kb must be a positive integer")

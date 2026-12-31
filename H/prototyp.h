@@ -98,13 +98,19 @@ extern "C" {
   void  add_tmpfile(CSOUND *, char *);
   void  xturnoff(CSOUND *, INSDS *);
   void  xturnoff_now(CSOUND *, INSDS *);
+  void xturnoff_instance(CSOUND *, cs_float, int32_t, INSDS *, int32_t, int32_t);
+  void link_active_after(CSOUND *, INSDS *ip, INSDS *previous);
+  uint64_t instance_activation_order(const INSDS *ip);
   void  deinit_pass(CSOUND *, INSDS *);
   int32_t reinit_pass(CSOUND *, INSDS *, OPDS *);
   INSDS *instance(CSOUND *, int32_t);
   INSDS *allocate_or_take_instance(CSOUND *, INSTRTXT *, int32_t);
   void recycle_inactive_instance(CSOUND *, INSDS *);
+  void link_live_instance(CSOUND *, INSDS *);
+  INSDS *find_held_instance(CSOUND *, const INSTRTXT *, int32_t insno,
+                            cs_float p1, int32_t *defer);
   int32_t instance_has_async_refs(const INSDS *);
-  int32_t instance_is_reclaimable(const CSOUND *, const INSDS *);
+  int32_t instance_is_reclaimable(CSOUND *, const INSDS *);
   typedef enum {
     INSTANCE_INIT_DEFERRED = 0,
     INSTANCE_INIT_COMPLETE,
@@ -167,6 +173,7 @@ extern "C" {
   void diskin2_async_shutdown(CSOUND *csound);
   int32_t insert_midi_event(CSOUND *, int32_t,  MCHNBLK*, MEVENT*);
   int32_t insert_event(CSOUND *, int32_t,  EVTBLK*);
+  int32_t insert_new(CSOUND *, int32_t, EVTBLK *, int32_t order);
   void free_inactive_instances(CSOUND*);
   void beat_expire(CSOUND *, cs_double);
   void time_expire(CSOUND *, cs_double);
@@ -233,6 +240,7 @@ extern "C" {
   typedef struct opcode_execution_s {
     CSOUND *csound;
     struct opcode_execution_s *outer;
+    struct opcode_execution_s **current;  /* this thread's innermost */
     OPCODE_PHASE phase;
     INSDS *instrument;
     OPDS *initOpcode;
@@ -348,6 +356,17 @@ extern "C" {
     const CSOUND *ownerBefore;  /* api_call_nested's, when it gave exitjmp */
     jmp_buf target;             /* where a jump inside the call lands */
   } API_CALL;
+  /* Performance sets a target for every control period. On macOS setjmp()
+     also saves the signal mask, with system calls, and Csound never jumps out
+     of a signal handler. API_CALL_LONGJMP can also use a target that plain
+     setjmp() set. exitjmp is public, so it stays with setjmp and longjmp. */
+#ifdef __APPLE__
+#define API_CALL_SETJMP(target) _setjmp(target)
+#define API_CALL_LONGJMP(target, n) _longjmp(target, n)
+#else
+#define API_CALL_SETJMP(target) setjmp(target)
+#define API_CALL_LONGJMP(target, n) longjmp(target, n)
+#endif
   void api_call_begin(CSOUND *, API_CALL *);
   void api_call_end(const API_CALL *);
   void api_call_unwind(const API_CALL *);

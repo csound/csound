@@ -560,7 +560,8 @@ typedef struct {
     volatile int32_t async_ref_count;
     /* Private named storage. Use Create/QueryInstanceVariable to access it. */
     void *instance_variables;
-    /* Reuse list; never overwrite a retired active-chain successor. */
+    /* Engine-owned next link for the live or reuse list, never both.
+       A render callback may still need a retired note's nxtact. */
     struct insds * nxtinactive;
     /* Render interval in which this instance left the active chain. */
     volatile long retired_epoch;
@@ -813,12 +814,25 @@ typedef struct _FFT_SETUP {
 /** @name Macros to check for arg types */
 /**@{ */
 
+#ifdef CSOUND_BUILTIN_TYPE_CHECKS
+/* Only the library itself is built with this. The types below are the ones
+   that GetType() finds by these names: they are the first in every type pool,
+   and it refuses another type with the same name. */
+#include "csound_standard_types.h"
+#define IS_ASIG_ARG(x) (GetTypeForArg(x) == &CS_VAR_TYPE_A)
+#define IS_STR_ARG(x) (GetTypeForArg(x) == &CS_VAR_TYPE_S)
+#define IS_KSIG_ARG(x) (GetTypeForArg(x) == &CS_VAR_TYPE_K)
+#define IS_INIT_ARG(x) (GetTypeForArg(x) == &CS_VAR_TYPE_I)
+#define IS_FSIG_ARG(x) (GetTypeForArg(x) == &CS_VAR_TYPE_F)
+#define IS_ARRAY_ARG(x) (GetTypeForArg(x) == &CS_VAR_TYPE_ARRAY)
+#else
 #define IS_ASIG_ARG(x) (GetTypeForArg(x) == csound->GetType(csound, "a"))
 #define IS_STR_ARG(x) (GetTypeForArg(x) == csound->GetType(csound, "S"))
 #define IS_KSIG_ARG(x) (GetTypeForArg(x) == csound->GetType(csound, "k"))
 #define IS_INIT_ARG(x) (GetTypeForArg(x) == csound->GetType(csound, "i"))
 #define IS_FSIG_ARG(x) (GetTypeForArg(x) == csound->GetType(csound, "f"))
 #define IS_ARRAY_ARG(x) (GetTypeForArg(x) == csound->GetType(csound, "["))
+#endif
 
 /**@}*/
 /** @name Utility inline functions */
@@ -1799,11 +1813,24 @@ struct CSOUND_ {
       other engine access. Never invoke host or opcode code during a wait. */
   int32_t (*SetOutputWait)(CSOUND *, int32_t);
 
+  /** @name Compiler */
+  /**@{ */
+  /**
+     NOTE to early 7.1.0-beta(<= 7.1.0-beta1)-supporting plugins
+     check each callback you need for NULL. A plugin can return
+     NOTOK from csoundModuleCreate if a required callback is missing
+  */
+  TREE* (*parseOrc)(CSOUND *csound, const char *str);
+  int32_t (*compileTree)(CSOUND *csound, TREE *root, int32_t async);
+  void (*deleteTree)(CSOUND *csound, TREE *tree);
+  int32_t (*compileOrc)(CSOUND *csound, const char *str, int32_t async);
+
+  /**@}*/
   /** @name Placeholders
       To allow the API to grow while maintaining backward binary compatibility.
    */
   /**@{ */
-  SUBR dummyfn_2[44];
+  SUBR dummyfn_2[40];
   /**@}*/
 #ifdef __BUILDING_LIBCSOUND
   /* ------- private data (not to be used by hosts or externals) ------- */
@@ -2135,8 +2162,8 @@ struct CSOUND_ {
 
   /* -------- Message output -------- */
   void *message_buffer;                                      /* buffered message storage */
-  volatile long message_string_queue_lock;                   /* bounded message publication lock */
-  volatile long message_string_queue_dropped;                /* messages dropped on full queue or contention */
+  volatile long message_string_queue_lock;                   /* producers in the queue, or -1: closed */
+  volatile long message_string_queue_dropped;                /* messages dropped on a full or missing queue */
   unsigned long message_string_queue_items;                  /* pending entries in the message string queue */
   unsigned long message_string_queue_wp;                     /* message string queue write pointer */
   message_string_queue_t *message_string_queue;              /* message string queue */
@@ -2239,10 +2266,11 @@ struct CSOUND_ {
   const OENTRY *builtin_variadic_out;                        /* original out.a registration */
   long parcs_jump;                                           /* fatal exit waiting for the PARCS barrier */
   int32_t parcs_perf_error;                                  /* note turnoff pending after a partition */
-  int32_t parcs_instance_lock;                               /* instance lifecycle lock in non-realtime PARCS */
+  int32_t parcs_instance_lock;                               /* instance and event locks in non-realtime PARCS */
 #ifdef CSOUND_SPLIT_ENGINE_CLOCK
   ENGINE_CLOCK_WORDS kcounter_words, global_kcounter_words, icurTimeSamples_words;
 #endif
+  uint64_t activation_serial;                                /* last note added to the performance chain */
   /*struct CSOUND_ **self;*/
   /**@}*/
 #endif /* __BUILDING_LIBCSOUND */

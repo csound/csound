@@ -7,6 +7,7 @@
 - [Submitting opcodes](Submitting_opcodes.md)
 - [Csound 6 to 7 API migration](API_Migration_Guide_Csound_6_to_7.md)
 - [Numeric types](numeric-types.md)
+- [Array architecture and design notes](array-architecture.md)
 - [Opcode maintenance policy](opcode-deprecation.md)
 - [Deprecated opcodes](deprecated-opcodes.md)
 - [Instance variables](instance-variables.md)

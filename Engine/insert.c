@@ -55,7 +55,6 @@ static void sched_off_time(CSOUND *, INSDS *);
 static int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn,
                            MEVENT *mep);
 static int32_t insert(CSOUND *csound, int32_t insno, EVTBLK *newevtp);
-static void maxalloc_turnoff(CSOUND *csound, int32_t insno);
 static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
                           int32_t link);
 
@@ -193,26 +192,129 @@ static int32_t instance_has_perf_refs(const CSOUND *csound, const INSDS *ip)
   return (retired & 1L) && retired == current;
 }
 
-int32_t instance_is_reclaimable(const CSOUND *csound, const INSDS *ip)
+/* Under the instance lock a pooled note belongs to at most one of the
+   live and reuse lists. Both use nxtinactive so a held-note search can
+   step directly to the next voice without loading its private data.
+   nxtact remains available to render callbacks after retirement. */
+struct insds_private {
+  INSDS **prev_live;  /* link pointing here, including the definition's head */
+  uint64_t allocation_order;
+  uint64_t activation_order;
+};
+
+static void instance_list_lock(CSOUND *csound)
+{
+  if (csound->realtime_locks_initialized || csound->parcs_instance_lock)
+    csoundSpinLock(&csound->instance_spinlock);
+}
+
+static void instance_list_unlock(CSOUND *csound)
+{
+  if (csound->realtime_locks_initialized || csound->parcs_instance_lock)
+    csoundSpinUnLock(&csound->instance_spinlock);
+}
+
+static int32_t instance_is_reclaimable_locked(const CSOUND *csound,
+                                              const INSDS *ip)
 {
   /* Observe inactive first: retirement publishes its epoch before actflg.
      Reading the render epoch first could miss a concurrent retirement. */
   return ip != NULL && !ATOMIC_GET8(ip->actflg) &&
          !instance_has_perf_refs(csound, ip) &&
          !instance_has_async_refs(ip) && !ATOMIC_GET(ip->init_running) &&
-         !ATOMIC_GET(ip->turnoff_pending);
+         !ATOMIC_GET(ip->turnoff_pending) &&
+         (ip->private_data == NULL || ip->private_data->prev_live == NULL);
 }
 
-static void inactive_instance_lock(CSOUND *csound)
+/* Deletion and redefinition also need to recognize paused live notes. */
+int32_t instance_is_reclaimable(CSOUND *csound, const INSDS *ip)
 {
-  if (csound->realtime_locks_initialized || csound->parcs_instance_lock)
-    csoundSpinLock(&csound->instance_spinlock);
+  int32_t result;
+  instance_list_lock(csound);
+  result = instance_is_reclaimable_locked(csound, ip);
+  instance_list_unlock(csound);
+  return result;
 }
 
-static void inactive_instance_unlock(CSOUND *csound)
+static void append_instance_locked(INSTRTXT *tp, INSDS *ip)
 {
-  if (csound->realtime_locks_initialized || csound->parcs_instance_lock)
-    csoundSpinUnLock(&csound->instance_spinlock);
+  INSDS *last = tp->lst_instance;
+  ip->prvinstance = last;
+  if (last != NULL) {
+    last->nxtinstance = ip;
+    ip->private_data->allocation_order =
+      last->private_data->allocation_order + 1;
+  }
+  else
+    tp->instance = ip;
+  tp->lst_instance = ip;
+  ip->linked = 1;
+}
+
+/* Link once on activation of a pooled score, MIDI or subinstr instance.
+   Ties, reinit and release keep their membership until deactivation. */
+void link_live_instance(CSOUND *csound, INSDS *ip)
+{
+  struct insds_private *node = ip->private_data;
+  INSDS **head = &((COMPILED_INSTR *)ip->instr)->live_instances;
+
+  instance_list_lock(csound);
+  ip->nxtinactive = *head;
+  node->prev_live = head;
+  if (*head != NULL)
+    (*head)->private_data->prev_live = &ip->nxtinactive;
+  *head = ip;
+  instance_list_unlock(csound);
+}
+
+static void unlink_live_instance_locked(INSDS *ip)
+{
+  struct insds_private *node = ip->private_data;
+  if (node->prev_live == NULL)
+    return;
+  *node->prev_live = ip->nxtinactive;
+  if (ip->nxtinactive != NULL)
+    ip->nxtinactive->private_data->prev_live = node->prev_live;
+  ip->nxtinactive = NULL;
+  node->prev_live = NULL;
+}
+
+/* A definition can have several instrument numbers. Only indef_off requires
+   the number to match as well as p1. Read p1 and offtim here because init
+   can change either. The realtime turnoff poll supplies defer so it can
+   retry on the next cycle if the list is busy or a match is in init. */
+INSDS *find_held_instance(CSOUND *csound, const INSTRTXT *tp, int32_t insno,
+                          cs_float p1, int32_t *defer)
+{
+  INSDS *ip, *match = NULL;
+  if (defer != NULL) {
+    *defer = 0;
+    if ((csound->realtime_locks_initialized || csound->parcs_instance_lock) &&
+        csoundSpinTryLock(&csound->instance_spinlock) != CSOUND_SUCCESS) {
+      *defer = 1;
+      return NULL;
+    }
+  }
+  else
+    instance_list_lock(csound);
+  for (ip = ((const COMPILED_INSTR *)tp)->live_instances; ip != NULL;
+       ip = ip->nxtinactive) {
+    if (ip->offtim < 0.0 && ip->p1.value == p1 &&
+        (insno == 0 || ip->insno == insno)) {
+      /* A queued reinit temporarily clears actflg. */
+      if (defer != NULL && ATOMIC_GET(ip->init_running) > 0) {
+        *defer = 1;
+        break;
+      }
+      /* Preserve the first match in allocation order across slot reuse. */
+      if (ATOMIC_GET8(ip->actflg) &&
+          (match == NULL || ip->private_data->allocation_order <
+                            match->private_data->allocation_order))
+        match = ip;
+    }
+  }
+  instance_list_unlock(csound);
+  return match;
 }
 
 void async_instance_lock(CSOUND *csound)
@@ -451,14 +553,14 @@ static INSDS *take_inactive_instance(CSOUND *csound, INSTRTXT *tp)
   INSDS *current;
   INSDS *previous = NULL;
 
-  inactive_instance_lock(csound);
+  instance_list_lock(csound);
   current = tp->act_instance;
-  while (current != NULL && !instance_is_reclaimable(csound, current)) {
+  while (current != NULL && !instance_is_reclaimable_locked(csound, current)) {
     previous = current;
     current = current->nxtinactive;
   }
   if (current == NULL) {
-    inactive_instance_unlock(csound);
+    instance_list_unlock(csound);
     return NULL;
   }
   if (previous == NULL)
@@ -466,7 +568,7 @@ static INSDS *take_inactive_instance(CSOUND *csound, INSTRTXT *tp)
   else
     previous->nxtinactive = current->nxtinactive;
   current->nxtinactive = NULL;
-  inactive_instance_unlock(csound);
+  instance_list_unlock(csound);
   /* A previous deactivation may have deferred this close until its final
      asynchronous reader released the instance. No reader remains here. */
   if (current->fdchp != NULL)
@@ -493,16 +595,10 @@ INSDS *allocate_or_take_instance(CSOUND *csound, INSTRTXT *tp,
     return NULL;
 
   tp = ip->instr;
-  inactive_instance_lock(csound);
-  ip->prvinstance = tp->lst_instance;
-  if (tp->lst_instance != NULL)
-    tp->lst_instance->nxtinstance = ip;
-  else
-    tp->instance = ip;
-  tp->lst_instance = ip;
+  instance_list_lock(csound);
   ip->insno = (int16_t) insno;
-  ip->linked = 1;
-  inactive_instance_unlock(csound);
+  append_instance_locked(tp, ip);
+  instance_list_unlock(csound);
   return ip;
 }
 
@@ -511,10 +607,10 @@ void recycle_inactive_instance(CSOUND *csound, INSDS *ip)
   INSTRTXT *tp = ip->instr;
 
   /* The caller owns an inactive instance detached from this reuse list. */
-  inactive_instance_lock(csound);
+  instance_list_lock(csound);
   ip->nxtinactive = tp->act_instance;
   tp->act_instance = ip;
-  inactive_instance_unlock(csound);
+  instance_list_unlock(csound);
 }
 
 static void alloc_queue_lock(CSOUND *csound)
@@ -814,13 +910,37 @@ static void print_messages(CSOUND *csound, int32_t attr, const char *str)
     call_message_callback(csound, callback, attr, "%s", str);
 }
 
-/* Use a word CAS rather than a platform lock: on macOS csoundSpin* uses
-   os_unfair_lock. Realtime startup requires atomic support; producers never
-   wait for this word. */
-static int32_t message_string_trylock(CSOUND *csound)
+/* message_string_queue_lock counts the producers now in the queue. Startup and
+   shutdown, which replace the queue, need it to themselves and hold it as
+   MESSAGE_QUEUE_CLOSED. This is a word and not a platform lock: on macOS
+   csoundSpin* uses os_unfair_lock. Realtime startup requires atomic support. */
+#define MESSAGE_QUEUE_CLOSED (-1)
+
+/* These two keep the type they were released with, to preserve the CSOUND ABI.
+   The atomic operations need volatile long. */
+#define QUEUE_ITEMS(csound) \
+  (*(volatile long *)&(csound)->message_string_queue_items)
+#define QUEUE_WP(csound) \
+  (*(volatile long *)&(csound)->message_string_queue_wp)
+
+/* Never waits: another attempt is needed only when another producer has just
+   entered or left. */
+static int32_t message_string_enter(CSOUND *csound)
 {
-  long expected = 0, desired = 1;
-  return ATOMIC_CMP_XCH(&csound->message_string_queue_lock, desired, expected);
+  long producers, entered;
+  do {
+    producers = ATOMIC_GET(csound->message_string_queue_lock);
+    if (producers == MESSAGE_QUEUE_CLOSED)
+      return 0;
+    entered = producers + 1;
+  } while (ATOMIC_CMP_XCH(&csound->message_string_queue_lock, entered,
+                          producers));
+  return 1;
+}
+
+static void message_string_leave(CSOUND *csound)
+{
+  ATOMIC_DECR(csound->message_string_queue_lock);
 }
 
 static void message_string_unlock(CSOUND *csound)
@@ -828,52 +948,72 @@ static void message_string_unlock(CSOUND *csound)
   ATOMIC_SET(csound->message_string_queue_lock, 0);
 }
 
-/* Only the worker and startup/shutdown paths may wait. Sleeping lets a
-   preempted producer finish its copy even on a single-core system. */
+/* Only the startup and shutdown paths may wait. Sleeping lets a preempted
+   producer finish its copy even on a single-core system. */
 static void message_string_lock(CSOUND *csound)
 {
-  while (message_string_trylock(csound) != 0)
+  for (;;) {
+    long none = 0, closed = MESSAGE_QUEUE_CLOSED;
+    if (ATOMIC_CMP_XCH(&csound->message_string_queue_lock, closed, none) == 0)
+      return;
     csoundSleep(1);
+  }
 }
 
+/* Take a place in the queue, then a slot. The worker frees a slot before it
+   gives up the place, so the slot taken is always free. */
+static int32_t message_string_reserve(CSOUND *csound, long *slot)
+{
+  long items, wp, next;
+  do {
+    items = ATOMIC_GET(QUEUE_ITEMS(csound));
+    if (items >= MAX_MESSAGE_QUEUE)
+      return 0;
+    next = items + 1;
+  } while (ATOMIC_CMP_XCH(&QUEUE_ITEMS(csound), next, items));
+  do {
+    wp = ATOMIC_GET(QUEUE_WP(csound));
+    next = (wp + 1) % MAX_MESSAGE_QUEUE;
+  } while (ATOMIC_CMP_XCH(&QUEUE_WP(csound), next, wp));
+  *slot = wp;
+  return 1;
+}
+
+/* Producers may include the audio thread. They never wait for the worker or
+   for each other, and drop a message only when the queue is full or gone. */
 static void message_string_enqueue(CSOUND *csound, int32_t attr,
                                    const char *str) {
-  unsigned long wp;
   message_string_queue_t *queue;
-  if (message_string_trylock(csound) != 0) {
-    ATOMIC_INCR(csound->message_string_queue_dropped);
-    return;
+  int32_t queued = 0;
+  long wp;
+  /* Stop can free the queue while a caller holds the old callback, but not
+     while this producer is counted. */
+  if (message_string_enter(csound)) {
+    queue = csound->message_string_queue;
+    if (queue != NULL && message_string_reserve(csound, &wp)) {
+      queue->messages[wp].attr = attr;
+      strNcpy(queue->messages[wp].str, str, MAX_MESSAGE_STR);
+      ATOMIC_SET(queue->published[wp], 1);
+      queued = 1;
+    }
+    message_string_leave(csound);
   }
-  /* Stop can free the queue while a caller holds the old callback. Protect
-     the pointer lookup as well as the copy with the same one-attempt CAS. */
-  queue = csound->message_string_queue;
-  if (queue == NULL || !ATOMIC_GET(queue->accepting) ||
-      csound->message_string_queue_items == MAX_MESSAGE_QUEUE) {
-    message_string_unlock(csound);
+  if (!queued)
     ATOMIC_INCR(csound->message_string_queue_dropped);
-    return;
-  }
-  wp = csound->message_string_queue_wp;
-  queue->messages[wp].attr = attr;
-  strNcpy(queue->messages[wp].str, str, MAX_MESSAGE_STR);
-  csound->message_string_queue_wp = (wp + 1) % MAX_MESSAGE_QUEUE;
-  csound->message_string_queue_items++;
-  message_string_unlock(csound);
 }
 
+/* Only the worker dequeues, and the queue is not replaced while it runs. A
+   message still being copied holds back the ones after it, to keep the order. */
 static int32_t message_string_dequeue(CSOUND *csound, unsigned long *rp,
                                       message_string_t *message)
 {
-  /* Only the worker dequeues. Producers never wait for this bounded copy. */
-  message_string_lock(csound);
-  if (csound->message_string_queue_items == 0) {
-    message_string_unlock(csound);
+  message_string_queue_t *queue = csound->message_string_queue;
+  if (!ATOMIC_GET(queue->published[*rp]))
     return 0;
-  }
-  *message = csound->message_string_queue->messages[*rp];
+  *message = queue->messages[*rp];
+  ATOMIC_SET(queue->published[*rp], 0);
   *rp = (*rp + 1) % MAX_MESSAGE_QUEUE;
-  csound->message_string_queue_items--;
-  message_string_unlock(csound);
+  ATOMIC_DECR(QUEUE_ITEMS(csound));
   return 1;
 }
 
@@ -906,8 +1046,8 @@ int32_t realtime_message_queue_start(CSOUND *csound)
     return CSOUND_ERROR;
   }
   csound->message_string_queue = queue;
-  ATOMIC_SET(queue->accepting, 1);
-  csound->message_string_queue_wp = csound->message_string_queue_items = 0;
+  ATOMIC_SET(QUEUE_WP(csound), 0);
+  ATOMIC_SET(QUEUE_ITEMS(csound), 0);
   ATOMIC_SET(csound->message_string_queue_dropped, 0);
   queue->saved_callback = csoundLoadMessageCallback(csound);
   queue->saved_string_callback = csoundLoadMessageStringCallback(csound);
@@ -934,14 +1074,23 @@ void realtime_message_queue_stop(CSOUND *csound)
     message_string_unlock(csound);
     return;
   }
-  ATOMIC_SET(queue->accepting, 0);
   csound->message_string_queue = NULL;
+  long left = ATOMIC_GET(QUEUE_ITEMS(csound));
+  unsigned long rp = (unsigned long)
+    (ATOMIC_GET(QUEUE_WP(csound)) + MAX_MESSAGE_QUEUE - left) %
+    MAX_MESSAGE_QUEUE;
   message_string_unlock(csound);
   csoundStoreMessageCallback(csound, queue->saved_callback);
   csoundStoreMessageStringCallback(csound, queue->saved_string_callback);
+  /* Print what was logged after the worker's last drain, and report drops, on
+     the control thread after restoring host output. Producers must not wait
+     for output; the callback may log again or stop the queue. */
+  for (; left > 0; left--) {
+    csound->MessageS(csound, queue->messages[rp].attr, "%s",
+                     queue->messages[rp].str);
+    rp = (rp + 1) % MAX_MESSAGE_QUEUE;
+  }
   csound->Free(csound, queue);
-  /* Report on the control thread after restoring host output. Producers
-     must not wait for output; the callback may log again or stop the queue. */
   long dropped = ATOMIC_GET(csound->message_string_queue_dropped);
   if (dropped > 0 && (csound->oparms->msglevel & CS_WARNMSG))
     csound->MessageS(csound, CSOUNDMSG_WARNING,
@@ -1007,9 +1156,13 @@ static OPCODE_EXECUTION *opcode_execution_of(CSOUND *csound)
 void opcode_execution_enter(CSOUND *csound, OPCODE_EXECUTION *execution,
                             OPCODE_PHASE phase, INSDS *ip, OPDS *initOpcode)
 {
-  OPCODE_EXECUTION *outer = opcode_execution_of(csound);
+  /* Finding a thread-local variable can cost a call: do it once for enter
+     and leave, which run on the same thread. */
+  OPCODE_EXECUTION **current = &opcode_execution;
+  OPCODE_EXECUTION *outer = *current;
+  execution->current = current;
   execution->csound = csound;
-  execution->outer = opcode_execution;
+  execution->outer = outer;
   execution->phase = phase;
   execution->instrument = ip;
   execution->initOpcode = initOpcode;
@@ -1019,13 +1172,14 @@ void opcode_execution_enter(CSOUND *csound, OPCODE_EXECUTION *execution,
   execution->ownedSize = 0;
   execution->ownedAuxiliary = NULL;
   execution->ownedFiles = NULL;
-  execution->reinit = outer != NULL ? outer->reinit : NULL;
-  opcode_execution = execution;
+  execution->reinit = outer != NULL && outer->csound == csound ?
+    outer->reinit : NULL;
+  *current = execution;
 }
 
 void opcode_execution_leave(const OPCODE_EXECUTION *execution)
 {
-  opcode_execution = execution->outer;
+  *execution->current = execution->outer;
 }
 
 void opcode_execution_copy(CSOUND *csound, OPCODE_EXECUTION *execution,
@@ -1750,13 +1904,10 @@ uintptr_t event_insert_thread(void *p) {
       csoundSleep((int32_t) ((int32_t) wakeup > 0 ? wakeup : 1));
     stopping = !ATOMIC_GET(csound->event_insert_loop) &&
                !alloc_queue_has_pending(csound);
-    /* Close admission before the final drain. No more than one ring can
-       remain, and callbacks cannot extend shutdown by logging again.
-       Until cleanup joins us, late logs are dropped rather than running
-       the host output callback on a producer (possibly the audio thread). */
-    if (stopping && mess != NULL)
-      ATOMIC_SET(mess->accepting, 0);
-    /* A callback may log again. Bound each drain and call it without a lock. */
+    /* A callback may log again. Bound each drain, so that it cannot extend
+       shutdown. After the last one, late logs wait in the queue until cleanup
+       has joined us, rather than running the host output callback on a
+       producer (possibly the audio thread). */
     if (mess != NULL) {
       message_string_t message;
       uint32_t count = 0;
@@ -1977,7 +2128,8 @@ static void set_xtratim(CSOUND *csound, INSDS *ip)
                 ip->ksmps * (cs_double) ip->xtratim)/csound->esr;
   ip->offbet = csound->curBeat + (csound->curBeat_inc * (cs_double) ip->xtratim);
   ip->relesing = 1;
-  PERF_ATOMIC_ADD(csound->engineState.instrtxtp[ip->insno]->pending_release, 1);
+  if (ip->linked)
+    PERF_ATOMIC_ADD(csound->engineState.instrtxtp[ip->insno]->pending_release, 1);
 }
 
 static int32_t reserve_cpu_power(CSOUND *csound, const INSTRTXT *tp)
@@ -2031,42 +2183,64 @@ int32_t insert_event(CSOUND *csound, int32_t insno, EVTBLK *newevtp) {
   else return insert(csound, insno, newevtp);
 }
 
-void maxalloc_turnoff(CSOUND *csound, int32_t insno) {
-  INSTRTXT  *tp = csound->engineState.instrtxtp[insno];
-
-  //turnoff mode: 0 do not turn off, 1 turnoff oldest, 2 turnoff newest
-  if (tp->turnoff_mode > 0) {
-    INSDS *ip, *ip2, *nip;
-    ip = &(csound->actanchor);
-    ip2 = NULL;
-    while ((ip = ip->nxtact) != NULL && (int32_t) ip->insno != insno);
-
-    if (ip != NULL) {
-      do {
-        nip = ip->nxtact;
-        ip2 = ip;
-        if (tp->turnoff_mode == 1) //turnoff oldest
-          break;
-        ip = nip;
-      } while (ip != NULL && (int32_t) ip->insno == insno);
-    }
-    if (ip2 != NULL) {
-      xturnoff_now(csound, ip2);
-      if (!ip2->actflg) {  /* if current note was deactivated: */
-        while (ip2->pds != NULL && ip2->pds->nxtp != NULL)
-          ip2->pds = ip2->pds->nxtp;            /* loop to last opds */
-      }
-    }
+/* Add a new note or move an existing one. Reuse starts a fresh note, while
+   splice and ties preserve its age even when performance order changes. */
+void link_active_after(CSOUND *csound, INSDS *ip, INSDS *previous)
+{
+  if (previous == ip || previous == ip->prvact)
+    return;
+  if (ip->prvact != NULL) {
+    ip->prvact->nxtact = ip->nxtact;
+    if (ip->nxtact != NULL)
+      ip->nxtact->prvact = ip->prvact;
   }
+  else
+    ip->private_data->activation_order = ++csound->activation_serial;
+
+  ip->prvact = previous;
+  ip->nxtact = previous->nxtact;
+  if (ip->nxtact != NULL)
+    ip->nxtact->prvact = ip;
+  previous->nxtact = ip;
 }
 
+uint64_t instance_activation_order(const INSDS *ip)
+{
+  return ip->private_data->activation_order;
+}
 
-/* insert new event with different instance orderings
-   order = 0 - standard order
-   order = 1 - add to the end of chain
-*/
-static int32_t insert_new(CSOUND *csound, int32_t insno,
-                   EVTBLK *newevtp, int32_t order)
+/* The active chain can be reordered by splice, play and fractional p1.
+   Mode 1 selects the oldest eligible activation, mode 2 the newest. */
+static INSDS *select_by_age(INSDS *selected, INSDS *candidate, int32_t mode)
+{
+  if (selected == NULL)
+    return candidate;
+  uint64_t order = instance_activation_order(candidate);
+  uint64_t current = instance_activation_order(selected);
+  if (mode == 1 ? order < current : order > current)
+    return candidate;
+  return selected;
+}
+
+static void maxalloc_turnoff(CSOUND *csound, int32_t insno)
+{
+  int32_t mode = csound->engineState.instrtxtp[insno]->turnoff_mode;
+  INSDS *ip, *selected = NULL;
+  if (mode == 0)
+    return;
+
+  /* Only counted notes can free a maxalloc slot. */
+  for (ip = csound->actanchor.nxtact; ip != NULL; ip = ip->nxtact) {
+    if (ip->insno == insno && ip->linked && ATOMIC_GET8(ip->actflg))
+      selected = select_by_age(selected, ip, mode);
+  }
+  if (selected != NULL)
+    xturnoff_now(csound, selected);
+}
+
+/* Order 0 sorts by instrument and p1, 1 appends, 2 prepends. */
+int32_t insert_new(CSOUND *csound, int32_t insno, EVTBLK *newevtp,
+                   int32_t order)
 {
   INSTRTXT  *tp;
   INSDS     *ip;
@@ -2114,18 +2288,11 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
       return(0);
     }
   }
-  /* if find this insno, active, with indef (tie) & matching p1
-     and tie was not suppressed */
-  for (ip = tp->instance; ip != NULL; ip = ip->nxtinstance) {
-    if (ip->actflg && ip->offtim < 0.0
-        && ip->p1.value == newevtp->p[1]) {
-      csound->tieflag++;
-      ip->tieflag = 1;
-      tie = 1;
-      break;
-    }
-  }
-  if (tie) {
+  ip = find_held_instance(csound, tp, 0, newevtp->p[1], NULL);
+  if (ip != NULL) {
+    csound->tieflag++;
+    ip->tieflag = 1;
+    tie = 1;
     ATOMIC_SET(ip->init_done, 0);
     if (UNLIKELY(instance_init_begin(csound, ip) != CSOUND_SUCCESS)) {
       ip->tieflag = 0;
@@ -2190,41 +2357,21 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
     } else {
       csound->dag_changed++;      /* Need to remake DAG */
     }
-    if(order == 1) { // MODE 1 = add to end
-      INSDS *prvp, *nxtp;
-      nxtp = &(csound->actanchor);
-      // splice at end of chain
-      while ((prvp = nxtp) &&
-             (nxtp = prvp->nxtact) != NULL)
-        ;
-      ip->nxtact = nxtp;
-      ip->prvact = prvp;
-      prvp->nxtact = ip;
+    INSDS *previous = &csound->actanchor;
+    if (order == 1) {
+      while (previous->nxtact != NULL)
+        previous = previous->nxtact;
     }
-    if(order == 2) { // MODE 2 = add to start
-      INSDS *nxtp;
-      nxtp = &(csound->actanchor);
-      // splice at the top of chaing
-      ip->nxtact = nxtp->nxtact;
-      nxtp->nxtact->prvact = ip;
-      if (nxtp->nxtact) nxtp->nxtact->prvact = ip;
-      ip->prvact = nxtp;
-    }
-    else {  // default order
-      INSDS *prvp, *nxtp;
-      nxtp = &(csound->actanchor);
-      // standard splice: instrument number and p1 ascending order
-      while ((prvp = nxtp) && (nxtp = prvp->nxtact) != NULL) {
-        if (nxtp->insno > insno ||
-            (nxtp->insno == insno && nxtp->p1.value > newevtp->p[1])) {
-          nxtp->prvact = ip;
+    else if (order != 2) {
+      INSDS *next;
+      while ((next = previous->nxtact) != NULL) {
+        if (next->insno > insno ||
+            (next->insno == insno && next->p1.value > newevtp->p[1]))
           break;
-        }
+        previous = next;
       }
-      ip->nxtact = nxtp;
-      ip->prvact = prvp;
-      prvp->nxtact = ip;
     }
+    link_active_after(csound, ip, previous);
 
     ip->tieflag = 0;
     ip->actflg++;                   /*    and mark the instr active */
@@ -2325,6 +2472,8 @@ static int32_t insert_new(CSOUND *csound, int32_t insno,
 
   // current event needs to be reset here
   csound->init_event = newevtp;
+  if (!tie)
+    link_live_instance(csound, ip);
   outer = note_init_enter(csound);
   error = csound->oparms->realtime ? realtime_init_pass(csound, ip) :
     init_pass(csound, ip);
@@ -2532,16 +2681,10 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
   /* turned off first as well */
   ip->nxtolap = NULL;
 
-  nxtp = &(csound->actanchor);          /* now splice into activ lst */
-  while ((prvp = nxtp) && (nxtp = prvp->nxtact) != NULL) {
-    if (nxtp->insno > insno) {
-      nxtp->prvact = ip;
-      break;
-    }
-  }
-  ip->nxtact       = nxtp;
-  ip->prvact       = prvp;
-  prvp->nxtact     = ip;
+  prvp = &csound->actanchor;
+  while ((nxtp = prvp->nxtact) != NULL && nxtp->insno <= insno)
+    prvp = nxtp;
+  link_active_after(csound, ip, prvp);
   ip->actflg++;                         /* and mark the instr active */
 #ifdef PARCS
   if (csound->oparms->numThreads > 1)
@@ -2678,6 +2821,7 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
    }
   } else csound->init_event = NULL;
 
+  link_live_instance(csound, ip);
   outer = note_init_enter(csound);
   error = csound->oparms->realtime ? realtime_init_pass(csound, ip) :
     init_pass(csound, ip);
@@ -2977,11 +3121,14 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
 
       opcode_native_creator_end(csound, current);
       deinit_pass(csound, current);
-      PERF_ATOMIC_ADD(csound->engineState.instrtxtp[current->insno]->active, -1);
-      if (current->xtratim > 0)
-        PERF_ATOMIC_ADD(csound->engineState.instrtxtp[current->insno]->pending_release, -1);
-      subtract_cpu_power(csound,
-        csound->engineState.instrtxtp[current->insno]->cpuload);
+      /* Handle-owned instances such as play never reserved a score slot. */
+      if (current->linked) {
+        INSTRTXT *tp = csound->engineState.instrtxtp[current->insno];
+        PERF_ATOMIC_ADD(tp->active, -1);
+        if (current->xtratim > 0 && current->relesing)
+          PERF_ATOMIC_ADD(tp->pending_release, -1);
+        subtract_cpu_power(csound, tp->cpuload);
+      }
 
       frame->stage = DEACT_AFTER_UDO;
       if (current->opcod_deact == NULL)
@@ -3082,15 +3229,15 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
            the free list. The realtime init thread may reuse it at once. */
         if (closeFiles)
           fdchclose(csound, current);
-        if (current->linked &&
-            csound->engineState.instrtxtp[current->insno] ==
-              current->instr) {
-          inactive_instance_lock(csound);
-          current->nxtinactive =
-            csound->engineState.instrtxtp[current->insno]->act_instance;
-          csound->engineState.instrtxtp[current->insno]->act_instance =
-            current;
-          inactive_instance_unlock(csound);
+        if (current->linked) {
+          INSTRTXT *tp = current->instr;
+          instance_list_lock(csound);
+          unlink_live_instance_locked(current);
+          if (csound->engineState.instrtxtp[current->insno] == tp) {
+            current->nxtinactive = tp->act_instance;
+            tp->act_instance = current;
+          }
+          instance_list_unlock(csound);
         }
       }
 
@@ -3222,7 +3369,7 @@ static void xturnoff_now_internal(CSOUND *csound, INSDS *ip, int32_t force)
   if (!force && instance_turnoff_claim(csound, ip, 0) !=
                   TURNOFF_DEACTIVATE)
     return;
-  if (ip->xtratim > 0 && ip->relesing)
+  if (ip->linked && ip->xtratim > 0 && ip->relesing)
     PERF_ATOMIC_ADD(csound->engineState.instrtxtp[ip->insno]->pending_release, -1);
   ip->xtratim = 0;
   ip->relesing = 0;
@@ -3236,42 +3383,32 @@ void xturnoff_now(CSOUND *csound, INSDS *ip)
   xturnoff_now_internal(csound, ip, 0);
 }
 
+/* Shared by turnoff2 and the synchronous and queued kill paths.
+   Matches can be separated by any number of other instruments. */
 void xturnoff_instance(CSOUND *csound, cs_float instr, int32_t insno, INSDS *ip,
-                  int32_t mode, int32_t allow_release) {
-  INSDS *ip2 = NULL, *nip;
-  do {
-    /* This loop does not terminate in mode=0 */
-    nip = ip->nxtact;
-    if (((mode & 8) && ip->offtim >= 0.0) ||
+                       int32_t mode, int32_t allow_release)
+{
+  INSDS *next, *selected = NULL;
+  int32_t which = mode & 3;
+  for (; ip != NULL; ip = next) {
+    next = ip->nxtact;  /* Either turnoff can unlink the current note. */
+    if (ip->insno != insno || !ATOMIC_GET8(ip->actflg) ||
+        ((mode & 8) && ip->offtim >= 0.0) ||
         ((mode & 4) && ip->p1.value != instr) ||
-        (allow_release && ip->relesing)) {
-      ip = nip;
+        (allow_release && ip->relesing))
       continue;
-    }
-    if (!(mode & 3)) {
-      if (allow_release) {
-        xturnoff(csound, ip);
-      }
-      else {
-        nip = ip->nxtact;
-        xturnoff_now(csound, ip);
-      }
-    }
-    else {
-      ip2 = ip;
-      if ((mode & 3) == 1)
-        break;
-    }
-    ip = nip;
-  } while (ip != NULL && (int32_t) ip->insno == insno);
-
-  if (ip2 != NULL) {
-    if (allow_release) {
-      xturnoff(csound, ip2);
-    }
-    else {
-      xturnoff_now(csound, ip2);
-    }
+    if (which != 0)
+      selected = select_by_age(selected, ip, which);
+    else if (allow_release)
+      xturnoff(csound, ip);
+    else
+      xturnoff_now(csound, ip);
+  }
+  if (selected != NULL) {
+    if (allow_release)
+      xturnoff(csound, selected);
+    else
+      xturnoff_now(csound, selected);
   }
 }
 
@@ -3312,7 +3449,7 @@ void free_inactive_instances(CSOUND *csound)
       dag_load_active_snapshot(csound) != NULL)
     return;
 #endif
-  inactive_instance_lock(csound);
+  instance_list_lock(csound);
   for (txtp = &(csound->engineState.instxtanchor);
        txtp != NULL;  txtp = txtp->nxtinstxt) {
     pending = NULL;
@@ -3321,7 +3458,7 @@ void free_inactive_instances(CSOUND *csound)
       prvip = NULL;
       prvnxtloc = &txtp->instance;
       do {
-        if (instance_is_reclaimable(csound, ip)) {
+        if (instance_is_reclaimable_locked(csound, ip)) {
           cnt++;
           if ((nxtip = ip->nxtinstance) != NULL)
             nxtip->prvinstance = prvip;
@@ -3338,7 +3475,9 @@ void free_inactive_instances(CSOUND *csound)
           reclaim_tail = ip;
         }
         else {
-          if (!ip->actflg && ip->linked) {
+          /* A pause or queued reinit can clear actflg on a live note. */
+          if (!ATOMIC_GET8(ip->actflg) && ip->linked &&
+              ip->private_data->prev_live == NULL) {
             ip->nxtinactive = pending;
             pending = ip;
           }
@@ -3360,7 +3499,7 @@ void free_inactive_instances(CSOUND *csound)
 
     txtp->act_instance = pending;
   }
-  inactive_instance_unlock(csound);
+  instance_list_unlock(csound);
 
   while (reclaim != NULL) {
     ip = reclaim;
@@ -3641,7 +3780,10 @@ static void setup_opcode_argpp(
     if (ep->useropinfo == NULL)
       argpp = (cs_float **) ((char *) opds + sizeof(OPDS));
     else          /* user defined opcodes are a special case */
+    {
       argpp = &(((UOPCODE *) ((char *) opds))->ar[0]);
+      ((UOPCODE *) ((char *) opds))->copies = UDO_COPIES_UNKNOWN;
+    }
 
     /* Set up output arguments */
     arg = ttp->outArgs;
@@ -3929,12 +4071,14 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
     return NULL;  // Abort the instantiation path
   }
 
-  ip =
-    (INSDS*) csound->Calloc(csound,
-                            (size_t) pextent + varPoolSize +
-                            (varPoolCount *
-                             CS_FLOAT_ALIGN(CS_VAR_TYPE_OFFSET)) +
-                            tp->opdstot);
+  /* Keep the private links after the opcode storage in the same allocation.
+     A single-precision pool may end on a four-byte boundary. */
+  size_t private_offset = (size_t)pextent + varPoolSize +
+    varPoolCount * CS_FLOAT_ALIGN(CS_VAR_TYPE_OFFSET) + tp->opdstot;
+  private_offset = (private_offset + sizeof(uint64_t) - 1) &
+                   ~(sizeof(uint64_t) - 1);
+  ip = (INSDS *)csound->Calloc(csound, private_offset +
+                               sizeof(struct insds_private));
   if (UNLIKELY(ip == NULL))
     return NULL;
   ip->csound = csound;
@@ -3952,6 +4096,7 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
 
   /* gbloffbas = csound->globalVarPool; */
   lcloffbas = (CS_VAR_MEM*)&ip->p0;
+  ip->private_data = (struct insds_private *) ((char *)ip + private_offset);
   lclbas = (cs_float*) ((char*) ip + pextent);   /* split local space */
   csoundInitializeVarPool((void *)csound, lclbas, tp->varPool);
 
@@ -4065,17 +4210,11 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
 
   if (link) {
     /* Publish only after the instance and its opcode graph are complete. */
-    inactive_instance_lock(csound);
-    ip->prvinstance = tp->lst_instance;
-    if (tp->lst_instance != NULL)
-      tp->lst_instance->nxtinstance = ip;
-    else
-      tp->instance = ip;
-    tp->lst_instance = ip;
+    instance_list_lock(csound);
+    append_instance_locked(tp, ip);
     ip->nxtinactive = tp->act_instance;
     tp->act_instance = ip;
-    ip->linked = 1;
-    inactive_instance_unlock(csound);
+    instance_list_unlock(csound);
     if (csoundGetDebug(csound) & DEBUG_RUNTIME)
       csoundMessage(csound, "instance(): tp->act_instance = %p\n",
                     tp->act_instance);

@@ -195,7 +195,16 @@ become runnable. See [insert.c](../Engine/insert.c) and
 `csoundCompileOrc(..., async = 1)` still parses and compiles on the caller.
 When adding code to a running engine, it queues the merge. In `--realtime`
 mode the init worker performs that merge and its global init work. Outside
-that mode, the engine API queue performs the merge. Check the call's return
+that mode, `message_dequeue()` performs the merge on the performing thread, so
+its length adds to one audio block. The caller first runs
+`prepare_templates()`, which sets the variable offsets and connects the
+arguments that name an instrument's own variables. Anything looked up in the
+live engine waits for the merge: another queued compile may add or replace it
+first. Keep new per-instrument work on the caller's side of that line if it
+needs only the new code. The merge still classifies UDO rates, builds their
+rewire plans, frees replaced definitions and runs the global init code.
+Outside `--realtime`, `compilestr`, `compileorc` and `evalstr` called from a
+note compile entirely on the performing thread. Check the call's return
 value for queue rejection. Do not move compilation into an audio callback
 because the argument says `async`. See
 [csound_orc_compile.c](../Engine/csound_orc_compile.c) and

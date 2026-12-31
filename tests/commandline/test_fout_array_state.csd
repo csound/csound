@@ -1,5 +1,6 @@
 <CsTest>
 description = "fout uses audio array strides and fout/foutk flush buffered frames at note end"
+macos_smoke = true
 [expect]
 exit = 0
 </CsTest>
