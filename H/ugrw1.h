@@ -195,6 +195,7 @@ typedef struct {
         int32_t     initialised;
         char    txtstring[8192]; /* Place to store the string printed */
         char* old;
+        size_t  oldsize;         /* Bytes reserved for old, incl. terminator */
 } PRINTKS;
 
 /* an i-rate-only prints */
@@ -263,6 +264,7 @@ int32_t printks_S(CSOUND*,PRINTKS *p);
 int32_t printkset(CSOUND*,PRINTK *p);
 int32_t printksset(CSOUND*,PRINTKS *p);
 int32_t printksset_S(CSOUND*,PRINTKS *p);
+int32_t printksset_deinit(CSOUND*,PRINTKS *p);
 int32_t printsset(CSOUND*,PRINTS *p);
 int32_t printsset_S(CSOUND*,PRINTS *p);
 int32_t printset_S(CSOUND*,PRINTS *p);
