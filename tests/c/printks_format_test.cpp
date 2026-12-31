@@ -1,6 +1,7 @@
 #define __BUILDING_LIBCSOUND
 #include "csoundCore.h"
 #include "gtest/gtest.h"
+#include <cstdio>
 #include <string>
 
 namespace {
@@ -187,6 +188,54 @@ TEST(PrintksFormat, ReusesFormatCopySpaceWithinItsSize)
         ASSERT_EQ(0, csoundPerformKsmps(csound));
     EXPECT_EQ(0u, allocations.count);
     EXPECT_EQ(0, csoundErrCnt(csound));
+}
+
+/* Growing the format copy past its initial 256-byte reservation and then
+   shrinking it back must still print each format cleanly. */
+TEST(PrintksFormat, ReusesGrownFormatCopyAfterShrinking)
+{
+    std::string output;
+    CSOUND *csound = csoundCreate(&output, nullptr);
+    ASSERT_NE(nullptr, csound);
+    csoundSetMessageCallback(csound,
+                             [](CSOUND *cs, int32_t, const char *format,
+                                va_list args) {
+                                 char buffer[16384];
+                                 std::vsnprintf(buffer, sizeof(buffer),
+                                                format, args);
+                                 *static_cast<std::string *>(
+                                     csoundGetHostData(cs)) += buffer;
+                             });
+    csoundSetOption(csound, "-n");
+    csoundSetOption(csound, "-d");
+    csoundSetOption(csound, "-m0");
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound,
+                  "sr=1024\nksmps=32\nnchnls=1\n0dbfs=1\ninstr 1\n"
+                  "SFormat chnget \"format\"\n"
+                  "printks SFormat, 0, 7\n"
+                  "endin\n", 0));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    csoundEventString(csound, "i 1 0 10", 0);
+
+    const std::string shortFormat("short %d\n");
+    const std::string expectedShort("short 7\n");
+    const std::string longFormat = std::string(300, 'x') + " %d\n";
+    const std::string expectedLong = std::string(300, 'x') + " 7\n";
+    const std::string formats[] = {
+        "start %d\n", longFormat, shortFormat, longFormat,
+        shortFormat, longFormat, shortFormat
+    };
+    for (int i = 0; i < 7; i++) {
+        csoundSetStringChannel(csound, "format", formats[i].c_str());
+        output.clear();
+        ASSERT_EQ(0, csoundPerformKsmps(csound));
+        const std::string expected =
+            i == 0 ? "start 7\n" :
+            (formats[i] == longFormat ? expectedLong : expectedShort);
+        EXPECT_EQ(expected, output);
+    }
+    EXPECT_EQ(0, csoundErrCnt(csound));
+    csoundDestroy(csound);
 }
 
 TEST(SprintfkFormat, CommonFormatsNeedNoAllocationAfterOutputGrowth)

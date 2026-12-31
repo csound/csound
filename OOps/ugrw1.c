@@ -432,7 +432,11 @@ static int32_t printksset_saveformat(CSOUND *csound, PRINTKS *p,
    the free still has to outlast render users, and not freeing it leaks when
    free_inactive_instances reclaims INSDS. Engine should defer opcode buffer
    deinit past its retirement check, or the saved format should live inline
-   in PRINTKS with no deinit so INSDS reclamation governs its lifetime. */
+   in PRINTKS with no deinit so INSDS reclamation governs its lifetime.
+   Open PR #3842 addresses the Engine side with put_off_deactivation /
+   note_is_rendered, deferring deactivation while another thread renders
+   the note until between blocks on the performance side.
+   */
 int32_t printksset_deinit(CSOUND *csound, PRINTKS *p)
 {
     csound->Free(csound, p->old);
