@@ -30,6 +30,18 @@
 #include "csound_standard_types.h"
 #include <inttypes.h>
 
+
+void free_inactive_instances(CSOUND *csound);
+
+int32_t free_instances(CSOUND *csound, void *p) {
+  // non-op in multithreaded & realtime
+  if (!(csound->oparms->numThreads > 1 &&
+        csound->oparms->realtime))   
+       free_inactive_instances(csound);
+  else csound->Message(csound, "freeinactive: no-op at time %f\n", csound->kcounter/csound->ekr);
+  return OK;
+}
+
 int32_t kill_instance(CSOUND *csound, KILLOP *p) {
   INSDS *insds;
   // pick up instance from var memory
