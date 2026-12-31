@@ -37,6 +37,7 @@ void score_read_unwind(CSOUND *csound);
 #define MSG_DEFER_SIZE 256
 
 typedef struct {
+  CSOUND *csound;
   int32_t attr;
   char text[MSG_DEFER_SIZE];
 } msg_defer_entry_t;
@@ -52,7 +53,7 @@ void message_defer_begin(void)
   msg_defer_depth++;
 }
 
-void message_defer_end(CSOUND *csound)
+void message_defer_end(void)
 {
   msg_defer_entry_t entries[MSG_DEFER_SLOTS];
   int32_t count;
@@ -67,7 +68,7 @@ void message_defer_end(CSOUND *csound)
     count = MSG_DEFER_SLOTS;
   memcpy(entries, msg_defer_entries, sizeof(msg_defer_entry_t) * (size_t) count);
   for (int32_t i = 0; i < count; i++)
-    csoundMessageS(csound, entries[i].attr, "%s", entries[i].text);
+    csoundMessageS(entries[i].csound, entries[i].attr, "%s", entries[i].text);
 }
 
 int32_t message_defer_depth(void)
@@ -84,7 +85,7 @@ void message_defer_reset(void)
 /* A jump skipped the end of a deferral scope: restore the depth saved by the
    jump's guard and deliver the messages it had queued. The caller must have
    released the line-event lock and restored the enclosing API state first. */
-void message_defer_restore(CSOUND *csound, int32_t depth)
+void message_defer_restore(int32_t depth)
 {
   msg_defer_entry_t entries[MSG_DEFER_SLOTS];
   int32_t count;
@@ -97,7 +98,7 @@ void message_defer_restore(CSOUND *csound, int32_t depth)
   msg_defer_depth = depth;
   msg_defer_count = 0;
   for (int32_t i = 0; i < count; i++)
-    csoundMessageS(csound, entries[i].attr, "%s", entries[i].text);
+    csoundMessageS(entries[i].csound, entries[i].attr, "%s", entries[i].text);
 }
 
 void csoundDefaultMessageCallback(CSOUND *csound, int32_t attr,
@@ -182,6 +183,7 @@ void csoundDefaultMessageCallback(CSOUND *csound, int32_t attr,
     if (msg_defer_depth > 0) {
       if (msg_defer_count < MSG_DEFER_SLOTS) {
         msg_defer_entry_t *entry = &msg_defer_entries[msg_defer_count++];
+        entry->csound = csound;
         entry->attr = attr;
         vsnprintf(entry->text, sizeof(entry->text), format, args);
       }

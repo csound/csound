@@ -2344,4 +2344,124 @@ TEST(HostLineEvents, ScoreReaderUnwindRestoresMessageDeferral)
     csoundSetMessageCallback(host.csound, nullptr);
     csoundSetHostData(host.csound, nullptr);
 }
+
+struct CrossInstanceState {
+    std::string messages;
+    bool triggerInput = false;
+};
+
+CrossInstanceState *crossAState = nullptr;
+CSOUND *crossAInstance = nullptr;
+CSOUND *crossOther = nullptr;
+void *(*crossCallocOriginal)(CSOUND *, size_t) = nullptr;
+std::atomic<bool> crossInject{false};
+bool crossNestInput = false;
+bool crossEmitOtherMarker = false;
+
+void collectCrossMessage(CSOUND *csound, int32_t, const char *format,
+                         va_list args)
+{
+    char text[1024];
+    vsnprintf(text, sizeof text, format, args);
+    auto *state = static_cast<CrossInstanceState *>(csoundGetHostData(csound));
+    if (state != nullptr)
+      state->messages += text;
+    if (csound == crossAInstance && state != nullptr && state->triggerInput) {
+      state->triggerInput = false;
+      csound->InputMessage(csound, "i 1 0 0\n");
+    }
+}
+
+void *crossFailCallocOnce(CSOUND *csound, size_t size)
+{
+    if (crossInject.load() && size == sizeof(cs_float) * (PMAX + 1)) {
+      crossInject = false;
+      if (crossNestInput)
+        crossOther->InputMessage(crossOther, "i 1 0 0\n");
+      if (crossEmitOtherMarker)
+        crossOther->ErrorMsg(crossOther, "B marker from nested allocation\n");
+      csound->ErrorMsg(csound, "A memory allocate failure\n");
+      csound->LongJmp(csound, CSOUND_MEMORY);
+    }
+    return crossCallocOriginal(csound, size);
+}
+
+TEST(HostLineEvents, ADeferredMessageKeepsItsOriginatingInstance)
+{
+    DeadlockWatchdog watchdog;
+    CrossInstanceState aState, bState;
+    Host a, b;
+    ASSERT_NO_FATAL_FAILURE(a.start());
+    ASSERT_NO_FATAL_FAILURE(b.start());
+    csoundSetHostData(a.csound, &aState);
+    csoundSetHostData(b.csound, &bState);
+    csoundSetMessageCallback(a.csound, collectCrossMessage);
+    csoundSetMessageCallback(b.csound, collectCrossMessage);
+    crossAState = &aState;
+    crossAInstance = a.csound;
+    crossOther = b.csound;
+    crossCallocOriginal = a.csound->Calloc;
+    a.csound->Calloc = crossFailCallocOnce;
+    crossInject = true;
+    crossNestInput = false;
+    crossEmitOtherMarker = true;
+    a.csound->InputMessage(a.csound, "i 1 0 0\n");
+    a.csound->Calloc = crossCallocOriginal;
+    EXPECT_FALSE(crossInject.load()) << "the allocation was not made";
+    EXPECT_EQ(std::string::npos, aState.messages.find("B marker"))
+        << aState.messages;
+    EXPECT_NE(std::string::npos, bState.messages.find("B marker"))
+        << "A: " << aState.messages << " B: " << bState.messages;
+    EXPECT_NE(std::string::npos, aState.messages.find("A memory allocate failure"))
+        << aState.messages;
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSpinTryLock(&a.csound->line_event_spinlock))
+        << aState.messages;
+    csoundSpinUnLock(&a.csound->line_event_spinlock);
+    csoundSetMessageCallback(a.csound, nullptr);
+    csoundSetMessageCallback(b.csound, nullptr);
+    csoundSetHostData(a.csound, nullptr);
+    csoundSetHostData(b.csound, nullptr);
+    crossAState = nullptr;
+    crossAInstance = nullptr;
+    crossOther = nullptr;
+}
+
+TEST(HostLineEvents, ANestedLineEventCallKeepsTheOuterLockOwner)
+{
+    DeadlockWatchdog watchdog;
+    CrossInstanceState aState, bState;
+    aState.triggerInput = true;
+    Host a, b;
+    ASSERT_NO_FATAL_FAILURE(a.start());
+    ASSERT_NO_FATAL_FAILURE(b.start());
+    csoundSetHostData(a.csound, &aState);
+    csoundSetHostData(b.csound, &bState);
+    csoundSetMessageCallback(a.csound, collectCrossMessage);
+    csoundSetMessageCallback(b.csound, collectCrossMessage);
+    crossAState = &aState;
+    crossAInstance = a.csound;
+    crossOther = b.csound;
+    crossCallocOriginal = a.csound->Calloc;
+    a.csound->Calloc = crossFailCallocOnce;
+    crossInject = true;
+    crossNestInput = true;
+    crossEmitOtherMarker = false;
+    csoundEventString(a.csound, "nonsense\n", 0);
+    a.csound->Calloc = crossCallocOriginal;
+    EXPECT_FALSE(crossInject.load()) << "the allocation was not made";
+    EXPECT_NE(std::string::npos, aState.messages.find("A memory allocate failure"))
+        << aState.messages;
+    EXPECT_NE(std::string::npos, aState.messages.find("score refused"))
+        << aState.messages;
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSpinTryLock(&a.csound->line_event_spinlock))
+        << "A's line-event lock was left held";
+    csoundSpinUnLock(&a.csound->line_event_spinlock);
+    csoundSetMessageCallback(a.csound, nullptr);
+    csoundSetMessageCallback(b.csound, nullptr);
+    csoundSetHostData(a.csound, nullptr);
+    csoundSetHostData(b.csound, nullptr);
+    crossAState = nullptr;
+    crossAInstance = nullptr;
+    crossOther = nullptr;
+}
 } // namespace

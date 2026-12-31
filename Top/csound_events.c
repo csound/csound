@@ -109,7 +109,7 @@ void score_read_unwind(CSOUND *csound) {
     while (init_landing_current() != NULL &&
            init_landing_current() != guard->initLanding)
       init_landing_pop(init_landing_current());
-    message_defer_restore(csound, guard->deferDepth);
+    message_defer_restore(guard->deferDepth);
     longjmp(guard->target, 1);
   }
 }

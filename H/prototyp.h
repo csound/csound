@@ -67,10 +67,10 @@ extern "C" {
   void csoundErrorMsgS(CSOUND *, int32_t attr, const char *, ...);
   void csoundErrMsgV(CSOUND *, const char *, const char *, va_list);
   void message_defer_begin(void);
-  void message_defer_end(CSOUND *);
+  void message_defer_end(void);
   int32_t message_defer_depth(void);
   void message_defer_reset(void);
-  void message_defer_restore(CSOUND *, int32_t depth);
+  void message_defer_restore(int32_t depth);
   void line_event_unlock_if_owned(CSOUND *);
   void line_event_unlock_on_jump(CSOUND *);
   CS_NORETURN void csoundLongJmp(CSOUND *, int32_t retval);

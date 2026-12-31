@@ -323,33 +323,47 @@ static int32_t append_message(CSOUND *csound, const char *message,
 #else
 #define LINEVENT_THREAD_LOCAL _Thread_local
 #endif
-static LINEVENT_THREAD_LOCAL CSOUND *line_event_lock_owner;
+#define LINEVENT_OWNER_DEPTH 16
+static LINEVENT_THREAD_LOCAL CSOUND *line_event_lock_owners[LINEVENT_OWNER_DEPTH];
+static LINEVENT_THREAD_LOCAL int32_t line_event_lock_depth;
 
 static void line_event_lock(CSOUND *csound)
 {
     csoundSpinLock(&csound->line_event_spinlock);
-    line_event_lock_owner = csound;
+    if (line_event_lock_depth < LINEVENT_OWNER_DEPTH)
+      line_event_lock_owners[line_event_lock_depth++] = csound;
 }
 
 static void line_event_spin_unlock(CSOUND *csound)
 {
-    line_event_lock_owner = NULL;
+    for (int32_t i = line_event_lock_depth - 1; i >= 0; i--) {
+      if (line_event_lock_owners[i] == csound) {
+        line_event_lock_depth = i;
+        break;
+      }
+    }
     csoundSpinUnLock(&csound->line_event_spinlock);
 }
 
 static void line_event_unlock(CSOUND *csound)
 {
     line_event_spin_unlock(csound);
-    message_defer_end(csound);
+    message_defer_end();
 }
 
 /* A jump that skips the line-event landings (score_read_unwind, WASI compile
    jump) leaves with the spinlock held and messages still deferred: release the
-   lock and drop the deferral here so neither survives the unwind. */
+   lock and drop the deferral here so neither survives the unwind. A nested
+   call into another instance must not clear this instance's ownership. */
 void line_event_unlock_if_owned(CSOUND *csound)
 {
-    if (line_event_lock_owner == csound)
-      line_event_spin_unlock(csound);
+    for (int32_t i = line_event_lock_depth - 1; i >= 0; i--) {
+      if (line_event_lock_owners[i] == csound) {
+        line_event_lock_depth = i;
+        csoundSpinUnLock(&csound->line_event_spinlock);
+        return;
+      }
+    }
 }
 
 void line_event_unlock_on_jump(CSOUND *csound)
@@ -378,7 +392,7 @@ static int32_t input_message(CSOUND *csound, const char *message,
       init_landing_pop(&landing);
     api_call_end(&call);
     if (landed)
-      message_defer_end(csound);
+      message_defer_end();
     return lost;
 }
 
