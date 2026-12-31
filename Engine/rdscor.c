@@ -71,9 +71,7 @@ char* csoundGetArgString(CSOUND *csound, cs_float p)
     INSDS *ip = opcode_execution_instrument(csound);
     while (ip != NULL && ip->opcod_iobufs != NULL)
       ip = ((OPCOD_IOBUFS*)ip->opcod_iobufs)->parent_ip;
-    if (ip == NULL)
-      return NULL;
-    return lookup_string(ip->strarg, instance_string_count(ip), p);
+    return instance_string_arg(ip, pfield_string_index(p));
 }
 
 char* get_string_arg_from_evt(CSOUND *csound, cs_float p, const EVTBLK *evt)

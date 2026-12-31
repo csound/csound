@@ -205,9 +205,10 @@ extern "C" {
     ((evt)->strarg != NULL && pfield_string_index(value) >= 0)
   int32_t evtblk_string_count(const EVTBLK *);
   size_t evtblk_strarg_size(const EVTBLK *);
-  int32_t instance_string_count(const INSDS *);
-  int32_t reserve_instance_strings(CSOUND *, INSDS *, int32_t, size_t);
   int32_t inherit_reinit_event(CSOUND *, INSDS *);
+  char *instance_string_arg(const INSDS *, int32_t);
+  int32_t set_instance_strings(CSOUND *, INSDS *, int32_t,
+                               const char *, size_t);
   void    linevent_open(CSOUND *);
   void    linevent_close(CSOUND *);
   void    sf_open_in(CSOUND *);

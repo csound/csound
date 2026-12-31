@@ -39,6 +39,7 @@
 #include "csound_orc_compile.h"
 #include "opcode.h"
 #include <inttypes.h>
+#include <stddef.h>
 
 static void show_allocs(CSOUND *);
 static void deact(CSOUND *, INSDS *);
@@ -178,47 +179,196 @@ struct init_event_scope {
    live and reuse lists. Both use nxtinactive so a held-note search can
    step directly to the next voice without loading its private data.
    nxtact remains available to render callbacks after retirement. */
+typedef struct instance_strings {
+  struct instance_strings *next_retired;
+  long retired_epoch;
+  int32_t count;
+  char keep_for_init;
+  char text[];
+} INSTANCE_STRINGS;
+
 struct insds_private {
   INSDS **prev_live;  /* link pointing here, including the definition's head */
   uint64_t allocation_order;
   uint64_t activation_order;
-  char *strings;
-  size_t string_capacity;
-  int32_t string_count;
   int32_t has_reinit;
   REINIT_EVENT *snapshot;
+  INSTANCE_STRINGS *current_strings;
+  INSTANCE_STRINGS *retired_strings;
 };
 
-int32_t instance_string_count(const INSDS *ip)
+static INSTANCE_STRINGS *load_instance_strings(struct insds_private *data)
 {
-  return ip->private_data == NULL ? 0 : ip->private_data->string_count;
+#ifdef MSVC
+  return (INSTANCE_STRINGS *) InterlockedCompareExchangePointer(
+    (PVOID volatile *) &data->current_strings, NULL, NULL);
+#elif defined(HAVE_ATOMIC_BUILTIN) || defined(PARCS)
+  return __atomic_load_n(&data->current_strings, __ATOMIC_SEQ_CST);
+#else
+  return data->current_strings;
+#endif
 }
 
-/* Keep the allocation across pooled notes, but expose only the current
-   event's strings. A tie can replace them without taking a new instance. */
-int32_t reserve_instance_strings(CSOUND *csound, INSDS *ip, int32_t count,
-                                 size_t bytes)
+static INSTANCE_STRINGS *exchange_instance_strings(struct insds_private *data,
+                                                    INSTANCE_STRINGS *next)
+{
+#ifdef MSVC
+  return (INSTANCE_STRINGS *) InterlockedExchangePointer(
+    (PVOID volatile *) &data->current_strings, next);
+#elif defined(HAVE_ATOMIC_BUILTIN) || defined(PARCS)
+  return __atomic_exchange_n(&data->current_strings, next, __ATOMIC_SEQ_CST);
+#else
+  INSTANCE_STRINGS *old = data->current_strings;
+  data->current_strings = next;
+  return old;
+#endif
+}
+
+/* INSDS::strarg keeps a mutable pointer for plugin compatibility. */
+/* NOLINTNEXTLINE(readability-non-const-parameter) */
+static void set_legacy_string_pointer(INSDS *ip, char *text)
+{
+#ifdef MSVC
+  InterlockedExchangePointer((PVOID volatile *) &ip->strarg, text);
+#elif defined(HAVE_ATOMIC_BUILTIN) || defined(PARCS)
+  __atomic_store_n(&ip->strarg, text, __ATOMIC_SEQ_CST);
+#else
+  ip->strarg = text;
+#endif
+}
+
+static char *load_legacy_string_pointer(const INSDS *ip)
+{
+#ifdef MSVC
+  return (char *) InterlockedCompareExchangePointer(
+    (PVOID volatile *) &ip->strarg, NULL, NULL);
+#elif defined(HAVE_ATOMIC_BUILTIN) || defined(PARCS)
+  return __atomic_load_n(&ip->strarg, __ATOMIC_SEQ_CST);
+#else
+  return ip->strarg;
+#endif
+}
+
+static void free_string_list(CSOUND *csound, INSTANCE_STRINGS *strings)
+{
+  while (strings != NULL) {
+    INSTANCE_STRINGS *next = strings->next_retired;
+    csound->Free(csound, strings);
+    strings = next;
+  }
+}
+
+/* A control cycle also runs events before rendering and deinit after it.
+   A displaced string can go once the next render pass starts. */
+static INSTANCE_STRINGS *reclaim_retired_strings_locked(
+    CSOUND *csound, struct insds_private *data, int32_t init_complete)
+{
+  long epoch = ATOMIC_GET(csound->performance_epoch);
+  int32_t reclaim_busy = ATOMIC_GET(csound->opcode_reclaim_busy) != 0;
+  INSTANCE_STRINGS **next = &data->retired_strings;
+  INSTANCE_STRINGS *reclaim = NULL;
+  while (*next != NULL) {
+    INSTANCE_STRINGS *strings = *next;
+    if (init_complete)
+      strings->keep_for_init = 0;
+    long after_render = (long)((unsigned long)strings->retired_epoch + 1UL);
+    if (strings->keep_for_init || reclaim_busy ||
+        strings->retired_epoch == epoch ||
+        ((strings->retired_epoch & 1L) && after_render == epoch))
+      next = &strings->next_retired;
+    else {
+      *next = strings->next_retired;
+      strings->next_retired = reclaim;
+      reclaim = strings;
+    }
+  }
+  return reclaim;
+}
+
+/* A reader keeps one immutable snapshot for its whole opcode call. A tie
+   publishes a new snapshot and keeps the old one until the render pass ends. */
+int32_t set_instance_strings(CSOUND *csound, INSDS *ip, int32_t count,
+                             const char *text, size_t bytes)
 {
   struct insds_private *data = ip->private_data;
-  if (UNLIKELY(count < 0 || count > UINT16_MAX + 1))
+  INSTANCE_STRINGS *fresh = NULL;
+  INSTANCE_STRINGS *old;
+  INSTANCE_STRINGS *reclaim;
+  if (UNLIKELY(data == NULL || count < 0 || count > UINT16_MAX + 1 ||
+               (count == 0 && (text != NULL || bytes != 0)) ||
+               (count > 0 && (text == NULL || bytes == 0))))
     return CSOUND_ERROR;
-  if (bytes > data->string_capacity) {
-    char *strings = csound->ReAlloc(csound, data->strings, bytes);
-    if (UNLIKELY(strings == NULL))
+  if (count > 0) {
+    if (UNLIKELY(bytes > SIZE_MAX - offsetof(INSTANCE_STRINGS, text)))
       return CSOUND_MEMORY;
-    data->strings = strings;
-    data->string_capacity = bytes;
+    fresh = csound->Malloc(csound, offsetof(INSTANCE_STRINGS, text) + bytes);
+    if (UNLIKELY(fresh == NULL))
+      return CSOUND_MEMORY;
+    fresh->next_retired = NULL;
+    fresh->retired_epoch = 0;
+    fresh->count = count;
+    fresh->keep_for_init = 0;
+    memcpy(fresh->text, text, bytes);
   }
-  data->string_count = count;
-  ip->strarg = count == 0 ? NULL : data->strings;
+  async_instance_lock(csound);
+  if (fresh == NULL)
+    set_legacy_string_pointer(ip, NULL);
+  old = exchange_instance_strings(data, fresh);
+  if (fresh != NULL)
+    set_legacy_string_pointer(ip, fresh->text);
+  if (old != NULL) {
+    old->retired_epoch = ATOMIC_GET(csound->performance_epoch);
+    old->keep_for_init = ATOMIC_GET(ip->init_running) != 0;
+    old->next_retired = data->retired_strings;
+    data->retired_strings = old;
+  }
+  reclaim = reclaim_retired_strings_locked(csound, data, 0);
+  async_instance_unlock(csound);
+  free_string_list(csound, reclaim);
   return CSOUND_SUCCESS;
+}
+
+char *instance_string_arg(const INSDS *ip, int32_t index)
+{
+  if (ip == NULL || index < 0)
+    return NULL;
+  struct insds_private *data = ip->private_data;
+  INSTANCE_STRINGS *strings = data == NULL ? NULL : load_instance_strings(data);
+  if (strings == NULL) {
+    /* Keep the old path for a plugin that supplies its own INSDS strings. */
+    char *text = load_legacy_string_pointer(ip);
+    if (text == NULL)
+      return NULL;
+    while (index-- > 0)
+      text += strlen(text) + 1;
+    return text;
+  }
+  if (index >= strings->count)
+    return NULL;
+  char *text = strings->text;
+  while (index-- > 0)
+    text += strlen(text) + 1;
+  return text;
+}
+
+static void clear_instance_strings(CSOUND *csound, INSDS *ip)
+{
+  struct insds_private *data = ip->private_data;
+  if (data == NULL)
+    return;
+  set_legacy_string_pointer(ip, NULL);
+  INSTANCE_STRINGS *strings = exchange_instance_strings(data, NULL);
+  free_string_list(csound, strings);
+  strings = data->retired_strings;
+  data->retired_strings = NULL;
+  free_string_list(csound, strings);
 }
 
 static int32_t copy_instance_strings(CSOUND *csound, INSDS *ip,
                                      const EVTBLK *evt)
 {
   if (evt->strarg == NULL)
-    return reserve_instance_strings(csound, ip, 0, 0);
+    return set_instance_strings(csound, ip, 0, NULL, 0);
   int32_t count = evtblk_string_count(evt);
   if (UNLIKELY(count == 0))
     return CSOUND_ERROR;
@@ -227,10 +377,7 @@ static int32_t copy_instance_strings(CSOUND *csound, INSDS *ip,
       return CSOUND_ERROR;
   }
   size_t bytes = evtblk_strarg_size(evt);
-  int32_t result = reserve_instance_strings(csound, ip, count, bytes);
-  if (result == CSOUND_SUCCESS && bytes != 0)
-    memcpy(ip->strarg, evt->strarg, bytes);
-  return result;
+  return set_instance_strings(csound, ip, count, evt->strarg, bytes);
 }
 
 /* A queued child reinit can outlive its host's turnoff. Release the
@@ -313,13 +460,7 @@ void free_instance_variables(CSOUND *csound, INSDS *owner)
     INSTANCE_VARIABLE *entry = owner->instance_variables;
     if (owner->private_data != NULL)
       release_reinit_event(csound, owner->private_data);
-    if (owner->private_data != NULL && owner->private_data->strings != NULL) {
-      csound->Free(csound, owner->private_data->strings);
-      owner->private_data->strings = NULL;
-      owner->private_data->string_capacity = 0;
-      owner->private_data->string_count = 0;
-      owner->strarg = NULL;
-    }
+    clear_instance_strings(csound, owner);
     owner->instance_variables = NULL;
     while (entry != NULL) {
       INSTANCE_VARIABLE *next = entry->next;
@@ -500,6 +641,7 @@ INSTANCE_INIT_RESULT instance_init_finish(CSOUND *csound, INSDS *ip)
 {
   int32_t depth;
   INSTANCE_INIT_RESULT result = INSTANCE_INIT_DEFERRED;
+  INSTANCE_STRINGS *reclaim = NULL;
 
   async_instance_lock(csound);
   depth = ATOMIC_GET(ip->init_running);
@@ -525,8 +667,11 @@ INSTANCE_INIT_RESULT instance_init_finish(CSOUND *csound, INSDS *ip)
     }
     else if (ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_NONE)
       result = INSTANCE_INIT_COMPLETE;
+    if (ip->private_data != NULL)
+      reclaim = reclaim_retired_strings_locked(csound, ip->private_data, 1);
   }
   async_instance_unlock(csound);
+  free_string_list(csound, reclaim);
   return result;
 }
 
@@ -713,13 +858,12 @@ static INSDS *take_inactive_instance(CSOUND *csound, INSTRTXT *tp)
   if (current->fdchp != NULL)
     fdchclose(csound, current);
   reset_instance_variables(current);
-  /* Reuse a private buffer, but never overwrite another instance's event. */
+  /* Reuse an event only when no other instance holds it. */
   struct insds_private *data = current->private_data;
   if (data->snapshot != NULL &&
       (!data->has_reinit || PERF_ATOMIC_GET(data->snapshot->refs) != 1))
     release_reinit_event(csound, data);
-  current->strarg = NULL;
-  data->string_count = 0;
+  clear_instance_strings(csound, current);
   return current;
 }
 

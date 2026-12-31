@@ -23,8 +23,8 @@ in the event, including empty strings. The event stores the text as
 The score reader and realtime queues own their event buffers. Before
 init, the note copies the strings into private storage. A tie replaces
 the list, and a numeric event clears it. The note keeps its strings
-through deinit. A pooled instance can reuse the allocation. The engine
-frees it when it destroys the instance.
+through deinit. The engine frees old copies after active callbacks finish.
+It clears the current copy before it reuses or destroys the instance.
 
 If the host, a UDO or a subinstrument uses `reinit`, the host saves one
 snapshot of its event, including fields beyond the highest direct

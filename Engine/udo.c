@@ -3756,10 +3756,12 @@ static int32_t subinstrset_(CSOUND *csound, SUBINST *p, int32_t instno, int32_t 
         (pfield + n)->value = *p->ar[inarg_ofs + n];
       }
     }
-    if (UNLIKELY(reserve_instance_strings(csound, p->ip, str_cnt, bytes) != OK))
-      return csoundInitError(csound, "%s\n", Str("subinstr: cannot store string p-fields"));
+    char *strings = NULL;
     if (str_cnt > 0) {
-      char *next = p->ip->strarg;
+      strings = csound->Malloc(csound, bytes);
+      if (UNLIKELY(strings == NULL))
+        return CSOUND_MEMORY;
+      char *next = strings;
       for (n = 1; (uint32_t) n < p->INOCOUNT; n++) {
         if (IS_STR_ARG(p->ar[inarg_ofs + n])) {
           const char *text = ((STRINGDAT *)p->ar[inarg_ofs + n])->data;
@@ -3769,6 +3771,11 @@ static int32_t subinstrset_(CSOUND *csound, SUBINST *p, int32_t instno, int32_t 
         }
       }
     }
+    int32_t result = set_instance_strings(csound, p->ip, str_cnt, strings, bytes);
+    if (strings != NULL)
+      csound->Free(csound, strings);
+    if (UNLIKELY(result != OK))
+      return csoundInitError(csound, "%s\n", Str("subinstr: cannot store string p-fields"));
   }
 
   // allocate memory for a temporary store of spout buffers
