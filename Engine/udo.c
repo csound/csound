@@ -3748,24 +3748,40 @@ static int32_t subinstrset_(CSOUND *csound, SUBINST *p, int32_t instno, int32_t 
                (unsigned int)(csound->engineState.instrtxtp[instno]->pmax + 1)))
     return csoundInitError(csound, "%s\n", Str("subinstr: too many p-fields"));
   {
-    int32_t str_cnt = 0, len = 0;
-    char *argstr;
+    int32_t str_cnt = 0;
+    size_t bytes = 0;
     for (n = 1; (uint32_t) n < p->INOCOUNT; n++) {
       if (IS_STR_ARG(p->ar[inarg_ofs + n])) {
-        (pfield + n)->value = csound_encode_sstrcod(str_cnt);
-        argstr = ((STRINGDAT *)p->ar[inarg_ofs + n])->data;
-        if (str_cnt == 0)
-          p->ip->strarg = csound->Calloc(csound, strlen(argstr) + 1);
-        else
-          p->ip->strarg = csound->ReAlloc(csound, p->ip->strarg,
-                                          len + strlen(argstr) + 1);
-        strcpy(p->ip->strarg + len, argstr);
-        len += strlen(argstr) + 1;
-        str_cnt++;
+        const char *text = ((STRINGDAT *)p->ar[inarg_ofs + n])->data;
+        size_t length = strlen(text) + 1;
+        if (UNLIKELY(length > SIZE_MAX - bytes))
+          return CSOUND_MEMORY;
+        bytes += length;
+        (pfield + n)->value = csound_encode_sstrcod(str_cnt++);
       } else {
         (pfield + n)->value = *p->ar[inarg_ofs + n];
       }
     }
+    char *strings = NULL;
+    if (str_cnt > 0) {
+      strings = csound->Malloc(csound, bytes);
+      if (UNLIKELY(strings == NULL))
+        return CSOUND_MEMORY;
+      char *next = strings;
+      for (n = 1; (uint32_t) n < p->INOCOUNT; n++) {
+        if (IS_STR_ARG(p->ar[inarg_ofs + n])) {
+          const char *text = ((STRINGDAT *)p->ar[inarg_ofs + n])->data;
+          size_t length = strlen(text) + 1;
+          memcpy(next, text, length);
+          next += length;
+        }
+      }
+    }
+    int32_t result = set_instance_strings(csound, p->ip, str_cnt, strings, bytes);
+    if (strings != NULL)
+      csound->Free(csound, strings);
+    if (UNLIKELY(result != OK))
+      return csoundInitError(csound, "%s\n", Str("subinstr: cannot store string p-fields"));
   }
 
   // allocate memory for a temporary store of spout buffers

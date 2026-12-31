@@ -156,6 +156,7 @@ if(BUILD_TESTS)
         test_new_type.cpp
         test_pfields.cpp
         pfield_names_test.cpp
+        pfield_string_test.cpp
         userrnd_test.cpp
         ugen_test.cpp
         srconvert_linear_test.cpp

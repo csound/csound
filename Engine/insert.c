@@ -40,6 +40,7 @@
 #include "csound_orc_compile.h"
 #include "opcode.h"
 #include <inttypes.h>
+#include <stddef.h>
 
 static void show_allocs(CSOUND *);
 static void deact(CSOUND *, INSDS *);
@@ -172,6 +173,221 @@ void *csoundQueryInstanceVariable(CSOUND *csound, const INSDS *owner,
     return NULL;
 }
 
+typedef struct instance_strings {
+  struct instance_strings *next_retired;
+  long retired_epoch;
+  int32_t count;
+  char text[];
+} INSTANCE_STRINGS;
+
+/* The allocation, reuse and live lists share the instance lock. Whoever links
+   or unlinks an active note takes it as well: a note's opcode can turn off
+   another while the init thread, or one of -j's, changes the links beside it.
+   Following them needs no lock. A pooled note belongs to at most one of the
+   live and reuse lists. Both use nxtinactive so a held-note search can step
+   directly to the next voice without loading its private data. nxtact remains
+   available to render callbacks after retirement. */
+struct insds_private {
+  INSDS **prev_live;  /* link pointing here, including the definition's head */
+  uint64_t allocation_order;
+  uint64_t activation_order;
+  long udo_perf_changes;  /* csound->udoPerfChanges when nxtp was linked */
+  int32_t end_linked;    /* in the csound->frstoff chain */
+  int32_t ready;         /* renders again once a turnoff leaves it on */
+  volatile long over;    /* counts no more, but may still be in the chain */
+  INSTANCE_STRINGS *current_strings;
+  INSTANCE_STRINGS *retired_strings;
+  long strings_reclaim_epoch;
+  char strings_reclaim_checked;
+};
+
+static INSTANCE_STRINGS *load_instance_strings(struct insds_private *data)
+{
+#ifdef MSVC
+  return (INSTANCE_STRINGS *) InterlockedCompareExchangePointer(
+    (PVOID volatile *) &data->current_strings, NULL, NULL);
+#elif defined(HAVE_ATOMIC_BUILTIN) || defined(PARCS)
+  return __atomic_load_n(&data->current_strings, __ATOMIC_SEQ_CST);
+#else
+  return data->current_strings;
+#endif
+}
+
+static INSTANCE_STRINGS *exchange_instance_strings(struct insds_private *data,
+                                                    INSTANCE_STRINGS *next)
+{
+#ifdef MSVC
+  return (INSTANCE_STRINGS *) InterlockedExchangePointer(
+    (PVOID volatile *) &data->current_strings, next);
+#elif defined(HAVE_ATOMIC_BUILTIN) || defined(PARCS)
+  return __atomic_exchange_n(&data->current_strings, next, __ATOMIC_SEQ_CST);
+#else
+  INSTANCE_STRINGS *old = data->current_strings;
+  data->current_strings = next;
+  return old;
+#endif
+}
+
+/* INSDS::strarg keeps a mutable pointer for plugin compatibility. */
+/* NOLINTNEXTLINE(readability-non-const-parameter) */
+static void set_legacy_string_pointer(INSDS *ip, char *text)
+{
+#ifdef MSVC
+  InterlockedExchangePointer((PVOID volatile *) &ip->strarg, text);
+#elif defined(HAVE_ATOMIC_BUILTIN) || defined(PARCS)
+  __atomic_store_n(&ip->strarg, text, __ATOMIC_SEQ_CST);
+#else
+  ip->strarg = text;
+#endif
+}
+
+static char *load_legacy_string_pointer(const INSDS *ip)
+{
+#ifdef MSVC
+  return (char *) InterlockedCompareExchangePointer(
+    (PVOID volatile *) &ip->strarg, NULL, NULL);
+#elif defined(HAVE_ATOMIC_BUILTIN) || defined(PARCS)
+  return __atomic_load_n(&ip->strarg, __ATOMIC_SEQ_CST);
+#else
+  return ip->strarg;
+#endif
+}
+
+static void free_string_list(CSOUND *csound, INSTANCE_STRINGS *strings)
+{
+  while (strings != NULL) {
+    INSTANCE_STRINGS *next = strings->next_retired;
+    csound->Free(csound, strings);
+    strings = next;
+  }
+}
+
+/* A control cycle also runs events before rendering and deinit after it.
+   A displaced string can go once the next render pass starts. */
+static INSTANCE_STRINGS *reclaim_retired_strings_locked(
+    CSOUND *csound, INSDS *ip)
+{
+  struct insds_private *data = ip->private_data;
+  long epoch = ATOMIC_GET(csound->performance_epoch);
+  /* Init can keep a pointer across nested ties and render passes. Retry
+     after it ends, or after the reclaimer leaves, even in the same epoch. */
+  if (ATOMIC_GET(ip->init_running) != 0 ||
+      ATOMIC_GET(csound->opcode_reclaim_busy) != 0)
+    return NULL;
+  /* Anything retired after a scan in this epoch must wait for a later
+     render pass. Repeated ties need no further list traversal. */
+  if (data->strings_reclaim_checked && data->strings_reclaim_epoch == epoch)
+    return NULL;
+  data->strings_reclaim_epoch = epoch;
+  data->strings_reclaim_checked = 1;
+  INSTANCE_STRINGS **next = &data->retired_strings;
+  INSTANCE_STRINGS *reclaim = NULL;
+  while (*next != NULL) {
+    INSTANCE_STRINGS *strings = *next;
+    long after_render = (long)((unsigned long)strings->retired_epoch + 1UL);
+    if (strings->retired_epoch == epoch ||
+        ((strings->retired_epoch & 1L) && after_render == epoch))
+      next = &strings->next_retired;
+    else {
+      *next = strings->next_retired;
+      strings->next_retired = reclaim;
+      reclaim = strings;
+    }
+  }
+  return reclaim;
+}
+
+/* A reader keeps one immutable snapshot for its whole opcode call. A tie
+   publishes a new snapshot and keeps the old one until the render pass ends. */
+int32_t set_instance_strings(CSOUND *csound, INSDS *ip, int32_t count,
+                             const char *text, size_t bytes)
+{
+  struct insds_private *data = ip->private_data;
+  INSTANCE_STRINGS *fresh = NULL;
+  INSTANCE_STRINGS *old;
+  INSTANCE_STRINGS *reclaim;
+  if (UNLIKELY(data == NULL || count < 0 || count > UINT16_MAX + 1 ||
+               (count == 0 && (text != NULL || bytes != 0)) ||
+               (count > 0 && (text == NULL || bytes == 0))))
+    return CSOUND_ERROR;
+  if (count > 0) {
+    if (UNLIKELY(bytes > SIZE_MAX - offsetof(INSTANCE_STRINGS, text)))
+      return CSOUND_MEMORY;
+    fresh = csound->Malloc(csound, offsetof(INSTANCE_STRINGS, text) + bytes);
+    if (UNLIKELY(fresh == NULL))
+      return CSOUND_MEMORY;
+    fresh->next_retired = NULL;
+    fresh->retired_epoch = 0;
+    fresh->count = count;
+    memcpy(fresh->text, text, bytes);
+  }
+  async_instance_lock(csound);
+  if (fresh == NULL)
+    set_legacy_string_pointer(ip, NULL);
+  old = exchange_instance_strings(data, fresh);
+  if (fresh != NULL)
+    set_legacy_string_pointer(ip, fresh->text);
+  if (old != NULL) {
+    old->retired_epoch = ATOMIC_GET(csound->performance_epoch);
+    old->next_retired = data->retired_strings;
+    data->retired_strings = old;
+  }
+  reclaim = reclaim_retired_strings_locked(csound, ip);
+  async_instance_unlock(csound);
+  free_string_list(csound, reclaim);
+  return CSOUND_SUCCESS;
+}
+
+char *instance_string_arg(const INSDS *ip, int32_t index)
+{
+  if (ip == NULL || index < 0)
+    return NULL;
+  struct insds_private *data = ip->private_data;
+  INSTANCE_STRINGS *strings = data == NULL ? NULL : load_instance_strings(data);
+  if (strings == NULL) {
+    /* Keep the old path for a plugin that supplies its own INSDS strings. */
+    char *text = load_legacy_string_pointer(ip);
+    if (text == NULL)
+      return NULL;
+    while (index-- > 0)
+      text += strlen(text) + 1;
+    return text;
+  }
+  if (index >= strings->count)
+    return NULL;
+  char *text = strings->text;
+  while (index-- > 0)
+    text += strlen(text) + 1;
+  return text;
+}
+
+static void clear_instance_strings(CSOUND *csound, INSDS *ip)
+{
+  struct insds_private *data = ip->private_data;
+  if (data == NULL)
+    return;
+  set_legacy_string_pointer(ip, NULL);
+  INSTANCE_STRINGS *strings = exchange_instance_strings(data, NULL);
+  free_string_list(csound, strings);
+  strings = data->retired_strings;
+  data->retired_strings = NULL;
+  data->strings_reclaim_checked = 0;
+  free_string_list(csound, strings);
+}
+
+static int32_t copy_instance_strings(CSOUND *csound, INSDS *ip,
+                                     const EVTBLK *evt)
+{
+  if (evt->strarg == NULL)
+    return set_instance_strings(csound, ip, 0, NULL, 0);
+  /* Older producers can supply one string with a zero count. */
+  int32_t count = evt->scnt == 0 ? 1 : evt->scnt;
+  if (UNLIKELY(count < 1 || count > UINT16_MAX + 1))
+    return CSOUND_ERROR;
+  size_t bytes = evtblk_strarg_size(evt);
+  return set_instance_strings(csound, ip, count, evt->strarg, bytes);
+}
+
 /* Run after all callbacks have finished and before reusing the INSDS. Do not
    call during reinit, which can leave other opcodes using their entries. */
 void reset_instance_variables(INSDS *owner)
@@ -184,6 +400,7 @@ void reset_instance_variables(INSDS *owner)
 void free_instance_variables(CSOUND *csound, INSDS *owner)
 {
     INSTANCE_VARIABLE *entry = owner->instance_variables;
+    clear_instance_strings(csound, owner);
     owner->instance_variables = NULL;
     while (entry != NULL) {
       INSTANCE_VARIABLE *next = entry->next;
@@ -204,23 +421,6 @@ static int32_t instance_has_perf_refs(const CSOUND *csound, const INSDS *ip)
   long current = ATOMIC_GET(csound->performance_epoch);
   return (retired & 1L) && retired == current;
 }
-
-/* The allocation, reuse and live lists share the instance lock. Whoever links
-   or unlinks an active note takes it as well: a note's opcode can turn off
-   another while the init thread, or one of -j's, changes the links beside it.
-   Following them needs no lock. A pooled note belongs to at most one of the
-   live and reuse lists. Both use nxtinactive so a held-note search can step
-   directly to the next voice without loading its private data. nxtact remains
-   available to render callbacks after retirement. */
-struct insds_private {
-  INSDS **prev_live;  /* link pointing here, including the definition's head */
-  uint64_t allocation_order;
-  uint64_t activation_order;
-  long udo_perf_changes;  /* csound->udoPerfChanges when nxtp was linked */
-  int32_t end_linked;    /* in the csound->frstoff chain */
-  int32_t ready;         /* renders again once a turnoff leaves it on */
-  volatile long over;    /* counts no more, but may still be in the chain */
-};
 
 /* Whether a note that is still in the chain has been ended. */
 int32_t note_is_over(const INSDS *ip)
@@ -499,6 +699,7 @@ INSTANCE_INIT_RESULT instance_init_finish(CSOUND *csound, INSDS *ip)
 {
   int32_t depth;
   INSTANCE_INIT_RESULT result = INSTANCE_INIT_DEFERRED;
+  INSTANCE_STRINGS *reclaim = NULL;
 
   async_instance_lock(csound);
   depth = ATOMIC_GET(ip->init_running);
@@ -524,8 +725,11 @@ INSTANCE_INIT_RESULT instance_init_finish(CSOUND *csound, INSDS *ip)
     }
     else if (ATOMIC_GET(ip->turnoff_pending) == INSTANCE_TURNOFF_NONE)
       result = INSTANCE_INIT_COMPLETE;
+    if (ip->private_data != NULL)
+      reclaim = reclaim_retired_strings_locked(csound, ip);
   }
   async_instance_unlock(csound);
+  free_string_list(csound, reclaim);
   return result;
 }
 
@@ -797,6 +1001,7 @@ static INSDS *take_inactive_instance(CSOUND *csound, INSTRTXT *tp)
     fdchclose(csound, current);
   reset_instance_variables(current);
   relink_perf_chain(csound, current);
+  clear_instance_strings(csound, current);
   return current;
 }
 
@@ -2007,23 +2212,21 @@ static void resume_paused_note(CSOUND *csound, PAUSED_NOTE *paused)
 
 /* Starts the note of a queued event. A fatal jump that is not made in an init
    pass, such as when memory runs out, lands here on the init thread. */
-static int32_t insert_queued_note(CSOUND *csound, ALLOC_DATA *data)
+static void insert_queued_note(CSOUND *csound, ALLOC_DATA *data)
 {
   INIT_LANDING landing;
   PAUSED_NOTE paused = { NULL, 0 };
-  volatile int32_t result = -1;
   int32_t landed = init_landing_push(csound, &landing);
 
   csoundSpinLock(&csound->alloc_spinlock);
   if (!landed || setjmp(landing.target) == 0) {
     /* a note queued before a rewind of the score does not start */
     while (!queued_before_rewind(csound, data)) {
-      result = data->type == ALLOC_DATA_MIDI_EVENT ?
+      int32_t result = data->type == ALLOC_DATA_MIDI_EVENT ?
         insert_midi(csound, data->insno, data->chn, &data->mep) :
         insert_note(csound, data->insno, &data->blk, 0, &paused);
       if (result != NOTE_IS_RENDERED)
         break;
-      result = -1;
       wait_for_note(csound, paused.note);
     }
   }
@@ -2031,7 +2234,6 @@ static int32_t insert_queued_note(CSOUND *csound, ALLOC_DATA *data)
   csoundSpinUnLock(&csound->alloc_spinlock);
   if (landed)
     init_landing_pop(&landing);
-  return result;
 }
 
 /*
@@ -2159,14 +2361,9 @@ uintptr_t event_insert_thread(void *p) {
           break;
 
         case ALLOC_DATA_SCORE_EVENT:
-        {
-          int32_t result = insert_queued_note(csound, &data);
-          /* insert() copies p-fields and keeps strarg for INSDS::strarg. */
-          if (result == 0)
-            data.blk.strarg = NULL;
+          insert_queued_note(csound, &data);
           free_queued_evtblk(csound, &data);
           break;
-        }
       }
       init_item = NULL;
       /* A rewind this item asked for: the performance makes it now, unless
@@ -2804,7 +3001,6 @@ static int32_t insert_note(CSOUND *csound, int32_t insno, EVTBLK *newevtp,
   ip->m_sust       = 0;
   ip->nxtolap      = NULL;
   ip->opcod_iobufs = NULL;
-  ip->strarg       = newevtp->strarg;  /* copy strarg so it does not get lost */
 
   /* new code for sample-accurate timing, not for tied notes */
   /* VL 18 Dec 24 - needs to be set before init pass to propagate to UDOS */
@@ -2865,8 +3061,14 @@ static int32_t insert_note(CSOUND *csound, int32_t insno, EVTBLK *newevtp,
   if (!tie)
     link_live_instance(csound, ip);
   outer = note_init_enter(csound);
-  error = csound->oparms->realtime ? realtime_init_pass(csound, ip) :
-    init_pass(csound, ip);
+  error = copy_instance_strings(csound, ip, newevtp);
+  if (LIKELY(error == CSOUND_SUCCESS))
+    error = csound->oparms->realtime ? realtime_init_pass(csound, ip) :
+      init_pass(csound, ip);
+  else {
+    csound->ErrorMsg(csound, Str("cannot copy string p-fields for instr %d\n"), insno);
+    csound->inerrcnt++;
+  }
   note_init_leave(outer);
   initResult = instance_init_finish(csound, ip);
   ATOMIC_SET(ip->init_done, 0);
@@ -2906,7 +3108,6 @@ static int32_t insert_note(CSOUND *csound, int32_t insno, EVTBLK *newevtp,
       csound->ErrorMsg(csound,
                        Str("cannot publish active chain snapshot for instr %d: "
                            "out of memory\n"), insno);
-      ip->strarg = NULL;
       if (csound->oparms->realtime)
         request_turnoff_unless_ended(csound, ip);
       else
@@ -4849,7 +5050,6 @@ int32_t init_instance(CSOUND *csound, INSDS *ip,
   }
 
   csound->inerrcnt = 0;
-  ip->strarg = newevtp->strarg;
   csound->init_event = newevtp;
   if (UNLIKELY(instance_init_begin(csound, ip) != CSOUND_SUCCESS)) {
     csound->init_event = initevt;
@@ -4859,7 +5059,9 @@ int32_t init_instance(CSOUND *csound, INSDS *ip,
   }
   if (!ATOMIC_GET8(ip->actflg))
     relink_perf_chain(csound, ip);
-  error = init_pass(csound, ip);
+  error = copy_instance_strings(csound, ip, newevtp);
+  if (LIKELY(error == CSOUND_SUCCESS))
+    error = init_pass(csound, ip);
   initResult = instance_init_finish(csound, ip);
   if (initResult == INSTANCE_INIT_COMPLETE && error == 0) {
     ATOMIC_SET(ip->init_done, 1);
