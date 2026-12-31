@@ -1178,6 +1178,7 @@ static int32_t set_output_wait(CSOUND *csound, int32_t waiting)
 }
 
 void csoundLongJmp(CSOUND *csound, int32_t retval) {
+  csound = jump_leaves(csound);
   set_output_wait(csound, 0);
   score_read_unwind(csound);
   live_tables_unwind(csound);
@@ -1243,6 +1244,7 @@ static void jump_to_landing(CSOUND *csound, int32_t n) {
 
 void jump_on(CSOUND *csound, int32_t n) {
   API_CALL *call;
+  csound = jump_leaves(csound);
   score_read_unwind(csound);
   call = api_call_of(csound);
   compile_tables_unwind(csound, call, NULL);

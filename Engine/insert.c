@@ -1665,7 +1665,7 @@ static INIT_THREAD_LOCAL const CSOUND *note_init_of; /* the instance a note
                                                          or in a reinit       */
 
 static INIT_THREAD_LOCAL API_CALL *api_call;          /* the innermost */
-static INIT_THREAD_LOCAL const CSOUND *exitjmp_owner; /* a call on this
+static INIT_THREAD_LOCAL CSOUND *exitjmp_owner;       /* a call on this
                                                          thread set this
                                                          instance's exitjmp,
                                                          and runs */
@@ -1996,14 +1996,20 @@ int32_t api_call_running(const CSOUND *csound)
     exitjmp_owner == csound;
 }
 
+CSOUND *exitjmp_owner_current(void)
+{
+  return exitjmp_owner;
+}
+
 /* A call that sets exitjmp and keeps it when it runs on its own: inside
-   another call on this thread (api_call_running), it catches its jumps in a
-   call of its own instead, and exitjmp stays the outer frame's. So it does
-   inside a score read, which would take a jump to exitjmp. On its own, it
-   marks the thread as running a call while it does. */
+   another call or a score read on this thread, of any instance, it catches its
+   jumps in a call of its own instead, and exitjmp stays the outer frame's: so
+   the frames on the thread stay in order (jump_leaves). On its own, it marks
+   the thread as running a call while it does. */
 jmp_buf *api_call_nested(CSOUND *csound, API_CALL *call)
 {
-  if (api_call_running(csound) || score_read_runs(csound)) {
+  if (api_call != NULL || init_thread != NULL || exitjmp_owner != NULL ||
+      score_read_runs()) {
     api_call_catch(csound, call);
     return &call->target;
   }

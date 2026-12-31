@@ -72,12 +72,18 @@ extern "C" {
   void message_defer_reset(void);
   void message_defer_restore(int32_t depth);
   void line_event_unlock_if_owned(CSOUND *);
-  /* csound_events.c. For each way that a jump begins: the innermost
-     csoundReadScore() of the instance on this thread takes it, and this does
-     not return, unless a call or an init pass begun inside that read has a
-     landing of its own. */
+  /* csound_events.c. Callbacks can put one instance's calls inside another's
+     on a thread. A jump must not pass another instance's frames, whose way out
+     gives back what they hold: it becomes the error of the innermost one.
+     jump_leaves gives the instance that then makes the jump, and where that
+     is not the one asked for, lets go of what that one took since. */
+  CSOUND *jump_leaves(CSOUND *);
+  /* For each way that a jump begins: the innermost csoundReadScore() on this
+     thread, if it is the instance's, takes it, and this does not return,
+     unless a call or an init pass begun inside that read has a landing of its
+     own. */
   void score_read_unwind(CSOUND *);
-  int32_t score_read_runs(const CSOUND *);
+  int32_t score_read_runs(void);  /* any instance's, on this thread */
   void line_event_unlock_on_jump(CSOUND *);
   CS_NORETURN void csoundLongJmp(CSOUND *, int32_t retval);
   /* Passes on a jump that setjmp gives as n, as longjmp(exitjmp, n) did:
@@ -394,7 +400,7 @@ extern "C" {
     OUTPUT_STATE output;       /* only the current performer can lend API_lock */
     int32_t catching;           /* api_call_catch's */
     int32_t forwardJumpDepth;   /* callback depth for a forwarded jump, or -1 */
-    const CSOUND *ownerBefore;  /* api_call_nested's, when it gave exitjmp */
+    CSOUND *ownerBefore;        /* api_call_nested's, when it gave exitjmp */
     const INIT_LANDING *scoreReadLanding; /* its own landing, if a score read
                                    around the call takes the jumps instead */
     jmp_buf target;             /* where a jump inside the call lands */
@@ -423,14 +429,15 @@ extern "C" {
   void api_call_catch(CSOUND *, API_CALL *);
   int32_t api_call_takes_passes(const CSOUND *);
   /* For the calls that set exitjmp and keep it when they run on their own
-     (csoundCompile, csoundStart, csoundSetOption): whether they run inside
-     another call on this thread
-     (api_call_running); then they catch in a call of their own, and
-     exitjmp stays. api_call_nested gives the landing, exitjmp or the target
+     (csoundCompile, csoundStart, csoundSetOption). Inside another call or a
+     score read on this thread, of any instance, they catch in a call of their
+     own instead, and exitjmp stays. api_call_running gives whether a call of
+     this instance runs on the thread. api_call_nested gives the landing, exitjmp or the target
      of a call it began, and marks the thread while it runs on its own;
      api_call_nested_end ends that, on every way out, after a jump to its
      landing too. */
   int32_t api_call_running(const CSOUND *);
+  CSOUND *exitjmp_owner_current(void);
   jmp_buf *api_call_nested(CSOUND *, API_CALL *);
   void api_call_nested_end(const API_CALL *);
   int32_t sens_midi(CSOUND *);

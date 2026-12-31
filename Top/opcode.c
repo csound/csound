@@ -588,8 +588,8 @@ void compile_tables_lock(CSOUND *csound, TABLES_HOLD *hold) {
   hold->compile = compile_jump_of(csound);
   hold->state = hold_compile_jump(csound);
   hold->mutex = opcode_registry_mutex(csound);
-  hold->call = api_call_of(csound);
-  hold->landing = init_landing_of(csound);
+  hold->call = api_call_current();
+  hold->landing = init_landing_current();
   if (hold->mutex != NULL)
     csoundLockMutex(hold->mutex);
   hold->outer = tables_hold;

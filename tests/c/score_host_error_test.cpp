@@ -2583,4 +2583,124 @@ TEST(HostLineEvents, ARefusedOptionInAScoreErrorGivesItsError)
         EXPECT_EQ(1, state.result) << state.said;
     }
 }
+
+/* Callbacks that go from one instance into another and back. */
+struct CrossErrorState {
+    CSOUND *first, *second;
+    int32_t (*enter)(CSOUND *second);
+    void (*comeBack)(CSOUND *first);
+    bool compiles = true;    /* the first one, before it enters the second */
+    int32_t compiled = -99, entered = -99;
+    int step = 0;
+};
+CrossErrorState *crossError;
+
+void crossOnError(CSOUND *csound, int32_t, const char *format, va_list args)
+{
+    char text[1024];
+    vsnprintf(text, sizeof text, format, args);
+    CrossErrorState &state = *crossError;
+    if (csound == state.first && state.step == 0 && !state.compiles) {
+        state.step = 2;
+        state.entered = state.enter(state.second);
+    }
+    else if (csound == state.first && state.step == 0) {
+        state.step = 1;
+        state.compiled = compileUnfinishedIfdef(csound);
+    }
+    else if (csound == state.first && state.step == 1 &&
+             strstr(text, "Unmatched") != nullptr) {
+        state.step = 2;
+        state.entered = state.enter(state.second);
+    }
+    else if (csound == state.second && state.step == 2) {
+        state.step = 3;
+        state.comeBack(state.first);
+    }
+}
+
+void failAcrossInstances(CSOUND *first, CSOUND *second, CrossErrorState &state)
+{
+    API_CALL *const outerCall = api_call_current();
+    crossError = &state;
+    for (CSOUND *csound : {first, second})
+        csoundSetMessageCallback(csound, crossOnError);
+    csoundEventString(first, "nonsense\n", 0);
+    EXPECT_EQ(3, state.step);
+    EXPECT_EQ(state.compiles, state.compiled != -99)
+        << "the first one's compile did not return";
+    EXPECT_NE(-99, state.entered) << "the second one's call did not return";
+    EXPECT_EQ(outerCall, api_call_current());
+    EXPECT_EQ(nullptr, init_landing_current());
+    EXPECT_EQ(nullptr, exitjmp_owner_current());
+    EXPECT_FALSE(score_read_runs());
+    EXPECT_EQ(0, message_defer_depth());
+    for (CSOUND *csound : {first, second}) {
+        csoundSetMessageCallback(csound, nullptr);
+        EXPECT_EQ(0, csound->openCompiles);
+        /* the mutex is recursive: only another thread finds it held */
+        int32_t later = -99;
+        std::thread other([&] {
+            later = csoundCompileOrc(csound, "instr 9\nendin\n", 0);
+        });
+        other.join();
+        EXPECT_EQ(CSOUND_SUCCESS, later);
+    }
+    crossError = nullptr;
+}
+
+/* The error of the first instance's parse, made in a callback of a call of the
+   second, ends that call, and does not pass it on the way to the first one's
+   own calls around it. */
+TEST(HostLineEvents, AnErrorDoesNotPassAnotherInstancesCall)
+{
+    DeadlockWatchdog watchdog;
+    const struct {
+        const char *name;
+        int32_t (*enter)(CSOUND *);
+        bool fails;
+    } calls[] = {
+        {"compile", compileUnfinishedIfdef, true},
+        {"score", [](CSOUND *csound) {
+             csoundEventString(csound, "nonsense\n", 0);
+             return 0;
+         }, false},
+        {"start", [](CSOUND *csound) { return csoundStart(csound); }, true},
+        {"option", [](CSOUND *csound) {
+             return csoundSetOption(csound, "-b");
+         }, true}};
+    for (const auto &call : calls) {
+        SCOPED_TRACE(call.name);
+        FreshInstance first, second;
+        CrossErrorState state{first.csound, second.csound, call.enter,
+                              [](CSOUND *csound) { parseUnfinishedIfdef(csound); }};
+        failAcrossInstances(first.csound, second.csound, state);
+        EXPECT_EQ(call.fails, state.entered != 0) << state.entered;
+    }
+}
+
+/* A line event passes its jump on to a score read around it, but not past
+   another instance's call: then its own landing takes it. */
+TEST(HostLineEvents, AFailedLineDoesNotPassAnotherInstancesCall)
+{
+    DeadlockWatchdog watchdog;
+    Host first;
+    FreshInstance second;
+    ASSERT_NO_FATAL_FAILURE(first.start());
+    callocThatWorks = first.csound->Calloc;
+    first.csound->Calloc = failOnce;
+    CrossErrorState state{first.csound, second.csound, compileUnfinishedIfdef,
+                          [](CSOUND *csound) {
+                              failingSize = sizeof(cs_float) * (PMAX + 1);
+                              csound->InputMessage(csound, "i 1 0 0\n");
+                          },
+                          false};
+    failAcrossInstances(first.csound, second.csound, state);
+    first.csound->Calloc = callocThatWorks;
+    EXPECT_EQ(0u, failingSize.load()) << "the allocation was not made";
+    EXPECT_NE(0, state.entered);
+    ASSERT_EQ(CSOUND_SUCCESS,
+              csoundSpinTryLock(&first.csound->line_event_spinlock));
+    csoundSpinUnLock(&first.csound->line_event_spinlock);
+}
 } // namespace

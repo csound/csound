@@ -102,20 +102,44 @@ typedef struct score_read_s {
 
 static SCORE_READ_LOCAL SCORE_READ *score_read;
 
-static SCORE_READ *score_read_of(const CSOUND *csound) {
-  SCORE_READ *guard = score_read;
-  while (guard != NULL && guard->csound != csound)
-    guard = guard->outer;
-  return guard;
+int32_t score_read_runs(void) {
+  return score_read != NULL;
 }
 
-int32_t score_read_runs(const CSOUND *csound) {
-  return score_read_of(csound) != NULL;
+/* The instance whose frame is the innermost that takes jumps on this thread:
+   a score read, an init pass, a call, or one that set exitjmp. */
+static CSOUND *innermost_frame_of(void) {
+  if (score_read != NULL && score_read->apiCall == api_call_current() &&
+      score_read->initLanding == init_landing_current())
+    return score_read->csound;
+  if (init_landing_current() != NULL)
+    return init_landing_current()->csound;
+  if (api_call_current() != NULL)
+    return api_call_current()->csound;
+  return exitjmp_owner_current();
+}
+
+CSOUND *jump_leaves(CSOUND *csound) {
+  CSOUND *owner;
+#ifdef CSOUND_WASI_REALTIME
+  /* a worker's compile takes its jumps itself */
+  if (csoundWasiCompileJumpContext(csound) != NULL)
+    return csound;
+#endif
+  owner = innermost_frame_of();
+  if (owner == NULL || owner == csound)
+    return csound;
+  /* what csound took since that frame began */
+  live_tables_unwind(csound);
+  compile_tables_unwind(csound, api_call_current(), init_landing_current());
+  line_event_unlock_if_owned(csound);
+  return owner;
 }
 
 /* Whether a call or an init pass that began inside the score read, as from
    its message callback, takes the jump itself. It has to: a compile, say,
-   holds locks and state that only its own way out gives back. */
+   holds locks and state that only its own way out gives back. So a line
+   event takes its own as well when another instance's call is between. */
 static int32_t taken_inside(CSOUND *csound, const SCORE_READ *guard) {
   const INIT_LANDING *landing = init_landing_current();
   const API_CALL *call;
@@ -125,20 +149,17 @@ static int32_t taken_inside(CSOUND *csound, const SCORE_READ *guard) {
 #endif
   for (call = api_call_current(); call != NULL && call != guard->apiCall;
        call = call->outer) {
-    if (call->csound == csound &&
-        (call->scoreReadLanding == NULL || landing != call->scoreReadLanding)) {
-      /* the jump lands in the innermost call: leave another instance's */
-      api_call_unwind_to(call);
+    if (call->csound != csound || call->scoreReadLanding == NULL ||
+        landing != call->scoreReadLanding)
       return 1;
-    }
     landing = call->initLanding;
   }
   return landing != guard->initLanding;
 }
 
 void score_read_unwind(CSOUND *csound) {
-  SCORE_READ *guard = score_read_of(csound);
-  if (guard == NULL || taken_inside(csound, guard))
+  SCORE_READ *guard = score_read;
+  if (guard == NULL || guard->csound != csound || taken_inside(csound, guard))
     return;
   /* This jump skips input_message's landing and its API scope, and the end of
      a parse that passed its error on: release the locks, restore the
