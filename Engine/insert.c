@@ -525,13 +525,21 @@ static void instance_publish_ready(CSOUND *csound, INSDS *ip)
   async_instance_unlock(csound);
 }
 
-void instance_init_request_turnoff(CSOUND *csound, INSDS *ip)
+/* A queued reinit clears actflg, but the note goes on after it. A turnoff in
+   the meantime is kept until then. actflg is set again before init_running
+   drops, so the second look finds a note whose reinit ends between the two. */
+static int32_t instance_is_on(INSDS *ip)
+{
+  return ATOMIC_GET8(ip->actflg) || ATOMIC_GET(ip->init_running) > 0 ||
+    ATOMIC_GET8(ip->actflg);
+}
+
+static void request_turnoff_locked(CSOUND *csound, INSDS *ip)
 {
   int32_t state;
   int32_t nativeBusy = 0;
   int32_t initializing;
 
-  async_instance_lock(csound);
   state = ATOMIC_GET(ip->turnoff_pending);
   initializing = ATOMIC_GET(ip->init_running) > 0;
   if (!initializing && state != INSTANCE_TURNOFF_FINALIZING &&
@@ -549,8 +557,26 @@ void instance_init_request_turnoff(CSOUND *csound, INSDS *ip)
       enqueue_init_turnoff_locked(csound, ip);
     }
   }
+}
+
+void instance_init_request_turnoff(CSOUND *csound, INSDS *ip)
+{
+  async_instance_lock(csound);
+  request_turnoff_locked(csound, ip);
   async_instance_unlock(csound);
 }
+
+#ifdef PARCS
+/* For a performance error. With -j, a turnoff on another thread may have ended
+   the note while this one rendered it: that may have caused the error. */
+static void instance_perf_request_turnoff(CSOUND *csound, INSDS *ip)
+{
+  async_instance_lock(csound);
+  if (instance_is_on(ip))
+    request_turnoff_locked(csound, ip);
+  async_instance_unlock(csound);
+}
+#endif
 
 void instance_process_pending_turnoffs(CSOUND *csound)
 {
@@ -3264,15 +3290,6 @@ typedef enum {
   TURNOFF_DEACTIVATE
 } TURNOFF_DECISION;
 
-/* A queued reinit clears actflg, but the note goes on after it. A turnoff in
-   the meantime is kept until then. actflg is set again before init_running
-   drops, so the second look finds a note whose reinit ends between the two. */
-static int32_t instance_is_on(INSDS *ip)
-{
-  return ATOMIC_GET8(ip->actflg) || ATOMIC_GET(ip->init_running) > 0 ||
-    ATOMIC_GET8(ip->actflg);
-}
-
 static TURNOFF_DECISION instance_turnoff_claim(CSOUND *csound, INSDS *ip,
                                                int32_t allowRelease)
 {
@@ -4010,7 +4027,7 @@ int32_t csoundPerfError(CSOUND *csound, OPDS *h, const char *s, ...)
 #ifdef PARCS
   if (csound->multiThreadedThreadInfo != NULL) {
     /* Keep the active and turnoff lists out of worker callbacks. */
-    instance_init_request_turnoff(csound, ip);
+    instance_perf_request_turnoff(csound, ip);
     PERF_ATOMIC_SET(csound->parcs_perf_error, 1);
   } else
 #endif
