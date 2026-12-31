@@ -2466,6 +2466,8 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
 
   /* Set the local rate before choosing argument storage or initializing
      converters and body opcodes. */
+  if (UNLIKELY(inherit_reinit_event(csound, lcurip) != OK))
+    return csoundInitError(csound, "%s\n", Str("cannot save reinit p-fields"));
   if (UNLIKELY(instance_init_begin(csound, lcurip) != CSOUND_SUCCESS)) {
     return csound->InitError(csound,
                              Str("UDO %s instance is being turned off\n"),
@@ -3781,6 +3783,8 @@ static int32_t subinstrset_(CSOUND *csound, SUBINST *p, int32_t instno, int32_t 
     csound->AuxAlloc(csound, (int32) csound->nspout * sizeof(cs_float), &p->saved_spout);
 
   /* do init pass for this instr */
+  if (UNLIKELY(inherit_reinit_event(csound, p->ip) != OK))
+    return csoundInitError(csound, "%s\n", Str("cannot save reinit p-fields"));
   if (UNLIKELY(instance_init_begin(csound, p->ip) != CSOUND_SUCCESS)) {
     return csound->InitError(csound,
                              Str("subinstrument %d is being turned off\n"),

@@ -11,6 +11,7 @@
 - [Opcode maintenance policy](opcode-deprecation.md)
 - [Deprecated opcodes](deprecated-opcodes.md)
 - [Instance variables](instance-variables.md)
+- [String p-fields in Csound 7](pfield-strings.md)
 - [JSON opcodes](json-opcodes.md)
 - [Memory playback](memplay.md)
 

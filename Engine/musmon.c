@@ -1880,6 +1880,10 @@ static EVTNODE *copy_evtblk(CSOUND *csound, const EVTBLK *ep)
   e->evt.scnt = 0;
   if (ep->strarg != NULL) {
     size_t bytes = evtblk_strarg_size(ep);
+    if (UNLIKELY(bytes == 0)) {
+      recycle_rt_event(csound, e);
+      return NULL;
+    }
     e->evt.strarg = (char *) csound->Malloc(csound, bytes);
     if (UNLIKELY(e->evt.strarg == NULL)) {
       recycle_rt_event(csound, e);

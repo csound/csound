@@ -46,7 +46,7 @@ class RealtimeQueueTests : public ::testing::Test {
   static int32_t mark(CSOUND *cs, void *) { ++host(cs).markers; return 0; }
   static int32_t capture(CSOUND *cs, void *)
   {
-    const EVTBLK *event = cs->init_event;
+    const EVTBLK *event = opcode_execution_event(cs);
     host(cs).capturedPfields.push_back(event->p[event->pcnt]);
     const char *arg = event->strarg;
     for (int32_t i = 0; i < event->scnt; ++i) {
