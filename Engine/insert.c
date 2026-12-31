@@ -1161,6 +1161,24 @@ void opcode_execution_restore(OPCODE_EXECUTION *execution)
 }
 #endif
 
+API_CALL *api_call_current(void)
+{
+  return api_call;
+}
+
+INIT_LANDING *init_landing_current(void)
+{
+  return init_landing;
+}
+
+/* Unwind the API calls (and the init landings they save) back to the state a
+   caller had when it installed a jump guard on this thread. */
+void api_call_unwind_to(const API_CALL *call)
+{
+  while (api_call != NULL && api_call != call)
+    api_call_end(api_call);
+}
+
 /* The innermost API call on this thread, if it takes this instance's
    jumps. */
 API_CALL *api_call_of(const CSOUND *csound)

@@ -90,6 +90,9 @@ typedef struct score_read_s {
   CSOUND *csound;
   jmp_buf target;
   struct score_read_s *outer;
+  const API_CALL *apiCall;
+  const INIT_LANDING *initLanding;
+  int32_t deferDepth;
 } SCORE_READ;
 
 static SCORE_READ_LOCAL SCORE_READ *score_read;
@@ -97,10 +100,17 @@ static SCORE_READ_LOCAL SCORE_READ *score_read;
 /* Does not return if this thread is reading a score for this instance. */
 void score_read_unwind(CSOUND *csound) {
   if (score_read != NULL && score_read->csound == csound) {
-    /* This jump skips any line-event landing on this thread, so let go of
-       the line-event lock and drop its deferred messages here. */
-    line_event_unlock_on_jump(csound);
-    longjmp(score_read->target, 1);
+    SCORE_READ *guard = score_read;
+    /* This jump skips input_message's landing and its API scope: release
+       the line-event lock, restore the enclosing call and init state, and
+       deliver the deferred diagnostics before returning to the reader. */
+    line_event_unlock_if_owned(csound);
+    api_call_unwind_to(guard->apiCall);
+    while (init_landing_current() != NULL &&
+           init_landing_current() != guard->initLanding)
+      init_landing_pop(init_landing_current());
+    message_defer_restore(csound, guard->deferDepth);
+    longjmp(guard->target, 1);
   }
 }
 
@@ -124,6 +134,9 @@ int32_t csoundReadScore(CSOUND *csound, const char *str) {
   first = csound->scstr == NULL && (csound->engineStatus & CS_STATE_COMP) == 0;
   guard.csound = csound;
   guard.outer = score_read;
+  guard.apiCall = api_call_current();
+  guard.initLanding = init_landing_current();
+  guard.deferDepth = message_defer_depth();
   if (setjmp(guard.target)) {
     score_read = guard.outer;
     csound->scoLineOffset = offset;

@@ -2277,7 +2277,8 @@ TEST(HostLineEvents, AWorkBufferFailureLetsACallbackSendALine)
 
 /* A score read's own message callback sends a line whose allocation fails:
    the resulting long jump unwinds through score_read_unwind, skipping the
-   line-event landing, so the deferral depth must be restored there. */
+   line-event landing and its API scope, so the enclosing call/init state must
+   be restored and the deferred allocation diagnostic delivered there. */
 void reenterOnScoreReadMessage(CSOUND *csound, int32_t, const char *format,
                                va_list args)
 {
@@ -2304,11 +2305,22 @@ TEST(HostLineEvents, ScoreReaderUnwindRestoresMessageDeferral)
     host.csound->Calloc = failOnce;
     csoundSetHostData(host.csound, &state);
     csoundSetMessageCallback(host.csound, reenterOnScoreReadMessage);
+    API_CALL *const outerCall = api_call_current();
+    INIT_LANDING *const outerLanding = init_landing_current();
+    const int32_t outerDepth = message_defer_depth();
     csoundEventString(host.csound, "nonsense\n", 0);
     host.csound->Calloc = callocThatWorks;
+    EXPECT_EQ(outerCall, api_call_current()) << "the API call was not restored";
+    EXPECT_EQ(outerLanding, init_landing_current())
+        << "the init landing was not restored";
+    EXPECT_EQ(outerDepth, message_defer_depth())
+        << "the deferral depth was not restored";
     EXPECT_EQ(0u, failingSize.load()) << "the allocation was not made";
     EXPECT_TRUE(state.reentered.load()) << state.text();
     const std::string before = state.text();
+    EXPECT_NE(std::string::npos, before.find("memory allocate failure"))
+        << before;
+    EXPECT_NE(std::string::npos, before.find("score refused")) << before;
     csoundMessage(host.csound, "after unwinding\n");
     EXPECT_NE(std::string::npos, state.text().find("after unwinding"))
         << before;

@@ -346,10 +346,15 @@ static void line_event_unlock(CSOUND *csound)
 /* A jump that skips the line-event landings (score_read_unwind, WASI compile
    jump) leaves with the spinlock held and messages still deferred: release the
    lock and drop the deferral here so neither survives the unwind. */
-void line_event_unlock_on_jump(CSOUND *csound)
+void line_event_unlock_if_owned(CSOUND *csound)
 {
     if (line_event_lock_owner == csound)
       line_event_spin_unlock(csound);
+}
+
+void line_event_unlock_on_jump(CSOUND *csound)
+{
+    line_event_unlock_if_owned(csound);
     message_defer_reset();
 }
 

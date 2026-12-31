@@ -70,10 +70,34 @@ void message_defer_end(CSOUND *csound)
     csoundMessageS(csound, entries[i].attr, "%s", entries[i].text);
 }
 
+int32_t message_defer_depth(void)
+{
+  return msg_defer_depth;
+}
+
 void message_defer_reset(void)
 {
   msg_defer_depth = 0;
   msg_defer_count = 0;
+}
+
+/* A jump skipped the end of a deferral scope: restore the depth saved by the
+   jump's guard and deliver the messages it had queued. The caller must have
+   released the line-event lock and restored the enclosing API state first. */
+void message_defer_restore(CSOUND *csound, int32_t depth)
+{
+  msg_defer_entry_t entries[MSG_DEFER_SLOTS];
+  int32_t count;
+  if (msg_defer_depth <= depth)
+    return;
+  count = msg_defer_count;
+  if (count > MSG_DEFER_SLOTS)
+    count = MSG_DEFER_SLOTS;
+  memcpy(entries, msg_defer_entries, sizeof(msg_defer_entry_t) * (size_t) count);
+  msg_defer_depth = depth;
+  msg_defer_count = 0;
+  for (int32_t i = 0; i < count; i++)
+    csoundMessageS(csound, entries[i].attr, "%s", entries[i].text);
 }
 
 void csoundDefaultMessageCallback(CSOUND *csound, int32_t attr,
