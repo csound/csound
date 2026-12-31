@@ -166,17 +166,6 @@ extern "C" {
 /* Common numeric events fit here, including the unused p[0] element. */
 #define RT_EVENT_INLINE_PFIELDS 8
 
-  static inline size_t evtblk_strarg_size(const EVTBLK *evt)
-  {
-    const char *end = evt->strarg;
-    if (end == NULL)
-      return 0;
-
-    for (int32_t i = evt->scnt; i > 1; --i)
-      end += strlen(end) + 1;
-    return (size_t)(end - evt->strarg) + strlen(end) + 1;
-  }
-
   typedef struct eventnode {
     struct eventnode  *nxt;
     uint32     start_kcnt;

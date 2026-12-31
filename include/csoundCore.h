@@ -2002,7 +2002,7 @@ struct CSOUND_ {
   FILE *reserved_scoreout;                                   /* reserved for ABI layout compatibility */
   EVTBLK *currevent;                                         /* current event block */
   EVTBLK evt;                                                /* working event block */
-  EVTBLK *init_event;                                        /* event used during initialisation */
+  EVTBLK *init_event;                                        /* reserved, see opcode_execution_event() */
   SRTBLK *frstbp;                                            /* first score block */
   NAMES *omacros;                                            /* orchestra macro table */
   NAMES *smacros;                                            /* score macro table */

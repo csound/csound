@@ -152,11 +152,15 @@ static void checkStrgetDuringReinit(CSOUND *csound, bool realtime,
     readString:
       SText strget p5
       chnset SText, "reinit"
+      SIndexed pindex 6
+      chnset SIndexed, "indexed"
       rireturn
     done:
     endin
   )", 0), 0);
-  const char *event = "i 1 0 .1 \"first\" \"after init\"";
+  // Only p5 is a direct operand. pindex still needs the original p6.
+  const char *event = "i 1 0 .1 \"first\" \"after init\" \"past pmax\"\n"
+                      "i 1 1 .1 \"next\" \"other\" \"wrong note\"";
   if (!afterStart)
     csoundEventString(csound, event, 0);
   ASSERT_EQ(csoundStart(csound), 0);
@@ -180,6 +184,11 @@ static void checkStrgetDuringReinit(CSOUND *csound, bool realtime,
   std::vector<char> text(size);
   csoundGetStringChannel(csound, "reinit", text.data());
   EXPECT_STREQ(text.data(), "after init");
+  const int indexedSize = csoundGetChannelDatasize(csound, "indexed");
+  ASSERT_GT(indexedSize, 0);
+  text.resize(indexedSize);
+  csoundGetStringChannel(csound, "indexed", text.data());
+  EXPECT_STREQ(text.data(), "past pmax");
 }
 
 TEST_F(PfieldTests, StrgetReadsSecondStringDuringReinit)

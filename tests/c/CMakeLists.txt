@@ -157,6 +157,7 @@ if(BUILD_TESTS)
         test_pfields.cpp
         pfield_names_test.cpp
         pfield_string_test.cpp
+        fixtures/pfield_string_code.c
         userrnd_test.cpp
         ugen_test.cpp
         srconvert_linear_test.cpp
