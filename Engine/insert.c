@@ -1987,7 +1987,6 @@ uintptr_t event_insert_thread(void *p) {
         case ALLOC_DATA_REINIT_PASS: {
           INSDS *ip = data.ip;
           int32_t error = NOTOK;
-          INSTANCE_INIT_RESULT initResult;
           csoundSpinLock(&csound->alloc_spinlock);
           /* A rewind of the score turns notes off, and passes over one in
              reinit, which is not active: one queued before the rewind, or
@@ -2001,41 +2000,25 @@ uintptr_t event_insert_thread(void *p) {
           }
           if (error == 0)
             ATOMIC_SET8(ip->actflg, 1);
-          initResult = instance_init_finish(csound, ip);
-          /* a note turned off meanwhile still sounds if it has a release */
-          if (initResult == INSTANCE_INIT_TURNOFF &&
-              ATOMIC_GET8(ip->turnoff_allow_release))
-            initResult = INSTANCE_INIT_COMPLETE;
-          if (error == 0 && initResult != INSTANCE_INIT_TURNOFF) {
+          (void)instance_init_finish(csound, ip);
+          if (error == 0) {
 #ifdef PARCS
-            int32_t snapshotReady = 1;
-            if (initResult == INSTANCE_INIT_COMPLETE &&
-                csound->oparms->numThreads > 1 &&
+            if (csound->oparms->numThreads > 1 &&
                 dag_publish_active_snapshot_locked(csound) != CSOUND_SUCCESS) {
               csound->ErrorMsg(csound,
                                Str("cannot publish active chain snapshot for instr %d: "
                                    "out of memory\n"), ip->insno);
               error = CSOUND_MEMORY;
-              ATOMIC_SET(ip->init_done, 0);
-              snapshotReady = 0;
             }
-            if (snapshotReady && initResult == INSTANCE_INIT_COMPLETE) {
-              if (csound->oparms->numThreads > 1) {
-                PERF_ATOMIC_ADD(csound->dag_changed, 1);
-              }
-              ATOMIC_SET(ip->init_done, 1);
-            }
-#else
-            if (initResult == INSTANCE_INIT_COMPLETE) {
-              if (csound->oparms->numThreads > 1) {
-                PERF_ATOMIC_ADD(csound->dag_changed, 1);
-              }
-              ATOMIC_SET(ip->init_done, 1);
-            }
-#endif
           }
-          else
-            ATOMIC_SET(ip->init_done, 0);
+          if (error == 0) {
+#endif
+            if (csound->oparms->numThreads > 1) {
+              PERF_ATOMIC_ADD(csound->dag_changed, 1);
+            }
+            /* a note turned off meanwhile still sounds if it has a release */
+            instance_publish_ready(csound, ip);
+          }
           if (error != 0)
             instance_init_request_turnoff(csound, ip);
           csoundSpinUnLock(&csound->alloc_spinlock);
