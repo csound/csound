@@ -1,11 +1,12 @@
 # JIT compiler for UDOs and instruments
 
 Status: steps 1 to 5 below are implemented, experimental and off by default.
-Written 26 December 2026 against `b1896aea6`.
+Written 26 December 2026 against `b1896aea6`, and kept up to date with the code since.
 
 Csound turns UDOs and instruments into machine code itself, without LLVM, clang or
-any other compiler at run time. It covers any block size, on macOS with arm64, and on
-Linux and Windows with arm64 or x86-64. Everything else keeps running in the interpreter.
+any other compiler at run time. It covers any block size, on macOS with arm64, on
+Linux and Windows with arm64 or x86-64, and in browsers as WebAssembly. Everything else
+keeps running in the interpreter.
 
 Step 1, the spike, asked whether a small in-tree code generator can get most of
 the speed of compiled C while matching the interpreter exactly. It can. Step 2
@@ -672,7 +673,8 @@ block size would, but the next section shows that they gain little.
 the active list, up to 64 at once. They need the global `ksmps`, above 1. A note that
 starts or ends inside the block runs its own UDO call, and so does one that is left
 over. If an opcode fails, its note leaves the group. Each note's UDOs are checked
-again for every block, since a UDO can be redefined.
+again for every block, since a UDO can be redefined. That includes whether the new one can
+write its inputs, as one that takes them by reference can.
 
 ### Batching at other block sizes
 
@@ -1134,7 +1136,10 @@ There is no SSA form.
 Each operation is marked as per-block or per-sample, taken from the rate of the
 opcode it came from. With a block of 1 both run once per sample.
 
-**Registers.** Temporaries hold a register between their first and last use. Named
+**Registers.** Temporaries hold a register between their first and last use. That only
+works if no branch back is taken while one is needed, as other values can have the
+register before its first use. So a value that a path reads after such a branch, without
+writing it again, is no temporary. Named
 locals and constants keep one for the whole loop. If there are too few, the
 ones used least are loaded and stored around each use instead, and constants are
 read from a table after the code. On arm64 there are 29 registers to give out, and three
@@ -1332,7 +1337,8 @@ many. That is the most that running together could gain. Notes are not counted w
 12. **UDOs compiled into their callers:** the same comparison with this on, and with notes
     that go back and forth between it and the plain code in each block. Calls with one
     variable twice, notes that use an instance again, redefinition, init passes that skip
-    a call, and random UDOs that call each other. The tests also compare how many blocks
+    a call, and random UDOs that call each other, or whose blocks run in another order than
+    they are written. The tests also compare how many blocks
     each instance has counted. In the bodies, two test opcodes report what they can see of the
     engine, and end the body in each way there is. To find gaps, 77 bugs were planted in
     the code above one at a time.

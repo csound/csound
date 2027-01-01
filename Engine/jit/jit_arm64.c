@@ -504,6 +504,7 @@ static void put_array(CODE *out, int32_t i) {
       put_to(out, A64_CBNZ_X(SCRATCH_X, 0), jit_rare_label(out->ir, i));
     }
     put(out, A64_LDR_X(SCRATCH_X, array, offsetof(ARRAYDAT, sizes)));
+    put_to(out, A64_CBZ_X(SCRATCH_X, 0), jit_rare_label(out->ir, i));
     put(out, A64_LDR_W(SCRATCH_X, SCRATCH_X, 0));
     put_index(out, i, SCRATCH_Y, in->fixed[0], b);
     if (in->dimensions == 2) {

@@ -482,6 +482,9 @@ static void put_array(CODE *out, const JIR_INSTR *in) {
   get_field(out, ARRAY, offsetof(ARRAYDAT, data));
   put(out, W_I32_EQZ);
   leave_to(out, W_BR_IF, unusual);
+  get_field(out, ARRAY, offsetof(ARRAYDAT, sizes));
+  put(out, W_I32_EQZ);
+  leave_to(out, W_BR_IF, unusual);
   put_index(out, unusual, INDEX, 0, in->b, in->fixed[0]);
   if (in->dimensions == 2)
     put_index(out, unusual, INDEX2, 1, in->c, in->fixed[1]);

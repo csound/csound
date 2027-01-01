@@ -492,6 +492,8 @@ static void put_array(CODE *out, int32_t i) {
       put_unusual(out, X64_NE, i);
     }
     put(out, x64_load(1, SCRATCH_X, field(array, offsetof(ARRAYDAT, sizes))));
+    put(out, x64_test(1, SCRATCH_X, SCRATCH_X));
+    put_unusual(out, X64_E, i);
     put(out, x64_load(0, SCRATCH_X, x64_at(SCRATCH_X, 0)));
     put_index(out, i, SCRATCH_Y, in->fixed[0], b);
     if (in->dimensions == 2) {

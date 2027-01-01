@@ -912,6 +912,7 @@ TEST(Jit, GeneratedCMatches) {
         random.channels = 2;
         checkBoth(random);
     }
+    if (!haveSystemCompiler()) GTEST_SKIP() << "no system compiler, so only the machine code was checked";
 }
 
 // Seeds are independent, so CTest can run these shards at the same time.
@@ -1641,6 +1642,22 @@ TEST(JitArrays, InitArraysAndLengths) {
                           "kl lenarray iv\nkm lenarray kv, 2\nkn lenarray kv\n"
                           "while ki < kl do\n ks += iv[ki] * kx\n ki += 1\nod\n"
                           "aout = ain * ks + a(km * 0.1 + kn * 0.01)");
+}
+
+TEST(JitArrays, WithoutSizes) {
+    // The opcode then takes the array as it is.
+    Program program{"", "kv[] fillarray 0.1, 0.2, 0.3, 0.4\nkn init 0\nkn = (kn >= 3 ? 0 : kn + 1)\n"
+                        "k1 = kv[kn]\nout a(k1)", "i1 0 1\n"};
+    auto sizes = std::make_shared<int32_t *>(nullptr);
+    program.step = [sizes](CSOUND *cs, int block) {
+        if (block != 5 && block != 10) return;
+        INSDS *ip = findTemplate(cs, "1")->instance;
+        for (const CS_VARIABLE *var = ip->instr->varPool->head; var; var = var->next)
+            if (!strcmp(var->varName, "kv[]") || !strcmp(var->varName, "kv"))
+                std::swap(reinterpret_cast<ARRAYDAT *>(ip->lclbas + var->memBlockIndex)->sizes, *sizes);
+        EXPECT_EQ(block == 5, *sizes != nullptr);
+    };
+    checkArrays(program, ANY, "1");
 }
 
 TEST(JitArrays, AudioElements) {

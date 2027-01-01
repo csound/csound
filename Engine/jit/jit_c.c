@@ -155,7 +155,7 @@ static void put_element_function(TEXT_BUFFER *out) {
            "                     int32_t j) {\n");
   put(out, "  int32_t *sizes = (int32_t *)PTR(array, %d);\n",
       ARRAY_FIELD(sizes));
-  put(out, "  if (INT(array, %d) != count || PTR(array, %d) != type ||\n"
+  put(out, "  if (!sizes || INT(array, %d) != count || PTR(array, %d) != type ||\n"
            "      INT(array, %d) != size || (write && PTR(array, %d)))\n"
            "    return 0;\n", ARRAY_FIELD(dimensions), ARRAY_FIELD(arrayType),
       ARRAY_FIELD(arrayMemberSize), ARRAY_FIELD(storage));

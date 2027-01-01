@@ -97,7 +97,7 @@ static inline int32_t sign_label(const JIR *ir) {
 static inline int32_t label_count(const JIR *ir) { return sign_label(ir) + 1; }
 
 static inline void put_bytes(CODE *out, const void *bytes, size_t size) {
-  if (out->size + size > out->space) {
+  while (out->size + size > out->space) {
     out->space = out->space ? out->space * 2 : 1024;
     out->code = out->csound->ReAlloc(out->csound, out->code, out->space);
   }

@@ -39,9 +39,10 @@ export function createJitHost(memory, getTable, grown) {
       try {
         // Compiling now, since Csound waits. This fails where the page's content
         // security policy forbids it, and then Csound interprets. The addresses
-        // are signed here, so those above 2 GiB arrive as negative numbers.
+        // are signed here, so those above 2 GiB arrive as negative numbers. This
+        // takes a copy, as browsers don't compile from memory that is shared.
         const code = new WebAssembly.Module(
-          new Uint8Array(memory.buffer, bytes >>> 0, size >>> 0),
+          new Uint8Array(memory.buffer, bytes >>> 0, size >>> 0).slice(),
         );
         const table = getTable();
         const places = free.get(count);

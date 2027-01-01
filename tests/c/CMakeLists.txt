@@ -672,7 +672,9 @@ if(BUILD_TESTS)
     gtest_discover_tests(json_udt_tests
         PROPERTIES LABELS "json-udt")
 
-    if(USE_JIT AND APPLE AND TARGET csound-bin)
+    # An Intel Mac would run the half of a universal build that has no JIT.
+    if(USE_JIT AND APPLE AND TARGET csound-bin AND
+            CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "arm64")
         # The hardened runtime with the entitlements that releases are signed
         # with, and without allow-jit.
         foreach(allowed IN ITEMS ON OFF)
