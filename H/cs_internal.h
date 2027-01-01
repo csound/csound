@@ -250,6 +250,7 @@ extern "C" {
     struct opcodinfo *latest; /* the newest in service with this signature */
     volatile long parse; /* the one that defined it */
     struct opcodinfo *newer; /* reverse traversal under the registry mutex */
+    int32_t id; /* counts up along the list, and stays: instno can change */
   } OPCODINFO;
 
 

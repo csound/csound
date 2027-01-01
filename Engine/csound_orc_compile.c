@@ -2266,7 +2266,7 @@ static void insert_opcodes(CSOUND *csound, OPCODINFO *opcodeInfo,
         for (INSDS *ip = inm->ip->instance; ip != NULL; ip = ip->nxtinstance)
           ip->insno = (int16_t) num;
       }
-      inm->instno = num;
+      ATOMIC_SET(inm->instno, num);
     }
     if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
       csound->Message(csound, Str("UDO INSTR NUM: %d\n"), inm->instno);

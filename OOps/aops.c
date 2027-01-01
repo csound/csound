@@ -25,6 +25,7 @@
 #include "arrays.h"
 #include "arrays_internal.h"
 #include "csound_standard_types.h"
+#include "engine_clock.h"
 #include <math.h>
 #include <time.h>
 
@@ -2678,13 +2679,34 @@ int32_t init_instr_ref(CSOUND *csound, IREF_INIT *p) {
   return OK;
 }
 
+/* The UDO that a reference has the number of, or NULL. The list only grows, at
+   this end, until the reset. */
+static OPCODINFO *instr_ref_udo(CSOUND *csound, int32_t number) {
+   OPCODINFO *udo = number < -1 ? LOAD_LINK(csound->opcodeInfo) : NULL;
+   while (udo != NULL && INSTREF_UDO(udo) != number)
+     udo = udo->prv;
+   return udo;
+}
+
 int32_t instr_num(CSOUND *csound, INSTREF *reference) {
-   IGN(csound);
    int32_t number = ATOMIC_GET(reference->number);
+   OPCODINFO *udo = instr_ref_udo(csound, number);
+   if (udo != NULL)
+     number = ATOMIC_GET(udo->instno);
    /* An unset reference must not become a negative p1 (a turnoff event). */
    return number < 0 ? INT32_MAX : number;
 }
 
+
+size_t instr_ref_copy_name(CSOUND *csound, INSTREF *reference, char *name,
+                           size_t size) {
+  const int32_t number = ATOMIC_GET(reference->number);
+  const OPCODINFO *udo = instr_ref_udo(csound, number);
+  if (udo == NULL)
+    return instr_copy_name(csound, number, name, size);
+  snprintf(name, size, "%s", udo->name);
+  return strlen(udo->name);
+}
 
 int32_t get_instr_num(CSOUND *csound, IREF_NUM *p) {
   if (UNLIKELY(p->in->instr == NULL)) {
@@ -2702,14 +2724,11 @@ int32_t get_instr_name(CSOUND *csound, IREF_NUM *p) {
     return csound->InitError(csound,
       Str("str: instrument reference is not initialized\n"));
   }
-  /* A copied reference can outlive its definition, and then only its number
-     still holds: the name is that of the definition now in service. */
-  const int32_t number = instr_num(csound, p->in);
   STRINGDAT *out = (STRINGDAT *) p->out;
-  size_t length = instr_copy_name(csound, number, out->data, out->size);
+  size_t length = instr_ref_copy_name(csound, p->in, out->data, out->size);
   if (length >= out->size) {
     char *data = csound->Malloc(csound, length + 1);
-    instr_copy_name(csound, number, data, length + 1);
+    instr_ref_copy_name(csound, p->in, data, length + 1);
     csound->Free(csound, out->data);
     out->data = data;
     out->size = length + 1;

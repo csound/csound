@@ -164,7 +164,14 @@ extern "C" {
   void *csoundQueryInstanceVariable(CSOUND *, const INSDS *, const char *);
   void reset_instance_variables(INSDS *);
   void free_instance_variables(CSOUND *, INSDS *);
+  /* A reference goes by its number alone: the definition it points to may have
+     been replaced and freed, or another thread may be overwriting both. That of
+     a UDO (this_instr in its body) has this instead of a slot, which moves when
+     the numbered instruments grow. */
+  #define INSTREF_UDO(info) (-2 - (info)->id)
   int32_t instr_num(CSOUND *csound, INSTREF *reference);
+  /* as instr_copy_name() */
+  size_t instr_ref_copy_name(CSOUND *, INSTREF *, char *name, size_t size);
   void free_instr_var_memory(CSOUND* csound, INSDS* ip);
   void free_instr_template(CSOUND *csound, INSTRTXT *ip);
   void recycle_udo_instance(CSOUND* csound, INSDS* ip);

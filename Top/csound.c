@@ -1910,8 +1910,11 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
     udo->oentry = entryCopy;
     state = live_tables_lock(csound);
     udo->prv = csound->opcodeInfo;
-    if (udo->prv != NULL) udo->prv->newer = udo;
-    csound->opcodeInfo = udo;
+    if (udo->prv != NULL) {
+      udo->prv->newer = udo;
+      udo->id = udo->prv->id + 1;
+    }
+    PUBLISH(csound->opcodeInfo, udo);
     live_tables_unlock(csound, state);
     /* UDO definitions are already visible while this parse is verified. */
     return add_opcode_def(csound, entryCopy);

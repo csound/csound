@@ -585,18 +585,15 @@ void instr_set_muted(CSOUND *csound, int32_t insno, int16 muted)
   instr_table_unlock(csound, &hold);
 }
 
-/* The name of an instrument, or of a UDO, cut to fit; empty if it has none.
-   Returns the length it has uncut. */
+/* An instrument's name, cut to fit; empty if it has none. Returns the length
+   it has uncut. */
 size_t instr_copy_name(CSOUND *csound, int32_t insno, char *name, size_t size)
 {
-  const ENGINE_STATE *state = &csound->engineState;
   const INSTRTXT *tp;
   INSTR_TABLE_HOLD hold;
   int32_t length;
   instr_table_lock(csound, &hold);
-  tp = state->instrtxtp != NULL && insno > state->maxinsno &&
-       insno <= state->maxopcno ? state->instrtxtp[insno] :
-                                  instr_definition_locked(csound, insno);
+  tp = instr_definition_locked(csound, insno);
   length = snprintf(name, size, "%s", tp != NULL && tp->insname != NULL ?
                                         tp->insname : "");
   instr_table_unlock(csound, &hold);
@@ -4800,7 +4797,9 @@ static void initialize_instance_reserved_variables(CSOUND *csound, INSDS *ip,
 
   var = csoundFindVariableWithName(csound, pool, "this_instr");
   if (var != NULL) {
-    INSTREF source = { ip->instr, 0, instrumentNumber };
+    /* A UDO runs with its caller's number, but this is its own template's. */
+    INSTREF source = { ip->instr, 0, ip->instr->opcode_info != NULL ?
+                         INSTREF_UDO(ip->instr->opcode_info) : instrumentNumber };
     INSTREF *destination =
       (INSTREF *)&instance_local_memory(var, lclbas)->value;
 
@@ -4827,11 +4826,7 @@ void recycle_udo_instance(CSOUND *csound, INSDS *ip)
   free_instr_var_memory(csound, ip);
   if (ip->lclbas != NULL) {
     csoundInitializeVarPool(csound, ip->lclbas, ip->instr->varPool);
-    /* UDOs reuse their caller's insno, but this_instr refers to the opcode's
-       own template. */
-    int32_t number = ip->instr->opcode_info != NULL
-        ? ip->instr->opcode_info->instno : ip->insno;
-    initialize_instance_reserved_variables(csound, ip, ip->lclbas, number);
+    initialize_instance_reserved_variables(csound, ip, ip->lclbas, ip->insno);
     csoundReinitInstrumentArgpp(csound, ip);
   }
   deact(csound, ip);

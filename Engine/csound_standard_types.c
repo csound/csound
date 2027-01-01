@@ -1051,9 +1051,8 @@ static void instrdef_copy_value(CSOUND* csound, const CS_TYPE* cstype, void* des
   }
   else {
     char name[256] = "(uninitialized)";
-    /* by its number, as its definition may have been deleted */
     if (p->instr != NULL)
-      instr_copy_name(csound, ATOMIC_GET(p->number), name, sizeof(name));
+      instr_ref_copy_name(csound, p, name, sizeof(name));
     csound->Warning(csound, Str("instr ref var %s is read-only: copy value bypassed\n"),
                     name);
   }

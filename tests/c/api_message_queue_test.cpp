@@ -1688,6 +1688,68 @@ TEST(PublicationTests, CopiedReferencesOutliveTheirDefinition)
     }
 }
 
+// A UDO's slot moves when the numbered instruments grow past it: a reference to
+// the UDO stays its own, whatever the old slot then has.
+TEST(PublicationTests, UdoReferencesFollowTheirMovedSlot)
+{
+    for (const char *added : {"instr %d, Replacement\nendin\n",
+                              "; was %d\ninstr 10000\nendin\n"}) {
+        SCOPED_TRACE(added);
+        std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
+            csoundCreate(nullptr, nullptr), csoundDestroy);
+        CSOUND *csound = engine.get();
+        ASSERT_NE(csound, nullptr);
+        csoundCreateMessageBuffer(csound, 0);
+        csoundSetOption(csound, "-n -m0 -d");
+        ASSERT_EQ(csoundCompileOrc(csound, R"(
+            gCopy@global:InstrDef[] init 1
+            opcode UdoName, 0, 0
+              ref:InstrDef = this_instr
+              gCopy[0] = this_instr
+              chnset nstrnum(ref), "before"
+              Snew sprintf chnget:S("added"), nstrnum(ref)
+              chnset compilestr(Snew), "result"
+              chnset str(ref), "local"
+              chnset str(this_instr), "own"
+              chnset str(gCopy[0]), "global"
+              chnset nstrnum(ref), "after"
+              remove ref
+            endop
+            instr 9
+              UdoName
+            endin
+        )", 0), CSOUND_SUCCESS);
+        ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+        csoundSetStringChannel(csound, "added", added);
+        csoundEventString(csound, "i9 0 0.01", 0);
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        EXPECT_EQ(csoundGetControlChannel(csound, "result", nullptr), 0);
+        for (const char *copy : {"local", "own", "global"}) {
+            SCOPED_TRACE(copy);
+            std::vector<char> text(csoundGetChannelDatasize(csound, copy) + 1);
+            csoundGetStringChannel(csound, copy, text.data());
+            EXPECT_STREQ(text.data(), "UdoName");
+        }
+        const ENGINE_STATE &state = csound->engineState;
+        const int before = (int) csoundGetControlChannel(csound, "before",
+                                                         nullptr);
+        const int after = (int) csoundGetControlChannel(csound, "after",
+                                                        nullptr);
+        EXPECT_LE(before, state.maxinsno) << "the slot has not moved";
+        ASSERT_GT(after, state.maxinsno);
+        EXPECT_STREQ(state.instrtxtp[after]->insname, "UdoName");
+        // one that another thread has half overwritten: no definition is read
+        INSTREF half = {nullptr, 0, INSTREF_UDO(csound->opcodeInfo)};
+        EXPECT_EQ(instr_num(csound, &half), after);
+        char name[16];
+        EXPECT_EQ(instr_ref_copy_name(csound, &half, name, sizeof(name)), 7u);
+        EXPECT_STREQ(name, "UdoName");
+        // what has the old slot is not what was to be removed
+        EXPECT_EQ(state.instrtxtp[before] != nullptr,
+                  strstr(added, "Replacement") != nullptr);
+    }
+}
+
 TEST_F(AsyncMergeTests, FailedPlayReleasesItsDefinition)
 {
     ASSERT_EQ(csoundCompileOrc(csound, R"(
