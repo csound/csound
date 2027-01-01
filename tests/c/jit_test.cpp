@@ -3395,6 +3395,52 @@ TEST(JitInline, WhatInitReadsIfDefinedTwice) {
     checkInlined(program, INLINED, "2");
 }
 
+// Variables that the caller's code keeps in registers, in blocks that run in another order
+// than they have in the body.
+TEST(JitInline, BranchesBackBetweenWritingAndReading) {
+    std::mt19937 random(11);
+    auto pick = [&](int n) { return static_cast<int>(random() % n); };
+    for (int round = 0; round < 60; ++round) {
+        const int count = 3 + pick(5), passes = 1 + pick(3);
+        std::vector<int> place(count); // where each block is, by when it runs
+        for (int i = 0; i < count; ++i) place[i] = i;
+        std::shuffle(place.begin(), place.end(), random);
+        std::vector<std::string> blocks(count);
+        for (int i = 0; i < count; ++i) {
+            std::ostringstream text;
+            const auto old = [&] { return i ? "k" + std::to_string(10 + pick(i)) : std::string("kx"); };
+            text << "L" << i << ":\n kt" << i << " = " << old() << " * 0.5 + kx\n ks = ks*0.9 + kt" << i
+                 << " * 0.1\n k" << 10 + i << " = kx * 0." << i + 1 << " + " << old() << "*0.3\n";
+            if (i + 2 < count && pick(3) == 0) // what it skips can be there from the last pass, or not
+                text << " if ks > 0.2 then\n  ks = ks - " << old() << "*0.1\n endif\n";
+            if (i + 1 < count) text << " kgoto L" << i + 1 << "\n";
+            else text << " kn += 1\n if kn < " << passes << " kgoto L0\n kgoto End\n";
+            blocks[place[i]] = text.str();
+        }
+        std::string body = " ks init 0\n";
+        for (int i = 0; i < count; ++i) body += " k" + std::to_string(10 + i) + " init 0\n";
+        body += " kn = 0\n kgoto L0\n";
+        for (const std::string &block : blocks) body += block;
+        body += "End:\n";
+        for (int i = 0; i < count; ++i) body += " ks += k" + std::to_string(10 + i) + "*0.05\n";
+        Program program{"opcode Jumps,k,k\n kx xin\n" + body + " xout ks\nendop\n"
+                        "opcode Test,k,k\n kx xin\n k1 Jumps kx\n k2 Jumps k1*0.5\n xout k1 + k2\nendop\n",
+                        "k1 line -0.5, 0.05, 0.9\nk2 Test k1\nout a(k2)"};
+        program.blocks = 12;
+        SCOPED_TRACE(program.udo);
+        checkInlined(program, EITHER, "Test", round % 8 == 0);
+        if (testing::Test::HasFailure()) return;
+    }
+    // and one that no path writes before the code reads it, or that no path leads to
+    for (const char *body : {" kgoto Init\nLoop:\n kt = kx*7 + 2\n ks = ks + kt\n kgoto Use\nInit:\n"
+                             " kl = kx*2 + 1\n kgoto Loop\nUse:\n ko = kl + 0.5\n",
+                             " kgoto Def\nUse:\n ko = kl + 1\n kgoto End\nDef:\n kl = kx*2\n kgoto Use\nEnd:\n",
+                             " kgoto Def\n ko = kl + 1\nDef:\n kl = kx*2\n ko = kl*0.5\n"})
+        checkInlined({std::string("opcode Jumps,k,k\n kx xin\n ks init 0\n kl init 0\n") + body + " xout ko + ks*0.001\nendop\n"
+                      "opcode Test,k,k\n kx xin\n k1 Jumps kx\n xout k1\nendop\n",
+                      "k1 line -0.5, 0.05, 0.9\nk2 Test k1\nout a(k2*0.1)"}, EITHER);
+}
+
 TEST(JitInline, SamplesOutsideTheNote) {
     // instrument 2 hears what a note leaves in the rest of its first and last block
     for (bool byReference : {false, true})

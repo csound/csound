@@ -1581,7 +1581,8 @@ static int32_t lower_received(CSOUND *csound, JIR *ir, const BODY *body,
       return 0;
     JIR_NAME *name = find_name(ir, arg->argPtr);
     /* anything else is copied, by rules of its own */
-    if (name->value >= 0 || !(name->written & WRITES))
+    if (is_audio(arg) != (out[i].type == &CS_VAR_TYPE_A) || name->value >= 0 ||
+        !(name->written & WRITES))
       return 0;
     replace_variable(ir, name, out[i].value, BY_REFERENCE, -1);
   }
@@ -1849,38 +1850,36 @@ static void find_ranges(JIR *ir) {
   }
 }
 
-/* Mark the values that some path reads before writing them in the same
-   sample. Loops need repeated passes until the labels settle. */
-static void find_stale(CSOUND *csound, const JIR *ir, uint8_t *stale) {
+/* What place_values() needs to know of a label. */
+enum { LABEL_PASSED = 1, LABEL_LOOPED = 2 };
+
+/* Mark the values that some path reads before writing them in the same sample,
+   or since it came to a label that a branch leads back to. So no branch back is
+   taken while one of the others is needed, and that is from its first op to its
+   last. One pass will do, as what those labels lead to starts from nothing. */
+static void find_stale(CSOUND *csound, const JIR *ir, const uint8_t *kinds,
+                       uint8_t *stale) {
   size_t size = (size_t)ir->valueCount;
   uint8_t *state = csound->Calloc(csound, size * (size_t)(ir->labelCount + 1));
   uint8_t *labels = state + size;
   memset(labels, 1, size * (size_t)ir->labelCount);
-  int32_t settled, changed = 1;
-  do {
-    settled = !changed;
-    changed = 0;
-    memset(state, 0, size);
-    for (int32_t i = 0; i < ir->codeCount; i++) {
-      const JIR_INSTR *in = &ir->code[i];
-      if (settled && in->a >= 0 && !state[in->a]) stale[in->a] = 1;
-      if (settled && in->b >= 0 && !state[in->b]) stale[in->b] = 1;
-      if (settled && in->c >= 0 && !state[in->c]) stale[in->c] = 1;
-      if (in->dst >= 0) state[in->dst] = 1;
-      if (in->op < JIR_LABEL) continue; /* the rest name labels */
-      uint8_t *label = labels + size * (size_t)in->arg;
-      for (size_t v = 0; v < size; v++) {
-        if (in->op == JIR_LABEL) {
-          state[v] &= label[v];
-        } else if (label[v] && !state[v]) {
-          label[v] = 0;
-          changed = 1;
-        }
-      }
-      if (in->op == JIR_JUMP) /* nothing falls through to what follows */
-        memset(state, 1, size);
-    }
-  } while (!settled);
+  for (int32_t i = 0; i < ir->codeCount; i++) {
+    const JIR_INSTR *in = &ir->code[i];
+    if (in->a >= 0 && !state[in->a]) stale[in->a] = 1;
+    if (in->b >= 0 && !state[in->b]) stale[in->b] = 1;
+    if (in->c >= 0 && !state[in->c]) stale[in->c] = 1;
+    if (in->dst >= 0) state[in->dst] = 1;
+    if (in->op < JIR_LABEL) continue; /* the rest name labels */
+    uint8_t *label = labels + size * (size_t)in->arg;
+    if (in->op == JIR_LABEL && kinds[in->arg] == LABEL_LOOPED)
+      memset(state, 0, size);
+    else if (in->op == JIR_LABEL)
+      for (size_t v = 0; v < size; v++) state[v] &= label[v];
+    else
+      for (size_t v = 0; v < size; v++) label[v] &= state[v];
+    if (in->op == JIR_JUMP) /* nothing falls through to what follows */
+      memset(state, 1, size);
+  }
   csound->Free(csound, state);
 }
 
@@ -1888,17 +1887,16 @@ static void find_stale(CSOUND *csound, const JIR *ir, uint8_t *stale) {
    if they are written before they are read, and if no call or loop comes
    between: the interpreter can take over after a call. */
 static void place_values(CSOUND *csound, JIR *ir) {
-  enum { PASSED = 1, LOOPED = 2 };
   uint8_t *labels = csound->Calloc(csound, (size_t)ir->labelCount + 1);
   uint8_t *stale = csound->Calloc(csound, (size_t)ir->valueCount + 1);
-  find_stale(csound, ir, stale);
   for (int32_t i = 0; i < ir->codeCount; i++) {
     const JIR_INSTR *in = &ir->code[i];
     if (in->op == JIR_LABEL)
-      labels[in->arg] = PASSED;
+      labels[in->arg] = LABEL_PASSED;
     else if (in->op > JIR_LABEL && labels[in->arg])
-      labels[in->arg] = LOOPED; /* a jump back to it */
+      labels[in->arg] = LABEL_LOOPED; /* a jump back to it */
   }
+  find_stale(csound, ir, labels, stale);
   for (int32_t v = 0; v < ir->valueCount; v++) {
     JIR_VALUE *value = &ir->values[v];
     if (value->kind != JIR_MEMORY)
@@ -1907,9 +1905,13 @@ static void place_values(CSOUND *csound, JIR *ir) {
                          value->local) &&
                         value->defs > 0 && !stale[v] && !value->exposed &&
                         !value->output && !value->shared;
+    if (temporary) { /* code that nothing leads to can read it first */
+      const JIR_INSTR *in = &ir->code[value->first];
+      temporary = in->dst == v && in->a != v && in->b != v && in->c != v;
+    }
     for (int32_t i = value->first + 1; temporary && i < value->last; i++)
       if (jit_ir_can_stop(&ir->code[i]) || ir->code[i].op == JIR_ENTER ||
-          (ir->code[i].op == JIR_LABEL && labels[ir->code[i].arg] == LOOPED))
+          (ir->code[i].op == JIR_LABEL && labels[ir->code[i].arg] == LABEL_LOOPED))
         temporary = 0;
     if (temporary)
       value->kind = JIR_TEMPORARY;
