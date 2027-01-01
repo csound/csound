@@ -1936,6 +1936,59 @@ static void set_definition(CSOUND *csound, ENGINE_STATE *state, int32_t insno,
   instr_table_unlock(csound, &hold);
 }
 
+/* Point what is found by name, and the global instrument references, at the
+   definition that takes the place of old. */
+static void redirect_definition(CSOUND *csound, ENGINE_STATE *state,
+                                const INSTRTXT *old, INSTRTXT *definition) {
+  CS_HASH_TABLE *names = state->instrumentNames;
+  for (int32_t i = 0; names != NULL && i < names->table_size; i++) {
+    for (CS_HASH_TABLE_ITEM *item = names->buckets[i]; item != NULL;
+         item = item->next) {
+      INSTRNAME *name = item->value;
+      if (name->ip == old) name->ip = definition;
+    }
+  }
+  for (CS_VARIABLE *var = state->varPool != NULL ? state->varPool->head : NULL;
+       var != NULL; var = var->next) {
+    if (var->varType == &CS_VAR_TYPE_INSTR && var->memBlock != NULL) {
+      INSTREF *reference = (INSTREF *) &var->memBlock->value;
+      if (reference->instr == old) reference->instr = definition;
+    }
+  }
+  if (csoundGetDebug(csound) & DEBUG_COMPILER)
+    csoundMessage(csound, "%p takes the place of %p\n", definition, old);
+}
+
+/* Replace the definition in service at insno, under all its numbers, and free
+   it once no note needs it. */
+static void replace_definition(CSOUND *csound, ENGINE_STATE *state,
+                               int32_t insno, INSTRTXT *definition) {
+  INSTRTXT *old = state->instrtxtp[insno];
+  int32_t aliased = 0;
+  /* an earlier number of a new definition with several replaced them all */
+  if (old == definition) return;
+  for (int32_t i = 0; i <= state->maxinsno; i++) {
+    if (i != insno && state->instrtxtp[i] == old) {
+      if (csoundGetDebug(csound) & DEBUG_COMPILER)
+        csoundMessage(csound, "duplicate %d %d\n", i, insno);
+      set_definition(csound, state, i, definition);
+      aliased = 1;
+    }
+  }
+  set_definition(csound, state, insno, definition);
+  /* instr 0 is freed elsewhere; the merge still connects the arguments of a
+     definition it added itself */
+  if (insno == 0 || ((COMPILED_INSTR *) old)->merging) return;
+  if (aliased) redirect_definition(csound, state, old, definition);
+  if (definition_in_use(csound, old))
+    add_to_deadpool(csound, old);
+  else {
+    if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
+      csound->Message(csound, Str("no active instances of instr %d\n"), insno);
+    free_instrtxt(csound, old);
+  }
+}
+
 static int32_t named_instr_alloc(CSOUND *csound, char *s, INSTRTXT *ip,
                                  int32 insno, ENGINE_STATE *engineState,
                                  int32_t merge) {
@@ -1948,7 +2001,6 @@ static int32_t named_instr_alloc(CSOUND *csound, char *s, INSTRTXT *ip,
   /* now check if instrument is already defined */
   old_inm = inm = cs_hash_table_get(csound, engineState->instrumentNames, s);
   if (old_inm != NULL) {
-    int32_t i;
     if (!csound->oparms->redef && !merge) {
       synterr(csound, Str("named instr %s redefined\n"),
               ip->insname);
@@ -1988,7 +2040,6 @@ static int32_t named_instr_alloc(CSOUND *csound, char *s, INSTRTXT *ip,
       csound->Free(csound, old_inm);
     } else {
       int32_t oldNo = old_inm->instno;
-      int32_t duplicated = 0;
       old_inm->ip->isNew = 1;
       /* redefinition does not raise an error now, just a warning */
       if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
@@ -2003,28 +2054,7 @@ static int32_t named_instr_alloc(CSOUND *csound, char *s, INSTRTXT *ip,
            which will be checked for active instances and freed when there are no
            further ones
         */
-        for (i = 0; i <= engineState->maxinsno; i++) {
-          /* check for duplicate numbers and replace alias */
-          if (i != oldNo &&
-              engineState->instrtxtp[i] == engineState->instrtxtp[oldNo]) {
-            if (csound->GetDebug(csound) > 99)
-              csound->Message(csound, "duplicate %d %d\n", i, oldNo);
-            // so fill this with the new instrument pointer
-            set_definition(csound, engineState, i, ip);
-            duplicated = 1;
-          }
-        }
-        if (!duplicated) {
-          INSTRTXT *old = engineState->instrtxtp[oldNo];
-          set_definition(csound, engineState, oldNo, ip);
-          if (definition_in_use(csound, old))
-            add_to_deadpool(csound, old);
-          else {
-            if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
-              csound->Message(csound, Str("no active instances\n"));
-            free_instrtxt(csound, old);
-          }
-        }
+        replace_definition(csound, engineState, oldNo, ip);
       }
       csound->Free(csound, old_inm->name);
       csound->Free(csound, old_inm);
@@ -2163,8 +2193,6 @@ static void unlink_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,ENGINE_STATE  *en
 static void insert_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,
                             int32 instrNum, ENGINE_STATE *engineState,
                             int32_t merge) {
-  INSTRTXT *retired = NULL;
-
   instrtxt->instance = instrtxt->act_instance = instrtxt->lst_instance = NULL;
   ((COMPILED_INSTR *)instrtxt)->live_instances = NULL;
 
@@ -2195,7 +2223,6 @@ static void insert_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,
       free_instrtxt(csound, for_deletion);
     }
     else {
-      int32_t i, duplicated = 0;
       instrtxt->isNew = 1;
       /* redefinition of a previous compilation */
       if(csoundGetDebug(csound) & DEBUG_COMPILER)
@@ -2208,34 +2235,10 @@ static void insert_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,
          which will be checked for active instances and freed when there are no
          further ones
       */
-      for (i = 0; i <= engineState->maxinsno; i++) {
-        /* check for duplicate numbers and do nothing */
-        if (i != instrNum &&
-            engineState->instrtxtp[i] == engineState->instrtxtp[instrNum]) {
-          csound->Message(csound, "duplicate %d %d\n", i, instrNum);
-          // so fill this with the new instrument pointer
-          set_definition(csound, engineState, i, instrtxt);
-          duplicated = 1;
-        }
-      }
-      if (duplicated)
-        goto end;
-      /* instr0 is freed elsewhere */
-      if (instrNum != 0 &&
-          definition_in_use(csound, engineState->instrtxtp[instrNum]))
-        add_to_deadpool(csound, engineState->instrtxtp[instrNum]);
-      else if (instrNum != 0) {
-        if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
-          csound->Message(csound, Str("no active instances of instr %d\n"),
-                          instrNum);
-        retired = engineState->instrtxtp[instrNum];
-      }
+      replace_definition(csound, engineState, instrNum, instrtxt);
     }
   }
- end:
   set_definition(csound, engineState, instrNum, instrtxt);
-  if (retired != NULL)
-    free_instrtxt(csound, retired);
   if(csound->GetDebug(csound) & DEBUG_COMPILER)
     csound->Message(csound, "instrument %d of %d: %p \n",
                     instrNum, engineState->maxinsno, instrtxt);
@@ -2547,6 +2550,9 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   if (current_state->instrtxtp[0] != NULL &&
       current_state->instrtxtp[0]->instance == NULL)
     instr0_wait(csound, current_state->instrtxtp[0]);
+  for (current = engineState->instxtanchor.nxtinstxt; current != NULL;
+       current = current->nxtinstxt)
+    ((COMPILED_INSTR *) current)->merging = 1;
   /* merge opcodinfo */
   insert_instrtxt(csound, engineState->instrtxtp[0], 0, current_state, 1);
   csound->instr0 = engineState->instrtxtp[0];
@@ -2608,6 +2614,9 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
          current = current->nxtinstxt)
       restore_perf_getters(current);
   }
+  for (current = engineState->instxtanchor.nxtinstxt; current != NULL;
+       current = current->nxtinstxt)
+    ((COMPILED_INSTR *) current)->merging = 0;
   /* now we need to patch up instr order */
   {
     INSTRTXT sentinel;

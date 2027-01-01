@@ -1480,6 +1480,102 @@ TEST_F(AsyncMergeTests, QueuedReaderRequiresTheUdoItsWrapperCallsToPerform)
     EXPECT_EQ(channel("published"), 1);
 }
 
+// A definition with several numbers or names is replaced under all of them,
+// and freed: at once, or when its last note has ended.
+TEST_F(AsyncMergeTests, ReplacedDefinitionsWithSeveralNumbersAreFreed)
+{
+    for (const char *header : {"1", "1, 2", "1, 2, 3", "foo", "foo, bar",
+                               "foo, bar, baz"}) {
+        SCOPED_TRACE(header);
+        std::string orc = std::string("instr ") + header + "\n";
+        for (int i = 0; i < 20; ++i)
+            orc += " k" + std::to_string(i + 1) + " = gkShared + 1\n";
+        orc += "endin\n";
+        for (int i = 0; i < 4; ++i)
+            ASSERT_EQ(csoundCompileOrc(csound, orc.c_str(), 0), CSOUND_SUCCESS);
+        const size_t before = csound_tracked_block_count(csound);
+        for (int i = 0; i < 10; ++i)
+            ASSERT_EQ(csoundCompileOrc(csound, orc.c_str(), 0), CSOUND_SUCCESS);
+        // a compile keeps its instr 0 and a few blocks, not the 20 statements
+        EXPECT_LT(csound_tracked_block_count(csound) - before, 10 * 40);
+    }
+}
+
+TEST_F(AsyncMergeTests, AHeldNoteKeepsItsReplacedDefinitionWithTwoNumbers)
+{
+    const char *orc = "instr 1, 2\n"
+        " chnset chnget:k(\"blocks\") + 1, \"blocks\"\nendin\n";
+    ASSERT_EQ(csoundCompileOrc(csound, orc, 0), CSOUND_SUCCESS);
+    const INSTRTXT *old = csound->engineState.instrtxtp[1];
+    auto retired = [&] {
+        int count = 0;
+        for (int i = 0; i < csound->dead_instr_no; ++i)
+            count += csound->dead_instr_pool[i] == old;
+        return count;
+    };
+    perform("i2 0 0.02");
+    const cs_float blocks = channel("blocks");
+    ASSERT_GT(blocks, 0);
+    ASSERT_EQ(csoundCompileOrc(csound, orc, 0), CSOUND_SUCCESS);
+    EXPECT_NE(csound->engineState.instrtxtp[1], old);
+    EXPECT_EQ(csound->engineState.instrtxtp[1], csound->engineState.instrtxtp[2]);
+    EXPECT_EQ(retired(), 1);
+    EXPECT_EQ(csound->engineState.instrtxtp[2]->active, 1);
+    ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    EXPECT_GT(channel("blocks"), blocks);
+    for (int i = 0; i < 40; ++i)
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    EXPECT_EQ(csound->engineState.instrtxtp[2]->active, 0);
+    // the next definition to be retired sweeps the pool
+    perform("i1 0 -1");
+    ASSERT_EQ(csoundCompileOrc(csound, orc, 0), CSOUND_SUCCESS);
+    EXPECT_EQ(retired(), 0);
+}
+
+// What still names the replaced definition has to follow before it is freed.
+TEST(PublicationTests, OtherNamesFollowAReplacedDefinition)
+{
+    std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
+        csoundCreate(nullptr, nullptr), csoundDestroy);
+    CSOUND *csound = engine.get();
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -m0 -d");
+    auto played = [&](const char *event, const char *name) {
+        csoundEventString(csound, event, 0);
+        for (int i = 0; i < 4; ++i)
+            EXPECT_EQ(csoundPerformKsmps(csound), 0);
+        return csoundGetControlChannel(csound, name, nullptr);
+    };
+    // only the first compile gives an instrument all its names
+    ASSERT_EQ(csoundCompileOrc(csound,
+        "instr foo, bar\n chnset 1, \"ran\"\nendin\n"
+        "instr 9\n Sname = str(bar)\n chnset strlen(Sname), \"name\"\nendin\n",
+        0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    const char *names[] = {"foo", "bar"};
+    for (int i = 0; i < 6; ++i) {
+        SCOPED_TRACE(i);
+        std::string orc = std::string("instr ") + names[i % 2] + "\n chnset " +
+            std::to_string(i + 2) + ", \"ran\"\nendin\n";
+        ASSERT_EQ(csoundCompileOrc(csound, orc.c_str(), 0), CSOUND_SUCCESS);
+        for (const char *name : names) {
+            auto *record = static_cast<INSTRNAME *>(cs_hash_table_get(
+                csound, csound->engineState.instrumentNames,
+                const_cast<char *>(name)));
+            ASSERT_NE(record, nullptr);
+            EXPECT_EQ(record->ip, csound->engineState.instrtxtp[record->instno]);
+            const CS_VARIABLE *var = csoundFindVariableWithName(
+                csound, csound->engineState.varPool, name);
+            ASSERT_NE(var, nullptr);
+            EXPECT_EQ(reinterpret_cast<INSTREF *>(&var->memBlock->value)->instr,
+                      record->ip);
+        }
+        EXPECT_EQ(played("i9 0 0.01", "name"), 3);
+        EXPECT_EQ(played("i\"bar\" 0 0.01", "ran"), i + 2);
+    }
+}
+
 TEST_F(AsyncMergeTests, FailedPlayReleasesItsDefinition)
 {
     ASSERT_EQ(csoundCompileOrc(csound, R"(

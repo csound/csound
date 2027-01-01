@@ -31,6 +31,7 @@ typedef struct {
   volatile long created; /* instances by create or play, in no list of these */
   struct getter_use *getterUses;
   size_t getterCount;
+  int32_t merging; /* the merge that adds it is not done with it yet */
 } COMPILED_INSTR;
 
 int32_t get_pfield(CSOUND *csound, ENGINE_STATE *engineState,
