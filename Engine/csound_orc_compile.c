@@ -2835,16 +2835,17 @@ static void run_merged_global_init(CSOUND *csound) {
 }
 
 /** Merge and Dispose of engine state and type table,
-    and run global i-time code
+    and run global i-time code. A jump gives back the locks before it sends
+    what was said under them, and lands here.
 */
 int32_t merge_state(CSOUND *csound, ENGINE_STATE *engineState,
                     TYPE_TABLE *typetable) {
   INIT_LANDING landing;
+  TABLES_HOLD hold;
   volatile int32_t result = CSOUND_SUCCESS;
   int32_t landed = init_landing_push(csound, &landing);
-  if (csound->init_pass_threadlock)
-    csoundLockMutex(csound->init_pass_threadlock);
   if (!landed || setjmp(landing.target) == 0) {
+    compile_tables_lock(csound, &hold);
 #ifdef PARCS
     if (csound->oparms->numThreads > 1)
       (void)dag_publish_active_snapshot_locked(csound);
@@ -2852,9 +2853,8 @@ int32_t merge_state(CSOUND *csound, ENGINE_STATE *engineState,
     result = merge_engine_state(csound, engineState, typetable);
     if (result == CSOUND_SUCCESS)
       run_merged_global_init(csound);
+    compile_tables_unlock(&hold);
   }
-  if (csound->init_pass_threadlock)
-    csoundUnlockMutex(csound->init_pass_threadlock);
   if (landed)
     init_landing_pop(&landing);
   return result;
@@ -2863,50 +2863,31 @@ int32_t merge_state(CSOUND *csound, ENGINE_STATE *engineState,
 int32_t merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
                              TYPE_TABLE *typetable) {
   INIT_LANDING landing;
+  TABLES_HOLD hold;
   volatile int32_t result = CSOUND_SUCCESS;
-  int32_t landed;
-  volatile int32_t allocLocked = 0;
-  /* the start has yet to make the init mutex when it runs the global code */
-  void *registry = opcode_registry_mutex(csound);
-#ifdef CSOUND_WASI_REALTIME
-  CSOUND_WASI_COMPILE_JUMP *compile = csoundWasiCompileJumpContext(csound);
-  int32_t canRecover = compile != NULL ? compile->enabled : 0;
-  /* Arbitrary global opcodes may fail while holding their own locks. Do not
-     recover those errors by jumping out of a partly merged engine. */
-  if (compile != NULL)
-    compile->enabled = 0;
-#endif
-  landed = init_landing_push(csound, &landing);
-  if (registry != NULL)
-    csoundLockMutex(registry);
-  if (landed && setjmp(landing.target) != 0) {
-    if (allocLocked) {
-      csoundSpinUnLock(&csound->alloc_spinlock);
-      allocLocked = 0;
-    }
-  } else {
+  int32_t landed = init_landing_push(csound, &landing);
+  if (!landed || setjmp(landing.target) == 0) {
+    /* Arbitrary global opcodes may fail while holding their own locks. The
+       hold keeps a WASI worker from recovering those errors by jumping out of
+       a partly merged engine. */
+    compile_tables_lock(csound, &hold);
     /* Keep the init-lock-before-allocation-lock order used by realtime init. */
     csoundSpinLock(&csound->alloc_spinlock);
-    allocLocked = 1;
+    hold.alloc = 1;
 #ifdef PARCS
     if (csound->oparms->numThreads > 1)
       (void)dag_publish_active_snapshot_locked(csound);
 #endif
     result = merge_engine_state(csound, engineState, typetable);
+    hold.alloc = 0;
     csoundSpinUnLock(&csound->alloc_spinlock);
-    allocLocked = 0;
     /* Global i-time opcodes may acquire the allocation lock themselves. */
     if (result == CSOUND_SUCCESS)
       run_merged_global_init(csound);
+    compile_tables_unlock(&hold);
   }
-  if (registry != NULL)
-    csoundUnlockMutex(registry);
   if (landed)
     init_landing_pop(&landing);
-#ifdef CSOUND_WASI_REALTIME
-  if (compile != NULL)
-    compile->enabled = canRecover;
-#endif
   return result;
 }
 
@@ -3350,7 +3331,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
     /* merge ENGINE_STATE */
     /* lock to ensure thread-safety */
     if (!async) {
-      volatile int32_t merged = CSOUND_SUCCESS;
+      int32_t merged;
       release_provisional_instrs(csound, &typeTable->retainedInstrs);
       prepare_templates(csound, engineState);
       if (csound->oparms->realtime && csound->realtime_locks_initialized) {
@@ -3358,14 +3339,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
            as the realtime init queue. Rendering only tries this spinlock. */
         merged = merge_state_realtime(csound, engineState, typeTable);
       } else {
-        INIT_LANDING apiLanding;
-        int32_t apiLanded = init_landing_push(csound, &apiLanding);
-        csoundLockMutex(csound->API_lock);
-        if (!apiLanded || setjmp(apiLanding.target) == 0)
-          merged = merge_state(csound, engineState, typeTable);
-        csoundUnlockMutex(csound->API_lock);
-        if (apiLanded)
-          init_landing_pop(&apiLanding);
+        merged = merge_state(csound, engineState, typeTable);
       }
       if (UNLIKELY(merged != CSOUND_SUCCESS))
         return merged;

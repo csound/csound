@@ -2867,12 +2867,33 @@ void waitForACompileOnFailure(CSOUND *csound, int32_t, const char *format,
     }
 }
 
+/* A merge is what has a landing for a pass in these compiles. */
+void *failInMerge(CSOUND *csound, size_t size)
+{
+    return init_landing_of(csound) != nullptr ? failUnderTables(csound, size)
+                                              : callocThatWorks(csound, size);
+}
+
+/* The engine's table of constants has to grow for these. */
+void mergeManyConstants(CSOUND *csound)
+{
+    std::string text = "instr 6\n";
+    for (int i = 0; i < 5000; i++)
+        text += "i1 = " + std::to_string(i) + ".375\n";
+    failUnderTablesLock = true;
+    EXPECT_NE(CSOUND_SUCCESS,
+              csoundCompileOrc(csound, (text + "endin\n").c_str(), 0));
+    EXPECT_FALSE(failUnderTablesLock) << "the allocation was not made";
+    failUnderTablesLock = false;
+}
+
 TEST(HostLineEvents, AnAllocationFailureIsSaidAfterItsJumpGaveBackTheLocks)
 {
     const struct {
         const char *name;
         void *(*hook)(CSOUND *, size_t);
         void (*call)(CSOUND *);
+        bool realtime;
     } cases[] = {
         {"compile", failWithBothLocks,
          [](CSOUND *csound) {
@@ -2893,11 +2914,15 @@ TEST(HostLineEvents, AnAllocationFailureIsSaidAfterItsJumpGaveBackTheLocks)
              csound->Malloc = mallocThatWorks;
              EXPECT_FALSE(failUnderTablesLock) << "the allocation was not made";
              failUnderTablesLock = false;
-         }}};
+         }},
+        {"merge", failInMerge, mergeManyConstants},
+        {"realtime merge", failInMerge, mergeManyConstants, true}};
     for (const auto &test : cases) {
         SCOPED_TRACE(test.name);
         DeadlockWatchdog watchdog;
         Host host;
+        if (test.realtime)
+            csoundSetOption(host.csound, "--realtime");
         ASSERT_NO_FATAL_FAILURE(host.start());
         CSOUND *csound = host.csound;
         csoundSetMessageCallback(csound, waitForACompileOnFailure);

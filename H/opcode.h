@@ -94,6 +94,7 @@ typedef struct tables_hold {
   struct tables_hold *outer;
   int32_t state;
   int32_t first;               /* held for a whole first compile */
+  int32_t alloc;               /* alloc_spinlock is held too: a realtime merge */
 } TABLES_HOLD;
 void compile_tables_lock(CSOUND *csound, TABLES_HOLD *hold);
 void compile_tables_unlock(TABLES_HOLD *hold);

@@ -585,6 +585,7 @@ static ORC_THREAD_LOCAL TABLES_HOLD *tables_hold; /* the innermost */
 void compile_tables_lock(CSOUND *csound, TABLES_HOLD *hold) {
   hold->csound = csound;
   hold->first = 0;
+  hold->alloc = 0;
   hold->compile = compile_jump_of(csound);
   hold->state = hold_compile_jump(csound);
   hold->mutex = opcode_registry_mutex(csound);
@@ -598,6 +599,8 @@ void compile_tables_lock(CSOUND *csound, TABLES_HOLD *hold) {
 
 void compile_tables_unlock(TABLES_HOLD *hold) {
   tables_hold = hold->outer;
+  if (hold->alloc)
+    csoundSpinUnLock(&hold->csound->alloc_spinlock);
   if (hold->mutex != NULL)
     csoundUnlockMutex(hold->mutex);
   release_compile_jump(hold->csound, hold->state);
