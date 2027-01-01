@@ -37,6 +37,7 @@
 #include <complex>
 #include <cstring>
 #include <iostream>
+#include <type_traits>
 
 namespace csnd {
 
@@ -902,10 +903,6 @@ template <std::size_t N> struct InPlug : OPDS {
    */
   int32_t init() { return OK; }
 
-  /** deinit function placeholder
-   */
-  int32_t deinit() { return OK; }
-
   /** k-rate function placeholder
    */
   int32_t kperf() { return OK; }
@@ -1030,10 +1027,6 @@ template <std::size_t N, std::size_t M> struct Plugin : OPDS {
   /** i-time function placeholder
    */
   int32_t init() { return OK; }
-
-  /** deinit function placeholder
-   */
-  int32_t deinit() { return OK; }
 
   /** k-rate function placeholder
    */
@@ -1174,7 +1167,28 @@ template <typename T> int32_t deinit(CSOUND *csound, T *p) {
   p->csound = (Csound *)csound;
   return p->deinit();
 }
- 
+
+namespace detail {
+
+template <typename T>
+auto has_deinit_test(int) -> decltype(std::declval<T &>().deinit(),
+                                      std::true_type());
+template <typename T> std::false_type has_deinit_test(...);
+
+template <typename T>
+struct has_deinit : decltype(has_deinit_test<T>(0)) {};
+
+template <typename T>
+typename std::enable_if<has_deinit<T>::value, SUBR>::type deinit_entry() {
+  return (SUBR) deinit<T>;
+}
+
+template <typename T>
+typename std::enable_if<!has_deinit<T>::value, SUBR>::type deinit_entry() {
+  return NULL;
+}
+
+} // namespace detail
 
 /**
    @private
@@ -1218,7 +1232,7 @@ int32_t plugin(Csound *csound, const char *name, const char *oargs,
 
   ret = cs->AppendOpcode(cs, (char*) name, sizeof(T), flags, 
                           (char*) oargs, (char*) iargs, initf,
-                          perf, (SUBR)deinit<T>);
+                          perf, detail::deinit_entry<T>());
   if(ret == CSOUND_SUCCESS)
    ret = cs->Deprecate(cs, (char*) name, (char*) oargs, (char*) iargs,
                 deprec);

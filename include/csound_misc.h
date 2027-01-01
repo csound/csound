@@ -43,6 +43,7 @@ extern "C" {
     char        *intypes;
     int32_t     flags;
     int32_t     deprecated;
+    int32_t     callbacks;  /* bitmask: 1 init, 2 perf, 4 deinit */
   } opcodeListEntry;
 
   
