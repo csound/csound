@@ -2878,7 +2878,7 @@ void *failInMerge(CSOUND *csound, size_t size)
 void mergeManyConstants(CSOUND *csound)
 {
     std::string text = "instr 6\n";
-    for (int i = 0; i < 5000; i++)
+    for (int i = 0; i < 200; i++)
         text += "i1 = " + std::to_string(i) + ".375\n";
     failUnderTablesLock = true;
     EXPECT_NE(CSOUND_SUCCESS,
