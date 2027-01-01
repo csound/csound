@@ -9,6 +9,7 @@
 extern "C" {
 #include "jit.h"
 #include "interlocks.h"
+#include "rendered_note.h"
 #include "aops.h"
 #include "../../Engine/jit/jit_arm64_encode.h"
 }
@@ -99,7 +100,7 @@ INSTRTXT *findTemplate(CSOUND *cs, const std::string &name) {
 
 JIT_TEMPLATE *jitCode(CSOUND *cs, const std::string &name) {
     const INSTRTXT *instr = findTemplate(cs, name);
-    return instr ? instr->jit : nullptr;
+    return instr ? jit_of(instr) : nullptr;
 }
 
 // Counts what compiled code did: runs that finished, and ones handed over.
@@ -4699,6 +4700,182 @@ TEST(JitAhead, CompilingWhilePerforming) {
         EXPECT_GT(state->adopted, 0u) << options;
         messages(cs.get());
     }
+}
+#endif
+
+// A merge can change whether the calls of a UDO perform, also in an instrument that was
+// compiled before. Notes that play keep the opcodes they have linked, and new ones get
+// others, so the code for the first is not for the second.
+TEST(JitRates, UdoDefinedAgainWithAnotherRate) {
+    const std::string init = "opcode Rate,0,i\n ix xin\n gkSum init ix\nendop\n",
+        perf = "opcode Rate,0,i\n ix xin\n gkSum = gkSum*0.9 + ix\nendop\n",
+        loop = "opcode Rate,0,i\n setksmps 1\n ix xin\n gkSum = gkSum*0.99 + ix\nendop\n";
+    const std::string wrap = "opcode Wrap,0,i\n ix xin\n Rate ix + 0.1\nendop\n";
+    for (const char *call : {"Rate", "Wrap"}) {
+        const std::string body = std::string("k1 line p4, 0.1, 0.3\n") + call + " p4\nk1 = k1*0.5 + gkSum\n" +
+                                 call + " p4*0.5\nout a(k1 + gkSum*0.25)";
+        for (const auto &bodies : {std::vector<std::string>{init, perf, init, loop, init, perf},
+                                   {perf, init, perf, init, loop, perf}, {loop, init, init, perf, loop, init}}) {
+            SCOPED_TRACE(std::string(call) + bodies[0]);
+            Program program{"gkSum init 0\n" + bodies[0] + wrap, body, "i1.1 0 -1 0.1\ni1.2 0 0.03 0.2\n"};
+            program.ksmps = 16;
+            program.blocks = 120;
+            program.step = [&](CSOUND *cs, int block) {
+                if (block == 0 || block % 20 != 0) return;
+                const int round = block / 20;
+                // as part of this compilation, and with one that says more
+                const std::string more = round % 2 ? "" : "instr 2\nRate p4\nout a(gkSum)\nendin\n";
+                EXPECT_EQ(0, csoundCompileOrc(cs, (bodies[round % 6] + more).c_str(), round % 3 == 0));
+                const std::string held = "i1." + std::to_string(round + 2);
+                csoundEventString(cs, (held + " 0 -1 0.3\ni1 0 0.004 0.15\ni2 0.001 0.003 0.2\n").c_str(), 0);
+                if (round == 4) csoundEventString(cs, "i-1.1 0 0\n", 0);
+            };
+            const auto expected = render(program, JIT_OFF);
+            EXPECT_TRUE(notSilent(expected));
+            for (int mode : {int(JIT_ON), JIT_INLINING}) {
+                SCOPED_TRACE(mode);
+                expectSame(expected, render(program, mode));
+            }
+        }
+    }
+}
+
+// The opcode that reads the argument then performs as well, or no longer does.
+TEST(JitRates, ArgumentsReadFromArrays) {
+    const std::string init = "opcode Rate,0,k\n kx xin\n ix = i(kx)\n gkSum init ix\nendop\n",
+        perf = "opcode Rate,0,k\n kx xin\n gkSum = gkSum*0.9 + kx\nendop\n",
+        caller = "instr 1\nkAll[] init 3\nkAll[1] = p4\nkAll[1] = kAll[1]*0.5 + gkSum*0.1\n"
+                 "Rate kAll[1]\nout a(kAll[1] + gkSum)\nendin\n";
+    for (bool first : {false, true}) {
+        Program program{"gkSum init 0\n" + (first ? perf : init) + caller, "", "i1.1 0 -1 0.1\ni1.9 0 0.1 0.2\n"};
+        program.bare = true;
+        program.ksmps = 16;
+        program.blocks = 80;
+        program.step = [&](CSOUND *cs, int block) {
+            if (block == 0 || block % 10 != 0) return;
+            const int round = block / 10;
+            const std::string udo = (round % 2 == 0) == first ? perf : init;
+            EXPECT_EQ(0, csoundCompileOrc(cs, (udo + (round % 4 == 3 ? caller : "")).c_str(), round % 3 == 0))
+                << messages(cs);
+            csoundEventString(cs, ("i1." + std::to_string(round + 1) + " 0 -1 0.3\ni1 0 0.002 0.15\n").c_str(), 0);
+        };
+        const auto expected = render(program, JIT_OFF);
+        EXPECT_TRUE(notSilent(expected));
+        for (int mode : {int(JIT_ON), JIT_INLINING}) expectSame(expected, render(program, mode));
+    }
+}
+
+TEST(JitRates, NotesOnlyRunTheCodeForTheirOwnOpcodes) {
+    const std::string perf = "opcode Rate,0,i\n ix xin\n gkSum = gkSum*0.5 + ix\nendop\n",
+        caller = "instr 1\nk1 init 0.5\nRate 1\nout a(k1*0.5)\nendin\n";
+    for (int mode : {int(JIT_ON), JIT_INLINING}) {
+        Engine cs = engine(mode);
+        ASSERT_EQ(0, csoundCompileOrc(cs.get(), ("gkSum init 0\nopcode Rate,0,i\n ix xin\n"
+                                                 " gkSum init ix\nendop\n" + caller).c_str(), 0));
+        ASSERT_EQ(0, csoundStart(cs.get()));
+        const auto start = [&](const char *event) {
+            csoundEventString(cs.get(), event, 0);
+            EXPECT_EQ(0, csoundPerformKsmps(cs.get()));
+            const INSDS *ip = cs->actanchor.nxtact;
+            while (ip && ip->nxtact) ip = ip->nxtact;
+            return ip;
+        };
+        const INSDS *first = start("i1.1 0 -1");
+        ASSERT_NE(nullptr, first);
+        JIT_TEMPLATE *code = jitCode(cs.get(), "1");
+        ASSERT_NE(nullptr, code);
+        EXPECT_EQ(code, jit_of_instance(first));
+        ASSERT_EQ(0, csoundCompileOrc(cs.get(), perf.c_str(), 0));
+        const INSDS *second = start("i1.2 0 -1");
+        ASSERT_NE(first, second);
+        EXPECT_EQ(code, jitCode(cs.get(), "1"));
+        EXPECT_EQ(code, jit_of_instance(first));
+        EXPECT_EQ(nullptr, jit_of_instance(second)); // it performs the call
+        ASSERT_EQ(0, csoundCompileOrc(cs.get(), caller.c_str(), 0));
+        const INSDS *third = start("i1.3 0 -1");
+        ASSERT_NE(nullptr, jitCode(cs.get(), "1"));
+        EXPECT_EQ(jitCode(cs.get(), "1"), jit_of_instance(third));
+    }
+}
+
+// The remove opcode frees the instrument, and so its code.
+TEST(JitInstr, RemovedInstruments) {
+    for (int mode : {int(JIT_ON), JIT_INLINING}) {
+        Engine cs = engine(mode);
+        ASSERT_EQ(0, csoundCompileOrc(cs.get(), "0dbfs = 1\nopcode Half,a,a\n a1 xin\n xout a1*0.5\nendop\n"
+                                      "instr 2\n remove 1\nendin\n", 0));
+        ASSERT_EQ(0, csoundStart(cs.get()));
+        const auto *state = static_cast<const JIT_STATE *>(csoundQueryGlobalVariable(cs.get(), "__jit"));
+        const auto templates = [&] {
+            int count = 0;
+            for (const JIT_TEMPLATE *at = state->all; at; at = at->next) ++count;
+            return count;
+        };
+        const int before = templates();
+        for (int i = 0; i < 4; ++i) {
+            ASSERT_EQ(0, csoundCompileOrc(cs.get(), "instr 1\n k1 init 0.5\n out Half(a(k1))\nendin\n", i % 2));
+            ASSERT_EQ(0, csoundPerformKsmps(cs.get()));
+            ASSERT_NE(nullptr, jitCode(cs.get(), "1"));
+            csoundEventString(cs.get(), "i1 0 0.002", 0);
+            ASSERT_EQ(0, csoundPerformKsmps(cs.get()));
+            EXPECT_NEAR(0.25, csoundGetSpout(cs.get())[csoundGetKsmps(cs.get()) - 1], 1e-12);
+            for (int j = 0; j < 20; ++j) csoundPerformKsmps(cs.get());
+            csoundEventString(cs.get(), "i2 0 0.002", 0);
+            for (int j = 0; j < 20; ++j) csoundPerformKsmps(cs.get());
+            EXPECT_EQ(nullptr, findTemplate(cs.get(), "1"));
+            EXPECT_EQ(before, templates());
+        }
+    }
+}
+
+#ifndef __wasm__ // no threads
+// What another thread goes by before it starts or ends a note: each that runs together with
+// others is shown for as long as that takes.
+CSOUND *shownEngine;
+JIT_FN shownCode;
+int shownRuns, shownMost;
+TEST(JitVoices, NotesAreShownAsRendered) {
+    Engine cs = engine(JIT_ON, "--realtime");
+    ASSERT_EQ(0, csoundCompileOrc(cs.get(), ("ksmps = 64\n0dbfs = 1\n" + std::string(svf) +
+                                             "instr 1\n" + voiceBody + "\nendin\n").c_str(), 0));
+    JIT_TEMPLATE *jit = jitCode(cs.get(), "1");
+    ASSERT_NE(nullptr, jit);
+    ASSERT_GT(jit->stepCount, 0);
+    ASSERT_NE(nullptr, jit->steps[0].code.fn);
+    shownEngine = cs.get();
+    shownCode = jit->steps[0].code.fn;
+    shownRuns = shownMost = 0;
+    jit->steps[0].code.fn = [](JIT_FRAME *frame) -> int32_t {
+        int shown = 0;
+        for (int i = 0; i < RENDERED_NOTE_GROUP; ++i)
+            shown += rendered_slot_get(rendered_group(shownEngine) + i) != nullptr;
+        EXPECT_TRUE(note_in_rendered_group(shownEngine, frame->ip));
+        ++shownRuns;
+        shownMost = std::max(shownMost, shown);
+        return shownCode(frame);
+    };
+    ASSERT_EQ(0, csoundStart(cs.get()));
+    csoundEventString(cs.get(), "i1.1 0 -1 10 0.2\ni1.2 0 -1 20 0.3\ni1.3 0 -1 30 0.4\n", 0);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (shownMost < 3 && std::chrono::steady_clock::now() < end) {
+        ASSERT_EQ(0, csoundPerformKsmps(cs.get()));
+        for (int i = 0; i < RENDERED_NOTE_GROUP; ++i)
+            EXPECT_EQ(nullptr, rendered_slot_get(rendered_group(cs.get()) + i));
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    EXPECT_GT(shownRuns, 0);
+    EXPECT_EQ(3, shownMost);
+    // One that is not ready ends the group.
+    INSDS *first = cs->actanchor.nxtact, *second = first ? first->nxtact : nullptr;
+    ASSERT_NE(nullptr, second);
+    INSDS *voices[JIT_MAX_VOICES];
+    second->init_done = 0;
+    EXPECT_EQ(1, jit_voices_find(cs.get(), first, voices));
+    EXPECT_FALSE(note_in_rendered_group(cs.get(), second));
+    second->init_done = 1;
+    EXPECT_EQ(3, jit_voices_find(cs.get(), first, voices));
+    note_group_render_end(cs.get(), 3);
+    EXPECT_FALSE(note_in_rendered_group(cs.get(), first));
 }
 #endif
 

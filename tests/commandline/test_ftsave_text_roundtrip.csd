@@ -1,5 +1,6 @@
 <CsTest>
 description = "text table save and load preserve values and oscillator interpolation"
+macos_smoke = true
 
 [expect]
 exit = 0

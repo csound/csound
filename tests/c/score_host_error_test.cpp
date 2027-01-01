@@ -1,11 +1,15 @@
 #include "csoundCore.h"
+#include "opcode.h"
 #include "gtest/gtest.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <string>
@@ -1034,11 +1038,19 @@ TEST(HostScoreErrors, PushBackOverflowKeepsNothing)
                 csoundPopFirstMessage(host.csound);
         }
     };
-    refuse(20);
-    const size_t before = HEAP_IN_USE();
-    refuse(200);
-    const long long kept = (long long) HEAP_IN_USE() - (long long) before;
-    EXPECT_LT(kept, 1000) << "bytes kept by 200 refusals";
+    /* A leak grows with every round. The heap's own books can change once: glibc
+       counts the freed blocks it caches as in use, and counting moves some. */
+    refuse(1000);
+    long long least = LLONG_MAX;
+    std::string rounds;
+    for (int i = 0; i < 5; i++) {
+        const size_t before = HEAP_IN_USE();
+        refuse(200);
+        const long long kept = (long long) HEAP_IN_USE() - (long long) before;
+        least = std::min(least, kept);
+        rounds += " " + std::to_string(kept);
+    }
+    EXPECT_LT(least, 1000) << "bytes kept by 200 refusals, in turn:" << rounds;
     EXPECT_EQ(0, host.played());
 #endif
 }
@@ -2119,5 +2131,814 @@ TEST(HostLineEvents, AnAllocationThatFailsAsTheStartOpensLineInputFailsIt)
     EXPECT_EQ(0, host.csound->oparms->Linein);
     ASSERT_EQ(CSOUND_SUCCESS, csoundSpinTryLock(&host.csound->line_event_spinlock));
     csoundSpinUnLock(&host.csound->line_event_spinlock);
+}
+
+/* A message callback that sends one line back when an allocation fails: the
+   reentry that deadlocked while line_event_spinlock was held. */
+struct ReentryState {
+    std::mutex mutex;
+    std::string said;
+    std::atomic<bool> reentered{false};
+
+    std::string text()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return said;
+    }
+};
+
+void reenterOnAllocationFailure(CSOUND *csound, int32_t, const char *format,
+                                va_list args)
+{
+    char text[256];
+    vsnprintf(text, sizeof text, format, args);
+    auto *state = static_cast<ReentryState *>(csoundGetHostData(csound));
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->said += text;
+    }
+    if (strstr(text, "memory allocate failure") != nullptr &&
+        !state->reentered.exchange(true)) {
+        csound->InputMessage(csound, "i 1 0 0\n");
+    }
+}
+
+class DeadlockWatchdog {
+public:
+    DeadlockWatchdog() : watcher([this] {
+        const auto from = std::chrono::steady_clock::now();
+        while (!done.load()) {
+            if (std::chrono::steady_clock::now() - from >
+                std::chrono::seconds(10)) {
+                std::fputs("score_host_error_test: the case hung\n", stderr);
+                std::_Exit(1);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }) {}
+    ~DeadlockWatchdog()
+    {
+        done = true;
+        watcher.join();
+    }
+
+private:
+    std::atomic<bool> done{false};
+    std::thread watcher;
+};
+
+void *(*reallocThatWorks)(CSOUND *, void *, size_t);
+void *failingReallocPtr = nullptr;
+std::atomic<size_t> failingReallocSize{0};
+
+void *failReallocOnce(CSOUND *csound, void *ptr, size_t size)
+{
+    if (ptr == failingReallocPtr && size == failingReallocSize.load()) {
+        failingReallocPtr = nullptr;
+        failingReallocSize = 0;
+        csound->ErrorMsg(csound, Str("Realloc failed: "));
+        csound->ErrorMsg(csound, Str("memory allocate failure for %zu \n"),
+                         size);
+        csound->LongJmp(csound, CSOUND_MEMORY);
+    }
+    return reallocThatWorks(csound, ptr, size);
+}
+
+TEST(HostLineEvents, AHostAllocationFailureLetsACallbackSendALine)
+{
+    DeadlockWatchdog watchdog;
+    ReentryState state;
+    Host host;
+    ASSERT_NO_FATAL_FAILURE(host.start());
+    csoundSetHostData(host.csound, &state);
+    csoundSetMessageCallback(host.csound, reenterOnAllocationFailure);
+    callocThatWorks = host.csound->Calloc;
+    host.csound->Calloc = failOnce;
+    failingSize = sizeof(cs_float) * (PMAX + 1);
+    host.csound->InputMessage(host.csound, "i 1 0 0\n");
+    host.csound->Calloc = callocThatWorks;
+    EXPECT_EQ(0u, failingSize.load()) << "the allocation was not made";
+    EXPECT_TRUE(state.reentered.load()) << state.text();
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSpinTryLock(&host.csound->line_event_spinlock))
+        << state.text();
+    csoundSpinUnLock(&host.csound->line_event_spinlock);
+    host.perform(1);
+    EXPECT_EQ(1, host.played()) << state.text();
+    csoundSetMessageCallback(host.csound, nullptr);
+    csoundSetHostData(host.csound, nullptr);
+}
+
+TEST(HostLineEvents, ALongLineAllocationFailureLetsACallbackSendALine)
+{
+    DeadlockWatchdog watchdog;
+    ReentryState state;
+    const TempFile file("csound-failing-growth-", ".sco");
+    std::ofstream(file.name, std::ios::binary)
+        << ";" << std::string(40000, 'x') << "\n"
+        << "i 1 0 0\n";
+    Host host;
+    csoundSetOption(host.csound, ("-L\"" + file.name + "\"").c_str());
+    ASSERT_NO_FATAL_FAILURE(host.start());
+    csoundSetHostData(host.csound, &state);
+    csoundSetMessageCallback(host.csound, reenterOnAllocationFailure);
+    reallocThatWorks = host.csound->ReAlloc;
+    host.csound->ReAlloc = failReallocOnce;
+    failingReallocPtr = host.csound->lineventStatics.Linebuf;
+    failingReallocSize = host.csound->lineventStatics.linebufsiz * 2;
+    host.perform(8);
+    host.csound->ReAlloc = reallocThatWorks;
+    EXPECT_EQ(nullptr, failingReallocPtr) << "the growth was not attempted";
+    EXPECT_TRUE(state.reentered.load()) << state.text();
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSpinTryLock(&host.csound->line_event_spinlock))
+        << state.text();
+    csoundSpinUnLock(&host.csound->line_event_spinlock);
+    EXPECT_EQ(2, host.played()) << state.text();
+    csoundSetMessageCallback(host.csound, nullptr);
+    csoundSetHostData(host.csound, nullptr);
+}
+
+TEST(HostLineEvents, AWorkBufferFailureLetsACallbackSendALine)
+{
+    DeadlockWatchdog watchdog;
+    ReentryState state;
+    const std::string note = "i 1 0 0\n";
+    const std::string padded = "i 1 0 0" + std::string(1220, ' ') + "\n";
+    const TempFile file("csound-failing-work-", ".sco");
+    std::ofstream(file.name, std::ios::binary) << padded << note;
+    Host host;
+    csoundSetOption(host.csound, ("-L\"" + file.name + "\"").c_str());
+    ASSERT_NO_FATAL_FAILURE(host.start());
+    csoundSetHostData(host.csound, &state);
+    csoundSetMessageCallback(host.csound, reenterOnAllocationFailure);
+    callocThatWorks = host.csound->Calloc;
+    host.csound->Calloc = failOnce;
+    reallocThatWorks = host.csound->ReAlloc;
+    host.csound->ReAlloc = failReallocOnce;
+    failingSize = padded.size() + note.size() + 1;
+    failingReallocSize = padded.size() + note.size() + 1;
+    failingReallocPtr = host.csound->line_event_work;
+    bool sawMemoryError = false;
+    for (int i = 0; i < 8; i++) {
+      const int result = csoundPerformKsmps(host.csound);
+      if (result == CSOUND_MEMORY)
+        sawMemoryError = true;
+      else
+        ASSERT_EQ(0, result) << state.text();
+    }
+    host.csound->Calloc = callocThatWorks;
+    host.csound->ReAlloc = reallocThatWorks;
+    EXPECT_TRUE(sawMemoryError) << "the allocation error was not propagated";
+    EXPECT_TRUE((failingSize.load() == 0) != (failingReallocSize.load() == 0))
+        << "the allocation was not made";
+    EXPECT_TRUE(state.reentered.load()) << state.text();
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSpinTryLock(&host.csound->line_event_spinlock))
+        << state.text();
+    csoundSpinUnLock(&host.csound->line_event_spinlock);
+    EXPECT_EQ(3, host.played()) << state.text();
+    csoundSetMessageCallback(host.csound, nullptr);
+    csoundSetHostData(host.csound, nullptr);
+}
+
+/* A score read's own message callback sends a line whose allocation fails:
+   the resulting long jump unwinds through score_read_unwind, skipping the
+   line-event landing and its API scope, so the enclosing call/init state must
+   be restored and the deferred allocation diagnostic delivered there. */
+void reenterOnScoreReadMessage(CSOUND *csound, int32_t, const char *format,
+                               va_list args)
+{
+    char text[256];
+    vsnprintf(text, sizeof text, format, args);
+    auto *state = static_cast<ReentryState *>(csoundGetHostData(csound));
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->said += text;
+    }
+    if (!state->reentered.exchange(true)) {
+        failingSize = sizeof(cs_float) * (PMAX + 1);
+        csound->InputMessage(csound, "i 1 0 0\n");
+    }
+}
+
+TEST(HostLineEvents, ScoreReaderUnwindRestoresMessageDeferral)
+{
+    DeadlockWatchdog watchdog;
+    ReentryState state;
+    Host host;
+    ASSERT_NO_FATAL_FAILURE(host.start());
+    callocThatWorks = host.csound->Calloc;
+    host.csound->Calloc = failOnce;
+    csoundSetHostData(host.csound, &state);
+    csoundSetMessageCallback(host.csound, reenterOnScoreReadMessage);
+    API_CALL *const outerCall = api_call_current();
+    INIT_LANDING *const outerLanding = init_landing_current();
+    const int32_t outerDepth = message_defer_depth();
+    csoundEventString(host.csound, "nonsense\n", 0);
+    host.csound->Calloc = callocThatWorks;
+    EXPECT_EQ(outerCall, api_call_current()) << "the API call was not restored";
+    EXPECT_EQ(outerLanding, init_landing_current())
+        << "the init landing was not restored";
+    EXPECT_EQ(outerDepth, message_defer_depth())
+        << "the deferral depth was not restored";
+    EXPECT_EQ(0u, failingSize.load()) << "the allocation was not made";
+    EXPECT_TRUE(state.reentered.load()) << state.text();
+    const std::string before = state.text();
+    EXPECT_NE(std::string::npos, before.find("memory allocate failure"))
+        << before;
+    EXPECT_NE(std::string::npos, before.find("score refused")) << before;
+    csoundMessage(host.csound, "after unwinding\n");
+    EXPECT_NE(std::string::npos, state.text().find("after unwinding"))
+        << before;
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSpinTryLock(&host.csound->line_event_spinlock))
+        << state.text();
+    csoundSpinUnLock(&host.csound->line_event_spinlock);
+    csoundSetMessageCallback(host.csound, nullptr);
+    csoundSetHostData(host.csound, nullptr);
+}
+
+struct CrossInstanceState {
+    std::string messages;
+    bool triggerInput = false;
+};
+
+CrossInstanceState *crossAState = nullptr;
+CSOUND *crossAInstance = nullptr;
+CSOUND *crossOther = nullptr;
+void *(*crossCallocOriginal)(CSOUND *, size_t) = nullptr;
+std::atomic<bool> crossInject{false};
+bool crossNestInput = false;
+bool crossEmitOtherMarker = false;
+
+void collectCrossMessage(CSOUND *csound, int32_t, const char *format,
+                         va_list args)
+{
+    char text[1024];
+    vsnprintf(text, sizeof text, format, args);
+    auto *state = static_cast<CrossInstanceState *>(csoundGetHostData(csound));
+    if (state != nullptr)
+      state->messages += text;
+    if (csound == crossAInstance && state != nullptr && state->triggerInput) {
+      state->triggerInput = false;
+      csound->InputMessage(csound, "i 1 0 0\n");
+    }
+}
+
+void *crossFailCallocOnce(CSOUND *csound, size_t size)
+{
+    if (crossInject.load() && size == sizeof(cs_float) * (PMAX + 1)) {
+      crossInject = false;
+      if (crossNestInput)
+        crossOther->InputMessage(crossOther, "i 1 0 0\n");
+      if (crossEmitOtherMarker)
+        crossOther->ErrorMsg(crossOther, "B marker from nested allocation\n");
+      csound->ErrorMsg(csound, "A memory allocate failure\n");
+      csound->LongJmp(csound, CSOUND_MEMORY);
+    }
+    return crossCallocOriginal(csound, size);
+}
+
+TEST(HostLineEvents, ADeferredMessageKeepsItsOriginatingInstance)
+{
+    DeadlockWatchdog watchdog;
+    CrossInstanceState aState, bState;
+    Host a, b;
+    ASSERT_NO_FATAL_FAILURE(a.start());
+    ASSERT_NO_FATAL_FAILURE(b.start());
+    csoundSetHostData(a.csound, &aState);
+    csoundSetHostData(b.csound, &bState);
+    csoundSetMessageCallback(a.csound, collectCrossMessage);
+    csoundSetMessageCallback(b.csound, collectCrossMessage);
+    crossAState = &aState;
+    crossAInstance = a.csound;
+    crossOther = b.csound;
+    crossCallocOriginal = a.csound->Calloc;
+    a.csound->Calloc = crossFailCallocOnce;
+    crossInject = true;
+    crossNestInput = false;
+    crossEmitOtherMarker = true;
+    a.csound->InputMessage(a.csound, "i 1 0 0\n");
+    a.csound->Calloc = crossCallocOriginal;
+    EXPECT_FALSE(crossInject.load()) << "the allocation was not made";
+    EXPECT_EQ(std::string::npos, aState.messages.find("B marker"))
+        << aState.messages;
+    EXPECT_NE(std::string::npos, bState.messages.find("B marker"))
+        << "A: " << aState.messages << " B: " << bState.messages;
+    EXPECT_NE(std::string::npos, aState.messages.find("A memory allocate failure"))
+        << aState.messages;
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSpinTryLock(&a.csound->line_event_spinlock))
+        << aState.messages;
+    csoundSpinUnLock(&a.csound->line_event_spinlock);
+    csoundSetMessageCallback(a.csound, nullptr);
+    csoundSetMessageCallback(b.csound, nullptr);
+    csoundSetHostData(a.csound, nullptr);
+    csoundSetHostData(b.csound, nullptr);
+    crossAState = nullptr;
+    crossAInstance = nullptr;
+    crossOther = nullptr;
+}
+
+TEST(HostLineEvents, ANestedLineEventCallKeepsTheOuterLockOwner)
+{
+    DeadlockWatchdog watchdog;
+    CrossInstanceState aState, bState;
+    aState.triggerInput = true;
+    Host a, b;
+    ASSERT_NO_FATAL_FAILURE(a.start());
+    ASSERT_NO_FATAL_FAILURE(b.start());
+    csoundSetHostData(a.csound, &aState);
+    csoundSetHostData(b.csound, &bState);
+    csoundSetMessageCallback(a.csound, collectCrossMessage);
+    csoundSetMessageCallback(b.csound, collectCrossMessage);
+    crossAState = &aState;
+    crossAInstance = a.csound;
+    crossOther = b.csound;
+    crossCallocOriginal = a.csound->Calloc;
+    a.csound->Calloc = crossFailCallocOnce;
+    crossInject = true;
+    crossNestInput = true;
+    crossEmitOtherMarker = false;
+    csoundEventString(a.csound, "nonsense\n", 0);
+    a.csound->Calloc = crossCallocOriginal;
+    EXPECT_FALSE(crossInject.load()) << "the allocation was not made";
+    EXPECT_NE(std::string::npos, aState.messages.find("A memory allocate failure"))
+        << aState.messages;
+    EXPECT_NE(std::string::npos, aState.messages.find("score refused"))
+        << aState.messages;
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSpinTryLock(&a.csound->line_event_spinlock))
+        << "A's line-event lock was left held";
+    csoundSpinUnLock(&a.csound->line_event_spinlock);
+    csoundSetMessageCallback(a.csound, nullptr);
+    csoundSetMessageCallback(b.csound, nullptr);
+    csoundSetHostData(a.csound, nullptr);
+    csoundSetHostData(b.csound, nullptr);
+    crossAState = nullptr;
+    crossAInstance = nullptr;
+    crossOther = nullptr;
+}
+
+/* What a score error's message callback calls, and what that gave. */
+struct ScoreErrorCall {
+    int32_t (*call)(CSOUND *);
+    int32_t result = -99;           /* stays, if a jump skips the call's end */
+    bool made = false;
+    std::string said;
+};
+
+void callOnScoreError(CSOUND *csound, int32_t, const char *format, va_list args)
+{
+    char text[256];
+    vsnprintf(text, sizeof text, format, args);
+    auto *state = static_cast<ScoreErrorCall *>(csoundGetHostData(csound));
+    state->said += text;
+    if (!state->made) {
+        state->made = true;
+        state->result = state->call(csound);
+    }
+}
+
+int32_t compileUnfinishedIfdef(CSOUND *csound)
+{
+    return csoundCompileOrc(csound, "#ifdef X\n", 0);
+}
+
+int32_t parseUnfinishedIfdef(CSOUND *csound)
+{
+    return csoundParseOrc(csound, "#ifdef X\n") != nullptr;
+}
+
+/* Makes the call from a score error, and then has another thread compile. */
+void failInsideScoreError(CSOUND *csound, ScoreErrorCall &state)
+{
+    API_CALL *const outerCall = api_call_current();
+    INIT_LANDING *const outerLanding = init_landing_current();
+    csoundSetHostData(csound, &state);
+    csoundSetMessageCallback(csound, callOnScoreError);
+    csoundEventString(csound, "nonsense\n", 0);
+    EXPECT_TRUE(state.made);
+    /* a call that ends itself leaves the score reader to say what it found */
+    EXPECT_NE(std::string::npos,
+              state.said.find(state.result == -99 ? "score refused"
+                                                  : "onsense not found"))
+        << state.said;
+    EXPECT_EQ(outerCall, api_call_current());
+    EXPECT_EQ(outerLanding, init_landing_current());
+    EXPECT_FALSE(api_call_running(csound));
+    EXPECT_EQ(0, message_defer_depth());
+    EXPECT_EQ(0, csound->openCompiles) << state.said;
+    int32_t later = -99;
+    std::thread other([&] {
+        later = csoundCompileOrc(csound, "instr 9\nendin\n", 0);
+    });
+    other.join();
+    EXPECT_EQ(CSOUND_SUCCESS, later) << state.said;
+    csoundSetMessageCallback(csound, nullptr);
+    csoundSetHostData(csound, nullptr);
+}
+
+/* Not Host: its orchestra is a first compile. */
+class FreshInstance {
+public:
+    FreshInstance() : csound(csoundCreate(nullptr, nullptr))
+    {
+        csoundSetOption(csound, "-n");
+        csoundSetOption(csound, "-d");
+    }
+    ~FreshInstance() { csoundDestroy(csound); }
+    CSOUND *csound;
+};
+
+TEST(HostLineEvents, AFailedFirstCompileInAScoreErrorEndsItself)
+{
+    DeadlockWatchdog watchdog;
+    FreshInstance fresh;
+    ScoreErrorCall state{compileUnfinishedIfdef};
+    failInsideScoreError(fresh.csound, state);
+    EXPECT_NE(-99, state.result) << "the compile did not return";
+    EXPECT_NE(CSOUND_SUCCESS, state.result);
+}
+
+TEST(HostLineEvents, AFailedLiveCompileInAScoreErrorEndsItself)
+{
+    DeadlockWatchdog watchdog;
+    Host host;
+    ASSERT_NO_FATAL_FAILURE(host.start());
+    ScoreErrorCall state{compileUnfinishedIfdef};
+    failInsideScoreError(host.csound, state);
+    EXPECT_NE(-99, state.result) << "the compile did not return";
+    EXPECT_NE(CSOUND_SUCCESS, state.result);
+    host.perform();
+}
+
+/* A parse passes its jump on, once it has cleaned up: the score reader takes
+   it, and gives back the lock of the first compile. */
+TEST(HostLineEvents, AFailedFirstParseInAScoreErrorLeavesNoLock)
+{
+    DeadlockWatchdog watchdog;
+    FreshInstance fresh;
+    ScoreErrorCall state{parseUnfinishedIfdef};
+    failInsideScoreError(fresh.csound, state);
+    EXPECT_EQ(-99, state.result);
+}
+
+/* One option stops through csoundLongJmp(), the other through csoundDie(). */
+TEST(HostLineEvents, ARefusedOptionInAScoreErrorGivesItsError)
+{
+    int32_t (*const options[])(CSOUND *) = {
+        [](CSOUND *csound) { return csoundSetOption(csound, "-b"); },
+        [](CSOUND *csound) { return csoundSetOption(csound, "-istdout"); }};
+    for (auto option : options) {
+        DeadlockWatchdog watchdog;
+        FreshInstance fresh;
+        ScoreErrorCall state{option};
+        failInsideScoreError(fresh.csound, state);
+        EXPECT_EQ(1, state.result) << state.said;
+    }
+}
+
+/* Callbacks that go from one instance into another and back. */
+struct CrossErrorState {
+    CSOUND *first, *second;
+    int32_t (*enter)(CSOUND *second);
+    void (*comeBack)(CSOUND *first);
+    bool compiles = true;    /* the first one, before it enters the second */
+    int32_t compiled = -99, entered = -99;
+    int step = 0;
+};
+CrossErrorState *crossError;
+
+void crossOnError(CSOUND *csound, int32_t, const char *format, va_list args)
+{
+    char text[1024];
+    vsnprintf(text, sizeof text, format, args);
+    CrossErrorState &state = *crossError;
+    if (csound == state.first && state.step == 0 && !state.compiles) {
+        state.step = 2;
+        state.entered = state.enter(state.second);
+    }
+    else if (csound == state.first && state.step == 0) {
+        state.step = 1;
+        state.compiled = compileUnfinishedIfdef(csound);
+    }
+    else if (csound == state.first && state.step == 1 &&
+             strstr(text, "Unmatched") != nullptr) {
+        state.step = 2;
+        state.entered = state.enter(state.second);
+    }
+    else if (csound == state.second && state.step == 2) {
+        state.step = 3;
+        state.comeBack(state.first);
+    }
+}
+
+void failAcrossInstances(CSOUND *first, CSOUND *second, CrossErrorState &state)
+{
+    API_CALL *const outerCall = api_call_current();
+    crossError = &state;
+    for (CSOUND *csound : {first, second})
+        csoundSetMessageCallback(csound, crossOnError);
+    csoundEventString(first, "nonsense\n", 0);
+    EXPECT_EQ(3, state.step);
+    EXPECT_EQ(state.compiles, state.compiled != -99)
+        << "the first one's compile did not return";
+    EXPECT_NE(-99, state.entered) << "the second one's call did not return";
+    EXPECT_EQ(outerCall, api_call_current());
+    EXPECT_EQ(nullptr, init_landing_current());
+    EXPECT_EQ(nullptr, exitjmp_owner_current());
+    EXPECT_FALSE(score_read_runs());
+    EXPECT_EQ(0, message_defer_depth());
+    for (CSOUND *csound : {first, second}) {
+        csoundSetMessageCallback(csound, nullptr);
+        EXPECT_EQ(0, csound->openCompiles);
+        /* the mutex is recursive: only another thread finds it held */
+        int32_t later = -99;
+        std::thread other([&] {
+            later = csoundCompileOrc(csound, "instr 9\nendin\n", 0);
+        });
+        other.join();
+        EXPECT_EQ(CSOUND_SUCCESS, later);
+    }
+    crossError = nullptr;
+}
+
+/* The error of the first instance's parse, made in a callback of a call of the
+   second, ends that call, and does not pass it on the way to the first one's
+   own calls around it. */
+TEST(HostLineEvents, AnErrorDoesNotPassAnotherInstancesCall)
+{
+    const struct {
+        const char *name;
+        int32_t (*enter)(CSOUND *);
+        bool fails;
+    } calls[] = {
+        {"compile", compileUnfinishedIfdef, true},
+        {"score", [](CSOUND *csound) {
+             csoundEventString(csound, "nonsense\n", 0);
+             return 0;
+         }, false},
+        {"start", [](CSOUND *csound) { return csoundStart(csound); }, true},
+        {"option", [](CSOUND *csound) {
+             return csoundSetOption(csound, "-b");
+         }, true}};
+    for (const auto &call : calls) {
+        SCOPED_TRACE(call.name);
+        DeadlockWatchdog watchdog; /* one each: a sanitizer's build is slow */
+        FreshInstance first, second;
+        CrossErrorState state{first.csound, second.csound, call.enter,
+                              [](CSOUND *csound) { parseUnfinishedIfdef(csound); }};
+        failAcrossInstances(first.csound, second.csound, state);
+        EXPECT_EQ(call.fails, state.entered != 0) << state.entered;
+    }
+}
+
+/* A line event passes its jump on to a score read around it, but not past
+   another instance's call: then its own landing takes it. */
+TEST(HostLineEvents, AFailedLineDoesNotPassAnotherInstancesCall)
+{
+    DeadlockWatchdog watchdog;
+    Host first;
+    FreshInstance second;
+    ASSERT_NO_FATAL_FAILURE(first.start());
+    callocThatWorks = first.csound->Calloc;
+    first.csound->Calloc = failOnce;
+    CrossErrorState state{first.csound, second.csound, compileUnfinishedIfdef,
+                          [](CSOUND *csound) {
+                              failingSize = sizeof(cs_float) * (PMAX + 1);
+                              csound->InputMessage(csound, "i 1 0 0\n");
+                          },
+                          false};
+    failAcrossInstances(first.csound, second.csound, state);
+    first.csound->Calloc = callocThatWorks;
+    EXPECT_EQ(0u, failingSize.load()) << "the allocation was not made";
+    EXPECT_NE(0, state.entered);
+    ASSERT_EQ(CSOUND_SUCCESS,
+              csoundSpinTryLock(&first.csound->line_event_spinlock));
+    csoundSpinUnLock(&first.csound->line_event_spinlock);
+}
+
+/* A callback made while the first instance holds its registry mutex enters
+   the second one, whose callback parses for the first. */
+struct HeldLockState {
+    CSOUND *first, *second;
+    int32_t (*enter)(CSOUND *second);
+    int step = 0;
+    bool kept = false;     /* the lock, when the callback has returned */
+};
+HeldLockState *heldLock;
+
+void enterUnderLock(CSOUND *csound, int32_t, const char *format, va_list args)
+{
+    char text[1024];
+    vsnprintf(text, sizeof text, format, args);
+    HeldLockState &state = *heldLock;
+    if (csound == state.first && state.step == 0 &&
+        strstr(text, "conflicting redefinition") != nullptr) {
+        state.step = 1;
+        const TABLES_HOLD *const held = compile_tables_current();
+        EXPECT_NE(nullptr, held) << "the message is no longer said under it";
+        state.enter(state.second);
+        state.kept = compile_tables_current() == held;
+    }
+    else if (csound == state.second && state.step == 1) {
+        state.step = 2;
+        parseUnfinishedIfdef(state.first);
+    }
+}
+
+TEST(HostLineEvents, AnErrorInAnotherInstancesCallKeepsTheLocksAroundIt)
+{
+    int32_t (*const calls[])(CSOUND *) = {
+        [](CSOUND *csound) {
+            csoundEventString(csound, "nonsense\n", 0);
+            return 0;
+        },
+        compileUnfinishedIfdef};
+    for (auto enter : calls) {
+        DeadlockWatchdog watchdog;
+        FreshInstance first, second;
+        ASSERT_EQ(CSOUND_SUCCESS,
+                  csoundCompileOrc(first.csound, "struct Held a:i\n", 0));
+        HeldLockState state{first.csound, second.csound, enter};
+        heldLock = &state;
+        for (CSOUND *csound : {first.csound, second.csound})
+            csoundSetMessageCallback(csound, enterUnderLock);
+        EXPECT_NE(CSOUND_SUCCESS,
+                  csoundCompileOrc(first.csound, "struct Held a:i, b:i\n", 0));
+        for (CSOUND *csound : {first.csound, second.csound})
+            csoundSetMessageCallback(csound, nullptr);
+        EXPECT_EQ(2, state.step);
+        EXPECT_TRUE(state.kept) << "the lock was given back too early";
+        EXPECT_EQ(nullptr, compile_tables_current());
+        int32_t later = -99;
+        std::thread other([&] {
+            later = csoundCompileOrc(first.csound, "instr 9\nendin\n", 0);
+        });
+        other.join();
+        EXPECT_EQ(CSOUND_SUCCESS, later);
+        heldLock = nullptr;
+    }
+}
+
+/* Fails the first allocation made under the lock of the live tables. */
+bool failUnderTablesLock = false;
+int compiledFromFailure = -99;
+
+void *failUnderTables(CSOUND *csound, size_t size)
+{
+    if (failUnderTablesLock) {
+        if (csoundSpinTryLock(&csound->spinlock1) != CSOUND_SUCCESS) {
+            failUnderTablesLock = false;
+            csound->ErrorMsg(csound, "memory allocate failure for %zu (a test's)\n",
+                             size);
+            csound->LongJmp(csound, CSOUND_MEMORY);
+        }
+        csoundSpinUnLock(&csound->spinlock1);
+    }
+    return callocThatWorks(csound, size);
+}
+
+void compileOnFailure(CSOUND *csound, int32_t, const char *format, va_list args)
+{
+    char text[1024];
+    vsnprintf(text, sizeof text, format, args);
+    if (strstr(text, "memory allocate failure") != nullptr &&
+        compiledFromFailure == -99) {
+        compiledFromFailure = -98;
+        compiledFromFailure = csoundCompileOrc(
+            csound, "gkNested init 1\ninstr 7\nkValue = gkNested\nendin\n", 0);
+    }
+}
+
+TEST(HostLineEvents, AnAllocationFailureUnderTheTablesLockLetsACallbackCompile)
+{
+    DeadlockWatchdog watchdog;
+    Host host;
+    ASSERT_NO_FATAL_FAILURE(host.start());
+    csoundSetMessageCallback(host.csound, compileOnFailure);
+    callocThatWorks = host.csound->Calloc;
+    host.csound->Calloc = failUnderTables;
+    compiledFromFailure = -99;
+    failUnderTablesLock = true;
+    EXPECT_NE(CSOUND_SUCCESS,
+              csoundCompileOrc(host.csound, "opcode Fresh, 0, i\ni1 xin\nendop\n",
+                               0));
+    EXPECT_FALSE(failUnderTablesLock) << "the allocation was not made";
+    failUnderTablesLock = false;
+    host.csound->Calloc = callocThatWorks;
+    EXPECT_EQ(CSOUND_SUCCESS, compiledFromFailure);
+    csoundSetMessageCallback(host.csound, nullptr);
+    EXPECT_EQ(CSOUND_SUCCESS,
+              csoundCompileOrc(host.csound, "instr 8\nendin\n", 0));
+    host.perform(1);
+}
+
+/* What was said under the lock is sent once the jump has given back all that it
+   gives back, the registry mutex too: the callback waits for another thread
+   that compiles, and then fails a compile of its own. */
+int failedFromFailure = -99;
+
+void *failWithBothLocks(CSOUND *csound, size_t size)
+{
+    static TABLES_HOLD hold;
+    /* only where the call or the score read can take the jump */
+    if (api_call_current() == nullptr && !score_read_runs())
+        return callocThatWorks(csound, size);
+    csound->Calloc = callocThatWorks;
+    compile_tables_lock(csound, &hold);
+    live_tables_lock(csound);
+    csound->ErrorMsg(csound, "memory allocate failure for %zu (a test's)\n", size);
+    csound->LongJmp(csound, CSOUND_MEMORY);
+    return nullptr;
+}
+
+void waitForACompileOnFailure(CSOUND *csound, int32_t, const char *format,
+                              va_list args)
+{
+    char text[1024];
+    vsnprintf(text, sizeof text, format, args);
+    if (strstr(text, "memory allocate failure") != nullptr &&
+        compiledFromFailure == -99) {
+        EXPECT_EQ(nullptr, compile_tables_current());
+        compiledFromFailure = -98;
+        std::thread other([csound] {
+            compiledFromFailure =
+                csoundCompileOrc(csound, "instr 7\nendin\n", 0);
+        });
+        other.join();
+        failedFromFailure = csoundCompileOrc(csound, "#ifdef X\n", 0);
+    }
+}
+
+/* A merge is what has a landing for a pass in these compiles. */
+void *failInMerge(CSOUND *csound, size_t size)
+{
+    return init_landing_of(csound) != nullptr ? failUnderTables(csound, size)
+                                              : callocThatWorks(csound, size);
+}
+
+/* The engine's table of constants has to grow for these. */
+void mergeManyConstants(CSOUND *csound)
+{
+    std::string text = "instr 6\n";
+    for (int i = 0; i < 5000; i++)
+        text += "i1 = " + std::to_string(i) + ".375\n";
+    failUnderTablesLock = true;
+    EXPECT_NE(CSOUND_SUCCESS,
+              csoundCompileOrc(csound, (text + "endin\n").c_str(), 0));
+    EXPECT_FALSE(failUnderTablesLock) << "the allocation was not made";
+    failUnderTablesLock = false;
+}
+
+TEST(HostLineEvents, AnAllocationFailureIsSaidAfterItsJumpGaveBackTheLocks)
+{
+    const struct {
+        const char *name;
+        void *(*hook)(CSOUND *, size_t);
+        void (*call)(CSOUND *);
+        bool realtime;
+    } cases[] = {
+        {"compile", failWithBothLocks,
+         [](CSOUND *csound) {
+             EXPECT_NE(CSOUND_SUCCESS,
+                       csoundCompileOrc(csound, "instr 6\nendin\n", 0));
+         }},
+        {"score read", failWithBothLocks,
+         [](CSOUND *csound) { csoundEventString(csound, "i 1 0 0\n", 0); }},
+        /* the registration of an opcode takes its jumps itself */
+        {"new opcode", failUnderTables,
+         [](CSOUND *csound) {
+             const auto mallocThatWorks = csound->Malloc;
+             csound->Malloc = failUnderTables; /* callocThatWorks does for it */
+             failUnderTablesLock = true;
+             EXPECT_NE(CSOUND_SUCCESS,
+                       csoundAppendOpcode(csound, "fresh", sizeof(OPDS), 0, "",
+                                          "i", nullptr, nullptr, nullptr));
+             csound->Malloc = mallocThatWorks;
+             EXPECT_FALSE(failUnderTablesLock) << "the allocation was not made";
+             failUnderTablesLock = false;
+         }},
+        {"merge", failInMerge, mergeManyConstants},
+        {"realtime merge", failInMerge, mergeManyConstants, true}};
+    for (const auto &test : cases) {
+        SCOPED_TRACE(test.name);
+        DeadlockWatchdog watchdog;
+        Host host;
+        if (test.realtime)
+            csoundSetOption(host.csound, "--realtime");
+        ASSERT_NO_FATAL_FAILURE(host.start());
+        CSOUND *csound = host.csound;
+        csoundSetMessageCallback(csound, waitForACompileOnFailure);
+        compiledFromFailure = failedFromFailure = -99;
+        callocThatWorks = csound->Calloc;
+        csound->Calloc = test.hook;
+        test.call(csound);
+        csound->Calloc = callocThatWorks;
+        csoundSetMessageCallback(csound, nullptr);
+        EXPECT_EQ(CSOUND_SUCCESS, compiledFromFailure);
+        EXPECT_NE(CSOUND_SUCCESS, failedFromFailure);
+        EXPECT_NE(-99, failedFromFailure);
+        EXPECT_EQ(nullptr, compile_tables_current());
+        EXPECT_EQ(0, message_defer_depth());
+        EXPECT_EQ(CSOUND_SUCCESS,
+                  csoundCompileOrc(csound, "instr 8\nendin\n", 0));
+    }
 }
 } // namespace

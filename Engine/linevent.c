@@ -55,15 +55,6 @@ static void sense_line(CSOUND *csound, void *userData);
 /* A reader is linked once it is complete: sensevents walks the list on the
    performance thread with no lock, and a host's first line links one from
    the host's thread. */
-#if defined(MSVC)
-#define PUBLISH(link, node) \
-  _InterlockedExchangePointer((void *volatile *) &(link), (node))
-#elif defined(HAVE_ATOMIC_BUILTIN)
-#define PUBLISH(link, node) __atomic_store_n(&(link), (node), __ATOMIC_RELEASE)
-#else
-#define PUBLISH(link, node) ((link) = (node))
-#endif
-
 static int32_t set_sense_event_callback(CSOUND *csound, void (*func)(CSOUND *, void *),
                  void *userData)
 {
@@ -81,7 +72,7 @@ static int32_t set_sense_event_callback(CSOUND *csound, void (*func)(CSOUND *, v
       last = last->nxt;
     PUBLISH(last->nxt, fp);
   }
-  csound->oparms->RTevents = 1;
+  PERF_ATOMIC_SET(csound->oparms->RTevents, 1);
   return 0;
 }
 
@@ -264,7 +255,7 @@ static int32_t starts_block(const char *line)
    buffer (take_lines), so that what the lines then do - an orchestra block
    compiled, its global scorelinei appending again, a message callback - is
    never done under the lock, which is not recursive. The append's own
-   messages wait for the lock to be let go too: they reach the host's
+   messages are deferred until the lock is let go too: they reach the host's
    callback, which may send a line itself. */
 void csoundInputMessage(CSOUND *csound, const char *message) {
     int32_t grown = 0, lost;
@@ -314,22 +305,88 @@ static int32_t append_message(CSOUND *csound, const char *message,
    (memdie) lands there with the lock held, the message is lost, and the lock
    is let go as on the way out. The landing is this thread's (insert.c), so
    csound->exitjmp, which another API call may hold, is neither used nor set
-   here. */
+   here. Inside csoundReadScore(), as from its message callback, the score
+   reader takes the jump and lets the lock go. Host messages from the append,
+   including memdie's, are deferred until the lock and this call are gone. */
+#if defined(_MSC_VER)
+#define LINEVENT_THREAD_LOCAL __declspec(thread)
+#elif defined(BARE_METAL)
+#define LINEVENT_THREAD_LOCAL
+#else
+#define LINEVENT_THREAD_LOCAL _Thread_local
+#endif
+#define LINEVENT_OWNER_DEPTH 16
+static LINEVENT_THREAD_LOCAL CSOUND *line_event_lock_owners[LINEVENT_OWNER_DEPTH];
+static LINEVENT_THREAD_LOCAL int32_t line_event_lock_depth;
+
+static void line_event_lock(CSOUND *csound)
+{
+    csoundSpinLock(&csound->line_event_spinlock);
+    if (line_event_lock_depth < LINEVENT_OWNER_DEPTH)
+      line_event_lock_owners[line_event_lock_depth++] = csound;
+}
+
+static void line_event_spin_unlock(CSOUND *csound)
+{
+    for (int32_t i = line_event_lock_depth - 1; i >= 0; i--) {
+      if (line_event_lock_owners[i] == csound) {
+        line_event_lock_depth = i;
+        break;
+      }
+    }
+    csoundSpinUnLock(&csound->line_event_spinlock);
+}
+
+static void line_event_unlock(CSOUND *csound)
+{
+    line_event_spin_unlock(csound);
+    message_defer_end();
+}
+
+/* A jump that skips the line-event landings (score_read_unwind, WASI compile
+   jump) leaves with the spinlock held and messages still deferred: release the
+   lock and drop the deferral here so neither survives the unwind. A nested
+   call into another instance must not clear this instance's ownership. */
+void line_event_unlock_if_owned(CSOUND *csound)
+{
+    for (int32_t i = line_event_lock_depth - 1; i >= 0; i--) {
+      if (line_event_lock_owners[i] == csound) {
+        line_event_lock_depth = i;
+        csoundSpinUnLock(&csound->line_event_spinlock);
+        return;
+      }
+    }
+}
+
+void line_event_unlock_on_jump(CSOUND *csound)
+{
+    line_event_unlock_if_owned(csound);
+    message_defer_reset();
+}
+
 static int32_t input_message(CSOUND *csound, const char *message,
                              int32_t block, int32_t *grown) {
     API_CALL call;
     INIT_LANDING landing;
     volatile int32_t lost = 1;
+    int32_t landed;
 
     api_call_begin(csound, &call);
-    init_landing_push(csound, &landing);
-    if (setjmp(landing.target) == 0) {
-      csoundSpinLock(&csound->line_event_spinlock);
+    landed = init_landing_push(csound, &landing);
+    if (landed) {
+      call.scoreReadLanding = &landing;
+      message_defer_begin();
+    }
+    if (!landed || setjmp(landing.target) == 0) {
+      line_event_lock(csound);
       lost = append_message(csound, message, block, grown);
     }
-    csoundSpinUnLock(&csound->line_event_spinlock);
-    init_landing_pop(&landing);
+    line_event_spin_unlock(csound);
+    if (landed)
+      init_landing_pop(&landing);
     api_call_end(&call);
+    if (landed)
+      message_defer_end();
     return lost;
 }
 
@@ -379,14 +436,16 @@ static int32_t grow_linebuf(CSOUND *csound, int32_t newsize)
    input has to give, moved into sense_line's own work buffer under the lock,
    and the rest - a line not ended yet - moved down to the buffer's start.
    Returns the end of what was taken, or NULL when no line is complete. What
-   was lost is only marked in *lost, to be said once the lock is let go. */
+   was lost is only marked in *lost, and messages from the locked section -
+   a growth failure's included - are said once the lock is let go. */
 static char *take_lines(CSOUND *csound, int32_t *lost)
 {
     char    *cp, *last;
     int32_t len = 0, n;
 
     while (1) {
-      csoundSpinLock(&csound->line_event_spinlock);
+      message_defer_begin();
+      line_event_lock(csound);
       /* An init on the realtime init thread asked for a rewind, or the rewind
          it asked for is not made yet: the lines wait, and are read once the
          performance has rewound, as they are without --realtime. Under the
@@ -394,7 +453,7 @@ static char *take_lines(CSOUND *csound, int32_t *lost)
       if (ATOMIC_GET(csound->rewind_asking) != 0 ||
           ATOMIC_GET(csound->score_rewind_request) !=
           ATOMIC_GET(csound->score_rewind_served)) {
-        csoundSpinUnLock(&csound->line_event_spinlock);
+        line_event_unlock(csound);
         return NULL;
       }
       if (csound->Linefd >= 0) {
@@ -470,7 +529,7 @@ static char *take_lines(CSOUND *csound, int32_t *lost)
             if (newsize > MAXSTR || newsize <= STA(linebufsiz))
               newsize = MAXSTR;
             if (grow_linebuf(csound, newsize) == 0) {
-              csoundSpinUnLock(&csound->line_event_spinlock);
+              line_event_unlock(csound);
               continue;
             }
           }
@@ -479,24 +538,36 @@ static char *take_lines(CSOUND *csound, int32_t *lost)
           csound->lineventDiscardLine = 1;
 #if !defined(DOSGCC) && !defined(WIN32)
           if (linefd_has_data(csound->Linefd, NULL)) {
-            csoundSpinUnLock(&csound->line_event_spinlock);
+            line_event_unlock(csound);
             continue;
           }
 #endif
         }
-        csoundSpinUnLock(&csound->line_event_spinlock);
+        line_event_unlock(csound);
         return NULL;
       }
       len = (int32_t) (last - STA(Linebuf));
       if (csound->line_event_work == NULL ||
           len + 1 > csound->line_event_work_size) {
         char *work = csound->line_event_work;
-        csoundSpinUnLock(&csound->line_event_spinlock);
-        work = (char *) (work == NULL
-                         ? csound->Calloc(csound, len + 1)
-                         : csound->ReAlloc(csound, work, len + 1));
-        if (work == NULL)
-          return NULL;
+        API_CALL call;
+        INIT_LANDING landing;
+        int32_t landed;
+        volatile int32_t allocErr = 1;
+        line_event_unlock(csound);
+        api_call_begin(csound, &call);
+        landed = init_landing_push(csound, &landing);
+        if (!landed || setjmp(landing.target) == 0) {
+          work = (char *) (work == NULL
+                           ? csound->Calloc(csound, len + 1)
+                           : csound->ReAlloc(csound, work, len + 1));
+          if (work != NULL) allocErr = 0;
+        }
+        if (landed)
+          init_landing_pop(&landing);
+        api_call_end(&call);
+        if (allocErr)
+          csoundLongJmp(csound, CSOUND_MEMORY);
         csound->line_event_work = work;
         csound->line_event_work_size = len + 1;
         continue;
@@ -506,7 +577,7 @@ static char *take_lines(CSOUND *csound, int32_t *lost)
       n = (int32_t) (STA(Linep) - last);
       memmove(STA(Linebuf), last, n);
       STA(Linep) = STA(Linebuf) + n;
-      csoundSpinUnLock(&csound->line_event_spinlock);
+      line_event_unlock(csound);
       return csound->line_event_work + len;
     }
 }

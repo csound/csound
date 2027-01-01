@@ -65,6 +65,36 @@ int32_t mute_inst_S(CSOUND *csound, MUTE *p)
     return OK;
 }
 
+/* With the instance lock: a merge may be replacing the definitions. */
+static cs_float count_instances(CSOUND *csound, int32_t n, int32_t ever,
+                                int32_t norel)
+{
+    const ENGINE_STATE *state = &csound->engineState;
+    int32_t tot = 0, first = n, last = n;
+
+    instance_list_lock(csound);
+    if (n>=0 && n <= state->maxinsno && state->instrtxtp[n] != NULL) {
+      if (n==0) {  /* Count all instruments */
+        tot = 1;
+        first = 1;
+        last = state->maxinsno;
+      }
+      for (n=first; n<=last; n++) {
+        INSTRTXT *tp = state->instrtxtp[n];
+        if (tp == NULL) continue;
+        if (ever)
+          tot += PERF_ATOMIC_GET(tp->instcnt);
+        else {
+          tot += PERF_ATOMIC_GET(tp->active);
+          if (norel)
+            tot -= PERF_ATOMIC_GET(tp->pending_release);
+        }
+      }
+    }
+    instance_list_unlock(csound);
+    return (cs_float) tot;
+}
+
 int32_t instcount(CSOUND *csound, INSTCNT *p)
 {
     int32_t n;
@@ -74,61 +104,14 @@ int32_t instcount(CSOUND *csound, INSTCNT *p)
       n = csound->StringArg2Insno(csound,ss,1);
     }
     else n = *p->ins;
-
-    if (n<0 || n > csound->engineState.maxinsno ||
-        csound->engineState.instrtxtp[n] == NULL)
-      *p->cnt = FL(0.0);
-    else if (n==0) {  /* Count all instruments */
-      int32_t tot = 1;
-      for (n=1; n<csound->engineState.maxinsno; n++)
-        if (csound->engineState.instrtxtp[n]) { /* If it exists */
-          tot += ((*p->opt) ? PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->instcnt) :
-                              PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->active));
-          if (*p->norel && !*p->opt)
-            tot -= PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->pending_release);
-        }
-      *p->cnt = (cs_float)tot;
-    }
-    else {
-      //csound->Message(csound, "Instr %p \n", csound->engineState.instrtxtp[n]);
-      *p->cnt = ((*p->opt) ?
-                 (cs_float) PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->instcnt) :
-                 (cs_float) PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->active));
-      if (*p->norel && !*p->opt)
-        *p->cnt -= PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->pending_release);
-    }
-
+    *p->cnt = count_instances(csound, n, *p->opt != FL(0.0), *p->norel != FL(0.0));
     return OK;
 }
 
 int32_t instcount_S(CSOUND *csound, INSTCNT *p)
 {
-
-
     int32_t n = csound->StringArg2Insno(csound, ((STRINGDAT *)p->ins)->data, 1);
-
-    if (n<0 || n > csound->engineState.maxinsno ||
-        csound->engineState.instrtxtp[n] == NULL)
-      *p->cnt = FL(0.0);
-    else if (n==0) {  /* Count all instruments */
-      int32_t tot = 1;
-      for (n=1; n<csound->engineState.maxinsno; n++)
-        if (csound->engineState.instrtxtp[n]) { /* If it exists */
-          tot += ((*p->opt) ? PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->instcnt) :
-                              PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->active));
-          if (*p->norel && !*p->opt)
-            tot -= PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->pending_release);
-        }
-      *p->cnt = (cs_float)tot;
-    }
-    else {
-      *p->cnt = ((*p->opt) ?
-                 (cs_float) PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->instcnt) :
-                 (cs_float) PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->active));
-      if (*p->norel && !*p->opt)
-        *p->cnt -= PERF_ATOMIC_GET(csound->engineState.instrtxtp[n]->pending_release);
-    }
-
+    *p->cnt = count_instances(csound, n, *p->opt != FL(0.0), *p->norel != FL(0.0));
     return OK;
 }
 
@@ -215,7 +198,7 @@ static cs_float read_pfield(const cs_float *fields, int32_t count, cs_float inde
 
 int32_t pfun(CSOUND *csound, PFUN *p)
 {
-    const EVTBLK *event = csound->init_event;
+    const EVTBLK *event = opcode_execution_event(csound);
     if (event == NULL)
       return csoundInitError(csound, Str("no pfields available\n"));
     *p->ans = read_pfield(event->p, event->pcnt, *p->pnum);
@@ -235,7 +218,7 @@ int32_t pfunk(CSOUND *csound, PFUNK *p)
 
 int32_t pfunk_init(CSOUND *csound, PFUNK *p)
 {
-    const EVTBLK *event = csound->init_event;
+    const EVTBLK *event = opcode_execution_event(csound);
     if (event == NULL)
       return csoundInitError(csound, Str("no pfields available\n"));
 

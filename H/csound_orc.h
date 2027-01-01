@@ -45,6 +45,10 @@ typedef struct type_table {
     int32_t udoHasXout; /* and whether its body has an xout */
     CONS_CELL* retainedStructs; /* provisional CS_TYPE* entries retained by this tree */
     CONS_CELL* retainedInstrs; /* provisional named-instr entries retained by this tree */
+    CS_VAR_POOL* foundInstrs; /* its own variables for other trees' provisional instrs */
+    CONS_CELL* typedArrays; /* CS_VARIABLE* of the arrays in globalPool with a declared type */
+    long parse; /* the number of this one */
+    const OENTRY* pendingUdo; /* the declaration that the UDO being verified completes */
 } TYPE_TABLE;
 
 /* Parser nodes can be detached or share children during rewriting. Track
@@ -94,8 +98,33 @@ ORCTOKEN* make_num(CSOUND *,char *, void *);
 ORCTOKEN *make_token(CSOUND *csound, char *s, void *);
 TREE* copy_node(CSOUND*, TREE*);
 
-/* Diagnostic only; called after execution-rate resolution. */
-void csound_orc_dump_templates(CSOUND *, ENGINE_STATE *);
+/* The errors found by the parse or compile that this thread is in. */
+int32_t *orc_error_count(void);
+
+/* A number for a generated name, once per instance. */
+static inline int32_t next_label(CSOUND *csound)
+{
+#if defined(MSVC)
+    return InterlockedExchangeAdd((volatile LONG *)&csound->genlabs, 1);
+#elif defined(HAVE_ATOMIC_BUILTIN)
+    return __atomic_fetch_add(&csound->genlabs, 1, __ATOMIC_RELAXED);
+#else
+    return csound->genlabs++;
+#endif
+}
+
+/* Whether an opcode is a UDO that this parse defines. The rate of its body is
+   not known until the compile, and its entry has that of the body in service, if
+   there is one: other parses can find the entry meanwhile, and this one may come
+   to nothing. */
+int32_t is_udo_of_parse(const TYPE_TABLE *, const OENTRY *);
+
+struct udo_rates;
+int32_t entry_performs(const struct udo_rates *, const OENTRY *);
+
+/* Diagnostic only, called after execution-rate resolution. */
+void csound_orc_dump_templates(CSOUND *, ENGINE_STATE *,
+                               const struct udo_rates *);
 
 
 #endif

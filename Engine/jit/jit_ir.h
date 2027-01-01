@@ -22,6 +22,7 @@
 #define JIT_IR_H
 
 #include "jit.h"
+#include "opcode.h"
 #include "aops.h"
 #include "array_ops.h"
 #include <stddef.h>
@@ -175,6 +176,7 @@ typedef struct {
 typedef struct {
   int32_t shape;
   const INSTRTXT *instr;
+  const uint8_t *performs; /* as in its JIT_TEMPLATE, or NULL */
   int32_t byReference; /* xin and xout variables can be the caller's */
   /* For inlining. In an inlined body, instr to nameMask are those of the body
      while it is translated. */
@@ -207,9 +209,11 @@ typedef struct {
   char reason[256];  /* why it was rejected */
 } JIR;
 
-/* Returns 1 on success, or 0 with ir->reason set. Free either way. */
+int32_t jit_ir_is_end(const TEXT *op); /* endin or endop */
+/* Returns 1 on success, or 0 with ir->reason set. Free either way. performs is
+   as in JIT_TEMPLATE, or NULL to take that of the template. */
 int32_t jit_ir_build(CSOUND *csound, JIR *ir, INSTRTXT *instr,
-                     int32_t shape);
+                     int32_t shape, const uint8_t *performs);
 /* The same for the opcodes numbered from up to but not including to, where no
    branch leads in or out. The rest run separately, before or after. */
 int32_t jit_ir_build_part(CSOUND *csound, JIR *ir, INSTRTXT *instr,

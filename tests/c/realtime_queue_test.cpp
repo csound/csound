@@ -18,6 +18,12 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace {
 class RealtimeQueueTests : public ::testing::Test {
  protected:
@@ -46,7 +52,7 @@ class RealtimeQueueTests : public ::testing::Test {
   static int32_t mark(CSOUND *cs, void *) { ++host(cs).markers; return 0; }
   static int32_t capture(CSOUND *cs, void *)
   {
-    const EVTBLK *event = cs->init_event;
+    const EVTBLK *event = opcode_execution_event(cs);
     host(cs).capturedPfields.push_back(event->p[event->pcnt]);
     const char *arg = event->strarg;
     for (int32_t i = 0; i < event->scnt; ++i) {
@@ -160,8 +166,15 @@ class RealtimeQueueTests : public ::testing::Test {
   // waits for the note, and the balance stays in the parser's buffer.
   void playFileAt100ms()
   {
+    // Tests run in parallel, and two processes can have csound at one address.
+#if defined(_WIN32)
+    const auto pid = _getpid();
+#else
+    const auto pid = getpid();
+#endif
     midiPath = std::filesystem::temp_directory_path() /
-      ("csound-midi-rewind-" + std::to_string(reinterpret_cast<uintptr_t>(csound)) + ".mid");
+      ("csound-midi-rewind-" + std::to_string(pid) + "-" +
+       std::to_string(reinterpret_cast<uintptr_t>(csound)) + ".mid");
     const unsigned char midi[] = {
       'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, 0, 0, 1, 1, 224,
       'M', 'T', 'r', 'k', 0, 0, 0, 16,
@@ -247,7 +260,7 @@ TEST_F(RealtimeQueueTests, FileClockKeepsAdvancingWhileControlWaitsForInit)
 
 TEST_F(RealtimeQueueTests, RewindDropsFileMidiNotYetDispatched)
 {
-  playFileAt100ms();
+  ASSERT_NO_FATAL_FAILURE(playFileAt100ms());
   for (int cycle = 0; cycle < 400; ++cycle)
     ASSERT_EQ(csoundPerformKsmps(csound), 0);
   const cs_float *controls = csound->m_chnbp[0]->ctl_val;
@@ -267,7 +280,7 @@ TEST_F(RealtimeQueueTests, RewindDropsFileMidiNotYetDispatched)
 TEST_F(RealtimeQueueTests, RewindKeepsDeviceMidiNotYetDispatched)
 {
   // A device is not the score: what it sent before the rewind still comes.
-  playFileAt100ms();
+  ASSERT_NO_FATAL_FAILURE(playFileAt100ms());
   pending = {0x90, 60, 100, 0xB0, 7, 50, 0xB0, 8, 60};
   ASSERT_EQ(csoundPerformKsmps(csound), 0);
   const cs_float *controls = csound->m_chnbp[0]->ctl_val;

@@ -27,6 +27,7 @@
 #include "csound_orc_structs.h"
 #include "csound_standard_types.h"
 #include "aops.h"
+#include "opcode.h"
 #include "csound_orc_optimize.h"
 #include <locale.h>
 
@@ -75,13 +76,13 @@ static int32_t copy_init_pair(CSOUND *csound, CS_VAR_POOL *pool,
                               const TREE *node, const TREE *copy)
 {
     const OENTRY *producer = node->markup, *consumer = copy->markup;
-    return !producer->perf && !producer->deinit &&
-        !consumer->perf && !consumer->deinit &&
+    return !entry_perf(producer) && !producer->deinit &&
+        !entry_perf(consumer) && !consumer->deinit &&
         (consumer->init == (SUBR)assign || consumer->init == (SUBR)minit) &&
-        producer->outypes && !strcmp(producer->outypes, "i") &&
-        producer->intypes && !strcmp(producer->intypes, "ii") &&
         (producer->init == (SUBR)addkk || producer->init == (SUBR)subkk ||
          producer->init == (SUBR)mulkk) &&
+        producer->outypes && !strcmp(producer->outypes, "i") &&
+        producer->intypes && !strcmp(producer->intypes, "ii") &&
         copy_scalar_input(csound, pool, node->right) &&
         copy_scalar_input(csound, pool, node->right->next) &&
         !node->right->next->next;
@@ -96,24 +97,24 @@ static const OENTRY *copy_perf_pair(const TREE *node, const TREE *copy, char rat
     if (producer->init || producer->deinit || consumer->init || consumer->deinit ||
         !producer->outypes || !producer->intypes) return NULL;
     if (rate == 'k') {
-      if ((consumer->perf != (SUBR)assign && consumer->perf != (SUBR)minit) ||
+      if ((entry_perf(consumer) != (SUBR)assign && entry_perf(consumer) != (SUBR)minit) ||
           strcmp(producer->outypes, "k") || strcmp(producer->intypes, "kk"))
         return NULL;
-      SUBR perf = producer->perf;
+      SUBR perf = entry_perf(producer);
       return perf == (SUBR)addkk || perf == (SUBR)subkk || perf == (SUBR)mulkk ||
              perf == (SUBR)divkk || perf == (SUBR)modkk ? producer : NULL;
     }
     if (rate != 'a' ||
-        (consumer->perf != (SUBR)laassign && consumer->perf != (SUBR)gaassign) ||
+        (entry_perf(consumer) != (SUBR)laassign && entry_perf(consumer) != (SUBR)gaassign) ||
         strcmp(producer->outypes, "a")) return NULL;
 
     /* Normal arithmetic clears inactive samples like laassign. A gaassign
        leaves them intact, even if a later CSD enables sample accuracy. */
     for (const OENTRY *entry = aop_preserve_inactive_entries;
          entry->opname; ++entry) {
-      if (producer->perf == entry->perf && producer->dsblksiz == entry->dsblksiz &&
+      if (entry_perf(producer) == entry->perf && producer->dsblksiz == entry->dsblksiz &&
           !strcmp(producer->intypes, entry->intypes))
-        return consumer->perf == (SUBR)gaassign ? entry : producer;
+        return entry_perf(consumer) == (SUBR)gaassign ? entry : producer;
     }
     return NULL;
 }
@@ -230,7 +231,7 @@ static int32_t count_fusion_references(CSOUND *csound, CS_HASH_TABLE *uses,
 static int32_t fusion_operator(TREE *node, SUBR perf, const char *inputs)
 {
     const OENTRY *entry = node->markup;
-    return node->type == T_OPCALL && entry && entry->perf == perf &&
+    return node->type == T_OPCALL && entry && entry_perf(entry) == perf &&
         !entry->init && !entry->deinit && entry->dsblksiz == sizeof(AOP) &&
         entry->outypes && !strcmp(entry->outypes, "a") &&
         entry->intypes && !strcmp(entry->intypes, inputs);
@@ -322,8 +323,8 @@ static int32_t cse_phase(CSOUND *csound, CS_VAR_POOL *pool, TREE *node)
         (node->left->type != T_IDENT && node->left->type != T_TYPED_IDENT) ||
         node->left->next) return 0;
     OENTRY *entry = node->markup;
-    if (entry->deinit || (!!entry->init == !!entry->perf)) return 0;
-    SUBR callback = entry->init ? entry->init : entry->perf;
+    if (entry->deinit || (!!entry->init == !!entry_perf(entry))) return 0;
+    SUBR callback = entry->init ? entry->init : entry_perf(entry);
     TREE *input = node->right;
     if (!cse_scalar(csound, pool, input)) return 0;
     if (callback == (SUBR)minit || callback == (SUBR)assign)
@@ -447,8 +448,9 @@ static int32_t literal_operator(const TREE *node)
 {
     if (node->type != T_OPCALL || !node->markup) return 0;
     const OENTRY *op = node->markup;
-    if (op->perf || op->deinit || !op->outypes || !op->intypes ||
-        strcmp(op->outypes, "i") || strcmp(op->intypes, "ii")) return 0;
+    const char *out = LOAD_LINK(op->outypes), *in = LOAD_LINK(op->intypes);
+    if (entry_perf(op) || op->deinit || !out || !in ||
+        strcmp(out, "i") || strcmp(in, "ii")) return 0;
     if (op->init == (SUBR)addkk) return '+';
     if (op->init == (SUBR)subkk) return '-';
     if (op->init == (SUBR)mulkk) return '*';
@@ -465,7 +467,7 @@ static int32_t literal_consumer(const TREE *node)
         !node->markup) return 0;
     const OENTRY *op = node->markup;
     return (op->init == (SUBR)assign || op->init == (SUBR)minit) &&
-           !op->perf && !op->deinit;
+           !entry_perf(op) && !op->deinit;
 }
 
 typedef struct {
@@ -680,16 +682,18 @@ static void dump_name(CSOUND *csound, ORC_DUMP *dump, char *name)
     else csound->Message(csound, "%s", name);
 }
 
-static void dump_entry(CSOUND *csound, ORC_DUMP *dump, OENTRY *entry)
+static void dump_entry(CSOUND *csound, ORC_DUMP *dump, const OENTRY *entry,
+                       const struct udo_rates *rates)
 {
+    int32_t performs = entry_performs(rates, entry);
+    const char *out = LOAD_LINK(entry->outypes), *in = LOAD_LINK(entry->intypes);
     dump->operations++;
     dump->init += entry->init != NULL;
-    dump->perf += entry->perf != NULL;
+    dump->perf += performs;
     dump->deinit += entry->deinit != NULL;
     csound->Message(csound, "  op %s out=%s in=%s phase=%s%s%s ",
-                    entry->opname, entry->outypes ? entry->outypes : "",
-                    entry->intypes ? entry->intypes : "",
-                    entry->init ? "i" : "", entry->perf ? "p" : "",
+                    entry->opname, out ? out : "", in ? in : "",
+                    entry->init ? "i" : "", performs ? "p" : "",
                     entry->deinit ? "d" : "");
 }
 
@@ -785,7 +789,7 @@ static void dump_tree(CSOUND *csound, TREE *root, CS_VAR_POOL *localPool,
                 root->type == IGOTO_TOKEN || root->type == KGOTO_TOKEN ||
                 root->type == S_ADDIN || root->type == S_SUBIN ||
                 root->type == S_MULIN || root->type == S_DIVIN) && root->markup) {
-        dump_entry(csound, &dump, (OENTRY *)root->markup);
+        dump_entry(csound, &dump, (OENTRY *)root->markup, NULL);
         dump_tree_args(csound, &dump, root->left, 1);
         csound->Message(csound, " <- ");
         dump_tree_args(csound, &dump, root->right, 1);
@@ -806,7 +810,8 @@ static void dump_args(CSOUND *csound, ORC_DUMP *dump, ARGLST *args)
     csound->Message(csound, "]");
 }
 
-void csound_orc_dump_templates(CSOUND *csound, ENGINE_STATE *state)
+void csound_orc_dump_templates(CSOUND *csound, ENGINE_STATE *state,
+                               const struct udo_rates *rates)
 {
     if (!(csoundGetDebug(csound) & DEBUG_OPTIMIZER)) return;
     csound->Message(csound, "ORC-OPT templates phase=resolved\n");
@@ -824,7 +829,7 @@ void csound_orc_dump_templates(CSOUND *csound, ENGINE_STATE *state)
           csound->Message(csound, "\n");
           continue;
         }
-        dump_entry(csound, &dump, op->t.oentry);
+        dump_entry(csound, &dump, op->t.oentry, rates);
         dump_args(csound, &dump, op->t.outlist);
         csound->Message(csound, " <- ");
         dump_args(csound, &dump, op->t.inlist);

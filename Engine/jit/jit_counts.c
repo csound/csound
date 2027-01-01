@@ -20,8 +20,8 @@
 
 #ifdef USE_JIT /* not in the Intel half of a universal macOS build */
 
-
 #include "jit_ir.h"
+#include "rendered_note.h"
 
 /* There is one of these for each template that is compiled while the option
    for messages is on. Everything here does nothing without it. Notes are only
@@ -65,14 +65,15 @@ void jit_list_add(char *list, size_t size, const char *text) {
   snprintf(list + used, size - used, "%s%s", used ? ", " : "", text);
 }
 
-void jit_count_alone(CSOUND *csound, const INSDS *ip) {
+void jit_count_alone(CSOUND *csound, INSDS *ip) {
+  const INSDS *next = LOAD_LINK(ip->nxtact), *before = LOAD_LINK(ip->prvact);
   JIT_COUNTS *counts = jit_counts_find(csound, ip->instr);
-  if (counts == NULL || ATOMIC_GET(ip->init_done) != 1)
+  if (counts == NULL || !note_render_begin(csound, ip, 0))
     return;
   counts->alone[jit_voices_why_alone(csound, ip)]++;
-  counts->beside +=
-      (ip->nxtact != NULL && ip->nxtact->instr == ip->instr) ||
-      (ip->prvact != NULL && ip->prvact->instr == ip->instr);
+  note_render_end(csound, 0);
+  counts->beside += (next != NULL && next->instr == ip->instr) ||
+                    (before != NULL && before->instr == ip->instr);
 }
 
 void jit_counts_print(CSOUND *csound) {

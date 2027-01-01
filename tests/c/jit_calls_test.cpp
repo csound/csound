@@ -309,7 +309,7 @@ std::vector<cs_double> perform(const std::string &orchestra, bool jit, bool inli
     if (jit) {
         JIT_TEMPLATE *code = nullptr;
         for (OPCODINFO *info = cs->opcodeInfo; info; info = info->prv)
-            if (!strcmp(info->name, "Test")) code = info->ip->jit;
+            if (!strcmp(info->name, "Test")) code = jit_of(info->ip);
         EXPECT_NE(nullptr, code);
         if (code == nullptr) return {};
         const JIT_FN checks[] = {checked<0>, checked<1>, checked<2>, checked<3>, checked<4>, checked<5>,
@@ -318,7 +318,7 @@ std::vector<cs_double> perform(const std::string &orchestra, bool jit, bool inli
         static_assert(std::size(checks) == std::size(called));
         // the UDO can be in the code of the instrument too
         for (int i = 0; i < (inlined ? 2 : 1) * JIT_SHAPES; ++i) {
-            JIT_TEMPLATE *from = i < JIT_SHAPES ? code : cs->engineState.instrtxtp[1]->jit;
+            JIT_TEMPLATE *from = i < JIT_SHAPES ? code : jit_of(cs->engineState.instrtxtp[1]);
             if (from == nullptr) continue;
             JIT_CODE *shape = &from->shapes[i % JIT_SHAPES];
             if (inlined) shape = shape->inlined;
@@ -330,7 +330,7 @@ std::vector<cs_double> perform(const std::string &orchestra, bool jit, bool inli
             called[VOICES + i] = reinterpret_cast<JIT_FN>(fn); // the thunk ignores the result
             if (fn) fn = voices[i];
         }
-        JIT_TEMPLATE *instr = cs->engineState.instrtxtp[1]->jit;
+        JIT_TEMPLATE *instr = jit_of(cs->engineState.instrtxtp[1]);
         for (int i = 0; notes > 1 && i < 3 && i < instr->stepCount; ++i) {
             JIT_FN &fn = instr->steps[i].code.fn;
             called[STEPS + i] = fn;

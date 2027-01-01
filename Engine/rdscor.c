@@ -24,39 +24,74 @@
 #include "corfile.h"
 #include "udo.h"
 
-char* csoundGetArgString(CSOUND *csound, cs_float p)
+/* Old single-string events sometimes leave scnt at zero. EVTBLK has
+   no byte length, so the caller must supply a NUL for each string. */
+int32_t evtblk_string_count(const EVTBLK *evt)
 {
-    int32 n;
-    char *ss;
-    INSDS* ip = opcode_execution_instrument(csound);
-    while (ip->opcod_iobufs != NULL) {
-      ip = ((OPCOD_IOBUFS*)ip->opcod_iobufs)->parent_ip;
-    }
-    ss = ip->strarg;  /* look at this instr's strarg */
-    if (ss == NULL)   /* none: no string behind the code */
-      return NULL;
-
-    n = csound_decode_sstrcod(p);
-    while (n-- > 0) {
-      ss += strlen(ss)+1;
-    }
-    //printf(" *** -> %s\n", ss);
-    return ss;
+    if (evt == NULL || evt->strarg == NULL || evt->scnt < 0 ||
+        evt->scnt > UINT16_MAX + 1)
+      return 0;
+    return evt->scnt == 0 ? 1 : evt->scnt;
 }
 
-char* get_string_arg_from_evt(CSOUND *csound, cs_float p, EVTBLK *evt)
+size_t evtblk_strarg_size(const EVTBLK *evt)
 {
-    int32 n;
-    char *ss = evt->strarg;
-    IGN(csound);
-    if (ss == NULL)
+    int32_t count = evtblk_string_count(evt);
+    if (count == 0)
+      return 0;
+    const char *end = evt->strarg;
+    while (count-- > 0)
+      end += strlen(end) + 1;
+    return (size_t)(end - evt->strarg);
+}
+
+int32_t pfield_string_index(cs_float code)
+{
+    if (!IsStringCode(code))
+      return -1;
+    int32_t index = csound_decode_sstrcod(code);
+    /* IsStringCode alone also accepts other NaNs and, in float builds,
+       infinity. C and C++ can give NAN opposite signs, so compare every
+       bit except the sign. NaNs never compare equal as numbers. */
+    cs_float encoded = csound_encode_sstrcod(index);
+#ifdef USE_DOUBLE
+    uint64_t actual_bits, encoded_bits;
+    memcpy(&actual_bits, &code, sizeof(code));
+    memcpy(&encoded_bits, &encoded, sizeof(encoded));
+    return ((actual_bits ^ encoded_bits) &
+            UINT64_C(0x7fffffffffffffff)) == 0 ? index : -1;
+#else
+    uint32_t actual_bits, encoded_bits;
+    memcpy(&actual_bits, &code, sizeof(code));
+    memcpy(&encoded_bits, &encoded, sizeof(encoded));
+    return ((actual_bits ^ encoded_bits) &
+            UINT32_C(0x7fffffff)) == 0 ? index : -1;
+#endif
+}
+
+static char *lookup_string(char *text, int32_t count, cs_float code)
+{
+    int32_t index = pfield_string_index(code);
+    if (text == NULL || index < 0 || index >= count)
       return NULL;
-    n = csound_decode_sstrcod(p);
-    while (n-- > 0) {
-      ss += strlen(ss)+1;
-    }
-    //printf(" *** -> %s\n", ss);
-    return ss;
+    while (index-- > 0)
+      text += strlen(text) + 1;
+    return text;
+}
+
+char* csoundGetArgString(CSOUND *csound, cs_float p)
+{
+    INSDS *ip = opcode_execution_instrument(csound);
+    while (ip != NULL && ip->opcod_iobufs != NULL)
+      ip = ((OPCOD_IOBUFS*)ip->opcod_iobufs)->parent_ip;
+    return instance_string_arg(ip, pfield_string_index(p));
+}
+
+char* get_string_arg_from_evt(CSOUND *csound, cs_float p, const EVTBLK *evt)
+{
+    IGN(csound);
+    return evt == NULL ? NULL :
+      lookup_string(evt->strarg, evtblk_string_count(evt), p);
 }
 
 
@@ -231,6 +266,8 @@ int32_t rdscor(CSOUND *csound, EVTBLK *e) /* read next score-line from scorefile
                             csound->scstr->body[0] != '\0';
   size_t capacity = prepare_pfields(csound, e, has_score);
   e->pinstance = NULL;
+  e->strarg = NULL;
+  e->scnt = 0;
   if (!has_score) {
     e->opcod = 'f';             /*     return an 'f 0 3600'    */
     e->p[1] = FL(0.0);
@@ -316,7 +353,11 @@ int32_t rdscor(CSOUND *csound, EVTBLK *e) /* read next score-line from scorefile
       }
       e->pcnt = (int32_t) (pp - e->p);                   /* count the pfields */
       if (csound->sstrlen) {        /* if string arg present, save it */
-        e->strarg = csound->sstrbuf; csound->sstrbuf = NULL;
+        /* Like p[], the score reader's buffer can be reused once the
+           queue or the note has copied it. Other callers take ownership. */
+        e->strarg = csound->sstrbuf;
+        if (e != &csound->evt)
+          csound->sstrbuf = NULL;
         e->scnt = csound->scnt;
         csound->sstrlen = 0;
       }

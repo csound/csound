@@ -23,6 +23,7 @@
 #include "jit_backend.h"
 #include "entry.h"
 #include "interlocks.h"
+#include "rendered_note.h"
 
 /* Notes of one instrument that follow each other in the active list can run
    their calls of one UDO together. For that, what each note does before the
@@ -220,11 +221,6 @@ static int32_t names_variable(const ARG *arg, const void *variable) {
   return 0;
 }
 
-static int32_t is_end(const TEXT *op) {
-  return !strcmp(op->oentry->opname, "endin") ||
-         !strcmp(op->oentry->opname, "endop");
-}
-
 static int32_t is_label(const TEXT *op) {
   return !strcmp(op->oentry->opname, "$label");
 }
@@ -241,6 +237,7 @@ typedef struct {
 static PLACED_OP *place_ops(CSOUND *csound, const INSTRTXT *instr,
                             int32_t *count) {
   const CS_VAR_POOL *pool = instr->varPool;
+  const JIT_TEMPLATE *jit = jit_of(instr);
   int32_t offset = pool->poolSize +
       pool->varCount * CS_FLOAT_ALIGN(CS_VAR_TYPE_OFFSET);
   int32_t n = 0;
@@ -249,11 +246,14 @@ static PLACED_OP *place_ops(CSOUND *csound, const INSTRTXT *instr,
       return NULL;
   PLACED_OP *ops = csound->Calloc(csound, ((size_t)n + 1) * sizeof(PLACED_OP));
   n = 0;
-  for (const OPTXT *op = instr->nxtop; op != NULL && !is_end(&op->t);
+  for (const OPTXT *op = instr->nxtop; op != NULL && !jit_ir_is_end(&op->t);
        op = op->nxtop) {
     ops[n].op = &op->t;
     ops[n].offset = offset;
-    ops[n++].reach = is_label(&op->t) ? NOTHING : reach_of(csound, &op->t);
+    /* without a pass of its own, the code has nothing to do for it */
+    ops[n].reach = is_label(&op->t) || (jit != NULL && !jit->performs[n])
+                       ? NOTHING : reach_of(csound, &op->t);
+    n++;
     offset += (int32_t)op->t.oentry->dsblksiz;
   }
   *count = n;
@@ -300,8 +300,8 @@ static int32_t can_join(const PLACED_OP *op) {
   if (op->reach != LOCAL_UDO || op->spanned > 0)
     return 0;
   const INSTRTXT *body = udo_of(op->op)->ip;
-  return body != NULL && body->jit != NULL && body->jit->local &&
-         voices_code(body->jit) != NULL;
+  const JIT_TEMPLATE *jit = body != NULL ? jit_of(body) : NULL;
+  return jit != NULL && jit->local && voices_code(jit) != NULL;
 }
 
 /* The number of opcodes up to and with the last call that notes can run
@@ -439,7 +439,7 @@ void jit_voices_plan(CSOUND *csound, JIT_TEMPLATE *jit) {
 void jit_voices_explain(CSOUND *csound, const INSTRTXT *instr,
                         JIT_COUNTS *counts) {
   const size_t size = sizeof(counts->why);
-  const JIT_TEMPLATE *jit = instr->jit;
+  const JIT_TEMPLATE *jit = jit_of(instr);
   char outside[384] = "", text[512];
   int32_t count = 0, calls = 0;
   PLACED_OP *ops = place_ops(csound, instr, &count);
@@ -462,8 +462,8 @@ void jit_voices_explain(CSOUND *csound, const INSTRTXT *instr,
       const INSTRTXT *udo = udo_of(ops[i].op)->ip;
       const JIT_COUNTS *body = jit_counts_find(csound, udo);
       const char *why = "no code";
-      if (udo != NULL && udo->jit != NULL && !udo->jit->local &&
-          voices_code(udo->jit) != NULL)
+      const JIT_TEMPLATE *called = udo != NULL ? jit_of(udo) : NULL;
+      if (called != NULL && !called->local && voices_code(called) != NULL)
         why = "its xin or xout has a global";
       else if (body != NULL && body->code[0] != '\0')
         why = body->code;
@@ -508,7 +508,7 @@ static UOPCODE *call_at(const INSDS *ip, int32_t offset) {
 
 /* Whether this note can run in steps now. */
 static int32_t runs_in_steps(CSOUND *csound, const INSDS *ip) {
-  const JIT_TEMPLATE *jit = ip->instr->jit;
+  const JIT_TEMPLATE *jit = jit_of_instance(ip);
   if (jit == NULL || jit->stepCount == 0 ||
       ATOMIC_GET(ip->init_done) != 1 || !ATOMIC_GET8(ip->actflg) ||
       ip->nxtp == NULL || ip->ksmps != csound->ksmps || ip->ksmps == 1 ||
@@ -517,10 +517,11 @@ static int32_t runs_in_steps(CSOUND *csound, const INSDS *ip) {
   /* The UDOs may have been defined anew since the steps were made. */
   for (int32_t i = 0; i < jit->localCallCount; i++) {
     UOPCODE *call = call_at(ip, jit->localCalls[i]);
-    if (call->ip == NULL || call->ip->instr->jit == NULL ||
-        !call->ip->instr->jit->local)
+    const JIT_TEMPLATE *body =
+        call->ip != NULL ? jit_of_instance(call->ip) : NULL;
+    if (body == NULL || !body->local)
       return 0;
-    if (call->ip->instr->jit->local == JIT_LOCAL_INLINED) {
+    if (body->local == JIT_LOCAL_INLINED) {
       JIT_FRAME frame;
       const JIT_CODE *code = call->jit;
       jit_frame_init(&frame, csound, call, call->ip);
@@ -533,7 +534,7 @@ static int32_t runs_in_steps(CSOUND *csound, const INSDS *ip) {
 }
 
 int32_t jit_voices_why_alone(CSOUND *csound, const INSDS *ip) {
-  const JIT_TEMPLATE *jit = ip->instr->jit;
+  const JIT_TEMPLATE *jit = jit_of_instance(ip);
   if (jit == NULL || jit->stepCount == 0)
     return JIT_ALONE_ALWAYS;
   if (ip->ksmps != csound->ksmps || ip->ksmps == 1)
@@ -543,19 +544,29 @@ int32_t jit_voices_why_alone(CSOUND *csound, const INSDS *ip) {
 
 int32_t jit_voices_find(CSOUND *csound, INSDS *ip, INSDS **voices) {
   int32_t count = 0;
-  const INSTRTXT *instr = ip->instr;
-  if (instr->jit == NULL || instr->jit->stepCount == 0 ||
-      csound->csdebug_data != NULL)
+  const JIT_TEMPLATE *jit = jit_of_instance(ip);
+  if (jit == NULL || jit->stepCount == 0 || csound->csdebug_data != NULL)
     return 0;
-  for (; count < JIT_MAX_VOICES && ip != NULL && ip->instr == instr &&
-         runs_in_steps(csound, ip); ip = ip->nxtact)
-    voices[count++] = ip;
+  for (; count < JIT_MAX_VOICES && ip != NULL && jit_of_instance(ip) == jit;
+       ip = LOAD_LINK(ip->nxtact)) {
+    /* No other thread starts the note again from here on. */
+    if (!note_group_render_begin(csound, count, ip))
+      break;
+    voices[count] = ip;
+    if (!runs_in_steps(csound, ip)) {
+      /* only its own place, which is the last */
+      if (csound->renderedNotes != NULL)
+        rendered_slot_set(rendered_group(csound) + count, NULL);
+      break;
+    }
+    count++;
+  }
   return count;
 }
 
 void jit_voices_run(CSOUND *csound, INSDS **voices, int32_t count,
                     OPCODE_EXECUTION *execution) {
-  const JIT_TEMPLATE *jit = voices[0]->instr->jit;
+  const JIT_TEMPLATE *jit = jit_of_instance(voices[0]);
   INSDS *running[JIT_MAX_VOICES]; /* the notes still in step */
   OPDS *next[JIT_MAX_VOICES] = {NULL}; /* where the interpreter goes on */
   int32_t errors[JIT_MAX_VOICES];

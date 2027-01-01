@@ -22,6 +22,7 @@
 
 #include "csoundCore.h"
 #include "engine_clock.h"
+#include "rendered_note.h"
 #include "cs_par_base.h"
 #include "opcode.h"
 #ifdef USE_JIT
@@ -51,10 +52,11 @@ static inline int32_t node_perf_instance(CSOUND *csound, INSDS *insds,
                                         int32_t index, cs_double time_end,
                                         OPCODE_EXECUTION *execution)
 {
-  if (!PERF_ATOMIC_GET(insds->init_done))
+  if (!note_render_begin(csound, insds, index))
     return 0;
   execution->instrument = insds;
-  if (insds->offtim > 0 && time_end > insds->offtim) {
+  cs_double end = note_end_time(csound, insds);
+  if (end > 0 && time_end > end) {
     /* this is the last cycle of performance */
     insds->ksmps_no_end = insds->no_end;
   }
@@ -68,7 +70,7 @@ static inline int32_t node_perf_instance(CSOUND *csound, INSDS *insds,
     jit_instr_run(csound, insds, 1, &opstart, &error);
 #endif
     /* The chain belongs to insds; callbacks may redirect its pds. */
-    while (error == 0 && opstart != NULL &&
+    while (error == 0 && opstart != NULL && ATOMIC_GET8(insds->actflg) &&
            (opstart = opstart->nxtp) != NULL) {
       /* In case of jumping need this repeat of opstart */
       insds->pds = opstart;
@@ -106,7 +108,7 @@ static inline int32_t node_perf_instance(CSOUND *csound, INSDS *insds,
         i += incr * jit_instr_run(csound, insds, (n - i) / incr, &opstart,
                                   &error);
 #endif
-      while (error == 0 && opstart != NULL &&
+      while (error == 0 && opstart != NULL && ATOMIC_GET8(insds->actflg) &&
              (opstart = opstart->nxtp) != NULL) {
         insds->pds = opstart;
         error = (*opstart->perf)(csound, opstart); /* run each opcode */
@@ -118,6 +120,7 @@ static inline int32_t node_perf_instance(CSOUND *csound, INSDS *insds,
   }
   insds->ksmps_offset = 0; /* reset sample-accuracy offset */
   insds->ksmps_no_end = 0; /* reset end of loop samples */
+  note_render_end(csound, index);
   return error;
 }
 
@@ -283,13 +286,13 @@ unsigned long kperf_thread(void *cs) {
 /* Ready an instance for this control period. */
 static inline void kperf_begin_instance(CSOUND *csound, INSDS *ip,
                                         cs_double time_end) {
-    if (UNLIKELY(csound->oparms->sampleAccurate && ip->offtim > 0 &&
-                 time_end > ip->offtim)) {
+    cs_double end = csound->oparms->sampleAccurate ? note_end_time(csound, ip) : 0;
+    if (UNLIKELY(end > 0 && time_end > end)) {
       /* this is the last cycle of performance */
       if (csoundGetDebug(csound) & DEBUG_RUNTIME)
         csound->Message(csound, "last cycle %d: %f %f %d\n",
                         ip->insno, csound->icurTimeSamples / csound->esr,
-                        ip->offtim, ip->no_end);
+                        end, ip->no_end);
       ip->ksmps_no_end = ip->no_end;
     }
     ip->spin = csound->spin;
@@ -300,8 +303,7 @@ static inline void kperf_begin_instance(CSOUND *csound, INSDS *ip,
 static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
                                       cs_double time_end,
                                       OPCODE_EXECUTION *execution) {
-  int32_t done = ATOMIC_GET(ip->init_done);
-  if (done == 1) { /* if init-pass has been done */
+  if (note_render_begin(csound, ip, 0)) { /* if init-pass has been done */
     execution->instrument = ip;
     kperf_begin_instance(csound, ip, time_end);
     int32_t error = 0;
@@ -362,10 +364,14 @@ static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
     }
     ip->ksmps_offset = 0; /* reset sample-accuracy offset */
     ip->ksmps_no_end = 0; /* reset end of loop samples */
+    note_render_end(csound, 0);
   }
 }
 
 #ifdef USE_JIT
+_Static_assert(JIT_MAX_VOICES == RENDERED_NOTE_GROUP,
+               "each note of a group needs a place to be shown");
+
 /* Run the notes from ip on that can run together. Returns the last of them,
    or NULL if ip has to run by itself. *next is the instance after them, from
    before they ran. */
@@ -374,9 +380,11 @@ static INSDS *kperf_run_voices(CSOUND *csound, INSDS *ip, INSDS **next,
                                OPCODE_EXECUTION *execution) {
   INSDS *voices[JIT_MAX_VOICES];
   int32_t count = jit_voices_find(csound, ip, voices);
-  if (count < 2)
+  if (count < 2) {
+    note_group_render_end(csound, count);
     return NULL;
-  *next = voices[count - 1]->nxtact;
+  }
+  *next = LOAD_LINK(voices[count - 1]->nxtact);
   for (int32_t i = 0; i < count; i++)
     kperf_begin_instance(csound, voices[i], time_end);
   jit_voices_run(csound, voices, count, execution);
@@ -384,6 +392,7 @@ static INSDS *kperf_run_voices(CSOUND *csound, INSDS *ip, INSDS **next,
     voices[i]->ksmps_offset = 0;
     voices[i]->ksmps_no_end = 0;
   }
+  note_group_render_end(csound, count);
   return voices[count - 1];
 }
 #endif
@@ -397,7 +406,7 @@ int32_t kperf(CSOUND *csound) {
   INSDS *ip;
   /* update orchestra time */
   engine_advance_clock(csound);
-  csound->curBeat += csound->curBeat_inc;
+  engine_set_beat(csound, csound->curBeat + csound->curBeat_inc);
 
   /* call message_dequeue to run API calls */
   message_dequeue(csound);
@@ -494,14 +503,14 @@ int32_t kperf(CSOUND *csound) {
   }
 #endif /* PARCS */
 
-  ip = csound->actanchor.nxtact;
+  ip = LOAD_LINK(csound->actanchor.nxtact);
   if (ip != NULL) {
     OPCODE_EXECUTION execution;
     opcode_execution_enter(csound, &execution, OPCODE_PERF, NULL, NULL);
     cs_double time_end = (csound->ksmps + csound->icurTimeSamples) / csound->esr;
 
     while (ip != NULL) { /* for each instr active:  */
-      INSDS *nxt = ip->nxtact;
+      INSDS *nxt = LOAD_LINK(ip->nxtact);
 #ifdef USE_JIT
       INSDS *last = kperf_run_voices(csound, ip, &nxt, time_end, &execution);
       if (last == NULL && UNLIKELY(csoundGetDebug(csound) & DEBUG_OPTIMIZER))
@@ -512,7 +521,7 @@ int32_t kperf(CSOUND *csound) {
 #endif
       kperf_run_instance(csound, ip, time_end, &execution);
       if (nxt == NULL) {
-        ip = ip->nxtact;
+        ip = LOAD_LINK(ip->nxtact);
       /* VL 13.04.21 this allows for deletions to operate
          correctly on the active list at perf time.
          This allows for turnoff2 to work correctly
@@ -571,6 +580,11 @@ static int32_t performance_jumped(CSOUND *csound, int32_t returnValue,
   if (epoch & 1L)
     ATOMIC_SET(csound->performance_epoch,
                (long) ((unsigned long) epoch + 1UL));
+  for (int32_t i = 0; i < rendered_note_slots(csound); i++)
+    note_render_end(csound, i);
+#ifdef USE_JIT
+  note_group_render_end(csound, JIT_MAX_VOICES);
+#endif
   /* the jump left the k-cycles below, which hold API_lock */
   if (!csound->oparms->realtime)
     csoundUnlockMutex(csound->API_lock);

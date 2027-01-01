@@ -64,6 +64,14 @@ int32_t get_pfield_index(const char *name);
 
 void print_tree(CSOUND *, char *, TREE *);
 OENTRIES* find_opcode2(CSOUND*, char*);
+OENTRIES* find_called_opcodes(CSOUND*, char*, const TYPE_TABLE*);
+OENTRY* resolve_opcode_exact(CSOUND*, OENTRIES*, const char*, const char*);
+int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
+                           char *outtypes, char *intypes, int32_t flags,
+                           const TYPE_TABLE *typeTable, OENTRY **pending);
+int32_t complete_udo_declaration(CSOUND *csound, OENTRY *opc, bool newStyle,
+                                 char *outtypes, char *intypes,
+                                 const TYPE_TABLE *typeTable);
 char* resolve_opcode_get_outarg(CSOUND* csound,
                                 OENTRIES* entries, char* inArgTypes);
 void do_baktrace(CSOUND *csound, uint64_t files);
@@ -107,12 +115,13 @@ OENTRY* resolve_index_set_entry(CSOUND* csound, const CS_TYPE* type, const char*
                                 char** valueType);
 TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable);
 void stage_instr_variables(CSOUND *csound, TREE *astTree, TYPE_TABLE *typeTable);
-CS_VARIABLE *find_provisional_instr_var(CSOUND *csound, const char *name);
+CS_VARIABLE *find_provisional_instr_var(CSOUND *csound, TYPE_TABLE *typeTable,
+                                        const char *name);
 void retain_parsed_provisional_instrs(CSOUND *csound, TREE *astTree,
                                       TYPE_TABLE *typeTable);
 void release_provisional_instrs(CSOUND *csound, CONS_CELL **retainedInstrs);
 int32_t verify_opcode(CSOUND* csound, TREE* root, TYPE_TABLE* typeTable);
-const CS_TYPE *resolve_type_annotation(CSOUND *csound,
+const CS_TYPE *resolve_type_annotation(CSOUND *csound, const TYPE_POOL *pool,
                                        const char *annotation,
                                        ARRAY_VAR_INIT *varInit,
                                        const void **typeArg);

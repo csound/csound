@@ -156,6 +156,8 @@ if(BUILD_TESTS)
         test_new_type.cpp
         test_pfields.cpp
         pfield_names_test.cpp
+        pfield_string_test.cpp
+        fixtures/pfield_string_code.c
         userrnd_test.cpp
         ugen_test.cpp
         srconvert_linear_test.cpp
@@ -507,6 +509,7 @@ if(BUILD_TESTS)
             target_compile_definitions(${conversion_test} PRIVATE
                 BUILD_PLUGINS USE_${precision})
             add_test(NAME ${conversion_test} COMMAND ${conversion_test})
+            set_tests_properties(${conversion_test} PROPERTIES LABELS macos-smoke)
         endforeach()
     endif()
     if(WIN32)
@@ -539,7 +542,7 @@ if(BUILD_TESTS)
             ${PROJECT_SOURCE_DIR}/H)
         target_link_libraries(atomic_spinlock_tests PRIVATE GTest::gtest_main)
         target_compile_features(atomic_spinlock_tests PRIVATE cxx_std_17)
-        gtest_discover_tests(atomic_spinlock_tests PROPERTIES TIMEOUT 10)
+        gtest_discover_tests(atomic_spinlock_tests PROPERTIES TIMEOUT 10 LABELS macos-smoke)
 
         add_executable(realtime_lock_tests
             realtime_lock_test.cpp fixtures/realtime_lock.c)
@@ -549,7 +552,7 @@ if(BUILD_TESTS)
         target_link_libraries(realtime_lock_tests PRIVATE
             GTest::gtest_main ${CSOUNDLIB_STATIC})
         target_compile_features(realtime_lock_tests PRIVATE cxx_std_17)
-        gtest_discover_tests(realtime_lock_tests PROPERTIES TIMEOUT 15)
+        gtest_discover_tests(realtime_lock_tests PROPERTIES TIMEOUT 15 LABELS macos-smoke)
 
         add_executable(realtime_score_end_tests
             realtime_score_end_test.cpp fixtures/realtime_score_end.c)
@@ -559,7 +562,7 @@ if(BUILD_TESTS)
         target_link_libraries(realtime_score_end_tests PRIVATE
             GTest::gtest_main ${CSOUNDLIB_STATIC})
         target_compile_features(realtime_score_end_tests PRIVATE cxx_std_17)
-        gtest_discover_tests(realtime_score_end_tests PROPERTIES TIMEOUT 15)
+        gtest_discover_tests(realtime_score_end_tests PROPERTIES TIMEOUT 15 LABELS macos-smoke)
 
         add_executable(realtime_log_lock_tests
             realtime_log_lock_test.cpp fixtures/realtime_log_lock.c)
@@ -569,7 +572,7 @@ if(BUILD_TESTS)
         target_link_libraries(realtime_log_lock_tests PRIVATE
             GTest::gtest_main ${CSOUNDLIB_STATIC})
         target_compile_features(realtime_log_lock_tests PRIVATE cxx_std_17)
-        gtest_discover_tests(realtime_log_lock_tests PROPERTIES TIMEOUT 15)
+        gtest_discover_tests(realtime_log_lock_tests PROPERTIES TIMEOUT 15 LABELS macos-smoke)
 
         add_executable(diskin2_concurrency_tests
             diskin2_concurrency_test.cpp fixtures/diskin2_concurrency.c)
@@ -579,7 +582,7 @@ if(BUILD_TESTS)
         target_link_libraries(diskin2_concurrency_tests PRIVATE
             GTest::gtest_main ${CSOUNDLIB_STATIC})
         target_compile_features(diskin2_concurrency_tests PRIVATE cxx_std_17)
-        gtest_discover_tests(diskin2_concurrency_tests)
+        gtest_discover_tests(diskin2_concurrency_tests PROPERTIES LABELS macos-smoke)
 
         add_executable(api_queue_capacity_tests
             api_queue_capacity_test.cpp fixtures/api_queue_capacity.c)
@@ -629,7 +632,7 @@ if(BUILD_TESTS)
             ${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>)
         add_dependencies(plugin_struct_tests struct_test_plugin)
         add_dependencies(unittests plugin_struct_tests)
-        gtest_discover_tests(plugin_struct_tests)
+        gtest_discover_tests(plugin_struct_tests PROPERTIES LABELS macos-smoke)
 
         add_library(index_test_plugin MODULE fixtures/indexed_plugin.c)
         # Deliberately expose only installed SDK headers to this plugin.
@@ -657,7 +660,7 @@ if(BUILD_TESTS)
             ${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>)
         add_dependencies(plugin_index_tests index_test_plugin)
         add_dependencies(unittests plugin_index_tests)
-        gtest_discover_tests(plugin_index_tests)
+        gtest_discover_tests(plugin_index_tests PROPERTIES LABELS macos-smoke)
     endif()
 
     add_executable(json_udt_tests json_udt_test.cpp)
@@ -696,7 +699,7 @@ if(BUILD_TESTS)
     endif()
 
     set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
-        "${CMAKE_CURRENT_SOURCE_DIR}/server_test_locks.cmake")
+        "${CMAKE_CURRENT_SOURCE_DIR}/test_properties.cmake")
     message(STATUS "Building unit tests")
 else()
     message(STATUS "Not building unit tests")

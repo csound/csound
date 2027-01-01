@@ -55,6 +55,21 @@ public:
     CSOUND* csound {nullptr};
 };
 
+TEST_F(OrcSemanticsTest, CompileTreeIgnoresErrorsFromAnotherEngine)
+{
+    ASSERT_EQ(csoundCompileOrc(csound, "ksmps = 16\n", 0), CSOUND_SUCCESS);
+    TREE *tree = csoundParseOrc(csound, "instr 10\n kx init 0\nendin\n");
+    ASSERT_NE(tree, nullptr);
+    CSOUND *other = csoundCreate(nullptr, nullptr);
+    ASSERT_NE(other, nullptr);
+    csoundCreateMessageBuffer(other, 0);
+    EXPECT_EQ(csoundParseOrc(other, "instr 11\n kx = kUndeclared\nendin\n"),
+              nullptr);
+    EXPECT_EQ(csoundCompileTree(csound, tree, 0), CSOUND_SUCCESS);
+    csoundDeleteTree(csound, tree);
+    csoundDestroy(other);
+}
+
 TEST_F (OrcSemanticsTest, FindOpcode2Test)
 {
     OENTRIES* entries = find_opcode2(csound, "=");

@@ -774,12 +774,25 @@ instances, and it can exist before the first note.
 ### Ownership
 
 Code belongs to one template, because variable offsets differ between
-definitions. `INSTRTXT` points to it, in a last field that only the engine uses.
-Only the engine allocates that struct, so plugins are not affected. Each instance
-points to its own template, so a note that is still playing an old definition
-keeps its old code after a live recompile. `free_instrtxt` frees a template's code
-with it, and a list of all code covers a reset. `UOPCODE` holds the code chosen
-for that call.
+definitions. `COMPILED_INSTR` points to it, the private part of a template that
+follows its `INSTRTXT` (`jit_of`). So no struct in `csoundCore.h` changes, and the
+fields of `CSOUND` stay where plugins expect them. Each instance points to its own
+template, so a note that is still playing an old definition keeps its old code after
+a live recompile. `free_instr_template` frees a template's code with it, and a list
+of all code covers a reset. `UOPCODE` holds the code chosen for that call.
+
+### Which opcodes perform
+
+Whether a UDO call has a performance pass is decided by the UDO's body, and a
+later compile can define that anew. The merge then changes the entries that
+instruments compiled earlier still use, and their new notes link other opcodes than
+the code was made for. Notes that play keep those they have linked.
+
+So a `JIT_TEMPLATE` lists which opcodes of its template it performs. When an
+instance has linked its chain, `jit_link` compares the two, and the instance only
+gets the code if they match (`jit_of_instance`). Otherwise the interpreter runs the
+note, until its instrument is compiled again. The same goes for a UDO's instances,
+and so for what can be inlined or shared between notes.
 
 ### Which thread compiles
 
@@ -792,10 +805,9 @@ much as possible is done before it:
   compiles. It puts the arguments in place for the moment, with what the merge
   will most likely make of those that need the live engine. Then
   `jit_compile_ahead` makes the code, with the memory for it, and notes the facts
-  it was made from: what each opcode's entry and definition say. An asynchronous
-  compile has given the UDOs that it defines their old rates back by then, for
-  notes that start before the merge. So it leaves copies of their entries with
-  the new rates (`keep_udo_entries`).
+  it was made from: what each opcode's entry and definition say. Whether a UDO
+  performs comes from the compile's own `UDO_RATES`, as its entry only changes in
+  the merge.
 - `adopt_code` runs in the merge, after `finish_templates`. If the arguments are
   what was expected and the facts are the same, `jit_adopt` publishes the code.
   Otherwise another compile has changed something, and it compiles the template
@@ -803,15 +815,14 @@ much as possible is done before it:
 - `jit_plan` runs in the merge. Inlining UDOs and sharing calls between notes
   depend on the code of other templates, which the merge can change.
 
-`classify_udo_rates` clears the `perf` function of a UDO for a moment, so code made
-while that runs on another thread is not used. Code that is not merged is in a
+Code that is not merged is in a
 list, which the end of the engine frees. With `--verbose=0x200` it all happens in
 the merge, as the messages and the counts belong to the live engine.
 
 For 16 filter UDOs and 16 instruments on an Apple silicon Mac, the first block
-after an asynchronous compile spends about 0.26 ms in the merge, down from about
-1.05 ms. It is 0.07 to 0.13 ms without the JIT, and 0.46 ms, down from 1.2 to
-1.35 ms, with `--enable-jit-udo-inline`.
+after an asynchronous compile spends about 0.35 ms in the merge, and 0.6 ms with
+`--enable-jit-udo-inline`. It is about 0.1 ms without the JIT. When the merge still
+made all the code, it took 1.05 ms, and 1.2 to 1.35 ms with inlining.
 
 ## What compiles
 

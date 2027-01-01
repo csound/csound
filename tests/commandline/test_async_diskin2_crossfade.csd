@@ -1,5 +1,6 @@
 <CsTest>
 description = "test diskin2 crossfade in rt async mode"
+macos_smoke = true
 args = []
 
 [expect]

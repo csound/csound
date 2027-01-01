@@ -168,7 +168,8 @@ void recycle_init_only_udo_instances(CSOUND *, INSDS *);
 int32_t user_opcode_recycled_init_only(const UOPCODE *);
 void build_user_opcode_rewire_plan(CSOUND *, OPCODINFO *);
 void free_opcode_info_chain(CSOUND *);
-void csound_publish_latest_udos(CSOUND *);
+int32_t set_udo_perf(CSOUND *, OENTRY *, SUBR);
+int32_t csound_publish_latest_udos(CSOUND *, const INSTRTXT *);
 
 /* Whether a call just runs the body once for each block, by reference or by
    copy as asked for. By reference, it must also copy some of its inputs or

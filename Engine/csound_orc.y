@@ -191,7 +191,7 @@ orcfile : root_statement_list
                 *astTree = $1;
               else
                 *astTree = NULL;
-              csound->synterrcnt = csound_orcnerrs;
+              *orc_error_count() = csound_orcnerrs;
               if (csoundGetDebug(csound) & DEBUG_PARSER ||
 		  csoundGetDebug(csound) & DEBUG_TREE)
                 print_tree(csound, "ALL:\n", $1);

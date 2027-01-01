@@ -28,6 +28,7 @@
 
 #include <math.h>
 #include "csoundCore.h"
+#include "rendered_note.h"
 #include "midiout.h"
 
 #define MGLOB(x) (((CSOUND*)csound)->midiGlobals->x)
@@ -160,7 +161,7 @@ int32_t iout_on_dur(CSOUND *csound, OUT_ON_DUR *p)
                p->last_port);
       p->fl_note_on = FALSE;
     }
-    else if (p->h.insdshead->relesing) {
+    else if (ATOMIC_GET8(p->h.insdshead->relesing)) {
       p->fl_expired = TRUE;
       note_off(csound, p->chn, p->num, p->vel,
                p->last_port);
@@ -182,12 +183,15 @@ int32_t iout_on_dur2(CSOUND *csound, OUT_ON_DUR *p)
                p->last_port);
       p->fl_note_on = FALSE;
     }
-    else if (p->h.insdshead->relesing || p->fl_extra_dur) {
+    else if (ATOMIC_GET8(p->h.insdshead->relesing) || p->fl_extra_dur) {
 
       if (!p->fl_extra_dur && dur > actual_dur) {
 
-        p->h.insdshead->offtim +=  dur - actual_dur+ FL(1.0);
-        p->h.insdshead->relesing =0;
+        INSDS *ip = p->h.insdshead;
+        instance_list_lock(csound);
+        publish_note_end(ip, ip->offtim + dur - actual_dur + FL(1.0));
+        ATOMIC_SET8(ip->relesing, 0);
+        instance_list_unlock(csound);
         p->fl_extra_dur=TRUE;
       }
       else if (dur <= actual_dur) {
@@ -238,7 +242,7 @@ int32_t moscil(CSOUND *csound, MOSCIL *p)
     goto first_note;
   }
   if (!(p->fl_note_expired)) {
-    if (p->h.insdshead->relesing) {
+    if (ATOMIC_GET8(p->h.insdshead->relesing)) {
       p->fl_note_expired = TRUE;
       p->fl_end_note     = TRUE;
       note_off(csound, p->last_chn, p->last_num, p->last_vel,
@@ -257,7 +261,7 @@ int32_t moscil(CSOUND *csound, MOSCIL *p)
     if (!p->fl_end_note
         && p->last_pause + p->last_dur <
         (cs_float)CS_KCNT * CS_ONEDKR - p->istart_time
-        && !(p->h.insdshead->relesing)) {
+        && !(ATOMIC_GET8(p->h.insdshead->relesing))) {
       cs_float ftemp;
       p->istart_time = p->istart_time + p->last_pause + p->last_dur;
     first_note:
@@ -325,7 +329,7 @@ int32_t kvar_out_on(CSOUND *csound, KOUT_ON *p)
   }
   else if (p->fl_note_expired) return OK;
   else {
-    if (p->h.insdshead->relesing) {
+    if (ATOMIC_GET8(p->h.insdshead->relesing)) {
       note_off(csound, p->last_chn, p->last_num, p->last_vel,
                p->last_port);
       p->fl_note_on = FALSE;
@@ -536,7 +540,7 @@ int32_t kon2(CSOUND *csound, KON2 *p)
   /*else */
   if (p->fl_note_expired) return OK;
   else {
-    if (p->h.insdshead->relesing) {
+    if (ATOMIC_GET8(p->h.insdshead->relesing)) {
       if (p->fl_note_on)
         note_off(csound, p->last_chn,p->last_num,p->last_vel,
                  p->last_port);

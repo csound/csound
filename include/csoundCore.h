@@ -169,7 +169,7 @@ typedef struct instr {
   struct insds *lst_instance; /* last allocated instance */
   struct insds *act_instance; /* Chain of free (inactive) instances */
   /* (pointer to next one is INSDS.nxtact) */
-  struct instr *nxtinstxt; /* Next instrument in orch (num order) */
+  struct instr *nxtinstxt; /* After merge, instruments by number then UDOs */
   int32_t active;          /* To count activations for control */
   int32_t pending_release; /* To count instruments in release phase */
   int32_t maxalloc;
@@ -181,7 +181,6 @@ typedef struct instr {
   int32_t isNew;                 /* is this a new definition */
   int32_t nocheckpcnt;           /* Control checks on pcnt */
   int32_t glbvarcnt;             /* global audio var count */
-  struct jit_template *jit;      /* engine only: compiled code, or NULL */
 } INSTRTXT;
 
 /**
@@ -561,7 +560,8 @@ typedef struct {
     volatile int32_t async_ref_count;
     /* Private named storage. Use Create/QueryInstanceVariable to access it. */
     void *instance_variables;
-    /* Reuse list; never overwrite a retired active-chain successor. */
+    /* Engine-owned next link for the live or reuse list, never both.
+       A render callback may still need a retired note's nxtact. */
     struct insds * nxtinactive;
     /* Render interval in which this instance left the active chain. */
     volatile long retired_epoch;
@@ -2002,7 +2002,7 @@ struct CSOUND_ {
   FILE *reserved_scoreout;                                   /* reserved for ABI layout compatibility */
   EVTBLK *currevent;                                         /* current event block */
   EVTBLK evt;                                                /* working event block */
-  EVTBLK *init_event;                                        /* event used during initialisation */
+  EVTBLK *init_event;                                        /* reserved, see opcode_execution_event() */
   SRTBLK *frstbp;                                            /* first score block */
   NAMES *omacros;                                            /* orchestra macro table */
   NAMES *smacros;                                            /* score macro table */
@@ -2270,6 +2270,13 @@ struct CSOUND_ {
 #ifdef CSOUND_SPLIT_ENGINE_CLOCK
   ENGINE_CLOCK_WORDS kcounter_words, global_kcounter_words, icurTimeSamples_words;
 #endif
+  uint64_t activation_serial;                                /* last note added to the performance chain */
+  volatile long openCompiles;                                /* parses and compiles running now */
+  volatile long unownedStructs;                              /* struct types to drop once none runs */
+  volatile long udoPerfChanges;                              /* UDOs that got or lost a performance pass */
+  volatile long firstCompileDone;                            /* later ones may overlap */
+  INSDS *volatile *renderedNotes;                            /* --realtime, -j: each performing thread's note */
+  volatile long parses;                                      /* parses so far, which numbers them */
   /*struct CSOUND_ **self;*/
   /**@}*/
 #endif /* __BUILDING_LIBCSOUND */

@@ -688,6 +688,9 @@ extern "C" {
    * in synchronous or asynchronous (async = 1) mode.
    * Parsing and compilation run on the caller; async mode queues the merge.
    * Returns an error if the async queue cannot accept the compiled state.
+   * Queue acceptance does not guarantee publication. If another merge
+   * invalidates a global type or UDO rate dependency before this merge,
+   * Csound reports an error through its message system and skips the edit.
    * /code
    *       char *orc = "instr 1 \n a1 rand 0dbfs/4 \n out a1 \n";
    *       csoundCompileOrc(csound, orc, 0);

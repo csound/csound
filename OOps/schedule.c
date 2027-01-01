@@ -214,8 +214,7 @@ int32_t event_opcode_init(CSOUND *csound, LINEVENT *p, int32_t pcnt,
         else {                  /* Should check for valid instr num here */
           insno = FABS(*args[0]);
           if (UNLIKELY((opcod == 'i' || opcod == 'd') && (insno ==0 ||
-                       insno > csound->engineState.maxinsno ||
-                       !csound->engineState.instrtxtp[(int)insno]))) {
+                       !instr_is_defined(csound, insno)))) {
             csound->Message(csound, Str("Cannot Find Instrument %d. No action.\n"),
                            (int32_t) insno);
             return OK;
@@ -423,18 +422,7 @@ static int32_t schedule_string_event(CSOUND *csound, SCHED *p, cs_float insno)
       if (GetTypeForArg(arg) == &CS_VAR_TYPE_S) {
         const char *text = ((STRINGDAT *) arg)->data;
         size_t length = strlen(text) + 1;
-        /* Use the same string indices as score events. */
-        union {
-          cs_float value;
-          int32_t word[sizeof(cs_float) / sizeof(int32_t)];
-        } code;
-        code.value = SSTRCOD;
-#ifdef USE_DOUBLE
-        code.word[(byte_order() + 1) & 1] += evt.scnt++;
-#else
-        code.word[0] += evt.scnt++;
-#endif
-        pfields[i] = code.value;
+        pfields[i] = csound_encode_sstrcod(evt.scnt++);
         memcpy(next, text, length);
         next += length;
       }
@@ -800,8 +788,8 @@ static int32_t ktriginstr_(CSOUND *csound, TRIGINSTR *p, int32_t stringname)
         if (UNLIKELY(absinsno < 1))
           return NOTOK;
         ip = &(csound->actanchor);
-        while ((ip = ip->nxtact) != NULL)
-          if (ip->insno == absinsno) numinst++;
+        while ((ip = LOAD_LINK(ip->nxtact)) != NULL)
+          if (ip->insno == absinsno && !note_is_over(ip)) numinst++;
         if (numinst >= (int32_t) *p->maxinst)
           return OK;
       }
@@ -819,7 +807,10 @@ static int32_t ktriginstr_(CSOUND *csound, TRIGINSTR *p, int32_t stringname)
       evt.p[1] = (cs_float) instr_num(csound, ref);
     }
     else if (IsStringCode(*p->args[0])) {
-      unquote(name, csoundGetArgString(csound, *p->args[0]), 512);
+      char *text = csoundGetArgString(csound, *p->args[0]);
+      if (UNLIKELY(text == NULL))
+        return NOTOK;
+      unquote(name, text, 512);
       evt.p[1] = csound->StringArg2Insno(csound,name, 1);
       evt.strarg = NULL;
       /* evt.strarg = name; */
@@ -954,7 +945,6 @@ int32_t trigseq(CSOUND *csound, TRIGSEQ *p)
     return csound->PerfError(csound, &(p->h), "%s\n",
                              Str("trigseq: group or loop out of range"));
 }
-char* get_string_arg_from_evt(CSOUND *csound, cs_float p, EVTBLK *evt);
 
 static int32_t events_match(CSOUND *csound,
                             EVTBLK *evt1, EVTBLK *evt2) {
@@ -966,12 +956,13 @@ static int32_t events_match(CSOUND *csound,
      evt1->pcnt == evt2->pcnt) {
     int i;
     for(i = 4; i < evt1->pcnt+1; i++) {
-      if(IsStringCode(evt1->p[i]) != IsStringCode(evt2->p[i]))
+      int32_t isString = evtblk_is_string(evt1, evt1->p[i]);
+      if (isString != evtblk_is_string(evt2, evt2->p[i]))
         return 0;
-      if(IsStringCode(evt2->p[i])) {
+      if (isString) {
         char *str1 = get_string_arg_from_evt(csound, evt1->p[i],evt1);
         char *str2 = get_string_arg_from_evt(csound, evt2->p[i],evt2);
-        if(strcmp(str1, str2)) return 0;
+        if (str1 == NULL || str2 == NULL || strcmp(str1, str2)) return 0;
       }
       else if(evt1->p[i] != evt2->p[i]) return 0;
     }
@@ -1020,9 +1011,10 @@ static void remove_rt_event(CSOUND *csound, EVTBLK *evt, int32_t cont) {
 
       csound->Message(csound, Str("unscheduled event: %c"), evtn->opcod);
       for(i = 1; i < evtn->pcnt+1; i++) {
-        if(IsStringCode(evtn->p[i]))
-          csound->Message(csound, "%s ",
-                          get_string_arg_from_evt(csound, evtn->p[i], evtn));
+        if (evtblk_is_string(evtn, evtn->p[i])) {
+          char *text = get_string_arg_from_evt(csound, evtn->p[i], evtn);
+          csound->Message(csound, "%s ", text != NULL ? text : "");
+        }
         else csound->Message(csound, "%.3f ", evtn->p[i]);
       }
       csound->Message(csound, "\n");

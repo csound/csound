@@ -166,17 +166,6 @@ extern "C" {
 /* Common numeric events fit here, including the unused p[0] element. */
 #define RT_EVENT_INLINE_PFIELDS 8
 
-  static inline size_t evtblk_strarg_size(const EVTBLK *evt)
-  {
-    const char *end = evt->strarg;
-    if (end == NULL)
-      return 0;
-
-    for (int32_t i = evt->scnt; i > 1; --i)
-      end += strlen(end) + 1;
-    return (size_t)(end - evt->strarg) + strlen(end) + 1;
-  }
-
   typedef struct eventnode {
     struct eventnode  *nxt;
     uint32     start_kcnt;
@@ -253,12 +242,15 @@ extern "C" {
     bool passByRef;
     CS_VAR_POOL* out_arg_pool;
     CS_VAR_POOL* in_arg_pool;
-    struct instr *ip;
+    struct instr *ip; /* NULL until the engine has it: set by a merge */
     int32_t recurse_depth;
     OENTRY *oentry;
     PBR_REWIRE_PLAN *pbr_plan;
     struct opcodinfo *prv;
-    struct opcodinfo *latest;
+    struct opcodinfo *latest; /* the newest in service with this signature */
+    volatile long parse; /* the one that defined it */
+    struct opcodinfo *newer; /* reverse traversal under the registry mutex */
+    int32_t id; /* counts up along the list, and stays: instno can change */
   } OPCODINFO;
 
 

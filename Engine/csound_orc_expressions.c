@@ -22,6 +22,7 @@
 */
 
 #include "csoundCore.h"
+#include "opcode.h"
 #include "csound_orc.h"
 #include "csound_orc_expressions.h"
 #include "csound_type_system.h"
@@ -57,7 +58,8 @@ static int32_t opcode_uses_expression_types_only(const char* name)
      !strcmp(name, "typeof") || !strcmp(name, "typecheck"));
 }
 
-int32_t opcode_is_init_only_value_consumer(const OENTRY* entry)
+int32_t opcode_is_init_only_value_consumer(const OENTRY *entry,
+                                            const struct udo_rates *rates)
 {
   const char* name;
 
@@ -71,7 +73,7 @@ int32_t opcode_is_init_only_value_consumer(const OENTRY* entry)
   }
   /* A two-phase opcode may use init only for setup. Keep its expressions in
      performance context so k-indexed reads follow the array rate contract. */
-  return entry->perf == NULL;
+  return !entry_performs(rates, entry);
 }
 
 static TREE* tree_tail(TREE* node) {
@@ -432,7 +434,7 @@ static TREE *create_cond_expression(CSOUND *csound,
                                     int32_t initContext)
 {
   TREE *anchor = NULL, *last = NULL, *condition;
-  int32 ln1 = csound->genlabs++, ln2 = csound->genlabs++;
+  int32 ln1 = next_label(csound), ln2 = next_label(csound);
   TREE *L1 = create_synthetic_label(csound, ln1);
   TREE *L2 = create_synthetic_label(csound, ln2);
   TREE *b = create_boolean_expression(csound, root->left, line, locn,
@@ -813,7 +815,7 @@ static TREE *create_expression(CSOUND *csound, TREE *root, int32_t line,
       if (UNLIKELY(csoundGetDebug(csound) & DEBUG_EXPRESSIONS))
         csound->Message(csound, "Found OP: %s\n", op);
 
-      opentries = find_opcode2(csound, root->value->lexeme);
+      opentries = find_called_opcodes(csound, root->value->lexeme, typeTable);
       if (UNLIKELY(opentries->count == 0)) {
         csound->Warning(csound,
                         Str("error: function %s not found, "
@@ -2149,7 +2151,8 @@ TREE* expand_statement(CSOUND* csound, TREE* current, TYPE_TABLE* typeTable)
   int32_t initContext =
     (current->value != NULL && current->value->lexeme != NULL &&
      strcmp(current->value->lexeme, "init") == 0) ||
-    opcode_is_init_only_value_consumer(statementEntry);
+    (opcode_is_init_only_value_consumer(statementEntry, NULL) &&
+     !is_udo_of_parse(typeTable, statementEntry));
 
   current->next = NULL;
 
@@ -2433,7 +2436,7 @@ TREE* expand_if_statement(CSOUND* csound,
     if (UNLIKELY(csoundGetDebug(csound) & DEBUG_EXPRESSIONS))
       csound->Message(csound, "Found if-then\n");
     if (right->next != NULL) {
-      endLabelCounter = csound->genlabs++;
+      endLabelCounter = next_label(csound);
     }
 
     while (ifBlockCurrent != NULL) {
@@ -2462,8 +2465,9 @@ TREE* expand_if_statement(CSOUND* csound,
         int32_t gotoType;
 
         statements = tempRight->right;
-        label = create_synthetic_ident(csound, csound->genlabs);
-        labelEnd = create_synthetic_label(csound, csound->genlabs++);
+        int32_t labelNumber = next_label(csound);
+        label = create_synthetic_ident(csound, labelNumber);
+        labelEnd = create_synthetic_label(csound, labelNumber);
         tempRight->right = label;
 
         typeTable->labelList =
@@ -2578,7 +2582,7 @@ TREE* expand_switch_statement(
   TREE* originalNext = current->next;
 
   TREE* endGoto = create_goto_node(csound, isPerfRate);
-  TREE* endLabel = create_synthetic_label(csound, csound->genlabs++);
+  TREE* endLabel = create_synthetic_label(csound, next_label(csound));
   typeTable->labelList = csoundParserCons(
     csound,
     csoundParserStrdup(csound, endLabel->value->lexeme),
@@ -2603,7 +2607,7 @@ TREE* expand_switch_statement(
     tempNext = caseNode->next;
 
     if (caseNode->type == CASE_TOKEN) {
-        caseLabel = create_synthetic_label(csound, csound->genlabs++);
+        caseLabel = create_synthetic_label(csound, next_label(csound));
         typeTable->labelList = csoundParserCons(
           csound,
           csoundParserStrdup(csound, caseLabel->value->lexeme),
@@ -2658,7 +2662,7 @@ TREE* expand_switch_statement(
         hasTrailingEmptyCases = 0;
       }
       gotoChainHeadDefaultCase = create_goto_node(csound, isPerfRate);
-      defaultCaseLabel = create_synthetic_label(csound, csound->genlabs++);
+      defaultCaseLabel = create_synthetic_label(csound, next_label(csound));
       typeTable->labelList = csoundParserCons(
         csound,
         csoundParserStrdup(csound, defaultCaseLabel->value->lexeme),
@@ -2728,8 +2732,8 @@ TREE* expand_until_statement(CSOUND* csound, TREE* current,
 
   TREE* gotoToken;
 
-  int32 topLabelCounter = csound->genlabs++;
-  int32 endLabelCounter = csound->genlabs++;
+  int32 topLabelCounter = next_label(csound);
+  int32 endLabelCounter = next_label(csound);
   TREE* tempRight = current->right;
   TREE* last = NULL;
   TREE* labelEnd;
@@ -2827,7 +2831,7 @@ static TREE *range_ident(CSOUND *csound, const char *name) {
 
 static TREE *range_synth_var(CSOUND *csound, TYPE_TABLE *typeTable,
                              int32_t isPerfRate, char **nameOut) {
-  char *name = create_synthetic_var_name(csound, csound->genlabs++,
+  char *name = create_synthetic_var_name(csound, next_label(csound),
                                          isPerfRate ? 'k' : 'i');
   add_arg(csound, name, isPerfRate ? "k" : "i", typeTable, NULL);
   *nameOut = name;
@@ -2931,9 +2935,9 @@ static TREE *expand_range_for_statement(CSOUND *csound, TREE *current,
     last = last->next;
   }
 
-  int32_t loopCount = csound->genlabs++;
-  int32_t contCount = csound->genlabs++;
-  int32_t breakCount = csound->genlabs++;
+  int32_t loopCount = next_label(csound);
+  int32_t contCount = next_label(csound);
+  int32_t breakCount = next_label(csound);
   TREE *loopLabel = range_label(csound, typeTable, loopCount, isPerfRate, 1);
   TREE *contLabel = range_label(csound, typeTable, contCount, isPerfRate, 0);
   TREE *breakLabel = range_label(csound, typeTable, breakCount, isPerfRate, 0);
@@ -3143,7 +3147,7 @@ TREE* expand_for_statement(CSOUND* csound, TREE* current, TYPE_TABLE* typeTable,
   indexAssign->value = make_token(csound, "=", NULL);
   indexAssign->type = T_ASSIGNMENT;
   indexAssign->value->type = T_ASSIGNMENT;
-  char *indexName = create_synthetic_var_name(csound,csound->genlabs++,
+  char *indexName = create_synthetic_var_name(csound,next_label(csound),
                                               isPerfRate ? 'k' : 'i');
   TREE *indexIdent = create_empty_token(csound);
   indexIdent->value = make_token(csound, indexName, NULL);
@@ -3165,7 +3169,7 @@ TREE* expand_for_statement(CSOUND* csound, TREE* current, TYPE_TABLE* typeTable,
   // this array holds the data for each iteration
   // the array type generally matches the loop var type
   // with the exception of 'i' and 'k' which may be used interchangeably
-  char *arrayName = create_synthetic_array_var_name(csound,csound->genlabs++,'x');
+  char *arrayName = create_synthetic_array_var_name(csound,next_label(csound),'x');
   TREE *arrayIdent = create_empty_token(csound);
   arrayIdent->value = make_token(csound, arrayName, NULL);
   arrayIdent->type = T_ARRAY_IDENT;
@@ -3180,7 +3184,7 @@ TREE* expand_for_statement(CSOUND* csound, TREE* current, TYPE_TABLE* typeTable,
   arrayLength->value = make_token(csound, "=", NULL);
   arrayLength->type = T_ASSIGNMENT;
   arrayLength->value->type = T_ASSIGNMENT;
-  char *arrayLengthName = create_synthetic_var_name(csound,csound->genlabs++,
+  char *arrayLengthName = create_synthetic_var_name(csound,next_label(csound),
                                                     isPerfRate ? 'k' : 'i');
   TREE *arrayLengthIdent = create_empty_token(csound);
   arrayLengthIdent->value = make_token(csound, arrayLengthName, NULL);
@@ -3196,7 +3200,7 @@ TREE* expand_for_statement(CSOUND* csound, TREE* current, TYPE_TABLE* typeTable,
   arrayLength->right = arrayLengthFn;
   arrayAssign->next = arrayLength;
 
-  TREE* loopLabel = create_synthetic_label(csound, csound->genlabs++);
+  TREE* loopLabel = create_synthetic_label(csound, next_label(csound));
   loopLabel->type = LABEL_TOKEN;
   loopLabel->value->type = LABEL_TOKEN;
   CS_VARIABLE *loopLabelVar =
@@ -3245,14 +3249,14 @@ TREE* expand_for_statement(CSOUND* csound, TREE* current, TYPE_TABLE* typeTable,
   }
   arrayGetStatement->next = current->right->right;
 
-  int32_t continueTargetCounter = csound->genlabs++;
+  int32_t continueTargetCounter = next_label(csound);
   TREE* continueTargetLabel = create_synthetic_label(csound, continueTargetCounter);
   typeTable->labelList = csoundParserCons(csound,
                                  csoundParserStrdup(csound, continueTargetLabel->value->lexeme),
                                  typeTable->labelList);
   TREE* continueTargetIdent = create_synthetic_ident(csound, continueTargetCounter);
 
-  int32_t breakTargetCounter = csound->genlabs++;
+  int32_t breakTargetCounter = next_label(csound);
   TREE* breakTargetLabel = create_synthetic_label(csound, breakTargetCounter);
   typeTable->labelList = csoundParserCons(csound,
                                  csoundParserStrdup(csound, breakTargetLabel->value->lexeme),

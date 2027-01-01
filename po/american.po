@@ -2716,21 +2716,13 @@ msgid "\t\t   overall amps:"
 msgstr "\t\t   overall amps:"
 
 #: Engine/musmon.c:708
-msgid ""
-"\n"
-"\t   overall samples out of range:"
-msgstr ""
-"\n"
-"\t   overall samples out of range:"
+msgid "\t   overall samples out of range:"
+msgstr "\t   overall samples out of range:"
 
 #: Engine/musmon.c:713
 #, c-format
-msgid ""
-"\n"
-"%d errors in performance\n"
-msgstr ""
-"\n"
-"%d errors in performance\n"
+msgid "%d errors in performance\n"
+msgstr "%d errors in performance\n"
 
 #: Engine/musmon.c:722
 msgid "         UNIT TEST REPORT            \n"

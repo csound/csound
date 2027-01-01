@@ -24,6 +24,9 @@
 #define JIT_H
 
 #include "csoundCore.h"
+#include "csound_orc_semantics.h"
+#include "csound_orc_compile.h"
+#include "engine_clock.h"
 #include "udo.h"
 #include <stddef.h>
 
@@ -177,12 +180,17 @@ typedef struct jit_counts {
 
 enum { JIT_LOCAL_INLINED = 2 };
 
-/* Code for the template of one UDO or instrument, at instr->jit. */
+/* Code for the template of one UDO or instrument, see jit_of. */
 typedef struct jit_template {
   struct jit_template *next; /* all that the engine has */
   INSTRTXT *instr;
   uint64_t serial;   /* no other template of the engine has had it */
   int32_t poolSize;
+  /* Which of its opcodes the code performs, one for each up to endin or endop.
+     A merge can change the rate of a UDO that the template calls, so an instance
+     can only run the code if it has linked the same ones: see jit_link. */
+  int32_t opcodeCount;
+  uint8_t *performs;
   JIT_CODE shapes[JIT_SHAPES];
   void *code;
   size_t codeSize;   /* bytes mapped */
@@ -225,13 +233,26 @@ typedef struct {
   JIT_COUNTS *counts;
   struct jit_ahead *ahead; /* all that wait for a merge */
   spin_lock_t aheadLock;   /* threads can compile side by side */
-  int32_t ratesChanging;   /* how many threads are at it */
-  int32_t ratesChanged;    /* how often that has begun */
 } JIT_STATE;
 
 /* Create the engine variable. Call when all of Csound's own opcodes have been
    registered, and before a plugin or a host can add any. */
 void jit_create(CSOUND *csound);
+
+/* The code of a template, or NULL. All templates but the anchor of their list
+   are a COMPILED_INSTR, which plugins do not see. */
+static inline JIT_TEMPLATE *jit_of(const INSTRTXT *instr) {
+  return (JIT_TEMPLATE *)LOAD_LINK(((const COMPILED_INSTR *)instr)->jit);
+}
+
+/* The same for an instance, if the code performs the opcodes that it has
+   linked. insert.c has this first in the instance's private data. */
+static inline JIT_TEMPLATE *jit_of_instance(const INSDS *ip) {
+  return ip->private_data != NULL ? *(JIT_TEMPLATE **)ip->private_data : NULL;
+}
+
+/* Find that code. Call when the chain at ip->nxtp has been linked. */
+void jit_link(INSDS *ip);
 
 /* The code for an initialised UDO call, or NULL if it must be interpreted.
    loop is 1 if its perf function is useropcd_local_ksmps. The arguments of
@@ -294,7 +315,8 @@ int32_t jit_instr_run(CSOUND *csound, INSDS *ip, int32_t cycles,
                       OPDS **last, int32_t *error);
 
 /* The notes from ip on that can run together for this control period, at most
-   JIT_MAX_VOICES. Returns how many, which can be 0 or 1. */
+   JIT_MAX_VOICES. Returns how many, which can be 0 or 1. They are shown as
+   rendered until note_group_render_end(). */
 int32_t jit_voices_find(CSOUND *csound, INSDS *ip, INSDS **voices);
 
 /* Run the opcode chains of these notes once. The result is that of running
@@ -305,7 +327,7 @@ void jit_voices_free(CSOUND *csound, JIT_TEMPLATE *jit);
 
 /* Count a note that is about to run by itself where it could have run with
    others. Call only if messages are on, with DEBUG_OPTIMIZER. */
-void jit_count_alone(CSOUND *csound, const INSDS *ip);
+void jit_count_alone(CSOUND *csound, INSDS *ip);
 /* Print the counts, if there are any. */
 void jit_counts_print(CSOUND *csound);
 
@@ -314,20 +336,19 @@ void jit_counts_print(CSOUND *csound);
 void jit_compile(CSOUND *csound, INSTRTXT *instr);
 
 /* What jit_compile does, before the template is merged into a running engine,
-   and on any thread. instr->jit stays as it is. The arguments must be connected,
-   but a global only needs a variable with the right type and name, and a
-   constant its value. Returns NULL if jit_compile has to do it all. */
+   and on any thread. jit_of(instr) stays as it is. The arguments must be
+   connected, but a global only needs a variable with the right type and name,
+   and a constant its value. rates has those of the UDOs that are to be merged
+   with it. Returns NULL if jit_compile has to do it all. */
 typedef struct jit_ahead JIT_AHEAD;
 int32_t jit_wants_ahead(CSOUND *csound); /* 0 if it does that for all */
-JIT_AHEAD *jit_compile_ahead(CSOUND *csound, INSTRTXT *instr);
+JIT_AHEAD *jit_compile_ahead(CSOUND *csound, INSTRTXT *instr,
+                             const struct udo_rates *rates);
 /* In the merge, in place of jit_compile. holds is 0 if an argument turned out
    to be something else. If so, or if an opcode of the template has changed
    since, this compiles it again. Frees ahead, which can be NULL. */
 void jit_adopt(CSOUND *csound, INSTRTXT *instr, JIT_AHEAD *ahead,
                int32_t holds);
-/* Call around what sets the perf functions of UDOs, which can take one away for
-   a moment. Code made on another thread meanwhile is not used. */
-void jit_rates_change(CSOUND *csound, int32_t begins);
 /* For one that is not merged. The engine frees those it still has at the end. */
 void jit_ahead_free(CSOUND *csound, JIT_AHEAD *ahead);
 /* Call after that with the list of these templates, when all are compiled. */

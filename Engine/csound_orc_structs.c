@@ -32,6 +32,8 @@
 #include "aops.h"
 #include "entry.h"
 #include "opcode.h"
+#include "engine_clock.h"
+#include "csound_data_structures_internal.h"
 
 static int find_struct_member_entry(CONS_CELL* members, const char* memberName,
                                     CS_VARIABLE** outMember) {
@@ -160,6 +162,8 @@ static int struct_identifier(const char *name)
   return !first;
 }
 
+static const CS_TYPE *add_plugin_struct(CSOUND *csound, TREE *definition);
+
 const CS_TYPE *csoundRegisterStruct(CSOUND *csound, const char *name,
                                     const CSOUND_STRUCT_MEMBER *members,
                                     size_t count)
@@ -212,13 +216,9 @@ const CS_TYPE *csoundRegisterStruct(CSOUND *csound, const char *name,
     fields[i].next = i + 1 < count ? &fields[i + 1] : NULL;
   }
   definition.right = fields;
-  int32_t result = add_struct_definition(csound, &definition);
+  const CS_TYPE *type = add_plugin_struct(csound, &definition);
   csound->Free(csound, tokens);
   csound->Free(csound, fields);
-  if (!result) return NULL;
-  CS_TYPE *type = (CS_TYPE *)csoundGetTypeWithVarTypeName(csound->typePool, name);
-  type->varDescription = "plugin-defined struct";
-  type->userDefinedType |= CS_TYPE_PLUGIN_DEFINED;
   return type;
 }
 
@@ -231,13 +231,52 @@ const CS_TYPE *csoundRegisterStruct(CSOUND *csound, const char *name,
    requiring an exact match is enough to tell them apart. */
 static const CS_TYPE* get_struct_type_by_internal_name(const TYPE_POOL* pool,
                                                        const char* internalName) {
-  const CS_TYPE_ITEM* current = pool->head;
+  const CS_TYPE_ITEM* current = LOAD_LINK(pool->head);
   while (current != NULL) {
     if (strcmp(internalName, current->cstype->varTypeName) == 0)
       return current->cstype;
-    current = current->next;
+    current = LOAD_LINK(current->next);
   }
   return NULL;
+}
+
+/* The structs being defined. Their members can name each other, so each is a
+   placeholder first. No other thread may find it before it is complete: the
+   pool here lists them ahead of the types in csound->typePool, which gets them
+   only then. The registry mutex is held throughout. */
+typedef struct {
+  TYPE_POOL pool;
+  CS_TYPE_ITEM *last;           /* of the new ones, or NULL */
+} STRUCT_DEFINITIONS;
+
+static void add_defined_struct(CSOUND *csound, STRUCT_DEFINITIONS *defs,
+                               CS_TYPE *type) {
+  CS_TYPE_ITEM *item = csound->Calloc(csound, sizeof(CS_TYPE_ITEM));
+  CS_TYPE_ITEM **link = defs->last != NULL ? &defs->last->next : &defs->pool.head;
+  item->cstype = type;
+  item->next = *link;
+  *link = defs->last = item;
+}
+
+static void publish_defined_structs(CSOUND *csound, STRUCT_DEFINITIONS *defs) {
+  if (defs->last == NULL)
+    return;
+  defs->last->next = NULL;
+  append_type_items(csound->typePool, defs->pool.head);
+  defs->last = NULL;
+}
+
+static void discard_defined_structs(CSOUND *csound, STRUCT_DEFINITIONS *defs) {
+  CS_TYPE_ITEM *item = defs->pool.head;
+  if (defs->last == NULL)
+    return;
+  defs->last->next = NULL;
+  defs->last = NULL;
+  while (item != NULL) {
+    CS_TYPE_ITEM *next = item->next;
+    csound->Free(csound, item);
+    item = next;
+  }
 }
 
 int32_t initStructVar(CSOUND* csound, void* p) {
@@ -509,7 +548,9 @@ static void free_struct_member_list(CSOUND *csound, CONS_CELL *members) {
   }
 }
 
-static CS_VARIABLE *create_struct_member_var(CSOUND *csound, TREE *memberNode) {
+static CS_VARIABLE *create_struct_member_var(CSOUND *csound,
+                                             const TYPE_POOL *pool,
+                                             TREE *memberNode) {
   const char *memberName = memberNode->value->lexeme;
   const char *annotation = memberNode->value->optype;
   char *inferredAnnotation = NULL;
@@ -526,7 +567,7 @@ static CS_VARIABLE *create_struct_member_var(CSOUND *csound, TREE *memberNode) {
     annotation = inferredAnnotation;
   }
 
-  memberType = resolve_type_annotation(csound, annotation, &varInit, &typeArg);
+  memberType = resolve_type_annotation(csound, pool, annotation, &varInit, &typeArg);
   var = csoundCreateVariableForType(csound, memberType, typeArg, NULL);
 
   if (UNLIKELY(var == NULL)) {
@@ -541,12 +582,13 @@ static CS_VARIABLE *create_struct_member_var(CSOUND *csound, TREE *memberNode) {
   return var;
 }
 
-static int32_t struct_members_match(CSOUND *csound, const CS_TYPE *type,
+static int32_t struct_members_match(CSOUND *csound, const TYPE_POOL *pool,
+                                    const CS_TYPE *type,
                                     TREE *current) {
   CONS_CELL *existing = type->members;
   while (current != NULL && existing != NULL) {
     CS_VARIABLE *existingVar = (CS_VARIABLE *)existing->value;
-    CS_VARIABLE *incomingVar = create_struct_member_var(csound, current);
+    CS_VARIABLE *incomingVar = create_struct_member_var(csound, pool, current);
     int32_t same;
     if (incomingVar == NULL) {
       return 0;
@@ -626,22 +668,19 @@ static void rollback_completed_structs(CSOUND *csound, CS_TYPE **types,
   }
 }
 
-static void remove_type_from_pool(CSOUND *csound, TYPE_POOL *pool,
-                                  const CS_TYPE *type) {
-  CS_TYPE_ITEM **link;
-  if (pool == NULL || type == NULL) {
-    return;
-  }
-  link = &pool->head;
+/* Whether it was there. A lookup may be passing the item: it stays, with the
+   name that the lookup reads, until the engine is reset. */
+static int32_t remove_type_from_pool(TYPE_POOL *pool, const CS_TYPE *type) {
+  CS_TYPE_ITEM **link = &pool->head;
   while (*link != NULL) {
     CS_TYPE_ITEM *item = *link;
     if (item->cstype == type) {
-      *link = item->next;
-      csound->Free(csound, item);
-      return;
+      PUBLISH(*link, item->next);
+      return 1;
     }
     link = &item->next;
   }
+  return 0;
 }
 
 static void prune_varpool_by_type(CSOUND *csound, CS_VAR_POOL *pool,
@@ -660,11 +699,13 @@ static void prune_varpool_by_type(CSOUND *csound, CS_VAR_POOL *pool,
       *link = v->next;
       if (pool->table != NULL && v->varName != NULL &&
           cs_hash_table_get(csound, pool->table, v->varName) == v) {
-        char *key = cs_hash_table_get_key(csound, pool->table, v->varName);
-        cs_hash_table_remove(csound, pool->table, v->varName);
-        if (pool == csound->engineState.varPool)
+        if (pool == csound->engineState.varPool) {
+          int32_t state = live_tables_lock(csound);
+          cs_hash_table_remove_owned(csound, pool->table, v->varName);
+          live_tables_unlock(csound, state);
           opcode_def_namespace_changed(csound, v->varName);
-        csound->Free(csound, key);
+        }
+        else cs_hash_table_remove_owned(csound, pool->table, v->varName);
       }
       if (v->memBlock != NULL) {
         if (v->varType != NULL && v->varType->freeVariableMemory != NULL) {
@@ -711,8 +752,10 @@ static void unregister_struct_opcodes(CSOUND *csound, const CS_TYPE *type) {
   if (nameLen < 3) {
     return;
   }
+  int32_t state = live_tables_lock(csound);
   origHead = cs_hash_table_get(csound, csound->opcodes, (char *)"init");
   if (origHead == NULL) {
+    live_tables_unlock(csound, state);
     return;
   }
   head = origHead;
@@ -753,6 +796,7 @@ static void unregister_struct_opcodes(CSOUND *csound, const CS_TYPE *type) {
       cs_hash_table_put(csound, csound->opcodes, (char *)"init", head);
     }
   }
+  live_tables_unlock(csound, state);
 }
 
 typedef struct provisional_struct_entry {
@@ -813,8 +857,9 @@ static size_t collect_provisional_oentries(CSOUND *csound,
   }
   for (CONS_CELL *cell = head; cell != NULL; cell = cell->next) {
     OENTRY *ep = (OENTRY *)cell->value;
-    if (ep == NULL || ep->outypes == NULL ||
-        (ep->init != initStructVar && ep->init != copy_var_generic_init)) {
+    if (ep == NULL ||
+        (ep->init != initStructVar && ep->init != copy_var_generic_init) ||
+        ep->outypes == NULL) {
       continue;
     }
     for (size_t i = 0; i < count; i++) {
@@ -831,8 +876,9 @@ static size_t collect_provisional_oentries(CSOUND *csound,
     csound, sizeof(PROVISIONAL_OENTRY_REF) * total);
   for (CONS_CELL *cell = head; cell != NULL; cell = cell->next) {
     OENTRY *ep = (OENTRY *)cell->value;
-    if (ep == NULL || ep->outypes == NULL ||
-        (ep->init != initStructVar && ep->init != copy_var_generic_init)) {
+    if (ep == NULL ||
+        (ep->init != initStructVar && ep->init != copy_var_generic_init) ||
+        ep->outypes == NULL) {
       continue;
     }
     for (size_t i = 0; i < count; i++) {
@@ -987,102 +1033,134 @@ static void mark_ast_provisional_structs(CSOUND *csound, const TREE *node,
   }
 }
 
-static int32_t rollback_struct_definitions_locked(CSOUND *csound, void *data) {
-  CONS_CELL **newTypes = data;
-  CONS_CELL *cell;
+/* The types a parse or compile gave up, taken off the provisional list. */
+static int32_t drop_struct_definitions_locked(CSOUND *csound, void *data) {
+  PROVISIONAL_STRUCT_ENTRY *dead = data;
   /* Prune variables referencing these struct types before freeing type->members. */
-  for (cell = *newTypes; cell != NULL; cell = cell->next) {
-    const CS_TYPE *target = (const CS_TYPE *)cell->value;
+  for (PROVISIONAL_STRUCT_ENTRY *entry = dead; entry != NULL;
+       entry = entry->next) {
     if (csound->engineState.varPool != NULL) {
-      prune_varpool_by_type(csound, csound->engineState.varPool, target);
+      prune_varpool_by_type(csound, csound->engineState.varPool, entry->type);
     }
     for (OPCODINFO *inm = csound->opcodeInfo; inm != NULL; inm = inm->prv) {
       if (inm->ip == NULL) {
-        prune_varpool_by_type(csound, inm->in_arg_pool, target);
-        prune_varpool_by_type(csound, inm->out_arg_pool, target);
+        prune_varpool_by_type(csound, inm->in_arg_pool, entry->type);
+        prune_varpool_by_type(csound, inm->out_arg_pool, entry->type);
       }
     }
   }
-  cell = *newTypes;
-  while (cell != NULL) {
-    CONS_CELL *next = cell->next;
-    CS_TYPE *type = (CS_TYPE *)cell->value;
-    if (type != NULL) {
-      unregister_struct_opcodes(csound, type);
-      remove_type_from_pool(csound, csound->typePool, type);
-      free_struct_member_list(csound, type->members);
-      type->members = NULL;
+  while (dead != NULL) {
+    PROVISIONAL_STRUCT_ENTRY *next = dead->next;
+    CS_TYPE *type = dead->type;
+    unregister_struct_opcodes(csound, type);
+    int32_t published = remove_type_from_pool(csound->typePool, type);
+    free_struct_member_list(csound, type->members);
+    type->members = NULL;
+    if (!published) {
       csound->Free(csound, type->varTypeName);
       csound->Free(csound, type);
     }
-    csound->Free(csound, cell);
-    cell = next;
+    csound->Free(csound, dead);
+    dead = next;
   }
-  *newTypes = NULL;
   return OK;
 }
 
-void rollback_struct_definitions(CSOUND *csound, CONS_CELL **newTypes) {
-  if (csound == NULL || newTypes == NULL || *newTypes == NULL)
+/* Drop the types that have lost their last owner. A parse finds types without
+   a lock, and owns the ones it used only when it is over, so wait until no
+   parse or compile runs. One cannot begin here: that takes the registry mutex,
+   which the caller holds. */
+static void drop_unowned_structs_locked(CSOUND *csound) {
+  PROVISIONAL_STRUCT_ENTRY *dead = NULL;
+  PROVISIONAL_STRUCT_ENTRY **link = &csound->provisionalStructs;
+  if (ATOMIC_GET(csound->openCompiles) != 0) {
     return;
-  with_opcode_registry_lock(csound, rollback_struct_definitions_locked,
-                            newTypes);
+  }
+  ATOMIC_SET(csound->unownedStructs, 0);
+  while (*link != NULL) {
+    PROVISIONAL_STRUCT_ENTRY *entry = *link;
+    if (entry->refCount <= 0) {
+      *link = entry->next;
+      entry->next = dead;
+      dead = entry;
+    } else {
+      link = &entry->next;
+    }
+  }
+  if (dead != NULL) {
+    with_opcode_registry_lock(csound, drop_struct_definitions_locked, dead);
+  }
 }
 
-void retain_parsed_provisional_structs(CSOUND *csound, TREE *astTree,
+void open_compile_locked(CSOUND *csound) {
+  ATOMIC_INCR(csound->openCompiles);
+}
+
+void open_compile(CSOUND *csound) {
+  TABLES_HOLD hold;
+  compile_tables_lock(csound, &hold);
+  open_compile_locked(csound);
+  compile_tables_unlock(&hold);
+}
+
+void close_compile(CSOUND *csound) {
+  ATOMIC_DECR(csound->openCompiles);
+  /* Whoever gives up a type sets the flag and then reads the count, so one of
+     the two finds it. */
+  if (ATOMIC_GET(csound->openCompiles) == 0 &&
+      ATOMIC_GET(csound->unownedStructs) != 0) {
+    TABLES_HOLD hold;
+    compile_tables_lock(csound, &hold);
+    drop_unowned_structs_locked(csound);
+    compile_tables_unlock(&hold);
+  }
+}
+
+/* A parse that defines a struct owns it from the start, also when another has
+   defined the same one and may yet give it up. */
+static void own_struct_type(CSOUND *csound, CS_TYPE *type, int32_t created,
+                            CONS_CELL **newTypes) {
+  PROVISIONAL_STRUCT_ENTRY *entry;
+  if (newTypes == NULL) {
+    return;
+  }
+  for (CONS_CELL *cell = *newTypes; cell != NULL; cell = cell->next) {
+    if (cell->value == type) {
+      return;
+    }
+  }
+  entry = find_provisional_entry(csound, type);
+  if (entry == NULL) {
+    if (!created) {             /* in service */
+      return;
+    }
+    entry = csound->Calloc(csound, sizeof(PROVISIONAL_STRUCT_ENTRY));
+    entry->type = type;
+    entry->next = csound->provisionalStructs;
+    csound->provisionalStructs = entry;
+  }
+  *newTypes = cs_cons(csound, type, *newTypes);
+  entry->refCount++;
+}
+
+static void retain_parsed_provisional_structs_locked(CSOUND *csound, TREE *astTree,
                                        TYPE_TABLE *typeTable,
                                        CONS_CELL **newTypes) {
   PROVISIONAL_STRUCT_ENTRY *stackEntries[64];
-  uint8_t stackMarked[64];
+  uint8_t stackMarked[64] = {0}, stackOwned[64] = {0};
   PROVISIONAL_STRUCT_ENTRY **entries = stackEntries;
-  uint8_t *marked = stackMarked;
-  size_t count = 0;
-  int32_t hadPriorProvisional;
-
-  if (csound == NULL || typeTable == NULL) {
-    if (csound != NULL && newTypes != NULL && *newTypes != NULL) {
-      cs_cons_free(csound, *newTypes);
-      *newTypes = NULL;
-    }
-    return;
-  }
-  if ((newTypes == NULL || *newTypes == NULL) &&
-      csound->provisionalStructs == NULL) {
-    return;
-  }
-
-  hadPriorProvisional = (csound->provisionalStructs != NULL);
-  if (newTypes != NULL && *newTypes != NULL) {
-    for (CONS_CELL *cell = *newTypes; cell != NULL; cell = cell->next) {
-      CS_TYPE *type = (CS_TYPE *)cell->value;
-      if (type != NULL && find_provisional_entry(csound, type) == NULL) {
-        PROVISIONAL_STRUCT_ENTRY *entry =
-          csound->Calloc(csound, sizeof(PROVISIONAL_STRUCT_ENTRY));
-        entry->type = type;
-        entry->refCount = 0;
-        entry->next = csound->provisionalStructs;
-        csound->provisionalStructs = entry;
-      }
-    }
-  }
+  uint8_t *marked = stackMarked, *owned = stackOwned;
+  size_t count = 0, ownedCount = 0;
 
   for (PROVISIONAL_STRUCT_ENTRY *e = csound->provisionalStructs;
        e != NULL; e = e->next) {
     count++;
   }
-  if (count == 0) {
-    if (newTypes != NULL && *newTypes != NULL) {
-      cs_cons_free(csound, *newTypes);
-      *newTypes = NULL;
-    }
-    return;
-  }
   if (count > 64) {
     entries = (PROVISIONAL_STRUCT_ENTRY **)csound->Calloc(
       csound, sizeof(PROVISIONAL_STRUCT_ENTRY *) * count);
     marked = (uint8_t *)csound->Calloc(csound, sizeof(uint8_t) * count);
-  } else {
-    memset(stackMarked, 0, sizeof(uint8_t) * count);
+    owned = (uint8_t *)csound->Calloc(csound, sizeof(uint8_t) * count);
   }
 
   {
@@ -1093,24 +1171,17 @@ void retain_parsed_provisional_structs(CSOUND *csound, TREE *astTree,
     }
   }
 
-  if (newTypes != NULL && *newTypes != NULL) {
-    for (CONS_CELL *cell = *newTypes; cell != NULL; cell = cell->next) {
-      for (size_t i = 0; i < count; i++) {
-        if (entries[i]->type == cell->value) {
-          marked[i] = 1;
-        }
+  for (CONS_CELL *cell = *newTypes; cell != NULL; cell = cell->next) {
+    for (size_t i = 0; i < count; i++) {
+      if (entries[i]->type == cell->value) {
+        marked[i] = owned[i] = 1;
+        ownedCount++;
       }
     }
-    cs_cons_free(csound, *newTypes);
-    *newTypes = NULL;
   }
 
-  if (!hadPriorProvisional) {
-    /* Fast path: every provisional struct belongs strictly to this parse. */
-    for (size_t i = 0; i < count; i++) {
-      marked[i] = 1;
-    }
-  } else {
+  /* Usually every provisional struct is this parse's own. */
+  if (ownedCount < count) {
     PROVISIONAL_OENTRY_REF *refs = NULL;
     size_t refCount = collect_provisional_oentries(csound, entries, count, &refs);
     STRUCT_VISIT_SET seen = {NULL, 0, 0};
@@ -1148,17 +1219,29 @@ void retain_parsed_provisional_structs(CSOUND *csound, TREE *astTree,
   }
 
   for (size_t i = 0; i < count; i++) {
-    if (marked[i]) {
+    if (marked[i] && !owned[i]) {
+      *newTypes = cs_cons(csound, entries[i]->type, *newTypes);
       entries[i]->refCount++;
-      typeTable->retainedStructs =
-        cs_cons(csound, entries[i]->type, typeTable->retainedStructs);
     }
   }
+  /* The tree owns them from here. */
+  typeTable->retainedStructs = *newTypes;
+  *newTypes = NULL;
 
   if (count > 64) {
     csound->Free(csound, entries);
     csound->Free(csound, marked);
+    csound->Free(csound, owned);
   }
+}
+
+void retain_parsed_provisional_structs(CSOUND *csound, TREE *astTree,
+                                       TYPE_TABLE *typeTable,
+                                       CONS_CELL **newTypes) {
+  TABLES_HOLD hold;
+  compile_tables_lock(csound, &hold);
+  retain_parsed_provisional_structs_locked(csound, astTree, typeTable, newTypes);
+  compile_tables_unlock(&hold);
 }
 
 static void commit_single_provisional_type(CSOUND *csound, const CS_TYPE *type) {
@@ -1190,7 +1273,7 @@ static void commit_single_provisional_type(CSOUND *csound, const CS_TYPE *type) 
   }
 }
 
-void commit_provisional_structs(CSOUND *csound, CONS_CELL **retainedTypes) {
+static void commit_provisional_structs_locked(CSOUND *csound, CONS_CELL **retainedTypes) {
   if (retainedTypes == NULL || *retainedTypes == NULL) {
     return;
   }
@@ -1203,37 +1286,46 @@ void commit_provisional_structs(CSOUND *csound, CONS_CELL **retainedTypes) {
   *retainedTypes = NULL;
 }
 
-void release_provisional_structs(CSOUND *csound, CONS_CELL **retainedTypes) {
-  CONS_CELL *deadTypes = NULL;
-  if (csound == NULL || retainedTypes == NULL || *retainedTypes == NULL) {
+void commit_provisional_structs(CSOUND *csound, CONS_CELL **retainedTypes) {
+  if (csound == NULL)
+    return;
+  TABLES_HOLD hold;
+  compile_tables_lock(csound, &hold);
+  commit_provisional_structs_locked(csound, retainedTypes);
+  compile_tables_unlock(&hold);
+}
+
+static void release_provisional_structs_locked(CSOUND *csound, CONS_CELL **retainedTypes) {
+  if (*retainedTypes == NULL) {
     return;
   }
   for (CONS_CELL *cell = *retainedTypes; cell != NULL; cell = cell->next) {
-    CS_TYPE *type = (CS_TYPE *)cell->value;
-    PROVISIONAL_STRUCT_ENTRY **link = &csound->provisionalStructs;
-    while (*link != NULL) {
-      PROVISIONAL_STRUCT_ENTRY *entry = *link;
-      if (entry->type == type) {
-        entry->refCount--;
-        if (entry->refCount <= 0) {
-          *link = entry->next;
-          csound->Free(csound, entry);
-          deadTypes = cs_cons(csound, type, deadTypes);
-        }
-        break;
-      }
-      link = &entry->next;
+    /* None: another compile has put the type in service. */
+    PROVISIONAL_STRUCT_ENTRY *entry = find_provisional_entry(csound, cell->value);
+    if (entry != NULL && --entry->refCount <= 0) {
+      ATOMIC_SET(csound->unownedStructs, 1);
     }
   }
   cs_cons_free(csound, *retainedTypes);
   *retainedTypes = NULL;
-  if (deadTypes != NULL) {
-    rollback_struct_definitions(csound, &deadTypes);
+  if (ATOMIC_GET(csound->unownedStructs) != 0) {
+    drop_unowned_structs_locked(csound);
   }
 }
 
+void release_provisional_structs(CSOUND *csound, CONS_CELL **retainedTypes) {
+  if (csound == NULL || retainedTypes == NULL)
+    return;
+  TABLES_HOLD hold;
+  compile_tables_lock(csound, &hold);
+  release_provisional_structs_locked(csound, retainedTypes);
+  compile_tables_unlock(&hold);
+}
+
 // Phase 1: Register struct name as placeholder type (for recursive references)
-static int32_t register_struct_placeholder(CSOUND *csound, TREE *structDefTree,
+static int32_t register_struct_placeholder(CSOUND *csound,
+                                           STRUCT_DEFINITIONS *defs,
+                                           TREE *structDefTree,
                                            CONS_CELL **newTypesOut) {
   if (!structDefTree || !structDefTree->left || !structDefTree->left->value) {
     return 0;
@@ -1251,10 +1343,11 @@ static int32_t register_struct_placeholder(CSOUND *csound, TREE *structDefTree,
 
   // Check if struct type already exists (using internal name format)
   const CS_TYPE *existingType =
-      get_struct_type_by_internal_name(csound->typePool, internalName);
+      get_struct_type_by_internal_name(&defs->pool, internalName);
   if (existingType != NULL) {
     csound->Free(csound, internalName);
     // Struct already registered, return success
+    own_struct_type(csound, (CS_TYPE *)existingType, 0, newTypesOut);
     return 1;
   }
 
@@ -1270,24 +1363,20 @@ static int32_t register_struct_placeholder(CSOUND *csound, TREE *structDefTree,
   type->userDefinedType = CS_TYPE_USER_DEFINED;
   type->members = NULL; // Will be filled in Phase 2
 
-  // Register the placeholder type
-  if (!csoundAddVariableType(csound, csound->typePool, type)) {
-    csound->Free(csound, type->varTypeName);
-    csound->Free(csound, type);
-    return 0;
-  }
-  if (newTypesOut != NULL) {
-    *newTypesOut = cs_cons(csound, type, *newTypesOut);
-  }
+  add_defined_struct(csound, defs, type);
+  own_struct_type(csound, type, 1, newTypesOut);
 
   return 1;
 }
 
-static int32_t populate_struct_definition(CSOUND* csound, TREE* structDefTree,
+static int32_t populate_struct_definition(CSOUND* csound,
+                                          STRUCT_DEFINITIONS *defs,
+                                          TREE* structDefTree,
                                           CS_TYPE **outType,
                                           int32_t *outNewlyCompleted,
                                           CONS_CELL **newTypesOut) {
   TREE* current = structDefTree->right;
+  const TYPE_POOL *pool = &defs->pool;
   CS_TYPE* type;
   CONS_CELL *newMembers = NULL;
 
@@ -1305,7 +1394,7 @@ static int32_t populate_struct_definition(CSOUND* csound, TREE* structDefTree,
 
   // Check if placeholder type already exists
   const CS_TYPE *placeholder =
-      get_struct_type_by_internal_name(csound->typePool, internalName);
+      get_struct_type_by_internal_name(&defs->pool, internalName);
 
   if (placeholder != NULL) {
     csound->Free(csound, internalName);
@@ -1314,7 +1403,7 @@ static int32_t populate_struct_definition(CSOUND* csound, TREE* structDefTree,
     /* This file allocates orchestra struct descriptors as writable objects. */
     type = (CS_TYPE *)placeholder;
     if (struct_is_completed(type)) {
-      if (struct_members_match(csound, type, current)) {
+      if (struct_members_match(csound, pool, type, current)) {
         *outType = type;
         return 1;
       }
@@ -1333,18 +1422,12 @@ static int32_t populate_struct_definition(CSOUND* csound, TREE* structDefTree,
     type->copyValue = copyStructVar;
     type->freeVariableMemory = freeStructVarMemory;
     type->userDefinedType = CS_TYPE_USER_DEFINED;
-    if (!csoundAddVariableType(csound, csound->typePool, type)) {
-      csound->Free(csound, type->varTypeName);
-      csound->Free(csound, type);
-      return 0;
-    }
-    if (newTypesOut != NULL) {
-      *newTypesOut = cs_cons(csound, type, *newTypesOut);
-    }
+    add_defined_struct(csound, defs, type);
+    own_struct_type(csound, type, 1, newTypesOut);
   }
 
   while (current != NULL) {
-    CS_VARIABLE* var = create_struct_member_var(csound, current);
+    CS_VARIABLE* var = create_struct_member_var(csound, pool, current);
     if (UNLIKELY(var == NULL)) {
       free_struct_member_list(csound, newMembers);
       return 0;
@@ -1357,6 +1440,7 @@ static int32_t populate_struct_definition(CSOUND* csound, TREE* structDefTree,
   }
 
   type->members = newMembers;
+  type->varDescription = STRUCT_COMPLETED_DESC;
   *outType = type;
   *outNewlyCompleted = 1;
   return 1;
@@ -1367,7 +1451,6 @@ static void register_struct_opcodes(CSOUND *csound, CS_TYPE *type) {
   char *temp;
   OENTRY oentry;
 
-  type->varDescription = STRUCT_COMPLETED_DESC;
   memset(&oentry, 0, sizeof(OENTRY));
   size_t signature_size = 1;
   for (CONS_CELL *cell = type->members; cell != NULL; cell = cell->next) {
@@ -1457,21 +1540,24 @@ static void register_struct_opcodes(CSOUND *csound, CS_TYPE *type) {
   csound->Free(csound, temp);
 }
 
-int32_t add_struct_definition(CSOUND* csound, TREE* structDefTree) {
+/* NULL if it fails, or if an orchestra has defined the same one since. */
+static CS_TYPE *add_plugin_struct_locked(CSOUND *csound, TREE *definition) {
+  STRUCT_DEFINITIONS defs = {*csound->typePool, NULL};
   CS_TYPE *type = NULL;
   int32_t newlyCompleted = 0;
   CONS_CELL *newTypes = NULL;
   const CS_TYPE **visited = NULL;
   size_t visitedCount = 0, visitedCap = 0;
 
-  if (!populate_struct_definition(csound, structDefTree, &type,
+  if (!populate_struct_definition(csound, &defs, definition, &type,
                                   &newlyCompleted, &newTypes)) {
-    rollback_struct_definitions(csound, &newTypes);
-    return 0;
+    discard_defined_structs(csound, &defs);
+    release_provisional_structs(csound, &newTypes);
+    return NULL;
   }
   if (!newlyCompleted) {
-    if (newTypes != NULL) cs_cons_free(csound, newTypes);
-    return 1;
+    release_provisional_structs(csound, &newTypes);
+    return NULL;
   }
   if (check_struct_scalar_cycle(csound, type, NULL, &visited,
                                 &visitedCount, &visitedCap)) {
@@ -1479,14 +1565,26 @@ int32_t add_struct_definition(CSOUND* csound, TREE* structDefTree) {
                      Str("cyclic scalar struct dependency involving '%s'\n"),
                      type->varTypeName);
     rollback_completed_structs(csound, &type, 1);
-    rollback_struct_definitions(csound, &newTypes);
+    discard_defined_structs(csound, &defs);
+    release_provisional_structs(csound, &newTypes);
     csound->Free(csound, (void *)visited);
-    return 0;
+    return NULL;
   }
   csound->Free(csound, (void *)visited);
-  if (newTypes != NULL) cs_cons_free(csound, newTypes);
+  type->varDescription = "plugin-defined struct";
+  type->userDefinedType |= CS_TYPE_PLUGIN_DEFINED;
+  publish_defined_structs(csound, &defs);
+  commit_provisional_structs(csound, &newTypes);
   register_struct_opcodes(csound, type);
-  return 1;
+  return type;
+}
+
+static const CS_TYPE *add_plugin_struct(CSOUND *csound, TREE *definition) {
+  TABLES_HOLD hold;
+  compile_tables_lock(csound, &hold);
+  const CS_TYPE *type = add_plugin_struct_locked(csound, definition);
+  compile_tables_unlock(&hold);
+  return type;
 }
 
 int32_t process_struct_definitions_two_phase_tracked(CSOUND *csound,
@@ -1511,12 +1609,15 @@ int32_t process_struct_definitions_two_phase_tracked(CSOUND *csound,
     return 1;
   }
 
+  STRUCT_DEFINITIONS defs = {*csound->typePool, NULL};
+
   // Phase 1: Register all struct names as placeholders
   current = structDefList;
   while (current != NULL) {
     if (current->type == STRUCT_TOKEN) {
-      if (!register_struct_placeholder(csound, current, newTypesOut)) {
-        rollback_struct_definitions(csound, newTypesOut);
+      if (!register_struct_placeholder(csound, &defs, current, newTypesOut)) {
+        discard_defined_structs(csound, &defs);
+        release_provisional_structs(csound, newTypesOut);
         return 0; // Error in Phase 1
       }
     }
@@ -1534,11 +1635,12 @@ int32_t process_struct_definitions_two_phase_tracked(CSOUND *csound,
       char* structName = current->left->value->lexeme;
       CS_TYPE *type = NULL;
       int32_t newlyCompleted = 0;
-      if (!populate_struct_definition(csound, current, &type,
+      if (!populate_struct_definition(csound, &defs, current, &type,
                                       &newlyCompleted, newTypesOut)) {
         csound->ErrorMsg(csound, Str("[struct] Phase 2: ERROR processing struct '%s'\n"), structName ? structName : "(null)");
         rollback_completed_structs(csound, completedTypes, completedCount);
-        rollback_struct_definitions(csound, newTypesOut);
+        discard_defined_structs(csound, &defs);
+        release_provisional_structs(csound, newTypesOut);
         csound->Free(csound, completedTypes);
         return 0; // Error in Phase 2
       }
@@ -1559,7 +1661,8 @@ int32_t process_struct_definitions_two_phase_tracked(CSOUND *csound,
                        Str("cyclic scalar struct dependency involving '%s'\n"),
                        completedTypes[i]->varTypeName);
       rollback_completed_structs(csound, completedTypes, completedCount);
-      rollback_struct_definitions(csound, newTypesOut);
+      discard_defined_structs(csound, &defs);
+      release_provisional_structs(csound, newTypesOut);
       csound->Free(csound, (void *)visited);
       csound->Free(csound, completedTypes);
       return 0;
@@ -1567,7 +1670,8 @@ int32_t process_struct_definitions_two_phase_tracked(CSOUND *csound,
   }
   csound->Free(csound, (void *)visited);
 
-  // Phase 2c: Register constructors and assignment opcodes
+  // Phase 2c: Publish the types, then their constructors and assignment opcodes
+  publish_defined_structs(csound, &defs);
   for (size_t i = 0; i < completedCount; i++) {
     register_struct_opcodes(csound, completedTypes[i]);
   }
@@ -1581,8 +1685,6 @@ int32_t process_struct_definitions_two_phase(CSOUND *csound,
   int32_t ok = process_struct_definitions_two_phase_tracked(csound,
                                                             structDefList,
                                                             &newTypes);
-  if (newTypes != NULL) {
-    cs_cons_free(csound, newTypes);
-  }
+  commit_provisional_structs(csound, &newTypes);
   return ok;
 }

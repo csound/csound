@@ -24,6 +24,7 @@
 #include "csound_data_structures_internal.h"
 #include "namedins.h"
 #include "csound_orc_semantics.h"
+#include "opcode.h"
 #include <ctype.h>
 
 typedef struct named_instr_number {
@@ -163,7 +164,9 @@ cs_float  named_instr_find_in_engine(CSOUND *csound, char *s,
 
 cs_float named_instr_find(CSOUND *csound, char *s)
 {
-  if (csound->realtime_locks_initialized) {
+  /* A later compile changes the name table, on any thread. Until the first
+     one is done, which runs alone, the names are only there. */
+  if (ATOMIC_GET(csound->firstCompileDone)) {
     int32_t negative = *s == '-';
     const char *name = s + negative;
     const char *tag = strchr(name, '.');
@@ -190,6 +193,8 @@ int32 csoundStringArg2Insno(CSOUND *csound, void *p, int32_t is_string)
     int32    insno;
 
     if (is_string) {
+      if (UNLIKELY(p == NULL))
+        return NOT_AN_INSTRUMENT;
       if (UNLIKELY((insno = named_instr_find(csound, (char*) p)) <= 0)) {
         csound->Message(csound, Str("WARNING: instr %s not found\n"), (char*) p);
         return NOT_AN_INSTRUMENT;
@@ -197,8 +202,7 @@ int32 csoundStringArg2Insno(CSOUND *csound, void *p, int32_t is_string)
     }
     else {      /* numbered instrument */
       insno = (int32) *((cs_float*) p);
-      if (UNLIKELY(insno < 1 || insno > csound->engineState.maxinsno ||
-                   !csound->engineState.instrtxtp[insno])) {
+      if (UNLIKELY(insno < 1 || !instr_is_defined(csound, insno))) {
         csound->Warning(csound, Str("Cannot Find Instrument %d\n"), (int32_t) insno);
         return NOT_AN_INSTRUMENT;
       }
@@ -213,6 +217,8 @@ int32 csoundStringArg2Insno_p(CSOUND *csound, char *s)
 {
     int32    insno;
 
+    if (UNLIKELY(s == NULL))
+      return NOT_AN_INSTRUMENT;
     if (UNLIKELY(!(insno = named_instr_find(csound, s)))) {
       csound->ErrorMsg(csound, Str("instr %s not found"), s);
       return NOT_AN_INSTRUMENT;
@@ -229,22 +235,26 @@ int32 string_arg_to_opcno(CSOUND *csound, void *p, int32_t is_string, int32_t fo
 {
     int32    insno = 0;
 
+    if (UNLIKELY(is_string && p == NULL))
+      return NOT_AN_INSTRUMENT;
     if (!force_opcode) {        /* try instruments first, if enabled */
       if (is_string) {
         insno = named_instr_find(csound, (char*) p);
       }
       else {      /* numbered instrument */
         insno = (int32) *((cs_float*) p);
-        if (UNLIKELY(insno < 1 || insno > csound->engineState.maxinsno ||
-                     !csound->engineState.instrtxtp[insno])) {
+        if (UNLIKELY(insno < 1 || !instr_is_defined(csound, insno))) {
           csound->InitError(csound, Str("Cannot Find Instrument %d\n"), (int32_t) insno);
           return NOT_AN_INSTRUMENT;
         }
       }
     }
     if (!insno && is_string) {              /* if no instrument was found, */
+      int32_t state = live_tables_lock(csound);
       OPCODINFO *inm = csound->opcodeInfo;  /* search for user opcode */
-      while (inm && sCmp(inm->name, (char*) p)) inm = inm->prv;
+      live_tables_unlock(csound, state);
+      while (inm && (inm->ip == NULL || sCmp(inm->name, (char*) p)))
+        inm = inm->prv;
       if (inm) insno = (int32) inm->instno;
     }
     if (UNLIKELY(insno < 1)) {
@@ -295,15 +305,18 @@ char *csoundStringArg2Name(CSOUND *csound, char *s, void *p, const char *baseNam
 {
     if (is_string) {
       /* opcode string argument */
+      if (p == NULL)
+        p = (char *)"";
       if (s == NULL)
         s = csound->Malloc(csound, strlen((char*) p) + 1);
       strcpy(s, (char*) p);
     }
     else if (IsStringCode(*((cs_float*) p))) {
       /* p-field string, unquote and copy */
-      char  *s2 = csoundGetArgString(csound, *((cs_float*)p));
+      const char *s2 = csoundGetArgString(csound, *((cs_float*)p));
       int32_t   i = 0;
-      //printf("strarg2name: %g %s\n", *((cs_float*)p), s2);
+      if (s2 == NULL)
+        s2 = "";
       if (s == NULL)
         s = csound->Malloc(csound, strlen(s2) + 1);
       if (*s2 == '"')

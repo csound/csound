@@ -369,6 +369,12 @@ static void mark_reached(JIR *ir, const ARG *arg) {
       find_name(ir, arg->argPtr)->reached = 1;
 }
 
+/* Whether the code performs this opcode of ir->instr, which has this number. */
+static int32_t op_performs(const JIR *ir, const TEXT *op, int32_t at) {
+  return ir->performs != NULL ? ir->performs[at]
+                              : entry_perf(op->oentry) != NULL;
+}
+
 /* Note how often the body names each variable, and which ones xin and xout
    name. */
 static void collect_names(CSOUND *csound, JIR *ir, int32_t from, int32_t to) {
@@ -395,8 +401,8 @@ static void collect_names(CSOUND *csound, JIR *ir, int32_t from, int32_t to) {
     /* What only the init pass writes in an inlined body doesn't count, as the
        names are there to tell who reads a variable. */
     count_names(ir, op->t.outArgs, io, outside, xin ? READS : WRITES, 0,
-                ir->depth == 0 || io || op->t.oentry->perf != NULL);
-    if (ir->depth > 0 && op->t.oentry->perf != NULL &&
+                ir->depth == 0 || io || op_performs(ir, &op->t, at));
+    if (ir->depth > 0 && op_performs(ir, &op->t, at) &&
         can_fall_back(csound, &op->t)) {
       mark_reached(ir, op->t.inArgs);
       mark_reached(ir, op->t.outArgs);
@@ -522,7 +528,7 @@ static int32_t is_label(const TEXT *op) {
   return !strcmp(op->oentry->opname, "$label");
 }
 
-static int32_t is_end(const TEXT *op) {
+int32_t jit_ir_is_end(const TEXT *op) {
   return !strcmp(op->oentry->opname, "endin") ||
          !strcmp(op->oentry->opname, "endop");
 }
@@ -1358,7 +1364,7 @@ static int32_t examine_body(CSOUND *csound, const JIR *ir,
     if (op->oentry == NULL || op->oentry->opname == NULL ||
         (op->oentry->flags & UNDEFINED))
       return 0;
-    if (is_end(op))
+    if (jit_ir_is_end(op))
       break;
     if (!strcmp(op->oentry->opname, "xin")) {
       if (body->xin != NULL)
@@ -1399,7 +1405,7 @@ static int32_t examine_body(CSOUND *csound, const JIR *ir,
     offset += (int32_t)op->oentry->dsblksiz;
   }
   /* A rate can only be the caller's, which one sample is. */
-  return body->runs && instr->jit != NULL &&
+  return body->runs && jit_of(instr) != NULL &&
          (!body->setsRate ||
           (ir->shape != JIT_ANY_BLOCK && jit_ir_sets_one_sample(instr)));
 }
@@ -1459,7 +1465,11 @@ int32_t jit_ir_find_gifts(const INSTRTXT *instr) {
   for (const OPTXT *op = instr->nxtop; op != NULL; op = op->nxtop) {
     const OPCODINFO *info =
         op->t.oentry != NULL ? op->t.oentry->useropinfo : NULL;
-    JIT_TEMPLATE *jit = info != NULL && info->ip != NULL ? info->ip->jit : NULL;
+    /* the body that a call runs, which can be a newer one */
+    if (info != NULL && LOAD_LINK(info->latest) != NULL)
+      info = LOAD_LINK(info->latest);
+    JIT_TEMPLATE *jit =
+        info != NULL && info->ip != NULL ? jit_of(info->ip) : NULL;
     if (jit == NULL || jit->gives)
       continue;
     for (const ARG *arg = op->t.outArgs; arg != NULL; arg = arg->next)
@@ -1627,7 +1637,8 @@ static int32_t lower_udo(CSOUND *csound, JIR *ir, const TEXT *op,
   const int32_t byReference = info->newStyle && !body.setsRate;
   const int32_t slot = stateOffset + (int32_t)offsetof(UOPCODE, ar);
   const int32_t inputs = info->inchns, outputs = info->outchns;
-  const int32_t gives = info->ip->jit->gives;
+  const JIT_TEMPLATE *jit = jit_of(info->ip);
+  const int32_t gives = jit->gives;
   const JIR outer = *ir; /* for the names that the body replaces */
   int32_t copiesInputs = 0;
   int32_t done =
@@ -1644,7 +1655,7 @@ static int32_t lower_udo(CSOUND *csound, JIR *ir, const TEXT *op,
       copiesInputs |= is_passed(out, outputs, in[i].value);
     const int32_t base =
         add_base(csound, ir, JIT_BASE_CALL, ir->base, stateOffset);
-    ir->bases[base].serial = info->ip->jit->serial;
+    ir->bases[base].serial = jit->serial;
     ir->bases[base].byReference = byReference;
     ir->bases[base].copiesInputs = copiesInputs;
     ir->bases[base].enters = body.enters;
@@ -1664,6 +1675,7 @@ static int32_t lower_udo(CSOUND *csound, JIR *ir, const TEXT *op,
     }
 
     ir->instr = info->ip;
+    ir->performs = jit->performs;
     ir->byReference = 0; /* its variables are all accounted for */
     ir->base = base;
     ir->enters = body.enters;
@@ -1678,6 +1690,7 @@ static int32_t lower_udo(CSOUND *csound, JIR *ir, const TEXT *op,
            lower_returned(csound, ir, &body, out, outputs, byReference);
     csound->Free(csound, ir->names);
     ir->instr = outer.instr;
+    ir->performs = outer.performs;
     ir->byReference = outer.byReference;
     ir->base = outer.base;
     ir->enters = outer.enters;
@@ -1705,7 +1718,7 @@ static int32_t lower_body(CSOUND *csound, JIR *ir, int32_t from, int32_t to) {
   int32_t stateOffset = first_opcode(ir->instr), label = ir->firstLabel;
   int32_t at = 0;
   for (const OPTXT *node = ir->instr->nxtop;
-       node != NULL && !is_end(&node->t); node = node->nxtop, at++) {
+       node != NULL && !jit_ir_is_end(&node->t); node = node->nxtop, at++) {
     const TEXT *op = &node->t;
     int32_t outside = at < from || at >= to;
     if (is_label(op)) {
@@ -1714,7 +1727,7 @@ static int32_t lower_body(CSOUND *csound, JIR *ir, int32_t from, int32_t to) {
         emit(csound, ir, JIR_LABEL, JIR_BLOCK, -1, -1, -1, label);
       }
       label++;
-    } else if (op->oentry->perf == NULL) {
+    } else if (!op_performs(ir, op, at)) {
       if (!loop && ir->depth == 0 && !strcmp(op->oentry->opname, "xout"))
         keep_outputs(csound, ir, op->inArgs);
       lower_init_only(csound, ir, op);
@@ -1993,13 +2006,16 @@ static int32_t skip_rare_bodies(CSOUND *csound, JIR *ir) {
 }
 
 static int32_t build(CSOUND *csound, JIR *ir, INSTRTXT *instr, int32_t shape,
-                     int32_t from, int32_t to, JIR_INLINING *inlining) {
+                     int32_t from, int32_t to, const uint8_t *performs,
+                     JIR_INLINING *inlining) {
   const OPCODINFO *info = instr->opcode_info;
   const TEXT *xin = NULL, *xout = NULL;
   int32_t loop = shape == JIT_SAMPLE_LOOP, labels = 0;
   memset(ir, 0, sizeof(*ir));
   ir->shape = shape;
   ir->instr = ir->bodies[0] = instr;
+  ir->performs = performs != NULL ? performs
+                 : jit_of(instr) != NULL ? jit_of(instr)->performs : NULL;
   ir->byReference = info != NULL && info->newStyle;
   ir->inlining = inlining;
 
@@ -2055,13 +2071,13 @@ static int32_t build(CSOUND *csound, JIR *ir, INSTRTXT *instr, int32_t shape,
 }
 
 int32_t jit_ir_build(CSOUND *csound, JIR *ir, INSTRTXT *instr,
-                     int32_t shape) {
-  return build(csound, ir, instr, shape, 0, INT32_MAX, NULL);
+                     int32_t shape, const uint8_t *performs) {
+  return build(csound, ir, instr, shape, 0, INT32_MAX, performs, NULL);
 }
 
 int32_t jit_ir_build_part(CSOUND *csound, JIR *ir, INSTRTXT *instr,
                           int32_t shape, int32_t from, int32_t to) {
-  return build(csound, ir, instr, shape, from, to, NULL);
+  return build(csound, ir, instr, shape, from, to, NULL, NULL);
 }
 
 int32_t jit_ir_build_inlined(CSOUND *csound, JIR *ir, INSTRTXT *instr,
@@ -2071,7 +2087,7 @@ int32_t jit_ir_build_inlined(CSOUND *csound, JIR *ir, INSTRTXT *instr,
     inlining.culprit = NULL;
     inlining.caller = NULL;
     inlining.done = inlining.again = 0;
-    int32_t built = build(csound, ir, instr, shape, 0, INT32_MAX, &inlining);
+    int32_t built = build(csound, ir, instr, shape, 0, INT32_MAX, NULL, &inlining);
     ir->inlining = NULL;
     if (built)
       return inlining.done > 0;

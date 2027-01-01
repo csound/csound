@@ -24,6 +24,7 @@
 
 #include "csoundCore.h"
 #include "aops.h"
+#include "engine_clock.h"
 
 typedef struct _opinfo {
   OPDS h;
@@ -63,14 +64,101 @@ extern "C" {
 #endif
 
 #ifdef __BUILDING_LIBCSOUND
+#if defined(_MSC_VER)
+#define ORC_THREAD_LOCAL __declspec(thread)
+#elif defined(BARE_METAL)
+#define ORC_THREAD_LOCAL
+#else
+#define ORC_THREAD_LOCAL _Thread_local
+#endif
+
 static inline void *opcode_registry_mutex(CSOUND *csound) {
   return csound->init_pass_threadlock != NULL ? csound->init_pass_threadlock
                                              : csound->API_lock;
 }
 
+/* The registry mutex again, around a short step on what parses and compiles
+   share: the macros, the file names, the types. A note that compiles holds it
+   already, so nothing longer may run under it and no other lock may come
+   between. In plain mode it is the one a performance holds for each block, so
+   a compile that asks for it waits long: only a few times in each, please.
+   An allocation may fail under it. The jump then gives back each hold taken
+   since the call, the init pass or the score read that it lands in began, of
+   any instance, and leaves those of the callers. */
+typedef struct tables_hold {
+  CSOUND *csound;
+  void *mutex;
+  const void *call;            /* the innermost API_CALL when this was taken */
+  const void *compile;         /* the WASI worker's jump context then */
+  const void *landing;         /* the innermost init pass's then */
+  struct tables_hold *outer;
+  int32_t state;
+  int32_t first;               /* held for a whole first compile */
+  int32_t alloc;               /* alloc_spinlock is held too: a realtime merge */
+} TABLES_HOLD;
+void compile_tables_lock(CSOUND *csound, TABLES_HOLD *hold);
+void compile_tables_unlock(TABLES_HOLD *hold);
+/* For the jump: call is the one it lands in, or NULL for exitjmp, and landing
+   that of the init pass that takes it first, or NULL. */
+void compile_tables_unwind(CSOUND *csound, const void *call,
+                           const void *landing);
+/* For the score reader's landing: the innermost hold on this thread, and the
+   release of each one taken since. */
+TABLES_HOLD *compile_tables_current(void);
+void compile_tables_unwind_to(const TABLES_HOLD *hold);
+
+/* The first compile builds the engine's own state in place. Until it is done,
+   each call that parses or compiles runs alone, with the registry mutex: no
+   performance runs yet that could wait for it. begin gives whether end is due. */
+int32_t first_compile_begin(CSOUND *csound, TABLES_HOLD *hold);
+void first_compile_end(CSOUND *csound, TABLES_HOLD *hold);
+/* For what runs between these. A message callback of the first compile can
+   compile as well: that one finds instr 0 there. */
+int32_t is_first_compile(CSOUND *csound);
+
+/* Around one access to the opcode table or to csound->engineState's variable,
+   constant, or string pool. Compiles read these for every name, and add to the
+   last two, while a merge adds to them all. Take it last, and call nothing
+   under it but the table and the allocator: it does not nest. Whoever changes
+   the opcodes or the variables holds the registry mutex as well. */
+int32_t live_tables_lock(CSOUND *csound);
+void live_tables_unlock(CSOUND *csound, int32_t state);
+
+/* Around a step on the table of definitions (insert.c). */
+typedef struct instr_table_hold {
+  int32_t instances;           /* the instance lock, which some modes have */
+  int32_t state;
+} INSTR_TABLE_HOLD;
+void instr_table_lock(CSOUND *csound, INSTR_TABLE_HOLD *hold);
+void instr_table_unlock(CSOUND *csound, const INSTR_TABLE_HOLD *hold);
+
+/* For csoundLongJmp(): an allocation may fail under the lock. What it said is
+   sent once the jump has given back its other locks too: a callback may wait
+   for another thread that compiles, or have an error of its own. */
+void live_tables_unwind(CSOUND *csound);
+void live_tables_send_messages(void);
+
+/* The entry of a compiled opcode. A merge can give one that a note runs the
+   entry with a performance pass (restore_perf_getters). */
+static inline OENTRY *text_entry(const TEXT *text) {
+  return (OENTRY *) LOAD_LINK(text->oentry);
+}
+
+/* A UDO's entry can be in use by other compiles when a merge settles its
+   rate. */
+static inline SUBR entry_perf(const OENTRY *entry) {
+#if defined(MSVC)
+  return (SUBR) LOAD_LINK(entry->perf);
+#elif defined(HAVE_ATOMIC_BUILTIN)
+  return __atomic_load_n(&entry->perf, __ATOMIC_RELAXED);
+#else
+  return entry->perf;
+#endif
+}
+
 int32_t with_opcode_registry_lock(CSOUND *csound,
                                  int32_t (*work)(CSOUND *, void *), void *data);
-OENTRIES *find_opcode_entries_locked(CSOUND *csound, char *shortName);
+OENTRIES *find_opcode_entries(CSOUND *csound, char *shortName);
 int32_t add_opcode_defs(CSOUND *csound);
 int32_t add_opcode_def(CSOUND *csound, OENTRY *entry);
 void opcode_def_namespace_changed(CSOUND *csound, char *name);

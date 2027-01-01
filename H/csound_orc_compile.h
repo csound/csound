@@ -28,12 +28,18 @@
 typedef struct {
   INSTRTXT text;
   INSDS *live_instances;
+  struct jit_template *jit; /* compiled code, or NULL: see jit.h */
+  volatile long created; /* instances by create or play, in no list of these */
+  struct getter_use *getterUses;
+  size_t getterCount;
+  int32_t merging; /* the merge that adds it is not done with it yet */
 } COMPILED_INSTR;
 
 int32_t get_pfield(CSOUND *csound, ENGINE_STATE *engineState,
                    INSTRTXT *ip, char *s);
 int32_t tree_arg_list_count(TREE *root);
 int32_t args_required(const char* argString);
+int32_t same_overload_args(const char *found, const char *required);
 char** split_args(CSOUND* csound, const char* argString);
 void free_split_args(CSOUND *csound, char **args);
 char* get_struct_expr_string(CSOUND* csound, TREE* structTree);
@@ -45,10 +51,13 @@ void *find_or_add_constant(CSOUND *csound, CS_HASH_TABLE *constantsPool,
 void free_instrtxt(CSOUND *csound, INSTRTXT *instrtxt);
 int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async);
 int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async);
+/* The global code of the last successful compile on this thread. */
+const INSTRTXT *last_compiled_global_code(void);
 uint8_t file_to_int(CSOUND *csound, const char *name);
 void named_instr_assign_numbers(CSOUND *csound, ENGINE_STATE *engineState);
-void merge_state(CSOUND *csound, ENGINE_STATE *engineState,
-                 TYPE_TABLE *typetable, OPDS *ids); 
-void merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
-                          TYPE_TABLE *typetable, OPDS *ids);
+/* Give CSOUND_ERROR if the compilation cannot join what was merged since. */
+int32_t merge_state(CSOUND *csound, ENGINE_STATE *engineState,
+                    TYPE_TABLE *typetable);
+int32_t merge_state_realtime(CSOUND *csound, ENGINE_STATE *engineState,
+                             TYPE_TABLE *typetable);
 #endif

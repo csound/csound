@@ -22,6 +22,7 @@
 #include "csoundCore.h"
 #include "engine_clock.h"
 #include "corfile.h"
+#include "opcode.h"
 #include "sread.h"
 
 void score_event_async(CSOUND *csound, char type, const cs_float *pfields,
@@ -36,7 +37,7 @@ void midifile_rewind_score(CSOUND *csound); /* midifile.c */
 
 int32_t csound_score_event(CSOUND *csound, char type,
                                  const cs_float *pfields, long numFields) {
-  if ((csound->engineStatus & CS_STATE_COMP) == 0) {
+  if ((engine_status(csound) & CS_STATE_COMP) == 0) {
       csound->Message(csound,
                     Str("Csound has not started yet, no events scheduled.\n"));
     return CSOUND_ERROR;
@@ -55,7 +56,7 @@ int32_t csound_score_event(CSOUND *csound, char type,
 int32_t csound_score_event_absolute(CSOUND *csound, char type,
                                          const cs_float *pfields, long numFields,
                                          cs_double time_ofs) {
-  if ((csound->engineStatus & CS_STATE_COMP) == 0) {
+  if ((engine_status(csound) & CS_STATE_COMP) == 0) {
       csound->Message(csound,
                     Str("Csound has not started yet, no events scheduled.\n"));
     return CSOUND_ERROR;
@@ -90,14 +91,90 @@ typedef struct score_read_s {
   CSOUND *csound;
   jmp_buf target;
   struct score_read_s *outer;
+  const API_CALL *apiCall;
+  const INIT_LANDING *initLanding;
+  const TABLES_HOLD *tables;
+#ifdef CSOUND_WASI_REALTIME
+  const void *compile;         /* the worker's compile around the read */
+#endif
+  int32_t deferDepth;
 } SCORE_READ;
 
 static SCORE_READ_LOCAL SCORE_READ *score_read;
 
-/* Does not return if this thread is reading a score for this instance. */
+int32_t score_read_runs(void) {
+  return score_read != NULL;
+}
+
+/* The instance whose frame is the innermost that takes jumps on this thread:
+   a score read, an init pass, a call, or one that set exitjmp. */
+static CSOUND *innermost_frame_of(void) {
+  if (score_read != NULL && score_read->apiCall == api_call_current() &&
+      score_read->initLanding == init_landing_current())
+    return score_read->csound;
+  if (init_landing_current() != NULL)
+    return init_landing_current()->csound;
+  if (api_call_current() != NULL)
+    return api_call_current()->csound;
+  return exitjmp_owner_current();
+}
+
+CSOUND *jump_leaves(CSOUND *csound) {
+  CSOUND *owner;
+#ifdef CSOUND_WASI_REALTIME
+  /* a worker's compile takes its jumps itself */
+  if (csoundWasiCompileJumpContext(csound) != NULL)
+    return csound;
+#endif
+  owner = innermost_frame_of();
+  if (owner == NULL || owner == csound)
+    return csound;
+  /* What csound took since that frame began. The jump gives back the holds on
+     the tables, but knows only its own instance's when it goes to exitjmp. */
+  live_tables_unwind(csound);
+  if (!score_read_runs() && api_call_current() == NULL &&
+      init_landing_current() == NULL)
+    compile_tables_unwind(csound, NULL, NULL);
+  line_event_unlock_if_owned(csound);
+  return owner;
+}
+
+/* Whether a call or an init pass that began inside the score read, as from
+   its message callback, takes the jump itself. It has to: a compile, say,
+   holds locks and state that only its own way out gives back. So a line
+   event takes its own as well when another instance's call is between. */
+static int32_t taken_inside(CSOUND *csound, const SCORE_READ *guard) {
+  const INIT_LANDING *landing = init_landing_current();
+  const API_CALL *call;
+#ifdef CSOUND_WASI_REALTIME
+  if (csoundWasiCompileJumpContext(csound) != guard->compile)
+    return 1;
+#endif
+  for (call = api_call_current(); call != NULL && call != guard->apiCall;
+       call = call->outer) {
+    if (call->csound != csound || call->scoreReadLanding == NULL ||
+        landing != call->scoreReadLanding)
+      return 1;
+    landing = call->initLanding;
+  }
+  return landing != guard->initLanding;
+}
+
 void score_read_unwind(CSOUND *csound) {
-  if (score_read != NULL && score_read->csound == csound)
-    longjmp(score_read->target, 1);
+  SCORE_READ *guard = score_read;
+  if (guard == NULL || guard->csound != csound || taken_inside(csound, guard))
+    return;
+  /* This jump skips input_message's landing and its API scope, and the end of
+     a parse that passed its error on: release the locks, restore the
+     enclosing call and init state, and deliver the deferred diagnostics
+     before returning to the reader. */
+  live_tables_unwind(csound);
+  compile_tables_unwind_to(guard->tables);
+  line_event_unlock_if_owned(csound);
+  api_call_unwind_to(guard->apiCall);
+  live_tables_send_messages();
+  message_defer_restore(guard->deferDepth);
+  longjmp(guard->target, 1);
 }
 
 int32_t csoundReadScore(CSOUND *csound, const char *str) {
@@ -112,14 +189,21 @@ int32_t csoundReadScore(CSOUND *csound, const char *str) {
     corfile_rm(csound, &csound->scorestr);
   csound->scorestr = corfile_create_w(csound);
   corfile_puts(csound, (char *)str, csound->scorestr);
-  if (csound->engineStatus & CS_STATE_COMP)
+  if (engine_status(csound) & CS_STATE_COMP)
     corfile_puts(csound, "\n#exit\n", csound->scorestr);
   else
     corfile_puts(csound, "\ne\n#exit\n", csound->scorestr);
   corfile_flush(csound, csound->scorestr);
-  first = csound->scstr == NULL && (csound->engineStatus & CS_STATE_COMP) == 0;
+  first = csound->scstr == NULL && (engine_status(csound) & CS_STATE_COMP) == 0;
   guard.csound = csound;
   guard.outer = score_read;
+  guard.apiCall = api_call_current();
+  guard.initLanding = init_landing_current();
+  guard.tables = compile_tables_current();
+#ifdef CSOUND_WASI_REALTIME
+  guard.compile = csoundWasiCompileJumpContext(csound);
+#endif
+  guard.deferDepth = message_defer_depth();
   if (setjmp(guard.target)) {
     score_read = guard.outer;
     csound->scoLineOffset = offset;
@@ -193,7 +277,7 @@ static void set_score_offset(CSOUND *csound, cs_float offset) {
   if (offset < FL(0.0))
     return;
   /* if csoundCompile() was not called yet, just store the offset */
-  if (!(csound->engineStatus & CS_STATE_COMP))
+  if (!(engine_status(csound) & CS_STATE_COMP))
     return;
   /* an init that asked for a rewind: the rewind takes the score there; a
      seek back asks again, as it would rewind */

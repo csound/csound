@@ -26,8 +26,11 @@ instr 1
   gkView[] sliceview gkStore.values, 0, 2
 endin
 
+; The realtime worker may publish a note several periods after init.
+; Count rendered blocks so the second block always performs the write.
 instr 2
-  kCycle timeinstk
+  kCycle init 0
+  kCycle += 1
   if kCycle == 2 then
     gkStore.values[1] = 200
   endif
@@ -37,7 +40,8 @@ instr 2
 endin
 
 instr 3
-  kCycle timeinstk
+  kCycle init 0
+  kCycle += 1
   if kCycle == 2 then
     gkView[0] = 100
   endif
@@ -47,7 +51,8 @@ instr 3
 endin
 
 instr 4
-  kCycle timeinstk
+  kCycle init 0
+  kCycle += 1
   if kCycle == 4 then
     if gkView[0] == 100 && gkStore.values[0] == 100 && \
        gkView[1] == 200 && gkStore.values[1] == 200 then
