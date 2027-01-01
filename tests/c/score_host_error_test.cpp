@@ -1037,7 +1037,8 @@ TEST(HostScoreErrors, PushBackOverflowKeepsNothing)
                 csoundPopFirstMessage(host.csound);
         }
     };
-    refuse(20);
+    /* glibc counts the freed blocks it caches as in use: fill its cache first */
+    refuse(1000);
     const size_t before = HEAP_IN_USE();
     refuse(200);
     const long long kept = (long long) HEAP_IN_USE() - (long long) before;
