@@ -585,16 +585,22 @@ void instr_set_muted(CSOUND *csound, int32_t insno, int16 muted)
   instr_table_unlock(csound, &hold);
 }
 
-/* An instrument's name, cut to fit; empty if it has none. */
-void instr_copy_name(CSOUND *csound, int32_t insno, char *name, size_t size)
+/* The name of an instrument, or of a UDO, cut to fit; empty if it has none.
+   Returns the length it has uncut. */
+size_t instr_copy_name(CSOUND *csound, int32_t insno, char *name, size_t size)
 {
+  const ENGINE_STATE *state = &csound->engineState;
   const INSTRTXT *tp;
   INSTR_TABLE_HOLD hold;
+  int32_t length;
   instr_table_lock(csound, &hold);
-  tp = instr_definition_locked(csound, insno);
-  snprintf(name, size, "%s", tp != NULL && tp->insname != NULL ?
-                               tp->insname : "");
+  tp = state->instrtxtp != NULL && insno > state->maxinsno &&
+       insno <= state->maxopcno ? state->instrtxtp[insno] :
+                                  instr_definition_locked(csound, insno);
+  length = snprintf(name, size, "%s", tp != NULL && tp->insname != NULL ?
+                                        tp->insname : "");
   instr_table_unlock(csound, &hold);
+  return length > 0 ? (size_t) length : 0;
 }
 
 /* The definition that counts a note: the one in service, which takes over the

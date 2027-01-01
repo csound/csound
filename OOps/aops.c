@@ -2702,14 +2702,18 @@ int32_t get_instr_name(CSOUND *csound, IREF_NUM *p) {
     return csound->InitError(csound,
       Str("str: instrument reference is not initialized\n"));
   }
-  const char *name = p->in->instr->insname;
-  if (name == NULL) name = "";
+  /* A copied reference can outlive its definition, and then only its number
+     still holds: the name is that of the definition now in service. */
+  const int32_t number = instr_num(csound, p->in);
   STRINGDAT *out = (STRINGDAT *) p->out;
-  if(strlen(name) >= out->size) {
+  size_t length = instr_copy_name(csound, number, out->data, out->size);
+  if (length >= out->size) {
+    char *data = csound->Malloc(csound, length + 1);
+    instr_copy_name(csound, number, data, length + 1);
     csound->Free(csound, out->data);
-    out->data = csoundStrdup(csound, name);
-    out->size = strlen(name) + 1;
-  } else strNcpy(out->data, name, out->size);
+    out->data = data;
+    out->size = length + 1;
+  }
   return OK;
 }
 

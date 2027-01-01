@@ -1049,8 +1049,14 @@ static void instrdef_copy_value(CSOUND* csound, const CS_TYPE* cstype, void* des
    ATOMIC_SET(p->number, ATOMIC_GET(source->number));
    p->readonly = 0; // clear readonly flag (which is not copied)
   }
-  else csound->Warning(csound, Str("instr ref var %s is read-only: copy value bypassed\n"),
-                       p->instr ? p->instr->insname : "(uninitialized)");
+  else {
+    char name[256] = "(uninitialized)";
+    /* by its number, as its definition may have been deleted */
+    if (p->instr != NULL)
+      instr_copy_name(csound, ATOMIC_GET(p->number), name, sizeof(name));
+    csound->Warning(csound, Str("instr ref var %s is read-only: copy value bypassed\n"),
+                    name);
+  }
 }
 
 static void opcode_free_variable_memory(void *csnd, void *p) {

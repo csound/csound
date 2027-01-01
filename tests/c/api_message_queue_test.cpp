@@ -1607,6 +1607,47 @@ TEST(PublicationTests, OtherNamesFollowAReplacedDefinition)
     }
 }
 
+// Copies of an instrument's reference, wherever they are, outlive its definition.
+TEST(PublicationTests, CopiedReferencesOutliveTheirDefinition)
+{
+    const std::string longName(300, 'L');
+    for (const std::string &name : {std::string("Foo"), longName}) {
+        for (const std::string &header : {name, name + ", Bar"}) {
+            SCOPED_TRACE(header);
+            std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
+                csoundCreate(nullptr, nullptr), csoundDestroy);
+            CSOUND *csound = engine.get();
+            ASSERT_NE(csound, nullptr);
+            csoundCreateMessageBuffer(csound, 0);
+            csoundSetOption(csound, "-n -m0 -d");
+            ASSERT_EQ(csoundCompileOrc(csound, ("struct Held ref:InstrDef\n"
+                "gRefs@global:InstrDef[] init 1\n"
+                "instr " + header + "\nendin\n"
+                "gRefs[0] = " + name + "\n"
+                "instr 9\n"
+                " ref:InstrDef = " + name + "\n"
+                " held:Held init " + name + "\n"
+                " iResult = compilestr(\"instr " + name + "\\nendin\\n\")\n"
+                " chnset iResult, \"result\"\n"
+                " chnset str(ref), \"local\"\n"
+                " chnset str(gRefs[0]), \"array\"\n"
+                " chnset str(held.ref), \"member\"\n"
+                "endin\n").c_str(), 0), CSOUND_SUCCESS);
+            ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+            csoundEventString(csound, "i9 0 0.01", 0);
+            ASSERT_EQ(csoundPerformKsmps(csound), 0);
+            EXPECT_EQ(csoundGetControlChannel(csound, "result", nullptr), 0);
+            for (const char *copy : {"local", "array", "member"}) {
+                SCOPED_TRACE(copy);
+                std::vector<char> text(
+                    csoundGetChannelDatasize(csound, copy) + 1);
+                csoundGetStringChannel(csound, copy, text.data());
+                EXPECT_EQ(text.data(), name);
+            }
+        }
+    }
+}
+
 TEST_F(AsyncMergeTests, FailedPlayReleasesItsDefinition)
 {
     ASSERT_EQ(csoundCompileOrc(csound, R"(

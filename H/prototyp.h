@@ -128,7 +128,7 @@ extern "C" {
   INSDS *take_first_note_end(CSOUND *);
   int32_t instr_is_defined(CSOUND *, cs_double insno);
   void instr_set_muted(CSOUND *, int32_t insno, int16 muted);
-  void instr_copy_name(CSOUND *, int32_t insno, char *name, size_t size);
+  size_t instr_copy_name(CSOUND *, int32_t insno, char *name, size_t size);
   int32_t turnoff_selects(CSOUND *, INSDS *, int32_t insno, cs_float p1,
                           int32_t mode, int32_t allow_release);
   INSDS *allocate_or_take_instance(CSOUND *, INSTRTXT *, int32_t);
