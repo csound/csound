@@ -1960,9 +1960,11 @@ static void redirect_definition(CSOUND *csound, ENGINE_STATE *state,
 }
 
 /* Replace the definition in service at insno, under all its numbers, and free
-   it once no note needs it. */
+   it once no note needs it. One replaced by its name gets a new name record
+   from the caller. */
 static void replace_definition(CSOUND *csound, ENGINE_STATE *state,
-                               int32_t insno, INSTRTXT *definition) {
+                               int32_t insno, INSTRTXT *definition,
+                               int32_t byName) {
   INSTRTXT *old = state->instrtxtp[insno];
   int32_t aliased = 0;
   /* an earlier number of a new definition with several replaced them all */
@@ -1979,7 +1981,8 @@ static void replace_definition(CSOUND *csound, ENGINE_STATE *state,
   /* instr 0 is freed elsewhere; the merge still connects the arguments of a
      definition it added itself */
   if (insno == 0 || ((COMPILED_INSTR *) old)->merging) return;
-  if (aliased) redirect_definition(csound, state, old, definition);
+  if (old->insname != NULL && (aliased || !byName))
+    redirect_definition(csound, state, old, definition);
   if (definition_in_use(csound, old))
     add_to_deadpool(csound, old);
   else {
@@ -2040,7 +2043,6 @@ static int32_t named_instr_alloc(CSOUND *csound, char *s, INSTRTXT *ip,
       csound->Free(csound, old_inm);
     } else {
       int32_t oldNo = old_inm->instno;
-      old_inm->ip->isNew = 1;
       /* redefinition does not raise an error now, just a warning */
       if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
         csound->Warning(csound, Str("named instr %" PRIi32 " redefined, "
@@ -2054,7 +2056,7 @@ static int32_t named_instr_alloc(CSOUND *csound, char *s, INSTRTXT *ip,
            which will be checked for active instances and freed when there are no
            further ones
         */
-        replace_definition(csound, engineState, oldNo, ip);
+        replace_definition(csound, engineState, oldNo, ip, 1);
       }
       csound->Free(csound, old_inm->name);
       csound->Free(csound, old_inm);
@@ -2235,7 +2237,7 @@ static void insert_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,
          which will be checked for active instances and freed when there are no
          further ones
       */
-      replace_definition(csound, engineState, instrNum, instrtxt);
+      replace_definition(csound, engineState, instrNum, instrtxt, 0);
     }
   }
   set_definition(csound, engineState, instrNum, instrtxt);

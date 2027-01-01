@@ -1607,6 +1607,46 @@ TEST(PublicationTests, OtherNamesFollowAReplacedDefinition)
     }
 }
 
+// A named definition replaced by its number, or deleted, is not read or written
+// when its name is defined again.
+TEST(PublicationTests, NamesFollowADefinitionReplacedByNumber)
+{
+    std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
+        csoundCreate(nullptr, nullptr), csoundDestroy);
+    CSOUND *csound = engine.get();
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    csoundSetOption(csound, "-n -m0 -d");
+    const char *named = "instr foo\n chnset p4, \"foo\"\nendin\n";
+    ASSERT_EQ(csoundCompileOrc(csound, (std::string(named) +
+        "instr 9\n remove \"foo\"\nendin\n").c_str(), 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    const int number = csound->StringArg2Insno(csound, (void *) "foo", 1);
+    ASSERT_GT(number, 0);
+    for (int i = 1; i <= 3; ++i) {
+        SCOPED_TRACE(i);
+        ASSERT_EQ(csoundCompileOrc(csound, ("instr " + std::to_string(number) +
+            "\nendin\n").c_str(), 0), CSOUND_SUCCESS);
+        const auto *record = static_cast<INSTRNAME *>(cs_hash_table_get(
+            csound, csound->engineState.instrumentNames,
+            const_cast<char *>("foo")));
+        ASSERT_NE(record, nullptr);
+        EXPECT_EQ(record->ip, csound->engineState.instrtxtp[number]);
+        ASSERT_EQ(csoundCompileOrc(csound, named, 0), CSOUND_SUCCESS);
+        csoundEventString(csound, ("i\"foo\" 0 0 " + std::to_string(i)).c_str(),
+                          0);
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        EXPECT_EQ(csoundGetControlChannel(csound, "foo", nullptr), i);
+        // deleted
+        csoundEventString(csound, "i9 0 0", 0);
+        for (int k = 0; k < 3; ++k)
+            ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        ASSERT_EQ(csound->engineState.instrtxtp[number], nullptr);
+        ASSERT_EQ(csoundCompileOrc(csound, named, 0), CSOUND_SUCCESS);
+        ASSERT_NE(csound->engineState.instrtxtp[number], nullptr);
+    }
+}
+
 // Copies of an instrument's reference, wherever they are, outlive its definition.
 TEST(PublicationTests, CopiedReferencesOutliveTheirDefinition)
 {
