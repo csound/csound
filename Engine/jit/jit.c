@@ -257,9 +257,11 @@ static JIT_TEMPLATE *make_template(CSOUND *csound, const JIT_STATE *state,
 static void publish_template(JIT_STATE *state, JIT_TEMPLATE *jit) {
   if (jit == NULL)
     return;
+  csoundSpinLock(&state->lock);
   jit->serial = ++state->templates;
   jit->next = state->all;
   state->all = jit;
+  csoundSpinUnLock(&state->lock);
   PUBLISH(((COMPILED_INSTR *)jit->instr)->jit, jit);
 }
 
@@ -371,13 +373,13 @@ JIT_AHEAD *jit_compile_ahead(CSOUND *csound, INSTRTXT *instr,
   memcpy(performs, ahead->performs, (size_t)ahead->performsCount);
   ahead->jit =
       make_template(csound, state, instr, performs, ahead->performsCount);
-  csoundSpinLock(&state->aheadLock);
+  csoundSpinLock(&state->lock);
   ahead->next = state->ahead;
   ahead->link = &state->ahead;
   if (ahead->next != NULL)
     ahead->next->link = &ahead->next;
   state->ahead = ahead;
-  csoundSpinUnLock(&state->aheadLock);
+  csoundSpinUnLock(&state->lock);
   /* The facts were read before the code was made. If they are the same after
      it, the code was made from them: these only ever change once. */
   if (!facts_hold(ahead)) {
@@ -391,11 +393,11 @@ JIT_AHEAD *jit_compile_ahead(CSOUND *csound, INSTRTXT *instr,
 static JIT_TEMPLATE *take_ahead(CSOUND *csound, JIT_STATE *state,
                                 JIT_AHEAD *ahead) {
   JIT_TEMPLATE *jit = ahead->jit;
-  csoundSpinLock(&state->aheadLock);
+  csoundSpinLock(&state->lock);
   *ahead->link = ahead->next;
   if (ahead->next != NULL)
     ahead->next->link = ahead->link;
-  csoundSpinUnLock(&state->aheadLock);
+  csoundSpinUnLock(&state->lock);
   csound->Free(csound, ahead->performs);
   csound->Free(csound, ahead);
   return jit;
@@ -479,7 +481,8 @@ static void inline_calls(CSOUND *csound, JIT_TEMPLATE *jit) {
 
 /* Give up inlined code with the body of a UDO that gives its outputs at init,
    if that wasn't known when it was made. */
-static void retire_code(const JIT_STATE *state) {
+static void retire_code(JIT_STATE *state) {
+  csoundSpinLock(&state->lock);
   for (const JIT_TEMPLATE *jit = state->all; jit != NULL; jit = jit->next)
     for (int32_t i = 0; i < JIT_SHAPES; i++) {
       JIT_CODE *code = jit->shapes[i].inlined;
@@ -488,12 +491,13 @@ static void retire_code(const JIT_STATE *state) {
           for (const JIT_TEMPLATE *body = state->all; body != NULL;
                body = body->next)
             if (body->serial == code->bases[j].serial && body->gives)
-              code->retired = 1;
+              ATOMIC_SET(code->retired, 1);
     }
+  csoundSpinUnLock(&state->lock);
 }
 
 void jit_plan(CSOUND *csound, INSTRTXT *instr) {
-  const JIT_STATE *state = jit_state(csound);
+  JIT_STATE *state = jit_state(csound);
   JIT_COUNTS *counts;
   JIT_TEMPLATE *jit;
   int32_t gifts = 0;
@@ -607,7 +611,8 @@ const JIT_CODE *jit_bind(const INSDS *ip, int32_t loop) {
 void jit_instr_check(const INSDS *ip) {
   /* not only if this one has linked what the code performs: a later one can */
   JIT_TEMPLATE *jit = jit_of(ip->instr);
-  if (jit == NULL || ip->instr->opcode_info != NULL)
+  if (jit == NULL || ip->instr->opcode_info != NULL ||
+      jit->poolSize != ip->instr->varPool->poolSize) /* as in template_code */
     return;
   /* What holds for one instance holds for all of them, so this can only
      discard code that no instance has run yet. */
@@ -634,9 +639,9 @@ static int32_t call_fits(const JIT_BASE *base, UOPCODE *call) {
 }
 
 const JIT_CODE *jit_find_inlined(const JIT_CODE *code, JIT_FRAME *frame) {
-  const JIT_CODE *inlined = code->inlined;
+  JIT_CODE *inlined = code->inlined;
   int32_t known = 1;
-  if (inlined->retired)
+  if (ATOMIC_GET(inlined->retired))
     return code;
   char **bases = frame->bases;
   bases[0] = (char *)frame->lclbas;
@@ -848,10 +853,13 @@ void jit_free_template(CSOUND *csound, const INSTRTXT *instr) {
   JIT_TEMPLATE *jit = jit_of(instr);
   if (jit == NULL || state == NULL)
     return;
-  JIT_TEMPLATE **link = &state->all;
-  while (*link != jit)
-    link = &(*link)->next;
-  *link = jit->next;
+  csoundSpinLock(&state->lock);
+  for (JIT_TEMPLATE **link = &state->all; *link != NULL; link = &(*link)->next)
+    if (*link == jit) {
+      *link = jit->next;
+      break;
+    }
+  csoundSpinUnLock(&state->lock);
   free_template(csound, jit);
 }
 

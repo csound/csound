@@ -100,7 +100,7 @@ void jit_create(CSOUND *csound) {
   JIT_STATE *state = csoundQueryGlobalVariable(csound, "__jit");
   if (state == NULL)
     return;
-  csoundSpinLockInit(&state->aheadLock);
+  csoundSpinLockInit(&state->lock);
   for (int32_t pass = 0; pass < 2; pass++) { /* count, then fill */
     if (pass > 0)
       state->builtins = csound->Calloc(
@@ -181,6 +181,11 @@ static int32_t names_global(const ARG *arg) {
   return 0;
 }
 
+/* Whether a call of this UDO gets its caller's own arguments to write to. */
+static int32_t takes_references(const OPCODINFO *udo) {
+  return udo != NULL && udo->newStyle;
+}
+
 static REACH reach_of(CSOUND *csound, const TEXT *op) {
   const OENTRY *entry = op->oentry;
   /* Csound's own list of what is shared, but for tables that are read. */
@@ -209,9 +214,8 @@ static REACH reach_of(CSOUND *csound, const TEXT *op) {
 }
 
 static int32_t writes_global(const TEXT *op) {
-  const OPCODINFO *udo = udo_of(op);
-  return names_global(op->outArgs) || /* or can, by reference */
-         (udo != NULL && udo->newStyle && names_global(op->inArgs));
+  return names_global(op->outArgs) ||
+         (takes_references(udo_of(op)) && names_global(op->inArgs));
 }
 
 static int32_t names_variable(const ARG *arg, const void *variable) {
@@ -520,6 +524,10 @@ static int32_t runs_in_steps(CSOUND *csound, const INSDS *ip) {
     const JIT_TEMPLATE *body =
         call->ip != NULL ? jit_of_instance(call->ip) : NULL;
     if (body == NULL || !body->local)
+      return 0;
+    /* One that can write its inputs after all: see writes_global. */
+    if (takes_references(call->ip->instr->opcode_info) &&
+        !takes_references(udo_of(&call->h.optext->t)))
       return 0;
     if (body->local == JIT_LOCAL_INLINED) {
       JIT_FRAME frame;

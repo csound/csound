@@ -143,7 +143,9 @@ typedef struct jit_code {
   int32_t baseCount, counterCount;
   JIT_BASE *bases;
   int32_t reaches;   /* an inlined UDO can call an opcode */
-  int32_t retired;   /* this inlined code is not to be used any more */
+  /* This inlined code is not to be used any more. A merge can set it while the
+     performance looks. */
+  volatile int32_t retired;
 } JIT_CODE;
 
 /* A part of an instrument that notes run one after another, and then a UDO
@@ -232,7 +234,9 @@ typedef struct {
   size_t builtinCount;
   JIT_COUNTS *counts;
   struct jit_ahead *ahead; /* all that wait for a merge */
-  spin_lock_t aheadLock;   /* threads can compile side by side */
+  /* For the lists of templates and of those that wait: threads can compile side
+     by side, and one can remove an instrument while another merges. */
+  spin_lock_t lock;
 } JIT_STATE;
 
 /* Create the engine variable. Call when all of Csound's own opcodes have been

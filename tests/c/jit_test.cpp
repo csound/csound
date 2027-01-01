@@ -3383,6 +3383,18 @@ TEST(JitInline, WhatInitReadsOfTheLastNote) {
                 }
 }
 
+TEST(JitInline, WhatInitReadsIfDefinedTwice) {
+    // The last note with the instance ran the second definition in code of its caller.
+    const std::string old = "opcode Old,k,k\n kx xin\n ky = kx + 1\n kz = ky*0.5\n xout kz\nendop\n";
+    Program program;
+    program.bare = true;
+    program.udo = old + "opcode Later(kx:k, ky:k):k\n kx Old ky\n iz:i = i(kx)\n kr:k = kx + iz\n xout kr\nendop\n"
+                  "instr 3\ni1 = 0\nk1 Later i1, k(0.5)\nout a(k1)\nendin\n" + old +
+                  "instr 2\nk1 Old k(p4)\nout a(k1)\nendin\n";
+    program.score = "i2 0 0.004 0.4\ni2 0 0.004 0.7\ni3 0.01 0.004\ni3 0.01 0.004\ni2 0.02 0.004 0.9\ni3 0.03 0.004\n";
+    checkInlined(program, INLINED, "2");
+}
+
 TEST(JitInline, SamplesOutsideTheNote) {
     // instrument 2 hears what a note leaves in the rest of its first and last block
     for (bool byReference : {false, true})
@@ -4144,6 +4156,18 @@ TEST(JitVoices, UdoDefinedAgainWhileNotesPlay) {
     checkVoices(program);
 }
 
+TEST(JitVoices, UdoDefinedAgainByReference) {
+    // The new one writes its input, which the next note has to read.
+    Program program{"gk1 init 0\n" + std::string(svf) + "opcode Mut,k,k\n kx xin\n kx = kx + 0.01\n xout kx\nendop\n",
+                    "k0 = gk1\na1 oscili 0.5, 330\na1 Test a1 * k0, 0.2, 0.4\nk1 Mut gk1\nout a1 + k0 + k1", notes(3)};
+    program.step = [](CSOUND *cs, int block) {
+        if (block != 6) return;
+        EXPECT_EQ(0, csoundCompileOrc(cs, "opcode Mut(kx:k):k\n kx = kx + 0.01\n xout kx\nendop\n", 0));
+        csoundEventString(cs, notes(3).c_str(), 0);
+    };
+    checkVoices(program);
+}
+
 TEST(JitVoices, UdoDefinedTwiceInOneOrchestra) {
     // notes take the second definition, which the steps were not made for
     Program program{std::string("opcode Test,a,akk\n ain,kf,kq xin\n xout ain\nendop\ninstr 1\n") +
@@ -4671,9 +4695,9 @@ TEST(JitAhead, CompilingWhilePerforming) {
             using clock = std::chrono::steady_clock;
             const auto end = clock::now() + std::chrono::seconds(20);
             for (bool waits = true; waits && clock::now() < end; perform()) {
-                csoundSpinLock(&state->aheadLock);
+                csoundSpinLock(&state->lock);
                 waits = state->ahead != nullptr;
-                csoundSpinUnLock(&state->aheadLock);
+                csoundSpinUnLock(&state->lock);
             }
             while (clock::now() < end) {
                 csoundEventString(cs.get(), event, 1);

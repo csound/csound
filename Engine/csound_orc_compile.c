@@ -3426,13 +3426,7 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
       if(csoundGetDebug(csound) & DEBUG_INSTR)
         print_instr(csound, ip, engineState);
       csoundRecalculateVarPoolMemory(csound, ip->varPool);
-#ifdef USE_JIT
-      jit_compile(csound, ip);
-#endif
     }
-#ifdef USE_JIT
-    jit_plan(csound, engineState->instxtanchor.nxtinstxt);
-#endif
 
     finish_instr_references(csound, engineState, 1);
     named_instr_publish_numbers(csound);
@@ -3486,6 +3480,13 @@ int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async)
   compiled_global_code = globalCode;
   if (engineState == &csound->engineState) {
     csound_publish_latest_udos(csound, engineState->instxtanchor.nxtinstxt);
+#ifdef USE_JIT
+    /* This needs to know which of several definitions of a UDO calls run. */
+    for (ip = engineState->instxtanchor.nxtinstxt; ip != NULL;
+         ip = ip->nxtinstxt)
+      jit_compile(csound, ip);
+    jit_plan(csound, engineState->instxtanchor.nxtinstxt);
+#endif
     commit_provisional_structs(csound, &typeTable->retainedStructs);
     release_provisional_instrs(csound, &typeTable->retainedInstrs);
     free_typetable(csound, typeTable);
@@ -3936,7 +3937,7 @@ static int32_t expect_arg(CSOUND *csound, LIVE_ARG *live,
     arg->type = ARG_STRING;
   } else {
     EXPECTED_NAME name = {live, s, engineState};
-    known = c != '#' && with_opcode_registry_lock(csound, expect_name, &name);
+    known = c != '#' && with_opcode_registry_lock(csound, expect_name, &name) == 1;
   }
   if (s != live->name)
     csound->Free(csound, s);

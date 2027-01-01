@@ -3293,8 +3293,25 @@ void useropcd_run_voices(CSOUND *csound, UOPCODE **calls, int32_t count,
     while (2 << which > groups - from || jit->voices[which] == NULL)
       which--;
     size = 2 << which;
+    int32_t fit = 1;
+    for (int32_t i = 0; i < size; i++) {
+      UOPCODE *p = calls[joined[from + i]];
+      jit_frame_init(&frames[i], csound, p, p->ip);
+      frames[i].ar = p->ar;
+      frames[i].end = CS_KSMPS;
+      /* A merge can have retired this code since find_jit_voices looked. */
+      if (jit->baseCount > 0 && jit_inlined(p->jit, &frames[i]) != jit)
+        fit = 0;
+    }
     if (counts != NULL)
-      counts->calls[which + 1] += (uint64_t)size;
+      counts->calls[fit ? which + 1 : 0] += (uint64_t)size;
+    for (int32_t i = 0; !fit && i < size; i++) {
+      UOPCODE *p = calls[joined[from + i]];
+      execution->instrument = p->h.insdshead;
+      errors[joined[from + i]] = p->h.perf(csound, p);
+    }
+    if (!fit)
+      continue;
     for (int32_t i = 0; i < size; i++) {
       UOPCODE *p = calls[joined[from + i]];
       INSDS *ip = p->ip;
@@ -3304,11 +3321,6 @@ void useropcd_run_voices(CSOUND *csound, UOPCODE **calls, int32_t count,
       ip->ksmps_offset = 0;
       ip->ksmps_no_end = 0;
       ip->kcounter += CS_KSMPS;
-      jit_frame_init(&frames[i], csound, p, ip);
-      frames[i].ar = p->ar;
-      frames[i].end = CS_KSMPS;
-      if (jit->baseCount > 0) /* find_jit_voices has made sure of this */
-        jit_inlined(p->jit, &frames[i]);
     }
     jit->voices[which](frames);
     for (int32_t i = 0; i < size; i++) {
