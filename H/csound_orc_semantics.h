@@ -64,6 +64,7 @@ int32_t get_pfield_index(const char *name);
 
 void print_tree(CSOUND *, char *, TREE *);
 OENTRIES* find_opcode2(CSOUND*, char*);
+OENTRIES* find_called_opcodes(CSOUND*, char*, const TYPE_TABLE*);
 OENTRY* resolve_opcode_exact(CSOUND*, OENTRIES*, const char*, const char*);
 int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
                            char *outtypes, char *intypes, int32_t flags,

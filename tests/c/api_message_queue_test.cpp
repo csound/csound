@@ -1480,6 +1480,37 @@ TEST_F(AsyncMergeTests, QueuedReaderRequiresTheUdoItsWrapperCallsToPerform)
     EXPECT_EQ(channel("published"), 1);
 }
 
+// Another parse defines the same UDO, init-only, after this one defined its own
+// that performs, and before this one's calls are resolved.
+TEST_F(AsyncMergeTests, CallsTakeTheUdoOfTheirOwnParse)
+{
+    static const char *const initOnly =
+        "opcode Show, 0, S\n SText xin\n iLen = strlen(SText)\nendop\n";
+    static TREE *other;
+    other = nullptr;
+    ASSERT_EQ(csoundCompileOrc(csound, "gSTexts[] init 2\n", 0), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundCompileOrc(csound, initOnly, 0), CSOUND_SUCCESS);
+    csoundSetMessageLevel(csound, 135); // the warning below is said
+    csoundSetMessageCallback(csound, [](CSOUND *csound, int32_t,
+                                        const char *format, va_list args) {
+        char text[1024];
+        vsnprintf(text, sizeof text, format, args);
+        if (other == nullptr && strstr(text, "ignoring annotation") != nullptr)
+            other = csoundParseOrc(csound, initOnly);
+    });
+    EXPECT_EQ(csoundCompileOrc(csound,
+        "opcode Show, 0, S\n SText xin\n kLen = strlenk(SText)\n"
+        " chnset kLen, \"length\"\nendop\n"
+        "instr 3\n prints:i(\"x\")\nendin\n"
+        "instr 2\n gSTexts[1] = \"four\"\n kIndex = 1\n Show gSTexts[kIndex]\n"
+        "endin\n", 0), CSOUND_SUCCESS);
+    csoundSetMessageCallback(csound, nullptr);
+    ASSERT_NE(other, nullptr) << "the other parse did not come in between";
+    perform("i2 0 0.01");
+    EXPECT_EQ(channel("length"), 4);
+    csoundDeleteTree(csound, other);
+}
+
 // A definition with several numbers or names is replaced under all of them,
 // and freed: at once, or when its last note has ended.
 TEST_F(AsyncMergeTests, ReplacedDefinitionsWithSeveralNumbersAreFreed)

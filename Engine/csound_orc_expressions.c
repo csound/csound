@@ -815,7 +815,7 @@ static TREE *create_expression(CSOUND *csound, TREE *root, int32_t line,
       if (UNLIKELY(csoundGetDebug(csound) & DEBUG_EXPRESSIONS))
         csound->Message(csound, "Found OP: %s\n", op);
 
-      opentries = find_opcode2(csound, root->value->lexeme);
+      opentries = find_called_opcodes(csound, root->value->lexeme, typeTable);
       if (UNLIKELY(opentries->count == 0)) {
         csound->Warning(csound,
                         Str("error: function %s not found, "

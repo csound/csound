@@ -808,7 +808,7 @@ static char* get_arg_type2_impl(CSOUND* csound, TREE* tree, TYPE_TABLE* typeTabl
       if (!strcmp(opname, "i")) {
         check_i_argument(csound, tree, typeTable);
       }
-      OENTRIES* entries = find_opcode2(csound, opname);
+      OENTRIES* entries = find_called_opcodes(csound, opname, typeTable);
       char * out;
 
       if (tree->value->optype != NULL) /* if there is type annotation */
@@ -1256,6 +1256,24 @@ OENTRIES* find_opcode2(CSOUND* csound, char* opname)
 
   return retVal;
 
+}
+
+/* The entries for a call in an orchestra, newest first, but with the UDOs of its
+   own parse before all others: another parse may have defined the same one
+   since, with another rate, and that one is not what this orchestra calls. */
+OENTRIES *find_called_opcodes(CSOUND *csound, char *opname,
+                              const TYPE_TABLE *typeTable)
+{
+  OENTRIES *entries = find_opcode2(csound, opname);
+  int32_t own = 0;
+  for (int32_t i = 0; entries != NULL && i < entries->count; i++) {
+    OENTRY *entry = entries->entries[i];
+    if (!is_udo_of_parse(typeTable, entry)) continue;
+    for (int32_t j = i; j > own; j--)
+      entries->entries[j] = entries->entries[j - 1];
+    entries->entries[own++] = entry;
+  }
+  return entries;
 }
 
 inline static int32_t is_in_optional_arg(const char* arg) {
@@ -3488,7 +3506,7 @@ int32_t verify_opcode(CSOUND* csound, TREE* root, TYPE_TABLE* typeTable) {
   if (!strcmp(opcodeName, "i"))
     check_i_argument(csound, root, typeTable);
 
-  OENTRIES* entries = find_opcode2(csound, opcodeName);
+  OENTRIES* entries = find_called_opcodes(csound, opcodeName, typeTable);
   if (UNLIKELY(entries == NULL || entries->count == 0)) {
     synterr(csound, Str("unable to find opcode with name: %s, line %d,"
                          " columns %d-%d\n"),
