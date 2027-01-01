@@ -2869,16 +2869,33 @@ void waitForACompileOnFailure(CSOUND *csound, int32_t, const char *format,
 
 TEST(HostLineEvents, AnAllocationFailureIsSaidAfterItsJumpGaveBackTheLocks)
 {
-    void (*const calls[])(CSOUND *) = {
-        [](CSOUND *csound) {
-            EXPECT_NE(CSOUND_SUCCESS,
-                      csoundCompileOrc(csound, "instr 6\nendin\n", 0));
-        },
-        [](CSOUND *csound) {
-            csoundEventString(csound, "i 1 0 0\n", 0);
-        }};
-    for (auto call : calls) {
-        SCOPED_TRACE(call == calls[0] ? "compile" : "score read");
+    const struct {
+        const char *name;
+        void *(*hook)(CSOUND *, size_t);
+        void (*call)(CSOUND *);
+    } cases[] = {
+        {"compile", failWithBothLocks,
+         [](CSOUND *csound) {
+             EXPECT_NE(CSOUND_SUCCESS,
+                       csoundCompileOrc(csound, "instr 6\nendin\n", 0));
+         }},
+        {"score read", failWithBothLocks,
+         [](CSOUND *csound) { csoundEventString(csound, "i 1 0 0\n", 0); }},
+        /* the registration of an opcode takes its jumps itself */
+        {"new opcode", failUnderTables,
+         [](CSOUND *csound) {
+             const auto mallocThatWorks = csound->Malloc;
+             csound->Malloc = failUnderTables; /* callocThatWorks does for it */
+             failUnderTablesLock = true;
+             EXPECT_NE(CSOUND_SUCCESS,
+                       csoundAppendOpcode(csound, "fresh", sizeof(OPDS), 0, "",
+                                          "i", nullptr, nullptr, nullptr));
+             csound->Malloc = mallocThatWorks;
+             EXPECT_FALSE(failUnderTablesLock) << "the allocation was not made";
+             failUnderTablesLock = false;
+         }}};
+    for (const auto &test : cases) {
+        SCOPED_TRACE(test.name);
         DeadlockWatchdog watchdog;
         Host host;
         ASSERT_NO_FATAL_FAILURE(host.start());
@@ -2886,8 +2903,8 @@ TEST(HostLineEvents, AnAllocationFailureIsSaidAfterItsJumpGaveBackTheLocks)
         csoundSetMessageCallback(csound, waitForACompileOnFailure);
         compiledFromFailure = failedFromFailure = -99;
         callocThatWorks = csound->Calloc;
-        csound->Calloc = failWithBothLocks;
-        call(csound);
+        csound->Calloc = test.hook;
+        test.call(csound);
         csound->Calloc = callocThatWorks;
         csoundSetMessageCallback(csound, nullptr);
         EXPECT_EQ(CSOUND_SUCCESS, compiledFromFailure);

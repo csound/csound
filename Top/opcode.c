@@ -694,37 +694,32 @@ void live_tables_send_messages(void) {
 
 int32_t with_opcode_registry_lock(CSOUND *csound,
                                   int32_t (*work)(CSOUND *, void *), void *data) {
-  void *mutex = opcode_registry_mutex(csound);
-  if (mutex == NULL)
+  if (opcode_registry_mutex(csound) == NULL)
     return work(csound, data);
+  TABLES_HOLD hold;
   int32_t result;
 #ifdef CSOUND_WASI_REALTIME
-  if (csoundWasiIsWorkerThread()) {
-    CSOUND_WASI_COMPILE_JUMP *compile = csoundWasiCompileJumpContext(csound);
-    int32_t canRecover = compile != NULL ? compile->enabled : 0;
-    /* Never unwind past the recursive init mutex on a WASI worker. */
-    if (compile != NULL)
-      compile->enabled = 0;
-    csoundLockMutex(mutex);
+  if (csoundWasiIsWorkerThread()) { /* the lock keeps its jumps off */
+    compile_tables_lock(csound, &hold);
     result = work(csound, data);
-    csoundUnlockMutex(mutex);
-    if (compile != NULL)
-      compile->enabled = canRecover;
+    compile_tables_unlock(&hold);
     return result;
   }
 #endif
   API_CALL call;
-  csoundLockMutex(mutex);
   if (note_init_runs(csound))
     api_call_begin(csound, &call);
   else
     api_call_catch(csound, &call);
-  if (setjmp(call.target) == 0)
+  /* Locked inside the call: a jump to it then gives the lock back before it
+     sends what was said under the live tables' one. */
+  if (setjmp(call.target) == 0) {
+    compile_tables_lock(csound, &hold);
     result = work(csound, data);
-  else
+    compile_tables_unlock(&hold);
+  } else
     result = CSOUND_ERROR;
   api_call_end(&call);
-  csoundUnlockMutex(mutex);
   return result;
 }
 

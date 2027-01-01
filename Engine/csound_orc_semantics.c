@@ -2689,9 +2689,8 @@ static CS_VAR_POOL *get_var_pool(CSOUND *csound, TYPE_TABLE* typeTable,
    that name, which stays: the lookup and the removal are one step. */
 static void remove_opcode_ref(CSOUND *csound, TYPE_TABLE *typeTable,
                               char *name) {
-  void *mutex = opcode_registry_mutex(csound);
-  if (mutex != NULL)
-    csoundLockMutex(mutex);
+  TABLES_HOLD hold;
+  compile_tables_lock(csound, &hold);
   CS_VAR_POOL *pool = get_var_pool(csound, typeTable, name);
   if (pool != NULL && csoundFindVariableWithName(csound, pool, name)->varType ==
                         &CS_VAR_TYPE_OPCODEREF) {
@@ -2704,8 +2703,7 @@ static void remove_opcode_ref(CSOUND *csound, TYPE_TABLE *typeTable,
     else
       cs_hash_table_remove_owned(csound, pool->table, name);
   }
-  if (mutex != NULL)
-    csoundUnlockMutex(mutex);
+  compile_tables_unlock(&hold);
 }
 
 // on new-type UDOS type-annotations can
