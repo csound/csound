@@ -2767,4 +2767,57 @@ TEST(HostLineEvents, AnErrorInAnotherInstancesCallKeepsTheLocksAroundIt)
         heldLock = nullptr;
     }
 }
+
+/* Fails the first allocation made under the lock of the live tables. */
+bool failUnderTablesLock = false;
+int compiledFromFailure = -99;
+
+void *failUnderTables(CSOUND *csound, size_t size)
+{
+    if (failUnderTablesLock) {
+        if (csoundSpinTryLock(&csound->spinlock1) != CSOUND_SUCCESS) {
+            failUnderTablesLock = false;
+            csound->ErrorMsg(csound, "memory allocate failure for %zu (a test's)\n",
+                             size);
+            csound->LongJmp(csound, CSOUND_MEMORY);
+        }
+        csoundSpinUnLock(&csound->spinlock1);
+    }
+    return callocThatWorks(csound, size);
+}
+
+void compileOnFailure(CSOUND *csound, int32_t, const char *format, va_list args)
+{
+    char text[1024];
+    vsnprintf(text, sizeof text, format, args);
+    if (strstr(text, "memory allocate failure") != nullptr &&
+        compiledFromFailure == -99) {
+        compiledFromFailure = -98;
+        compiledFromFailure = csoundCompileOrc(
+            csound, "gkNested init 1\ninstr 7\nkValue = gkNested\nendin\n", 0);
+    }
+}
+
+TEST(HostLineEvents, AnAllocationFailureUnderTheTablesLockLetsACallbackCompile)
+{
+    DeadlockWatchdog watchdog;
+    Host host;
+    ASSERT_NO_FATAL_FAILURE(host.start());
+    csoundSetMessageCallback(host.csound, compileOnFailure);
+    callocThatWorks = host.csound->Calloc;
+    host.csound->Calloc = failUnderTables;
+    compiledFromFailure = -99;
+    failUnderTablesLock = true;
+    EXPECT_NE(CSOUND_SUCCESS,
+              csoundCompileOrc(host.csound, "opcode Fresh, 0, i\ni1 xin\nendop\n",
+                               0));
+    EXPECT_FALSE(failUnderTablesLock) << "the allocation was not made";
+    failUnderTablesLock = false;
+    host.csound->Calloc = callocThatWorks;
+    EXPECT_EQ(CSOUND_SUCCESS, compiledFromFailure);
+    csoundSetMessageCallback(host.csound, nullptr);
+    EXPECT_EQ(CSOUND_SUCCESS,
+              csoundCompileOrc(host.csound, "instr 8\nendin\n", 0));
+    host.perform(1);
+}
 } // namespace
