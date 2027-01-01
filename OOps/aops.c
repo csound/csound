@@ -2668,8 +2668,9 @@ int32_t init_instr_ref(CSOUND *csound, IREF_INIT *p) {
                    (cs_double)*p->in < (cs_double)csound->engineState.maxinsno + 1)))
       return csound->InitError(csound, "%s\n",
                               Str("init: instrument number out of range"));
-    p->out->instr = instrs[(int32_t)*p->in];
-    if (UNLIKELY(p->out->instr == NULL))
+    INSTRTXT *instr = instrs[(int32_t)*p->in];
+    PUBLISH(p->out->instr, instr);
+    if (UNLIKELY(instr == NULL))
       return csound->InitError(csound, "%s\n",
                               Str("init: instrument is not defined"));
     ATOMIC_SET(p->out->number, (int32_t)*p->in);
@@ -2709,7 +2710,7 @@ size_t instr_ref_copy_name(CSOUND *csound, INSTREF *reference, char *name,
 }
 
 int32_t get_instr_num(CSOUND *csound, IREF_NUM *p) {
-  if (UNLIKELY(p->in->instr == NULL)) {
+  if (UNLIKELY(LOAD_LINK(p->in->instr) == NULL)) {
     return csound->InitError(csound,
       Str("instrnum/nstrnum: instrument reference is not initialized\n"));
   }
@@ -2720,7 +2721,7 @@ int32_t get_instr_num(CSOUND *csound, IREF_NUM *p) {
 
 
 int32_t get_instr_name(CSOUND *csound, IREF_NUM *p) {
-  if (UNLIKELY(p->in->instr == NULL)) {
+  if (UNLIKELY(LOAD_LINK(p->in->instr) == NULL)) {
     return csound->InitError(csound,
       Str("str: instrument reference is not initialized\n"));
   }

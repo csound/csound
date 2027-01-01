@@ -1952,7 +1952,8 @@ static void redirect_definition(CSOUND *csound, ENGINE_STATE *state,
        var != NULL; var = var->next) {
     if (var->varType == &CS_VAR_TYPE_INSTR && var->memBlock != NULL) {
       INSTREF *reference = (INSTREF *) &var->memBlock->value;
-      if (reference->instr == old) reference->instr = definition;
+      if (LOAD_LINK(reference->instr) == old)
+        PUBLISH(reference->instr, definition);
     }
   }
   if (csoundGetDebug(csound) & DEBUG_COMPILER)
@@ -2516,10 +2517,11 @@ static void finish_instr_references(CSOUND *csound, ENGINE_STATE *state,
       ENGINE_STATE *live = &csound->engineState;
       while (number <= live->maxinsno &&
              live->instrtxtp[number] != reference->instrument) number++;
-      reference->destination->instr = reference->instrument;
-      reference->destination->readonly = 1;
-      /* Init readers share the merge lock. Render scheduling only reads this
-         number, so neither a retired template nor a resized table is exposed. */
+      PUBLISH(reference->destination->instr, reference->instrument);
+      if (!reference->destination->readonly)
+        reference->destination->readonly = 1;
+      /* A performance may be copying the reference, but it schedules by this
+         number alone: it sees no retired template and no resized table. */
       ATOMIC_SET(reference->destination->number, number);
     }
     csound->Free(csound, reference);

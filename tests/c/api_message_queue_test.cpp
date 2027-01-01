@@ -1750,6 +1750,52 @@ TEST(PublicationTests, UdoReferencesFollowTheirMovedSlot)
     }
 }
 
+// For ThreadSanitizer: a note copies a reference as its instrument is replaced.
+TEST(PublicationTests, ReferencesAreCopiedBesideTheirReplacement)
+{
+    for (const char *mode : {"-n -m0 -d", "-n -m0 -d --realtime"}) {
+        SCOPED_TRACE(mode);
+        std::unique_ptr<CSOUND, decltype(&csoundDestroy)> engine(
+            csoundCreate(nullptr, nullptr), csoundDestroy);
+        CSOUND *csound = engine.get();
+        ASSERT_NE(csound, nullptr);
+        csoundCreateMessageBuffer(csound, 0);
+        csoundSetOption(csound, mode);
+        ASSERT_EQ(csoundCompileOrc(csound, R"(
+            ksmps = 32
+            instr foo
+            endin
+            instr 200
+              ref:InstrDef = foo
+              chnset ref, "copy"
+              kBlocks init 0
+              kBlocks += 1
+              chnset kBlocks, "blocks"
+            endin
+        )", 0), CSOUND_SUCCESS);
+        ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+        const int number = csound->StringArg2Insno(csound, (void *) "foo", 1);
+        ASSERT_GT(number, 0);
+        csoundEventString(csound, "i200 0 -1", 0);
+        std::atomic<bool> running{true};
+        std::thread render([&] {
+            while (running.load())
+                csoundPerformKsmps(csound);
+        });
+        for (int i = 0; i < 5000 &&
+             csoundGetControlChannel(csound, "blocks", nullptr) < 10; ++i)
+            csoundSleep(1);
+        EXPECT_GE(csoundGetControlChannel(csound, "blocks", nullptr), 10);
+        for (int i = 0; i < 20; ++i) {
+            const std::string header = i % 2 ? "foo" : std::to_string(number);
+            EXPECT_EQ(csoundCompileOrc(csound,
+                ("instr " + header + "\nendin\n").c_str(), 0), CSOUND_SUCCESS);
+        }
+        running.store(false);
+        render.join();
+    }
+}
+
 TEST_F(AsyncMergeTests, FailedPlayReleasesItsDefinition)
 {
     ASSERT_EQ(csoundCompileOrc(csound, R"(

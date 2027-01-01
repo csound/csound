@@ -1045,13 +1045,15 @@ static void instrdef_copy_value(CSOUND* csound, const CS_TYPE* cstype, void* des
   INSTREF *p = (INSTREF *) dest;
   if(!p->readonly) {
    INSTREF *source = (INSTREF *) src;
-   p->instr = source->instr;
+   /* A merge can be pointing a global one at its new definition. */
+   INSTRTXT *instr = LOAD_LINK(source->instr);
+   PUBLISH(p->instr, instr);
    ATOMIC_SET(p->number, ATOMIC_GET(source->number));
    p->readonly = 0; // clear readonly flag (which is not copied)
   }
   else {
     char name[256] = "(uninitialized)";
-    if (p->instr != NULL)
+    if (LOAD_LINK(p->instr) != NULL)
       instr_ref_copy_name(csound, p, name, sizeof(name));
     csound->Warning(csound, Str("instr ref var %s is read-only: copy value bypassed\n"),
                     name);
