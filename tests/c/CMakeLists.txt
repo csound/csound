@@ -665,6 +665,19 @@ if(BUILD_TESTS)
     gtest_discover_tests(json_udt_tests
         PROPERTIES LABELS "json-udt")
 
+    if(NOT EMSCRIPTEN AND NOT IOS AND NOT BARE_METAL AND
+       NOT CMAKE_SYSTEM_NAME STREQUAL "WASI")
+        add_executable(registry_oom_tests registry_oom_test.cpp)
+        target_compile_options(registry_oom_tests PRIVATE ${libcsound_CFLAGS})
+        target_include_directories(registry_oom_tests PRIVATE
+            ${libcsound_private_include_dirs} ${libcsound_public_include_dirs})
+        target_link_libraries(registry_oom_tests PRIVATE
+            GTest::gtest_main ${CSOUNDLIB_STATIC})
+        target_compile_features(registry_oom_tests PRIVATE cxx_std_17)
+        add_dependencies(unittests registry_oom_tests)
+        gtest_discover_tests(registry_oom_tests PROPERTIES TIMEOUT 30)
+    endif()
+
     set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/test_properties.cmake")
     message(STATUS "Building unit tests")

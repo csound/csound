@@ -141,6 +141,8 @@ extern "C" {
   void instance_registry_add(CSOUND *, INSDS *);
   void instance_registry_remove(CSOUND *, INSDS *);
   void instance_registry_free(CSOUND *);
+  int32_t instance_detach_for_free(CSOUND *, const INSDS *);
+  int32_t instance_detach_definition_instances(CSOUND *, const INSTRTXT *);
   int32_t instance_handle_state(CSOUND *, const INSDS *, int32_t *, int32_t *);
   INSDS *instance_live_hold(CSOUND *, const INSDS *);
   void instance_live_release(CSOUND *, INSDS *);

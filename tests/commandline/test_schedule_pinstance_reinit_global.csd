@@ -18,6 +18,10 @@ nchnls=1
 gkGlobalLost init 0
 gkReinitLost init 0
 gkSupersededLost init 0
+gkGlobalSupersededLost init 0
+gkStructLost init 0
+struct Holder child:Instr
+holder@global:Holder = init()
 giChildren init 0
 giFirst init 0
 giSecond init 0
@@ -58,6 +62,10 @@ instr 4
     if !playing then
       gkGlobalLost += 1
     endif
+    playing:B = isactive(holder.child)
+    if !playing then
+      gkStructLost += 1
+    endif
   endif
 endin
 
@@ -72,9 +80,24 @@ instr 5
   endif
 endin
 
+instr 6
+  gChild2@global:Instr = schedule(2, .20, .05, 3)
+  gChild2@global:Instr = schedule(2, .10, .20, 4)
+  if timeinsts() > .26 && timeinsts() < .28 then
+    playing:B = isactive(gChild2@global)
+    if !playing then
+      gkGlobalSupersededLost += 1
+    endif
+  endif
+endin
+
+instr 7
+  holder.child = schedule(2, .20, .05, 5)
+endin
+
 instr 9
-  prints "children = %d, global lost = %d, reinit lost = %d, superseded lost = %d\n", giChildren, i(gkGlobalLost), i(gkReinitLost), i(gkSupersededLost)
-  if giChildren != 4 || giFirst != 1 || giSecond != 1 || i(gkGlobalLost) != 0 || i(gkReinitLost) != 0 || i(gkSupersededLost) != 0 then
+  prints "children = %d, global lost = %d, reinit lost = %d, superseded lost = %d, global superseded lost = %d, struct lost = %d\n", giChildren, i(gkGlobalLost), i(gkReinitLost), i(gkSupersededLost), i(gkGlobalSupersededLost), i(gkStructLost)
+  if giChildren != 7 || giFirst != 1 || giSecond != 1 || i(gkGlobalLost) != 0 || i(gkReinitLost) != 0 || i(gkSupersededLost) != 0 || i(gkGlobalSupersededLost) != 0 || i(gkStructLost) != 0 then
     prints("FAIL schedule pinstance reinit global\n")
     exitnow(-1)
   endif
@@ -83,9 +106,11 @@ endin
 </CsInstruments>
 <CsScore>
 i1 0 .05
+i7 0 .05
 i4 0 .40
 i3 0 .50
 i5 0 .40
+i6 0 .40
 i9 .50 0
 e
 </CsScore>

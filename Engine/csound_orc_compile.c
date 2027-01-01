@@ -1782,8 +1782,10 @@ void free_instr_template(CSOUND *csound, INSTRTXT *ip) {
   csound->Free(csound, ip);
 }
 
-void free_instrtxt(CSOUND *csound, INSTRTXT *instrtxt) {
+int32_t free_instrtxt(CSOUND *csound, INSTRTXT *instrtxt) {
   INSTRTXT *ip = instrtxt;
+  if (UNLIKELY(!instance_detach_definition_instances(csound, ip)))
+    return 1;
   INSDS *active = ip->instance;
   while (active != NULL) { /* remove instance memory */
     INSDS *nxt = active->nxtinstance;
@@ -1796,7 +1798,6 @@ void free_instrtxt(CSOUND *csound, INSTRTXT *instrtxt) {
       csound->Free(csound, active->opcod_iobufs);
     free_instance_variables(csound, active);
     instance_outputs_cancel(csound, active);
-    instance_registry_remove(csound, active);
     csound->Free(csound, active);
     active = nxt;
   }
@@ -1828,6 +1829,7 @@ void free_instrtxt(CSOUND *csound, INSTRTXT *instrtxt) {
   free_instr_template(csound, ip);
   if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
     csound->Message(csound, Str("-- deleted instr from deadpool\n"));
+  return 0;
 }
 
 /**
@@ -1846,8 +1848,8 @@ static void add_to_deadpool(CSOUND *csound, INSTRTXT *instrtxt) {
           csound->Message(csound, Str(" -- free instr def %p %p\n"),
                           csound->dead_instr_pool[i]->instance,
                           csound->dead_instr_pool[i]);
-        free_instrtxt(csound, csound->dead_instr_pool[i]);
-        csound->dead_instr_pool[i] = NULL;
+        if (free_instrtxt(csound, csound->dead_instr_pool[i]) == 0)
+          csound->dead_instr_pool[i] = NULL;
       }
     }
   }
@@ -1991,7 +1993,8 @@ static void replace_definition(CSOUND *csound, ENGINE_STATE *state,
   else {
     if (UNLIKELY(csoundGetDebug(csound) & DEBUG_COMPILER))
       csound->Message(csound, Str("no active instances of instr %d\n"), insno);
-    free_instrtxt(csound, old);
+    if (UNLIKELY(free_instrtxt(csound, old)))
+      add_to_deadpool(csound, old);
   }
 }
 

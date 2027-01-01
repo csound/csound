@@ -181,7 +181,8 @@ int32_t delete_instr(CSOUND *csound, DELETEIN *p)
         Str("Cannot update active chain snapshot before deleting instrument %d\n"),
         n);
   active = ip->instance;
-  if (UNLIKELY(definition_in_use(csound, ip))) {
+  if (UNLIKELY(definition_in_use(csound, ip) ||
+               !instance_detach_definition_instances(csound, ip))) {
     char *name = ip->insname;
     if (name)
       return csound->InitError(csound,
@@ -203,7 +204,6 @@ int32_t delete_instr(CSOUND *csound, DELETEIN *p)
     free_instr_var_memory(csound, active);
     free_instance_variables(csound, active);
     instance_outputs_cancel(csound, active);
-    instance_registry_remove(csound, active);
     csound->Free(csound, active);
     active = nxt;
   }
@@ -250,7 +250,8 @@ int32_t delete_instrdef_opcode(CSOUND *csound, DELETE_INSTRDEF *p)
         Str("Cannot update active chain snapshot before deleting instrument %d\n"),
         n);
   active = ip->instance;
-  if (UNLIKELY(definition_in_use(csound, ip))) {
+  if (UNLIKELY(definition_in_use(csound, ip) ||
+               !instance_detach_definition_instances(csound, ip))) {
     char *name = ip->insname;
     if (name)
       return csound->InitError(csound,
@@ -272,7 +273,6 @@ int32_t delete_instrdef_opcode(CSOUND *csound, DELETE_INSTRDEF *p)
     free_instr_var_memory(csound, active);
     free_instance_variables(csound, active);
     instance_outputs_cancel(csound, active);
-    instance_registry_remove(csound, active);
     csound->Free(csound, active);
     active = nxt;
   }

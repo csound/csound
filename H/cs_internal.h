@@ -178,6 +178,8 @@ extern "C" {
 
   typedef struct instance_output {
     struct instance_output *next;
+    struct instance_output *handle_hash_next;
+    struct instance_output *dest_hash_next;
     INSDS       *parent;
     INSTANCEREF *dest;
     volatile int32_t pending;

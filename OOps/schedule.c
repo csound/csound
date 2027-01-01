@@ -278,11 +278,11 @@ static int32_t instance_opcode(CSOUND *csound, LINEVENT2 *p,
     cs_float **args = p->args;
 
     INSTANCEREF *ref = (INSTANCEREF *) p->inst;
-    ref->instance = NULL;
-    instance_outputs_cancel_dest(csound, p->h.insdshead, ref);
     const ARG *out = p->h.optext->t.outArgs;
-    INSDS *owner = out != NULL && out->type == ARG_GLOBAL &&
-                   out->structPath == NULL ? NULL : p->h.insdshead;
+    INSDS *owner = out != NULL && out->type == ARG_GLOBAL ?
+                   NULL : p->h.insdshead;
+    instance_outputs_cancel_dest(csound, owner, ref);
+    ref->instance = NULL;
     evt.pinstance = instance_output_create(csound, owner, ref);
     if (UNLIKELY(evt.pinstance == NULL)) {
       csound->Message(csound, Str("instance: error creating event\n"));
