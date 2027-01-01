@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1037,12 +1038,19 @@ TEST(HostScoreErrors, PushBackOverflowKeepsNothing)
                 csoundPopFirstMessage(host.csound);
         }
     };
-    /* glibc counts the freed blocks it caches as in use: fill its cache first */
+    /* A leak grows with every round. The heap's own books can change once: glibc
+       counts the freed blocks it caches as in use, and counting moves some. */
     refuse(1000);
-    const size_t before = HEAP_IN_USE();
-    refuse(200);
-    const long long kept = (long long) HEAP_IN_USE() - (long long) before;
-    EXPECT_LT(kept, 1000) << "bytes kept by 200 refusals";
+    long long least = LLONG_MAX;
+    std::string rounds;
+    for (int i = 0; i < 5; i++) {
+        const size_t before = HEAP_IN_USE();
+        refuse(200);
+        const long long kept = (long long) HEAP_IN_USE() - (long long) before;
+        least = std::min(least, kept);
+        rounds += " " + std::to_string(kept);
+    }
+    EXPECT_LT(least, 1000) << "bytes kept by 200 refusals, in turn:" << rounds;
     EXPECT_EQ(0, host.played());
 #endif
 }
