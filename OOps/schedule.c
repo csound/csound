@@ -277,9 +277,17 @@ static int32_t instance_opcode(CSOUND *csound, LINEVENT2 *p,
     cs_float insno;
     cs_float **args = p->args;
 
-     /* pass in the memory to hold the instance after insertion */
-    evt.pinstance = (void *) p->inst;
-    *((cs_float **)evt.pinstance) = NULL;
+    INSTANCEREF *ref = (INSTANCEREF *) p->inst;
+    ref->instance = NULL;
+    instance_outputs_cancel_dest(csound, p->h.insdshead, ref);
+    const ARG *out = p->h.optext->t.outArgs;
+    INSDS *owner = out != NULL && out->type == ARG_GLOBAL &&
+                   out->structPath == NULL ? NULL : p->h.insdshead;
+    evt.pinstance = instance_output_create(csound, owner, ref);
+    if (UNLIKELY(evt.pinstance == NULL)) {
+      csound->Message(csound, Str("instance: error creating event\n"));
+      return NOTOK;
+    }
 
     /* IV - Oct 31 2002: allow string argument */
     if (evt.pcnt > 0) {
@@ -293,7 +301,10 @@ static int32_t instance_opcode(CSOUND *csound, LINEVENT2 *p,
       else if (mode == 1) {
         insno = csound->StringArg2Insno(csound,
                                    ((STRINGDAT*) args[0])->data, 1);
-        if (UNLIKELY(insno  == 0)) return NOTOK;
+        if (UNLIKELY(insno  == 0)) {
+          instance_output_release(csound, evt.pinstance);
+          return NOTOK;
+        }
         aref = args[0];
         args[0] = &insno;
         evt.strarg = NULL; evt.scnt = 0;
@@ -302,7 +313,10 @@ static int32_t instance_opcode(CSOUND *csound, LINEVENT2 *p,
         if (IsStringCode(*args[0])) {
           insno = csound->StringArg2Insno(csound,
                                      csoundGetArgString(csound, *args[0]), 1);
-         if (UNLIKELY(insno == 0)) return NOTOK;
+         if (UNLIKELY(insno == 0)) {
+           instance_output_release(csound, evt.pinstance);
+           return NOTOK;
+         }
          aref = args[0];
           args[0] = &insno;
         }
@@ -316,6 +330,7 @@ static int32_t instance_opcode(CSOUND *csound, LINEVENT2 *p,
       }
 
     if(aref != NULL) args[0] = aref;
+    instance_output_release(csound, evt.pinstance);
     return res;
 }
 

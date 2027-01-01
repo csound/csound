@@ -138,6 +138,21 @@ extern "C" {
                             cs_float p1, int32_t *defer);
   int32_t instance_has_async_refs(const INSDS *);
   int32_t instance_is_reclaimable(CSOUND *, const INSDS *);
+  void instance_registry_add(CSOUND *, INSDS *);
+  void instance_registry_remove(CSOUND *, INSDS *);
+  void instance_registry_free(CSOUND *);
+  int32_t instance_handle_state(CSOUND *, const INSDS *, int32_t *, int32_t *);
+  INSDS *instance_live_hold(CSOUND *, const INSDS *);
+  void instance_live_release(CSOUND *, INSDS *);
+  int32_t instance_set_pause_if_live(CSOUND *, INSDS *, int32_t);
+  int32_t instance_set_param_if_live(CSOUND *, const INSDS *, int32_t, cs_float);
+  void *instance_output_create(CSOUND *, INSDS *, INSTANCEREF *);
+  void instance_output_retain(CSOUND *, void *);
+  void instance_output_deliver(CSOUND *, void *, const INSDS *);
+  void instance_output_release(CSOUND *, void *);
+  void instance_outputs_cancel(CSOUND *, const INSDS *);
+  void instance_outputs_cancel_dest(CSOUND *, const INSDS *, const INSTANCEREF *);
+  void instance_outputs_cancel_all(CSOUND *);
   int32_t note_is_over(const INSDS *);
   int32_t definition_in_use(CSOUND *, const INSTRTXT *);
   typedef enum {
@@ -363,7 +378,7 @@ extern "C" {
      schedules (init_item_holds_event), which go in from the rewind's new
      time origin. */
   int32_t init_item_rewinding(const CSOUND *);
-  void init_item_holds_event(EVTNODE *);
+  void init_item_holds_event(CSOUND *, EVTNODE *);
   /* Whether this thread runs such an item, asking or not. */
   int32_t init_item_runs(const CSOUND *);
   /* A rewind since the ask served it and is done: what the item held goes

@@ -43,12 +43,11 @@ int32_t free_instances(CSOUND *csound, void *p) {
 }
 
 int32_t kill_instance(CSOUND *csound, KILLOP *p) {
-  INSDS *insds;
-  // pick up instance from var memory
-  memcpy(&insds, p->inst, sizeof(INSDS *));
-  if (LIKELY(insds))  {
-    if(insds->actflg == 0) return OK;
-    xturnoff(csound, insds);
+  INSDS *insds = instance_live_hold(csound, p->inst->instance);
+  if (LIKELY(insds != NULL)) {
+    if (insds->actflg != 0)
+      xturnoff(csound, insds);
+    instance_live_release(csound, insds);
   }
   else csound->Warning(csound, Str("instance not valid\n"));
   return OK;
@@ -203,6 +202,8 @@ int32_t delete_instr(CSOUND *csound, DELETEIN *p)
       auxchfree(csound, active);
     free_instr_var_memory(csound, active);
     free_instance_variables(csound, active);
+    instance_outputs_cancel(csound, active);
+    instance_registry_remove(csound, active);
     csound->Free(csound, active);
     active = nxt;
   }
@@ -270,6 +271,8 @@ int32_t delete_instrdef_opcode(CSOUND *csound, DELETE_INSTRDEF *p)
       auxchfree(csound, active);
     free_instr_var_memory(csound, active);
     free_instance_variables(csound, active);
+    instance_outputs_cancel(csound, active);
+    instance_registry_remove(csound, active);
     csound->Free(csound, active);
     active = nxt;
   }
@@ -548,8 +551,9 @@ int32_t init_instance_opcode(CSOUND *csound, INIT_INSTANCE *p) {
   evt.p = pfields;
   INSTANCEREF *ref = (INSTANCEREF *) p->args[0];
   int32_t i;
-  if(ref->instance != NULL) {
-    evt.p[1] = FL(ref->instance->insno);
+  INSDS *insds = instance_live_hold(csound, ref->instance);
+  if(insds != NULL) {
+    evt.p[1] = FL(insds->insno);
     evt.p[2] = FL(0.0);
     evt.p[3] = -1;
     evt.strarg = NULL;
@@ -560,12 +564,14 @@ int32_t init_instance_opcode(CSOUND *csound, INIT_INSTANCE *p) {
       // an error code, as for the instance's own init errors
       csound->ErrorMsg(csound, Str("too many pfields\n"));
       *p->err = NOTOK;
+      instance_live_release(csound, insds);
       return OK;
     }
     for (i = 4; i <= evt.pcnt; i++)
       evt.p[i] = *p->args[i-3];
     // pass on any init errors to output, do not act on them
-    *p->err = init_instance(csound, ref->instance, &evt);
+    *p->err = init_instance(csound, insds, &evt);
+    instance_live_release(csound, insds);
     return OK;
   } else
     return csound->InitError(csound, Str("NULL instance\n"));
@@ -579,7 +585,8 @@ int32_t init_instance_opcode(CSOUND *csound, INIT_INSTANCE *p) {
     runs only at perf-time
 */
 int32_t perf_instance_opcode(CSOUND *csound, PERF_INSTR *p) {
-  INSDS *ip = p->in->instance;
+  INSDS *ip = instance_live_hold(csound, p->in->instance);
+  int32_t res = OK;
   if(ip != NULL) {
     if(instr_context_check(csound, ip, p->h.insdshead) == OK){
         if(p->INOCOUNT > 1) {
@@ -599,29 +606,30 @@ int32_t perf_instance_opcode(CSOUND *csound, PERF_INSTR *p) {
         evt.strarg = NULL; evt.scnt = 0; evt.opcod = 'i';
         evt.pcnt = p->INOCOUNT + 2;
         if (UNLIKELY(evt.pcnt > PMAX))
-          return csound->PerfError(csound, &(p->h), Str("too many pfields\n"));
-        // the instance is p->in: the p-fields start at args[0]
-        for (int32_t i = 4; i <= evt.pcnt; i++) evt.p[i] = *p->args[i-4];
-        // run by a note's performance: what its init opens is the note's
-        const CSOUND *outer = note_init_enter(csound);
-        int32_t ierr = init_instance(csound, ip, &evt);
-        note_init_leave(outer);
-        if (UNLIKELY(ierr != OK))
-          return csound->PerfError(csound, &(p->h),
-                                   Str("instr %d not initialised (init failed)\n"),
-                                   ip->insno);
+          res = csound->PerfError(csound, &(p->h), Str("too many pfields\n"));
+        else {
+          for (int32_t i = 4; i <= evt.pcnt; i++) evt.p[i] = *p->args[i-4];
+          const CSOUND *outer = note_init_enter(csound);
+          int32_t ierr = init_instance(csound, ip, &evt);
+          note_init_leave(outer);
+          if (UNLIKELY(ierr != OK))
+            res = csound->PerfError(csound, &(p->h),
+                                    Str("instr %d not initialised (init failed)\n"),
+                                    ip->insno);
+        }
       }
-      // Run one k-pass and return any perf errors
-      *p->out = FL(perf_instance(csound, ip));
+      if (res == OK)
+        *p->out = FL(perf_instance(csound, ip));
     } else {
-      return csound->PerfError(csound, &(p->h), Str("context mismatch, "
-                               "cannot perform instr %d instance\n"),
-                               ip->insno);
+      res = csound->PerfError(csound, &(p->h), Str("context mismatch, "
+                              "cannot perform instr %d instance\n"),
+                              ip->insno);
     }
+    instance_live_release(csound, ip);
   }
   else csound->PerfError(csound, &(p->h),
                          Str("NULL instance\n"));
-  return OK;
+  return res;
 }
 /** Instance deletion
     turns off and deletes instance (if possible)
@@ -631,8 +639,11 @@ int32_t perf_instance_opcode(CSOUND *csound, PERF_INSTR *p) {
     runs only at deinit time
 */
 int32_t delete_instance_opcode(CSOUND *csound, DEL_INSTR *p) {
-  INSDS *ip = p->in->instance;
-  if(ip != NULL) free_instance(csound, ip);
+  INSDS *ip = instance_live_hold(csound, p->in->instance);
+  if(ip != NULL) {
+    free_instance(csound, ip);
+    instance_live_release(csound, ip);
+  }
   p->in->instance = NULL;
   p->in->readonly = 0;
   return OK;
@@ -646,9 +657,7 @@ int32_t delete_instance_opcode(CSOUND *csound, DEL_INSTR *p) {
     runs only at perf-time
 */
 int32_t pause_instance_opcode(CSOUND *csound, PAUSE_INSTR *p) {
-  INSDS *ip = p->in->instance;
-  if(ip != NULL)
-    ip->actflg = *p->pause == 0 ? 1 : 0;
+  instance_set_pause_if_live(csound, p->in->instance, *p->pause != 0);
   return OK;
 }
 
@@ -660,17 +669,10 @@ int32_t pause_instance_opcode(CSOUND *csound, PAUSE_INSTR *p) {
     runs only at perf-time
 */
 int32_t set_instance_parameter(CSOUND *csound, PARM_INSTR *p){
-  INSDS *ip = p->in->instance;
-  if(ip != NULL) {
-    cs_float n = *p->par;
-    INSTRTXT *tp = ip->instr;
-    // checked before it is converted, which truncates: an index that
-    // truncates to p0 to pmax, which no NaN does
-    if(n > -1 && n < tp->pmax + 1) {
-      CS_VAR_MEM* pfield = ((CS_VAR_MEM*) &ip->p0) + (int32_t) n;
-      pfield->value = *p->val;
-    }
-  }
+  cs_float n = *p->par;
+  if(n > -1 && n < FL(2147483648.0))
+    instance_set_param_if_live(csound, p->in->instance,
+                               (int32_t) n, *p->val);
   return OK;
 }
 
@@ -691,7 +693,9 @@ int32_t get_instance(CSOUND *csound, DEL_INSTR *p) {
     stat:{b,B} isactive inst:Instr
 */
 int32_t isactive(CSOUND *csound, INSTRACT *p) {
-  *p->rb = p->in->instance->actflg != 0 ? 1 : 0;
+  int32_t act = 0;
+  instance_handle_state(csound, p->in->instance, &act, NULL);
+  *p->rb = act != 0 ? 1 : 0;
   return OK;
 }
 
@@ -700,7 +704,9 @@ int32_t isactive(CSOUND *csound, INSTRACT *p) {
     stat:{b,B} isreleasing inst:Instr
 */
 int32_t isreleasing(CSOUND *csound, INSTRACT *p) {
-  *p->rb = ATOMIC_GET8(p->in->instance->relesing) != 0 ? 1 : 0;
+  int32_t rel = 0;
+  instance_handle_state(csound, p->in->instance, NULL, &rel);
+  *p->rb = rel != 0 ? 1 : 0;
   return OK;
 }
 
@@ -755,9 +761,10 @@ int32_t xtratim(CSOUND *csound, XTRADUR *p)
     runs only at i-time
 */
 int32_t splice_instance(CSOUND *csound, SPLICE_INSTR *p) {
-  if (p->in->instance && p->nxt->instance) {
+  INSDS *ip = instance_live_hold(csound, p->in->instance);
+  INSDS *nxt = instance_live_hold(csound, p->nxt->instance);
+  if (ip != NULL && nxt != NULL) {
     int32_t res;
-    INSDS *ip = p->in->instance;
     INSDS *old_prv;
     INSDS *old_nxt;
 #if CSOUND_SPINLOCK_AVAILABLE
@@ -771,10 +778,8 @@ int32_t splice_instance(CSOUND *csound, SPLICE_INSTR *p) {
     old_prv = ip->prvact;
     old_nxt = ip->nxtact;
     res = ((int32_t) *p->mode == 0) ?
-      splice_before_instance(csound, ip,
-                             p->nxt->instance) :
-      splice_after_instance(csound, ip,
-                            p->nxt->instance);
+      splice_before_instance(csound, ip, nxt) :
+      splice_after_instance(csound, ip, nxt);
     instance_list_unlock(csound);
 #ifdef PARCS
     if (res == CSOUND_SUCCESS && csound->oparms->numThreads > 1 &&
@@ -809,6 +814,8 @@ int32_t splice_instance(CSOUND *csound, SPLICE_INSTR *p) {
     *p->out = (cs_float) res;
   }
   else *p->out = FL(-1.);
+  instance_live_release(csound, nxt);
+  instance_live_release(csound, ip);
   return OK;
 }
 
@@ -822,19 +829,20 @@ cs_float initialise_io(CSOUND *csound);
     (SUBR) perf_loop_opcode, NULL, NULL };
 */
 int32_t perf_loop_opcode(CSOUND *csound, PERF_INSTR *p) {
-  INSDS *ip = p->in->instance;
+  INSDS *ip = instance_live_hold(csound, p->in->instance);
   int32_t err = 0;
   size_t count = (size_t) (*p->out*csoundGetKr(csound));
   if(p->h.insdshead->insno == 0) {
     if(csound->spoutran == NULL)
       initialise_io(csound);
-    while(ip != NULL && --count && !err) {
-      memset(csound->spout, 0, csound->nspout*sizeof(cs_float));
+  while(ip != NULL && --count && !err) {
+    memset(csound->spout, 0, csound->nspout*sizeof(cs_float));
       memset(csound->spout_tmp,0,
              sizeof(cs_float)*csound->nspout*csound->oparms->numThreads);
       err = perf_instance(csound, ip);
       csound->spoutran(csound); /* send to audio_out */
     }
   } else csound->Warning(csound, Str("perfloop: only allowed in instr 0\n"));
+  instance_live_release(csound, ip);
   return OK;
 }

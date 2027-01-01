@@ -1795,6 +1795,8 @@ void free_instrtxt(CSOUND *csound, INSTRTXT *instrtxt) {
     if (active->opcod_iobufs != NULL)
       csound->Free(csound, active->opcod_iobufs);
     free_instance_variables(csound, active);
+    instance_outputs_cancel(csound, active);
+    instance_registry_remove(csound, active);
     csound->Free(csound, active);
     active = nxt;
   }

@@ -176,6 +176,14 @@ extern "C" {
     cs_float          pfields[RT_EVENT_INLINE_PFIELDS];
   } EVTNODE;
 
+  typedef struct instance_output {
+    struct instance_output *next;
+    INSDS       *parent;
+    INSTANCEREF *dest;
+    volatile int32_t pending;
+    volatile int32_t cancelled;
+  } INSTANCE_OUTPUT;
+
   typedef struct {
     OPDS    h;
     cs_float   *ktempo, *istartempo;

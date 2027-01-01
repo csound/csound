@@ -89,10 +89,13 @@ void csound_rt_event_unlock(CSOUND *csound)
 
 static void recycle_rt_event(CSOUND *csound, EVTNODE *event)
 {
+  void *handle = event->evt.pinstance;
+  event->evt.pinstance = NULL;
   csound_rt_event_lock(csound);
   event->nxt = csound->freeEvtNodes;
   csound->freeEvtNodes = event;
   csound_rt_event_unlock(csound);
+  instance_output_release(csound, handle);
 }
 
 void csound_recycle_rt_event_list(CSOUND *csound, EVTNODE *events)
@@ -110,8 +113,17 @@ void csound_recycle_rt_event_list(CSOUND *csound, EVTNODE *events)
 void csound_recycle_rt_event_list_with_tail(CSOUND *csound, EVTNODE *events,
                                             EVTNODE *tail)
 {
+  EVTNODE *e;
   if (events == NULL)
     return;
+  for (e = events; e != NULL; e = e->nxt) {
+    if (e->evt.pinstance != NULL) {
+      instance_output_release(csound, e->evt.pinstance);
+      e->evt.pinstance = NULL;
+    }
+    if (e == tail)
+      break;
+  }
   csound_rt_event_lock(csound);
   tail->nxt = csound->freeEvtNodes;
   csound->freeEvtNodes = events;
@@ -833,12 +845,15 @@ int32_t csound_cleanup(CSOUND *csound)
     while (csound->freeEvtNodes != NULL) {
       EVTNODE *node = csound->freeEvtNodes;
       csound->freeEvtNodes = node->nxt;
+      instance_output_release(csound, node->evt.pinstance);
       if (node->evt.p != NULL && node->evt.p != node->pfields)
         csound->Free(csound, node->evt.p);
       csound->Free(csound, node);
     }
 
     free_inactive_instances(csound);
+    instance_outputs_cancel_all(csound);
+    instance_registry_free(csound);
 #ifdef PARCS
     dag_cleanup_active_snapshots(csound);
 #endif
@@ -1863,6 +1878,7 @@ static EVTNODE *copy_evtblk(CSOUND *csound, const EVTBLK *ep)
     memcpy(e->evt.strarg, ep->strarg, bytes);
     e->evt.scnt = ep->scnt;
   }
+  instance_output_retain(csound, ep->pinstance);
   e->evt.pinstance = ep->pinstance;
   e->evt.opcod = ep->opcod;
   e->evt.pcnt = ep->pcnt;
@@ -1909,7 +1925,7 @@ static int32_t insert_event_node(CSOUND *csound, EVTNODE *e, int64_t time_ofs) {
 
   /* scheduled by an init that asked for a rewind: it comes after it */
   if (init_item_rewinding(csound) && event_node_valid(csound, e)) {
-    init_item_holds_event(e);
+    init_item_holds_event(csound, e);
     return 0;
   }
   init_item_release_served(csound);
