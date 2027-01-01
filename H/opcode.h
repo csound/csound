@@ -131,8 +131,11 @@ typedef struct instr_table_hold {
 void instr_table_lock(CSOUND *csound, INSTR_TABLE_HOLD *hold);
 void instr_table_unlock(CSOUND *csound, const INSTR_TABLE_HOLD *hold);
 
-/* For csoundLongJmp(): an allocation may fail under the lock. */
+/* For csoundLongJmp(): an allocation may fail under the lock. What it said is
+   sent once the jump has given back its other locks too: a callback may wait
+   for another thread that compiles, or have an error of its own. */
 void live_tables_unwind(CSOUND *csound);
+void live_tables_send_messages(void);
 
 /* The entry of a compiled opcode. A merge can give one that a note runs the
    entry with a performance pass (restore_perf_getters). */

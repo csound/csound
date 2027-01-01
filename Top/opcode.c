@@ -654,6 +654,7 @@ void first_compile_end(CSOUND *csound, TABLES_HOLD *hold) {
 
 static ORC_THREAD_LOCAL CSOUND *live_tables_holder;
 static ORC_THREAD_LOCAL int32_t live_tables_state; /* what its unlock restores */
+static ORC_THREAD_LOCAL int32_t live_tables_messages; /* a jump has them to send */
 
 /* A message sent in here, such as that memory ran out, waits for the unlock: a
    callback may compile, and the lock is not recursive. */
@@ -666,16 +667,29 @@ int32_t live_tables_lock(CSOUND *csound) {
   return state;
 }
 
-void live_tables_unlock(CSOUND *csound, int32_t state) {
+static void live_tables_release(CSOUND *csound, int32_t state) {
   live_tables_holder = NULL;
   csoundSpinUnLock(&csound->spinlock1);
   release_compile_jump(csound, state);
+}
+
+void live_tables_unlock(CSOUND *csound, int32_t state) {
+  live_tables_release(csound, state);
   message_defer_end();
 }
 
 void live_tables_unwind(CSOUND *csound) {
-  if (live_tables_holder == csound)
-    live_tables_unlock(csound, live_tables_state);
+  if (live_tables_holder == csound) {
+    live_tables_release(csound, live_tables_state);
+    live_tables_messages = 1;
+  }
+}
+
+void live_tables_send_messages(void) {
+  if (live_tables_messages) {
+    live_tables_messages = 0;
+    message_defer_end();
+  }
 }
 
 int32_t with_opcode_registry_lock(CSOUND *csound,

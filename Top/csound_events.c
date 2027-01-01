@@ -172,6 +172,7 @@ void score_read_unwind(CSOUND *csound) {
   compile_tables_unwind_to(guard->tables);
   line_event_unlock_if_owned(csound);
   api_call_unwind_to(guard->apiCall);
+  live_tables_send_messages();
   message_defer_restore(guard->deferDepth);
   longjmp(guard->target, 1);
 }

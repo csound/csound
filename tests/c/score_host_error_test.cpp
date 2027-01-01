@@ -2829,4 +2829,74 @@ TEST(HostLineEvents, AnAllocationFailureUnderTheTablesLockLetsACallbackCompile)
               csoundCompileOrc(host.csound, "instr 8\nendin\n", 0));
     host.perform(1);
 }
+
+/* What was said under the lock is sent once the jump has given back all that it
+   gives back, the registry mutex too: the callback waits for another thread
+   that compiles, and then fails a compile of its own. */
+int failedFromFailure = -99;
+
+void *failWithBothLocks(CSOUND *csound, size_t size)
+{
+    static TABLES_HOLD hold;
+    /* only where the call or the score read can take the jump */
+    if (api_call_current() == nullptr && !score_read_runs())
+        return callocThatWorks(csound, size);
+    csound->Calloc = callocThatWorks;
+    compile_tables_lock(csound, &hold);
+    live_tables_lock(csound);
+    csound->ErrorMsg(csound, "memory allocate failure for %zu (a test's)\n", size);
+    csound->LongJmp(csound, CSOUND_MEMORY);
+    return nullptr;
+}
+
+void waitForACompileOnFailure(CSOUND *csound, int32_t, const char *format,
+                              va_list args)
+{
+    char text[1024];
+    vsnprintf(text, sizeof text, format, args);
+    if (strstr(text, "memory allocate failure") != nullptr &&
+        compiledFromFailure == -99) {
+        EXPECT_EQ(nullptr, compile_tables_current());
+        compiledFromFailure = -98;
+        std::thread other([csound] {
+            compiledFromFailure =
+                csoundCompileOrc(csound, "instr 7\nendin\n", 0);
+        });
+        other.join();
+        failedFromFailure = csoundCompileOrc(csound, "#ifdef X\n", 0);
+    }
+}
+
+TEST(HostLineEvents, AnAllocationFailureIsSaidAfterItsJumpGaveBackTheLocks)
+{
+    void (*const calls[])(CSOUND *) = {
+        [](CSOUND *csound) {
+            EXPECT_NE(CSOUND_SUCCESS,
+                      csoundCompileOrc(csound, "instr 6\nendin\n", 0));
+        },
+        [](CSOUND *csound) {
+            csoundEventString(csound, "i 1 0 0\n", 0);
+        }};
+    for (auto call : calls) {
+        SCOPED_TRACE(call == calls[0] ? "compile" : "score read");
+        DeadlockWatchdog watchdog;
+        Host host;
+        ASSERT_NO_FATAL_FAILURE(host.start());
+        CSOUND *csound = host.csound;
+        csoundSetMessageCallback(csound, waitForACompileOnFailure);
+        compiledFromFailure = failedFromFailure = -99;
+        callocThatWorks = csound->Calloc;
+        csound->Calloc = failWithBothLocks;
+        call(csound);
+        csound->Calloc = callocThatWorks;
+        csoundSetMessageCallback(csound, nullptr);
+        EXPECT_EQ(CSOUND_SUCCESS, compiledFromFailure);
+        EXPECT_NE(CSOUND_SUCCESS, failedFromFailure);
+        EXPECT_NE(-99, failedFromFailure);
+        EXPECT_EQ(nullptr, compile_tables_current());
+        EXPECT_EQ(0, message_defer_depth());
+        EXPECT_EQ(CSOUND_SUCCESS,
+                  csoundCompileOrc(csound, "instr 8\nendin\n", 0));
+    }
+}
 } // namespace
