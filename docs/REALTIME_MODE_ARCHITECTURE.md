@@ -210,6 +210,84 @@ because the argument says `async`. See
 [csound_orc_compile.c](../Engine/csound_orc_compile.c) and
 [PR #2590](https://github.com/csound/csound/pull/2590).
 
+Until its merge, a compile must not change what notes can reach. The parser
+registers a UDO definition at once, but the merge alone sets its body
+(`OPCODINFO.ip`), its rate (`OENTRY.perf`), and its rewire plan, in
+`publish_udos()`. A definition with no body is not in service: calls go through
+`OPCODINFO.latest`, the newest merged one.
+
+Each UDO registration has its own slot above the numbered instruments.
+A merge appends new slots, including reservations for pending definitions.
+A replacement gets its own slot. Bound calls keep their existing definition
+and new calls follow the latest merged definition. If the numbered instrument
+range grows into a UDO slot, the engine moves that UDO and updates its active
+and reusable instances. Cleanup still visits UDOs in registration list order,
+independently of their slot numbers.
+
+Host threads may compile on one instance at the same time. Each parse keeps its
+text, its macros, and its error count to itself; the macros it defines or
+removes reach later parses when it is over. What they share has two locks:
+
+- `live_tables_lock()` guards one access to the opcode table or to the live
+  variable, constant, or string pool. It is a spinlock, taken last. Under it,
+  call only the table and the allocator.
+- `compile_tables_lock()` guards the few longer steps: macros, file names, and
+  struct types. It is the mutex that merges and note inits hold, and in plain
+  mode the one a performance holds for each block. Never hold it for a whole
+  compile, since the performing thread would wait. Do not take it for each
+  name either, since a compile beside a busy performance would then wait for
+  most of a second.
+
+The first compile is the exception. It builds the engine's own state in place,
+so until it is done each parse and compile runs alone, under that mutex
+(`first_compile_begin()`). No performance runs yet that could wait for it.
+The global code of compiles from before the start runs under that mutex too
+(`init0_pending()`), at the start or for a `csoundEvalCode()` before it.
+
+Running out of memory jumps out of a parse or a compile. Each
+`compile_tables_lock()` therefore gets a `TABLES_HOLD` from its caller's stack,
+and `csoundLongJmp()` releases the holds taken since the call it lands in
+began, and the spinlock if this thread has it. The function that took a hold
+must also release it.
+
+A parse that fails takes back the struct types it added, but another parse may
+have found one by then. A type belongs to the parses that define it. When the
+last of them fails, the type stays until no parse or compile is running
+(`csound->openCompiles`). The same holds for a compile that a merge refuses, so
+its struct types are committed only once the merge has accepted it.
+
+Any thread may walk the struct types with no lock. A definition builds its types
+in a private list and links them into the shared pool in one step, once their
+members are resolved. A type taken out of the pool keeps its name and its link
+until the engine is reset.
+
+Two compiles that were queued together cannot see each other's globals. A merge
+refuses the whole compile, with an error, if a global it declares is live with
+another type. An explicit array type must match the rank of the live array,
+even if the same parse first introduced the array implicitly. A performance-only
+array read passed to a UDO also requires a performance pass. The compiler
+records those calls so the merge can check them against intervening UDO
+redefinitions before publishing any part of the compile.
+
+Redefining a UDO can give it performance code that it lacked when its callers
+were compiled. The merge scans UDO registrations in alternating directions
+until no more callers gain a performance pass. This lets a change travel up
+a chain whether callers or callees were declared first. The registry mutex
+protects the link to the next newer registration. `csound->udoPerfChanges`
+tells a reused note to link its performance chain again. A note that is
+playing keeps its current chain until it ends, even across a tie.
+
+An array or member read used only at init may now be needed in performance.
+After specializing getters, the compiler records their consumers, enclosing
+statements and replacement entries on the instrument definition. The merge
+checks those entries after publishing the new UDO rates. It walks the uses
+backwards so a member read can enable its own inputs in the same pass.
+Instrument aliases share these records, which retire with the definition.
+With GNU atomic builtins the merge uses one release fence before storing
+the replacement pointers. Each acquire in `text_entry()` that sees a new
+pointer also sees the work that prepared its entry. Readers can observe
+individual replacements while the merge is in progress.
+
 The init worker takes `init_pass_threadlock` before `alloc_spinlock` where
 both are needed. It releases the allocation lock around user init code,
 which may acquire that lock itself. Preserve this order and the scope of
@@ -217,6 +295,53 @@ each lock. On shutdown, close admission before joining the worker, drain
 accepted init work, then free its queues. These are internal worker rules,
 not permission to wait from a performance callback. See
 [PR #3430](https://github.com/csound/csound/pull/3430) for queue shutdown.
+
+The audio thread walks the active notes while the init worker and the host add
+to them, and it takes no lock for that. Fill in a note before linking it, write
+the link with `PUBLISH()` and read it with `LOAD_LINK()`. An opcode such as
+`turnoff2` can also unlink a note at the same moment as the init worker links
+one. Hold `instance_list_lock()` for every change to the active, scheduled-end,
+and MIDI key chains. It is a spinlock that cannot be taken twice, so release it
+before turning a note off or calling the host. Use the accessors in
+[engine_clock.h](../H/engine_clock.h) for the clocks and the engine status, too:
+they are plain reads and writes on the usual processors.
+
+The same lock covers two more things that the audio thread and the init worker
+share:
+
+- **The instrument table.** A merge changes `instrtxtp`, its size, and its
+  entries under the lock, and passes the note counts of an old definition on to
+  the new one in the same step. A caller that holds neither the init mutex nor
+  `alloc_spinlock` must read the table under the lock too, for instance with
+  `instr_is_defined()`. For a note, use `ip->instr`: its number can lead to
+  another definition by now. Without `--realtime` and `-j` there is no such lock.
+  A host can still send an event between two blocks while another thread
+  compiles, so `instr_table_lock()` takes the short tables lock there.
+- **When a note ends.** `offtim`, `offbet`, `xtratim`, and `relesing` can be set
+  by the note's init and by a turnoff at the same moment. Publish changes to a
+  live note's end with `publish_note_end()` under the lock. A renderer uses
+  `note_end_time()` and reads the release flag with `ATOMIC_GET8()`. An immediate
+  turnoff stops counting the note at once. If another thread is rendering
+  it, leave the release duration and the note's resources intact until that
+  thread has finished the block.
+
+Whoever claims a note for a turnoff also owns its place in the chain of note
+ends. It ends the note, or puts it back in the chain before it lets go of the
+claim, under the lock. It makes the claim under the lock as well, so a `reinit`
+on another thread of `-j` finds the note before its release or in it. `async_instance_lock` may be taken inside this lock, never
+the other way round.
+
+An event can continue a held note (a tie). Its init must not run while a thread
+still renders that note. Each performing thread therefore shows the note it
+renders (`csound->renderedNotes`). The init worker takes the note out of
+performance and, if it is one of those, lets go of its locks and waits until it
+no longer is. If the note has been
+turned off by then, it goes on with its release, and the event starts a new one.
+
+A queued reinit clears `actflg`, but the note is not over. A turnoff or the
+note's end in the meantime is kept in `turnoff_pending` until the reinit ends.
+The same goes for a turnoff during a tie: the note sounded before, so its release
+is heard.
 
 ### Message output
 

@@ -22,6 +22,7 @@
 */
 
 #include "udo.h"
+#include "rendered_note.h"
 #include "opcode.h"
 #include "Opcodes/biquad.h"
 #include "csound_data_structures.h"
@@ -407,11 +408,20 @@ static int32_t udo_has_rate_converter(const UOPCODE *opcode)
   return opcode->cvt_in != NULL || opcode->cvt_out != NULL;
 }
 
-static int32_t udo_call_is_init_only(const UOPCODE *opcode)
+/* The entry says so, unless a redefinition took the performance pass away while
+   a note that performs the call is held: that one keeps its chain. */
+static int32_t udo_call_is_init_only(CSOUND *csound, const UOPCODE *opcode,
+                                     const INSDS *parent)
 {
-  return opcode != NULL && opcode->h.optext != NULL &&
-         opcode->h.optext->t.oentry != NULL &&
-         opcode->h.optext->t.oentry->perf == NULL;
+  const OPDS *op = NULL;
+
+  if (opcode == NULL || opcode->h.optext == NULL ||
+      opcode->h.optext->t.oentry == NULL ||
+      entry_perf(opcode->h.optext->t.oentry) != NULL)
+    return 0;
+  if (!perf_chain_is_current(csound, parent))
+    for (op = parent->nxtp; op != NULL && op != &opcode->h; op = op->nxtp);
+  return op == NULL;
 }
 
 static int32_t insds_owns_deactivation_head(const INSDS *instance)
@@ -433,7 +443,8 @@ static int32_t insds_has_deferred_lifecycle_work(const INSDS *instance)
          instance->subins_deact != NULL;
 }
 
-static int32_t udo_frame_can_be_recycled(const UOPCODE *opcode,
+static int32_t udo_frame_can_be_recycled(CSOUND *csound,
+                                         const UOPCODE *opcode,
                                          const INSDS *parent,
                                          const INSDS *child)
 {
@@ -449,7 +460,8 @@ static int32_t udo_frame_can_be_recycled(const UOPCODE *opcode,
      Opcode AUXCH allocations remain attached to the inactive INSDS for reuse;
      unlike deferred lifecycle work, they do not depend on local variable
      ownership and therefore do not block recycling. */
-  return parent != NULL && child != NULL && udo_call_is_init_only(opcode) &&
+  return parent != NULL && child != NULL &&
+         udo_call_is_init_only(csound, opcode, parent) &&
          !insds_has_deferred_lifecycle_work(child) &&
          !udo_has_rate_converter(opcode);
 }
@@ -476,7 +488,7 @@ void recycle_init_only_udo_instances(CSOUND *csound, INSDS *parent)
     }
     opcode = (UOPCODE *)parent->opcod_deact;
     child = opcode->ip;
-    if (!udo_frame_can_be_recycled(opcode, parent, child)) {
+    if (!udo_frame_can_be_recycled(csound, opcode, parent, child)) {
 #if CSOUND_SPINLOCK_AVAILABLE
       if (csound->realtime_locks_initialized)
         csoundSpinUnLock(&csound->alloc_spinlock);
@@ -1118,7 +1130,7 @@ static void pbr_collect_rewire_entries(CSOUND *csound,
                            &builder->init_capacity, current_offset, i,
                            ar_index, arg, ttp->outlist->arg[i]);
         }
-        if (ep->perf != NULL) {
+        if (entry_perf(ep) != NULL) {
           pbr_append_entry(csound, &builder->perf_entries, &builder->perf_count,
                            &builder->perf_capacity, current_offset, i,
                            ar_index, arg, ttp->outlist->arg[i]);
@@ -1131,7 +1143,7 @@ static void pbr_collect_rewire_entries(CSOUND *csound,
       /* Inputs follow the outputs the call gives, or the slots the opcode
          declares if those are more, as setup_opcode_argpp lays them out:
          "*" declares one slot however many outputs the call gives. */
-      int32_t actual_outcount = count_args(ep->outypes);
+      int32_t actual_outcount = count_args(LOAD_LINK(ep->outypes));
       int32_t i;
 
       if (ttp->outlist != NULL && ttp->outlist->count > actual_outcount) {
@@ -1150,8 +1162,8 @@ static void pbr_collect_rewire_entries(CSOUND *csound,
            body must see that write, as it does for a variable. */
         if (ar_index >= (int32_t) udoinfo->outchns &&
             (ep->useropinfo != NULL ||
-             (ep->intypes != NULL &&
-              strncmp(ep->intypes, ":Opcode;", 8) == 0))) {
+             (LOAD_LINK(ep->intypes) != NULL &&
+              strncmp(LOAD_LINK(ep->intypes), ":Opcode;", 8) == 0))) {
           builder->input_written[ar_index - udoinfo->outchns] = 1;
         }
 
@@ -1161,7 +1173,7 @@ static void pbr_collect_rewire_entries(CSOUND *csound,
                            actual_outcount + i, ar_index,
                            arg, ttp->inlist->arg[i]);
         }
-        if (ep->perf != NULL) {
+        if (entry_perf(ep) != NULL) {
           pbr_append_entry(csound, &builder->perf_entries, &builder->perf_count,
                            &builder->perf_capacity, current_offset,
                            actual_outcount + i, ar_index,
@@ -1408,8 +1420,8 @@ static XIN *pbr_find_xin(INSDS *lcurip) {
   }
 
   for (op = (OPDS *)lcurip->nxti; op != NULL; op = op->nxti) {
-    const char *opname = op->optext != NULL && op->optext->t.oentry != NULL ?
-      op->optext->t.oentry->opname : NULL;
+    const OENTRY *entry = op->optext != NULL ? text_entry(&op->optext->t) : NULL;
+    const char *opname = entry != NULL ? entry->opname : NULL;
     if (opname != NULL && strcmp(opname, "xin") == 0) {
       return (XIN *)op;
     }
@@ -1421,7 +1433,7 @@ static XIN *pbr_find_xin(INSDS *lcurip) {
 static XOUT *udo_find_xout(INSDS *instance)
 {
   for (OPDS *op = instance->nxti; op != NULL; op = op->nxti) {
-    if (strcmp(op->optext->t.oentry->opname, "xout") == 0)
+    if (strcmp(text_entry(&op->optext->t)->opname, "xout") == 0)
       return (XOUT *)op;
   }
   return NULL;
@@ -2167,7 +2179,7 @@ int32_t user_opcode_rebind_args(CSOUND *csound, UOPCODE *p) {
      at init, so they need the same update.  Every UDO call has an init
      function (useropcdset), so the init chain lists all of them. */
   for (op = (OPDS *)p->ip->nxti; op != NULL; op = op->nxti) {
-    if (op->optext->t.oentry->useropinfo != NULL &&
+    if (text_entry(&op->optext->t)->useropinfo != NULL &&
         user_opcode_rebind_args(csound, (UOPCODE *)op) != OK) {
       return NOTOK;
     }
@@ -2204,48 +2216,47 @@ int32_t user_opcode_rebind_args(CSOUND *csound, UOPCODE *p) {
 
 */
 
-static OPCODINFO *find_latest_useropinfo(CSOUND *csound, const char *name,
-                                         const char *outtypes,
-                                         const char *intypes) {
-  OPCODINFO *opinfo = csound->opcodeInfo;
-  while (opinfo != NULL) {
-    if (strcmp(opinfo->name, name) == 0 &&
-        strcmp(opinfo->outtypes, outtypes) == 0 &&
-        inargs_match(opinfo->intypes, intypes) == 0) {
-      return opinfo;
-    }
-    opinfo = opinfo->prv;
-  }
-  return NULL;
+/* Settles whether calls of a UDO have a performance pass, and says whether they
+   got one. An instance that calls it has to be linked again before it is
+   reused. */
+int32_t set_udo_perf(CSOUND *csound, OENTRY *entry, SUBR perf) {
+  SUBR old = entry_perf(entry);
+  if (old == perf) return 0;
+#if defined(MSVC)
+  PUBLISH(entry->perf, (void *)perf);
+#elif defined(HAVE_ATOMIC_BUILTIN)
+  __atomic_store_n(&entry->perf, perf, __ATOMIC_RELAXED);
+#else
+  entry->perf = perf;
+#endif
+  ATOMIC_INCR(csound->udoPerfChanges);
+  return old == NULL;
 }
 
-void csound_publish_latest_udos(CSOUND *csound) {
-  OPCODINFO *cur;
-  if (csound == NULL) {
-    return;
-  }
-  for (cur = csound->opcodeInfo; cur != NULL; cur = cur->prv) {
-    OPCODINFO *head = cur;
-    OPCODINFO *scan;
-    if (cur->ip == NULL) {
-      continue;
+/* Registrations are in parse order. Only the bodies in this merge supersede
+   the definitions in service, even if their parses finished much earlier. A
+   new caller binds to the entry registered last, so one that is newer than its
+   body takes that body's rate too, also if it has not been merged: its own parse
+   does not rely on it. Callers compiled against an older entry call the new body
+   too, so that one gets a performance pass if the body has any. */
+int32_t csound_publish_latest_udos(CSOUND *csound, const INSTRTXT *body) {
+  int32_t raised = 0;
+  for (; body != NULL; body = body->nxtinstxt) {
+    OPCODINFO *head = body->opcode_info;
+    int32_t newer = 1;
+    if (head == NULL) continue;
+    for (OPCODINFO *cur = csound->opcodeInfo; cur != NULL; cur = cur->prv) {
+      if (cur == head) newer = 0;
+      if (strcmp(head->name, cur->name) != 0 ||
+          strcmp(head->outtypes, cur->outtypes) != 0 ||
+          inargs_match(head->intypes, cur->intypes) != 0)
+        continue;
+      PUBLISH(cur->latest, head);
+      if (newer || entry_perf(head->oentry) != NULL)
+        raised |= set_udo_perf(csound, cur->oentry, entry_perf(head->oentry));
     }
-    for (scan = csound->opcodeInfo;
-         scan != NULL && scan != cur; scan = scan->prv) {
-      if (scan->ip != NULL &&
-          strcmp(scan->name, cur->name) == 0 &&
-          strcmp(scan->outtypes, cur->outtypes) == 0 &&
-          inargs_match(scan->intypes, cur->intypes) == 0) {
-        head = scan;
-        break;
-      }
-    }
-#ifdef HAVE_ATOMIC_BUILTIN
-    __atomic_store_n(&cur->latest, head, __ATOMIC_RELEASE);
-#else
-    cur->latest = head;
-#endif
   }
+  return raised;
 }
 
 typedef struct {
@@ -2255,21 +2266,23 @@ typedef struct {
   int32_t scheduled;
 } NESTED_NOTE_TIMING;
 
-/* A queued reinit runs its callbacks outside the scheduler's allocation lock. */
+/* What performs can turn the note off, or read when it ends, meanwhile: the
+   timing is read and written under the instance lock. */
 static NESTED_NOTE_TIMING inherit_note_timing(CSOUND *csound, INSDS *child,
                                               const INSDS *parent)
 {
   NESTED_NOTE_TIMING timing;
-  timing.scheduled = csound->realtime_locks_initialized &&
-                     parent->reinitflag && init_item_runs(csound);
-  if (timing.scheduled)
-    csoundSpinLock(&csound->alloc_spinlock);
+  /* the init thread runs a reinit, or with -j alone the thread that performs
+     the note, and another may turn it off */
+  timing.scheduled = parent->reinitflag &&
+    (csound->realtime_locks_initialized ? init_item_runs(csound) :
+                                          csound->parcs_instance_lock);
+  instance_list_lock(csound);
   timing.offbet = child->offbet = parent->offbet;
   timing.offtim = child->offtim = parent->offtim;
   timing.releasing = child->relesing = parent->relesing;
   child->xtratim = parent->xtratim;
-  if (timing.scheduled)
-    csoundSpinUnLock(&csound->alloc_spinlock);
+  instance_list_unlock(csound);
   return timing;
 }
 
@@ -2278,20 +2291,18 @@ static void publish_note_timing(CSOUND *csound, INSDS *parent,
                                 const NESTED_NOTE_TIMING *inherited,
                                 int32_t release, int32_t keep_longer)
 {
-  if (inherited->scheduled)
-    csoundSpinLock(&csound->alloc_spinlock);
+  instance_list_lock(csound);
   /* A parent may have entered release since the child inherited its timing. */
   if (!inherited->scheduled || child->offbet != inherited->offbet)
     parent->offbet = child->offbet;
   if (!inherited->scheduled || child->offtim != inherited->offtim)
-    parent->offtim = child->offtim;
+    publish_note_end(parent, child->offtim);
   if (!inherited->scheduled || child->relesing != inherited->releasing)
-    parent->relesing = child->relesing;
+    ATOMIC_SET8(parent->relesing, child->relesing);
   parent->p3 = child->p3;
   if (!keep_longer || parent->xtratim < release)
     parent->xtratim = release;
-  if (inherited->scheduled)
-    csoundSpinUnLock(&csound->alloc_spinlock);
+  instance_list_unlock(csound);
 }
 
 int32_t useropcdset(CSOUND *csound, UOPCODE *p)
@@ -2318,16 +2329,13 @@ int32_t useropcdset(CSOUND *csound, UOPCODE *p)
     inm = buf->opcode_info;
   } else if (inm != NULL) {
     /* Find the latest OPCODINFO for this UDO signature, in case it was
-       redefined after this instrument was compiled. */
-    OPCODINFO *latest = find_latest_useropinfo(csound, inm->name,
-                                               inm->outtypes, inm->intypes);
-    if (latest != NULL) {
-      inm = latest;
-    }
+       redefined after this instrument was compiled. A definition that
+       another thread is compiling does not count until it is merged. */
+    inm = LOAD_LINK(inm->latest);
   }
   instno = inm->instno;
   tp = csound->engineState.instrtxtp[instno];
-  if (tp == NULL)
+  if (tp == NULL || inm->ip == NULL)
     return csound->InitError(csound, Str("Cannot find instr %d (UDO %s)\n"),
                              instno, inm->name);
 
@@ -2879,7 +2887,7 @@ int32_t useropcd_local_ksmps(CSOUND *csound, UOPCODE *p)
   if (UNLIKELY(!done)) /* init not done, exit */
     return OK;
 
-  p->ip->relesing = p->parent_ip->relesing;   /* IV - Nov 16 2002 */
+  p->ip->relesing = ATOMIC_GET8(p->parent_ip->relesing);   /* IV - Nov 16 2002 */
   early = p->h.insdshead->ksmps_no_end;
   offset = p->h.insdshead->ksmps_offset;
   p->ip->spin = p->parent_ip->spin;
@@ -3152,7 +3160,7 @@ int32_t useropcd_pass_by_copy(CSOUND *csound, UOPCODE *p)
   p->ip->spin = p->parent_ip->spin;
   p->ip->spout = p->parent_ip->spout;
 
-  p->ip->relesing = p->parent_ip->relesing;
+  p->ip->relesing = ATOMIC_GET8(p->parent_ip->relesing);
   tmp = p->buf->iobufp_ptrs;
   inm = p->buf->opcode_info;
 
@@ -3372,7 +3380,7 @@ int32_t useropcd_pass_by_ref(CSOUND *csound, UOPCODE *p)
     goto writeback; /* no perf code */
 
   /* IV - Nov 16 2002: update release flag */
-  p->ip->relesing = p->parent_ip->relesing;
+  p->ip->relesing = ATOMIC_GET8(p->parent_ip->relesing);
 
   /*  run each opcode  */
   OPCODE_EXECUTION execution;
@@ -3871,7 +3879,7 @@ int32_t subinstr(CSOUND *csound, SUBINST *p)
   ip->ksmps_no_end = p->h.insdshead->ksmps_no_end;
 
   /* update release flag */
-  ip->relesing = p->parent_ip->relesing;   /* IV - Nov 16 2002 */
+  ip->relesing = ATOMIC_GET8(p->parent_ip->relesing);   /* IV - Nov 16 2002 */
   /* Run one parent block, splitting it only for a smaller child block. */
   if (nsmps == ip->ksmps) {
     ip->kcounter++;

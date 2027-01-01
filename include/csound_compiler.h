@@ -74,6 +74,8 @@ extern "C" {
   /**
    * Compile the given TREE node into structs for Csound to use
    * in synchronous or asynchronous (async = 1) mode.
+   * As with csoundCompileOrc(), an accepted async merge can still be
+   * rejected with a diagnostic if another merge invalidates its assumptions.
    */
   PUBLIC int32_t csoundCompileTree(CSOUND *csound, TREE *root, int32_t async);
 

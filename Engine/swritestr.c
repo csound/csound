@@ -21,6 +21,7 @@
 */
 
 #include "csoundCore.h"                                  /*    SWRITESTR.C  */
+#include "engine_clock.h"
 #include <math.h>
 #include <stdlib.h>
 #include <ctype.h>
@@ -150,7 +151,7 @@ void swritestr(CSOUND *csound, CORFIL *sco, int32_t first)
     case 's':
       if (bp->pcnt > 0) {
         char buffer[80];
-        if(csound->engineStatus & CS_STATE_COMP) // realtime event
+        if(engine_status(csound) & CS_STATE_COMP) // realtime event
         CS_SPRINTF(buffer, "e  %f %f\n", bp->p2val, bp->newp2);
         else // score event
         CS_SPRINTF(buffer, "f 0  %f %f\n", bp->p2val, bp->newp2);
@@ -162,7 +163,7 @@ void swritestr(CSOUND *csound, CORFIL *sco, int32_t first)
     case 'e':
       if (bp->pcnt > 0) {
         char buffer[80];
-        if(csound->engineStatus & CS_STATE_COMP) // realtime event
+        if(engine_status(csound) & CS_STATE_COMP) // realtime event
         CS_SPRINTF(buffer, "e  %f %f\n", bp->p2val, bp->newp2);
         else // score event
         CS_SPRINTF(buffer, "f 0  %f %f\n", bp->p2val, bp->newp2);
@@ -171,7 +172,7 @@ void swritestr(CSOUND *csound, CORFIL *sco, int32_t first)
       /* Before the start, the score of an async compile after the first
          one is queued as realtime events, where an e ends the performance
          at once. */
-      else if (first || (csound->engineStatus & CS_STATE_COMP))
+      else if (first || (engine_status(csound) & CS_STATE_COMP))
         corfile_putc(csound, c, sco);
       corfile_putc(csound, LF, sco);
       break;

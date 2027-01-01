@@ -678,7 +678,7 @@ int32_t loscil(CSOUND *csound, LOSC *p)
   if (p->seg1) {                      /* if still segment 1  */
     beg = p->beg1;
     end = p->end1;
-    if (UNLIKELY(p->h.insdshead->relesing))     /*    sense note_off   */
+    if (UNLIKELY(ATOMIC_GET8(p->h.insdshead->relesing)))     /*    sense note_off   */
       p->looping = 0;
   }
   else {
@@ -892,7 +892,7 @@ int32_t loscil_phs(CSOUND *csound, LOSCPHS *p)
   if (p->seg1) {                      /* if still segment 1  */
     beg = p->beg1;
     end = p->end1;
-    if (UNLIKELY(p->h.insdshead->relesing))     /*    sense note_off   */
+    if (UNLIKELY(ATOMIC_GET8(p->h.insdshead->relesing)))     /*    sense note_off   */
       p->looping = 0;
   }
   else {
@@ -1116,7 +1116,7 @@ int32_t loscil3_phs(CSOUND *csound, LOSCPHS *p)
   if (p->seg1) {                      /* if still segment 1  */
     beg = p->beg1;
     end = p->end1;
-    if (p->h.insdshead->relesing)   /*    sense note_off   */
+    if (ATOMIC_GET8(p->h.insdshead->relesing))   /*    sense note_off   */
       p->looping = 0;
   }
   else {
@@ -1336,7 +1336,7 @@ int32_t loscil3(CSOUND *csound, LOSC *p)
   if (p->seg1) {                      /* if still segment 1  */
     beg = p->beg1;
     end = p->end1;
-    if (p->h.insdshead->relesing)   /*    sense note_off   */
+    if (ATOMIC_GET8(p->h.insdshead->relesing))   /*    sense note_off   */
       p->looping = 0;
   }
   else {

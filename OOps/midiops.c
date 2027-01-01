@@ -313,7 +313,7 @@ int32_t kcpsmidib(CSOUND *csound, MIDIKMB *p)
     INSDS *lcurip = p->h.insdshead;
     cs_float bend = pitchbend_value(lcurip->m_chnbp);
 
-    if (bend == p->prvbend || lcurip->relesing)
+    if (bend == p->prvbend || ATOMIC_GET8(lcurip->relesing))
       *p->r = p->prvout;
     else {
       int32_t  loct;

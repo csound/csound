@@ -32,6 +32,7 @@
 #include "namedins.h"
 #include "interlocks.h"
 #include "csound_orc_semantics.h"
+#include "engine_clock.h"
 #include "csound_standard_types.h"
 #include "csound_orc_compile.h"
 #include "opcode.h"
@@ -266,68 +267,167 @@ static void free_udo_arg_pool(CSOUND *csound, CS_VAR_POOL *pool)
     csoundFreeVarPool(csound, pool);
 }
 
-/* Update the existing entry in place so earlier calls still refer to it. */
-int32_t complete_udo_declaration(CSOUND *csound, OENTRY *opc, bool newStyle,
-                                 char *outtypes, char *intypes, int32_t flags)
+/* Called under the registry mutex, which also guards struct rollback.
+   A rolled-back struct can leave an incomplete declaration. Rebuild only
+   those pools and keep the matching signature visible throughout. */
+static int32_t restore_declared_pools(CSOUND *csound, void *data)
 {
-    OPCODINFO *declInfo = (OPCODINFO *)opc->useropinfo;
-    bool defined = !(flags & UNDEFINED);
-    bool rankChanged = declInfo && (strcmp(declInfo->intypes, intypes) ||
-                                    strcmp(declInfo->outtypes, outtypes));
-    OENTRY parsedEntry = {0};
-    OPCODINFO parsedInfo = {0};
-    CS_VAR_POOL *oldIn = NULL, *oldOut = NULL;
-    if (declInfo != NULL) {
+    OPCODINFO *info = data;
+    if (info->in_arg_pool->varCount == info->inchns &&
+        info->out_arg_pool->varCount == info->outchns)
+      return OK;
+
+    OPCODINFO args = {0};
+    OENTRY entry = {0};
+    entry.opname = args.name = info->name;
+    args.intypes = info->intypes;
+    args.outtypes = info->outtypes;
+    args.in_arg_pool = csoundCreateVarPool(csound);
+    args.out_arg_pool = csoundCreateVarPool(csound);
+    int32_t result = parse_opcode_args(csound, &entry, &args);
+    csound->Free(csound, entry.intypes);
+    csound->Free(csound, entry.outypes);
+    if (result == OK) {
+      free_udo_arg_pool(csound, info->in_arg_pool);
+      free_udo_arg_pool(csound, info->out_arg_pool);
+      info->in_arg_pool = args.in_arg_pool;
+      info->out_arg_pool = args.out_arg_pool;
+    } else {
+      free_udo_arg_pool(csound, args.in_arg_pool);
+      free_udo_arg_pool(csound, args.out_arg_pool);
+    }
+    return result;
+}
+
+typedef struct {
+    OENTRY *entry;
+    char *outtypes, *intypes;
+    bool newStyle;
+    long parse;
+    int32_t claimed;
+} UDO_COMPLETION;
+
+/* Called under the registry mutex. The declaration keeps its entry, so calls
+   compiled before still refer to it. Other threads can be reading the old
+   signature and pools: they stay allocated until reset. */
+static int32_t complete_declaration(CSOUND *csound, void *data)
+{
+    UDO_COMPLETION *definition = data;
+    OENTRY *opc = definition->entry, parsedEntry = {0};
+    OPCODINFO *declInfo = opc->useropinfo, parsedInfo = {0};
+    /* Only a definition changes the flag, and it holds the mutex as well. */
+    if (!(opc->flags & UNDEFINED)) return OK;
+    int32_t rankChanged = strcmp(declInfo->intypes, definition->intypes) ||
+                          strcmp(declInfo->outtypes, definition->outtypes);
+    if (!rankChanged) {
+      if (restore_declared_pools(csound, declInfo) != OK) return NOTOK;
+    }
+    else {
       parsedEntry.opname = parsedInfo.name = opc->opname;
-      parsedInfo.intypes = intypes;
-      parsedInfo.outtypes = outtypes;
+      parsedInfo.intypes = csoundStrdup(csound, definition->intypes);
+      parsedInfo.outtypes = csoundStrdup(csound, definition->outtypes);
       parsedInfo.in_arg_pool = csoundCreateVarPool(csound);
       parsedInfo.out_arg_pool = csoundCreateVarPool(csound);
-      if (UNLIKELY(parse_opcode_args(csound, &parsedEntry, &parsedInfo) != 0)) {
+      if (UNLIKELY(parse_opcode_args(csound, &parsedEntry, &parsedInfo) != OK)) {
         csound->Free(csound, parsedEntry.intypes);
         csound->Free(csound, parsedEntry.outypes);
+        csound->Free(csound, parsedInfo.intypes);
+        csound->Free(csound, parsedInfo.outtypes);
         free_udo_arg_pool(csound, parsedInfo.in_arg_pool);
         free_udo_arg_pool(csound, parsedInfo.out_arg_pool);
-        return -3;
-      }
-      if (rankChanged) {
-        parsedInfo.intypes = csoundStrdup(csound, intypes);
-        parsedInfo.outtypes = csoundStrdup(csound, outtypes);
+        return NOTOK;
       }
     }
-    void *mutex = opcode_registry_mutex(csound);
-    if (mutex != NULL)
-      csoundLockMutex(mutex);
-    if (declInfo != NULL) {
-      if (rankChanged) {
-        csound->Free(csound, declInfo->intypes);
-        csound->Free(csound, declInfo->outtypes);
-        declInfo->intypes = parsedInfo.intypes;
-        declInfo->outtypes = parsedInfo.outtypes;
+    int32_t state = live_tables_lock(csound);
+    if (rankChanged) {
+      /* The rank leaves the argument counts and the block size as they were. */
+      PUBLISH(declInfo->intypes, parsedInfo.intypes);
+      PUBLISH(declInfo->outtypes, parsedInfo.outtypes);
+      PUBLISH(declInfo->in_arg_pool, parsedInfo.in_arg_pool);
+      PUBLISH(declInfo->out_arg_pool, parsedInfo.out_arg_pool);
+      PUBLISH(opc->intypes, parsedEntry.intypes);
+      PUBLISH(opc->outypes, parsedEntry.outypes);
+    }
+    declInfo->newStyle = definition->newStyle;
+    ATOMIC_SET(declInfo->parse, definition->parse);
+    ATOMIC_SET(opc->flags, opc->flags & ~UNDEFINED);
+    ATOMIC_INCR(csound->opcode_def_generation);
+    live_tables_unlock(csound, state);
+    definition->claimed = 1;
+    return OK;
+}
+
+/* Makes a declaration the definition of this parse. Only one parse can: when
+   another did so since, this definition replaces that one as any other does. */
+int32_t complete_udo_declaration(CSOUND *csound, OENTRY *opc, bool newStyle,
+                                 char *outtypes, char *intypes,
+                                 const TYPE_TABLE *typeTable)
+{
+    UDO_COMPLETION definition = {opc, outtypes, intypes, newStyle,
+                                 typeTable->parse, 0};
+    if (UNLIKELY(with_opcode_registry_lock(csound, complete_declaration,
+                                           &definition) != OK))
+      return -3;
+    return definition.claimed ? 0 :
+      add_udo_definition(csound, newStyle, opc->opname, outtypes, intypes, 0,
+                         typeTable, NULL);
+}
+
+/* Finds the entry a definition or declaration with this signature replaces or
+   completes, NULL if none. A definition may complete a forward declaration of
+   any array rank. Two declarations or two definitions cannot overload by rank
+   alone: returns 0 for those. */
+static int32_t find_udo_entry(CSOUND *csound, char *opname, const char *outtypes,
+                              const char *intypes, int32_t flags, OENTRY **found)
+{
+    OENTRIES *entries = find_opcode2(csound, opname);
+    int32_t allowed = 1;
+    *found = resolve_opcode_exact(csound, entries, outtypes, intypes);
+    if (*found == NULL && (strchr(intypes, '[') || strchr(outtypes, '['))) {
+      const char *in = strcmp(intypes, "0") ? intypes : "";
+      const char *out = strcmp(outtypes, "0") ? outtypes : "";
+      for (int32_t i = 0; i < entries->count; i++) {
+        OENTRY *entry = entries->entries[i];
+        if (same_overload_args(in, LOAD_LINK(entry->intypes)) &&
+            same_overload_args(out, LOAD_LINK(entry->outypes))) {
+          if ((ATOMIC_GET(entry->flags) & UNDEFINED) &&
+              entry->useropinfo != NULL &&
+              !(flags & UNDEFINED))
+            *found = entry;
+          else allowed = 0;
+          break;
+        }
       }
-      oldIn = declInfo->in_arg_pool;
-      oldOut = declInfo->out_arg_pool;
-      declInfo->in_arg_pool = parsedInfo.in_arg_pool;
-      declInfo->out_arg_pool = parsedInfo.out_arg_pool;
-      declInfo->inchns = parsedInfo.inchns;
-      declInfo->outchns = parsedInfo.outchns;
-      csound->Free(csound, opc->intypes);
-      csound->Free(csound, opc->outypes);
-      opc->intypes = parsedEntry.intypes;
-      opc->outypes = parsedEntry.outypes;
-      opc->dsblksiz = parsedEntry.dsblksiz;
-      declInfo->newStyle = newStyle;
     }
-    if (defined) {
-      opc->flags &= ~UNDEFINED;
+    csound->Free(csound, entries);
+    return allowed;
+}
+
+typedef struct {
+    const OENTRY *entry;
+    OPCODINFO *info;
+    int32_t flags, isRedefinition;
+    int32_t outdated;      /* another parse changed what the lookup finds */
+} UDO_REGISTRATION;
+
+/* Called under the registry mutex. Other parses register too, so what this one
+   found before it built the entry may not hold any more. */
+static int32_t register_definition(CSOUND *csound, void *data)
+{
+    UDO_REGISTRATION *definition = data;
+    const OPCODINFO *info = definition->info;
+    OENTRY *current;
+    if (!find_udo_entry(csound, info->name, info->outtypes, info->intypes,
+                        definition->flags, &current) ||
+        (current != NULL &&
+         (!definition->isRedefinition ||
+          ((ATOMIC_GET(current->flags) & UNDEFINED) &&
+           current->useropinfo != NULL)))) {
+      definition->outdated = 1;
+      return CSOUND_ERROR;
     }
-    if (declInfo != NULL || defined)
-      ATOMIC_INCR(csound->opcode_def_generation);
-    if (mutex != NULL)
-      csoundUnlockMutex(mutex);
-    free_udo_arg_pool(csound, oldIn);
-    free_udo_arg_pool(csound, oldOut);
-    return 0;
+    return register_udo_entry(csound, definition->entry,
+                              definition->isRedefinition, definition->info);
 }
 
 /** Adds a UDO definition as an T_OPCODE or T_OPCODE0 type to the symbol table
@@ -336,7 +436,7 @@ int32_t complete_udo_declaration(CSOUND *csound, OENTRY *opc, bool newStyle,
  */
 int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
                            char *outtypes, char *intypes, int32_t flags,
-                           OENTRY **pending) {
+                           const TYPE_TABLE *typeTable, OENTRY **pending) {
 
     OENTRY    tmpEntry, *opc;
     OPCODINFO *inm;
@@ -347,42 +447,26 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
       return -1;
     }
 
-    /* A definition may complete a forward declaration of any array rank.
-       Two declarations or two definitions cannot overload by rank alone. */
-    OENTRIES *entries = find_opcode2(csound, opname);
-    opc = resolve_opcode_exact(csound, entries, outtypes, intypes);
-    if (opc == NULL && (strchr(intypes, '[') || strchr(outtypes, '['))) {
-      const char *in = strcmp(intypes, "0") ? intypes : "";
-      const char *out = strcmp(outtypes, "0") ? outtypes : "";
-      for (int32_t i = 0; i < entries->count; i++) {
-        OENTRY *entry = entries->entries[i];
-        if (same_overload_args(in, entry->intypes) &&
-            same_overload_args(out, entry->outypes)) {
-          if ((entry->flags & UNDEFINED) && entry->useropinfo != NULL &&
-              !(flags & UNDEFINED)) {
-            opc = entry;
-            break;
-          }
-          synterr(csound, Str("cannot overload %s by array rank alone\n"), opname);
-          csound->Free(csound, entries);
-          return -1;
-        }
-      }
+    if (!find_udo_entry(csound, opname, outtypes, intypes, flags, &opc)) {
+      synterr(csound, Str("cannot overload %s by array rank alone\n"), opname);
+      return -1;
     }
-    csound->Free(csound, entries);
 
     /* check if opcode is already defined */
     if (UNLIKELY(opc != NULL)) {
 
-      if (opc->flags & UNDEFINED) {
+      if ((ATOMIC_GET(opc->flags) & UNDEFINED) && opc->useropinfo != NULL) {
         /* Recursive calls can already use the declaration. Only a new UDO
            needs registration before the compiler checks its body. */
         if (pending != NULL) {
           *pending = opc;
           return 0;
         }
+        if (flags & UNDEFINED)
+          return with_opcode_registry_lock(csound, restore_declared_pools,
+                                           opc->useropinfo) == OK ? 0 : -3;
         return complete_udo_declaration(csound, opc, newStyle,
-                                        outtypes, intypes, flags);
+                                        outtypes, intypes, typeTable);
       }
 
       /* IV - Oct 31 2002: redefine old opcode if possible */
@@ -408,6 +492,7 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
     inm->name = csoundStrdup(csound, opname);
     inm->newStyle = newStyle;
     inm->latest = inm;
+    inm->parse = typeTable->parse;
     /* Duplicate strings to avoid dangling pointers to parser-allocated memory */
     inm->intypes = csoundStrdup(csound, intypes);
     inm->outtypes = csoundStrdup(csound, outtypes);
@@ -441,8 +526,9 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
     tmpEntry.outypes = parsedEntry.outypes;
     tmpEntry.flags |= flags;
 
-    if (UNLIKELY(register_udo_entry(csound, &tmpEntry, isRedefinition, inm)
-                 != CSOUND_SUCCESS)) {
+    UDO_REGISTRATION definition = {&tmpEntry, inm, flags, isRedefinition, 0};
+    if (UNLIKELY(with_opcode_registry_lock(csound, register_definition,
+                                           &definition) != CSOUND_SUCCESS)) {
       /* The entry may already be linked if publishing its OpcodeDef failed. */
       if (inm->oentry != NULL)
         return -3;
@@ -455,9 +541,28 @@ int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
       free_udo_arg_pool(csound, inm->in_arg_pool);
       free_udo_arg_pool(csound, inm->out_arg_pool);
       csound->Free(csound, inm);
-      return -3;
+      return !definition.outdated ? -3 :
+        add_udo_definition(csound, newStyle, opname, outtypes, intypes, flags,
+                           typeTable, pending);
     }
     return 0;
+}
+
+int32_t is_udo_of_parse(const TYPE_TABLE *typeTable, const OENTRY *entry)
+{
+    return entry != NULL && entry->init == (SUBR) useropcdset &&
+      entry->useropinfo != NULL &&
+      (entry == typeTable->pendingUdo ||
+       ATOMIC_GET(((OPCODINFO *) entry->useropinfo)->parse) ==
+         typeTable->parse);
+}
+
+/* A parse and its compile stay on one thread, and count the errors they find
+   from zero. */
+int32_t *orc_error_count(void)
+{
+    static ORC_THREAD_LOCAL int32_t errors;
+    return &errors;
 }
 
 void synterr(CSOUND *csound, const char *s, ...)
@@ -478,5 +583,5 @@ void synterr(CSOUND *csound, const char *s, ...)
     va_end(args_copy);
 #endif
     va_end(args);
-    csound->synterrcnt++;
+    ++*orc_error_count();
 }

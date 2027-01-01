@@ -37,6 +37,7 @@
 #include <limits.h>
 #include "csoundCore.h"
 #include "cs_par_base.h"
+#include "engine_clock.h"
 #include "interlocks.h"
 #include "entry.h"
 #include "opcode.h"
@@ -374,7 +375,9 @@ int32_t dag_publish_active_snapshot_locked(CSOUND *csound)
       int32_t filled = 0;
       int32_t same = (old_snap != NULL);
 
-      for (cur = csound->actanchor.nxtact; cur != NULL; cur = cur->nxtact) {
+      /* The init thread may be unlinking a note. */
+      for (cur = LOAD_LINK(csound->actanchor.nxtact); cur != NULL;
+           cur = LOAD_LINK(cur->nxtact)) {
         if (same &&
             (expected_count >= old_snap->count ||
              old_snap->items[expected_count] != cur))
@@ -395,9 +398,9 @@ int32_t dag_publish_active_snapshot_locked(CSOUND *csound)
       if (new_snap == NULL)
         break;
 
-      for (cur = csound->actanchor.nxtact;
+      for (cur = LOAD_LINK(csound->actanchor.nxtact);
            cur != NULL && filled < expected_count;
-           cur = cur->nxtact) {
+           cur = LOAD_LINK(cur->nxtact)) {
         new_snap->items[filled++] = cur;
       }
       if (cur == NULL) {
@@ -474,15 +477,6 @@ static int32_t is_inplace_global_write_op(const OENTRY *ep)
            strcmp(ep->opname, "##array_init") == 0 ||
            strncmp(ep->opname, "##array_member_set", 18) == 0 ||
            strcmp(ep->opname, "##member_set") == 0;
-}
-
-static inline OPCODINFO *load_latest_udo(const OPCODINFO *udo)
-{
-#ifdef HAVE_ATOMIC_BUILTIN
-    return __atomic_load_n(&udo->latest, __ATOMIC_ACQUIRE);
-#else
-    return udo->latest;
-#endif
 }
 
 /* A global array view and its owner have different variable pointers but the
@@ -643,7 +637,7 @@ static void dag_collect_instr_deps(CSOUND *csound, INSTRTXT *instr,
         }
         if (ep->useropinfo != NULL) {
           OPCODINFO *udo = (OPCODINFO *)ep->useropinfo;
-          OPCODINFO *latest = load_latest_udo(udo);
+          OPCODINFO *latest = LOAD_LINK(udo->latest);
           deps->has_udo_call = 1;
           dag_collect_instr_deps(csound, udo->ip, deps, pools, depth + 1);
           if (latest != NULL && latest != udo) {
@@ -707,15 +701,18 @@ static void dag_collect_instance_deps(CSOUND *csound, INSDS *insds,
     /* Also inspect the UDO templates bound to this instance at init time,
        so live UDO redefinitions that bind newer notes still serialize cleanly. */
     cur = insds;
-    while (!deps->requires_order && cur->opcod_deact != NULL) {
-      UOPCODE *udo;
+    while (!deps->requires_order) {
+      /* The init thread may be ending the note, which clears these links. No
+         thread renders it then, so what is missed here does no harm. */
+      UOPCODE *udo = (UOPCODE *) LOAD_LINK(cur->opcod_deact);
       INSDS *udoIp;
+      if (udo == NULL)
+        break;
       if (steps >= 64) {
         deps->requires_order = 1;
         break;
       }
-      udo = (UOPCODE *)cur->opcod_deact;
-      udoIp = udo->ip;
+      udoIp = LOAD_LINK(udo->ip);
       steps++;
       if (udoIp == NULL || !ATOMIC_GET(udoIp->init_done)) {
         /* A call linked but not bound yet, or currently reinitializing on
@@ -822,11 +819,11 @@ int32_t dag_build(CSOUND *csound, INSDS *chain)
           break;
         }
         locked = 1;
-        cur = csound->actanchor.nxtact;
+        cur = LOAD_LINK(csound->actanchor.nxtact);
       } else
 #endif
       {
-        cur = (chain != NULL) ? chain : csound->actanchor.nxtact;
+        cur = (chain != NULL) ? chain : LOAD_LINK(csound->actanchor.nxtact);
       }
 
       pools.read_used = 0;
@@ -848,7 +845,7 @@ int32_t dag_build(CSOUND *csound, INSDS *chain)
           count_overflow = 1;
         }
         count++;
-        cur = cur->nxtact;
+        cur = LOAD_LINK(cur->nxtact);
       }
 
       if (!count_overflow && !pools.read_overflow && !pools.write_overflow) {
@@ -922,7 +919,11 @@ int32_t dag_build(CSOUND *csound, INSDS *chain)
     task_map = csound->dag_task_map;
     if (UNLIKELY(csound->oparms->odebug))
       printf("dag_num_active = %d\n", active_count);
-    for (i = 0; i < active_count; i++) {
+    /* Watch the nearest predecessor first. When many notes write the
+       same global, watching the first writer wakes every remaining note
+       on every completion. Each wake would rescan all its dependencies.
+       Keep every edge so independent writers still have to finish. */
+    for (i = active_count - 1; i >= 0; --i) {
       int32_t j;
       if (UNLIKELY(csound->oparms->odebug))
         printf("\nWho depends on %d (instr %d)?\n", i, task_map[i]->insno);
@@ -972,7 +973,8 @@ void dag_reinit(CSOUND *csound)
       task_status[i].s = AVAILABLE;
       task_watch[i] = NULL;
       if (csound->dag_task_dep[i]==NULL) continue;
-      for (j=0; j<i; j++)
+      /* Same initial watch as dag_build(). */
+      for (j=i-1; j>=0; --j)
         if (csound->dag_task_dep[i][j]) {
           task_status[i].s = WAITING;
           wlmm[i].id = i;
@@ -1136,7 +1138,7 @@ taskID dag_end_task(CSOUND *csound, taskID i)
       char *dep = csound->dag_task_dep[j];
 
       if (dep != NULL) {
-        for (k=0; k<j; k++) {     /* seek next watch */
+        for (k=j-1; k>=0; --k) {  /* seek next watch */
           if (dep[k]==0) continue;
           current_task_status = ATOMIC_READ(csound->dag_task_status[k].s);
           //printf("investigating task %d (%d)\n", k, current_task_status);
@@ -1167,7 +1169,7 @@ taskID dag_end_task(CSOUND *csound, taskID i)
 
       // Try the same thing again but this time waiting on active or available task
       if (wait_on_current_tasks == 1 && dep != NULL) {
-        for (k=0; k<j; k++) {     /* seek next watch */
+        for (k=j-1; k>=0; --k) {  /* seek next watch */
           if (dep[k]==0) continue;
           current_task_status = ATOMIC_READ(csound->dag_task_status[k].s);
           //printf("investigating task %d (%d)\n", k, current_task_status);

@@ -25,6 +25,7 @@
 #include "arrays.h"
 #include "arrays_internal.h"
 #include "csound_standard_types.h"
+#include "engine_clock.h"
 #include <math.h>
 #include <time.h>
 
@@ -2667,8 +2668,9 @@ int32_t init_instr_ref(CSOUND *csound, IREF_INIT *p) {
                    (cs_double)*p->in < (cs_double)csound->engineState.maxinsno + 1)))
       return csound->InitError(csound, "%s\n",
                               Str("init: instrument number out of range"));
-    p->out->instr = instrs[(int32_t)*p->in];
-    if (UNLIKELY(p->out->instr == NULL))
+    INSTRTXT *instr = instrs[(int32_t)*p->in];
+    PUBLISH(p->out->instr, instr);
+    if (UNLIKELY(instr == NULL))
       return csound->InitError(csound, "%s\n",
                               Str("init: instrument is not defined"));
     ATOMIC_SET(p->out->number, (int32_t)*p->in);
@@ -2678,16 +2680,37 @@ int32_t init_instr_ref(CSOUND *csound, IREF_INIT *p) {
   return OK;
 }
 
+/* The UDO that a reference has the number of, or NULL. The list only grows, at
+   this end, until the reset. */
+static OPCODINFO *instr_ref_udo(CSOUND *csound, int32_t number) {
+   OPCODINFO *udo = number < -1 ? LOAD_LINK(csound->opcodeInfo) : NULL;
+   while (udo != NULL && INSTREF_UDO(udo) != number)
+     udo = udo->prv;
+   return udo;
+}
+
 int32_t instr_num(CSOUND *csound, INSTREF *reference) {
-   IGN(csound);
    int32_t number = ATOMIC_GET(reference->number);
+   OPCODINFO *udo = instr_ref_udo(csound, number);
+   if (udo != NULL)
+     number = ATOMIC_GET(udo->instno);
    /* An unset reference must not become a negative p1 (a turnoff event). */
    return number < 0 ? INT32_MAX : number;
 }
 
 
+size_t instr_ref_copy_name(CSOUND *csound, INSTREF *reference, char *name,
+                           size_t size) {
+  const int32_t number = ATOMIC_GET(reference->number);
+  const OPCODINFO *udo = instr_ref_udo(csound, number);
+  if (udo == NULL)
+    return instr_copy_name(csound, number, name, size);
+  snprintf(name, size, "%s", udo->name);
+  return strlen(udo->name);
+}
+
 int32_t get_instr_num(CSOUND *csound, IREF_NUM *p) {
-  if (UNLIKELY(p->in->instr == NULL)) {
+  if (UNLIKELY(LOAD_LINK(p->in->instr) == NULL)) {
     return csound->InitError(csound,
       Str("instrnum/nstrnum: instrument reference is not initialized\n"));
   }
@@ -2698,18 +2721,19 @@ int32_t get_instr_num(CSOUND *csound, IREF_NUM *p) {
 
 
 int32_t get_instr_name(CSOUND *csound, IREF_NUM *p) {
-  if (UNLIKELY(p->in->instr == NULL)) {
+  if (UNLIKELY(LOAD_LINK(p->in->instr) == NULL)) {
     return csound->InitError(csound,
       Str("str: instrument reference is not initialized\n"));
   }
-  const char *name = p->in->instr->insname;
-  if (name == NULL) name = "";
   STRINGDAT *out = (STRINGDAT *) p->out;
-  if(strlen(name) >= out->size) {
+  size_t length = instr_ref_copy_name(csound, p->in, out->data, out->size);
+  if (length >= out->size) {
+    char *data = csound->Malloc(csound, length + 1);
+    instr_ref_copy_name(csound, p->in, data, length + 1);
     csound->Free(csound, out->data);
-    out->data = csoundStrdup(csound, name);
-    out->size = strlen(name) + 1;
-  } else strNcpy(out->data, name, out->size);
+    out->data = data;
+    out->size = length + 1;
+  }
   return OK;
 }
 

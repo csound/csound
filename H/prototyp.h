@@ -72,6 +72,18 @@ extern "C" {
   void message_defer_reset(void);
   void message_defer_restore(int32_t depth);
   void line_event_unlock_if_owned(CSOUND *);
+  /* csound_events.c. Callbacks can put one instance's calls inside another's
+     on a thread. A jump must not pass another instance's frames, whose way out
+     gives back what they hold: it becomes the error of the innermost one.
+     jump_leaves gives the instance that then makes the jump, and where that
+     is not the one asked for, lets go of what that one took since. */
+  CSOUND *jump_leaves(CSOUND *);
+  /* For each way that a jump begins: the innermost csoundReadScore() on this
+     thread, if it is the instance's, takes it, and this does not return,
+     unless a call or an init pass begun inside that read has a landing of its
+     own. */
+  void score_read_unwind(CSOUND *);
+  int32_t score_read_runs(void);  /* any instance's, on this thread */
   void line_event_unlock_on_jump(CSOUND *);
   CS_NORETURN void csoundLongJmp(CSOUND *, int32_t retval);
   /* Passes on a jump that setjmp gives as n, as longjmp(exitjmp, n) did:
@@ -111,6 +123,14 @@ extern "C" {
   void  deinit_pass(CSOUND *, INSDS *);
   int32_t reinit_pass(CSOUND *, INSDS *, OPDS *);
   INSDS *instance(CSOUND *, int32_t);
+  void instance_list_lock(CSOUND *);
+  void instance_list_unlock(CSOUND *);
+  INSDS *take_first_note_end(CSOUND *);
+  int32_t instr_is_defined(CSOUND *, cs_double insno);
+  void instr_set_muted(CSOUND *, int32_t insno, int16 muted);
+  size_t instr_copy_name(CSOUND *, int32_t insno, char *name, size_t size);
+  int32_t turnoff_selects(CSOUND *, INSDS *, int32_t insno, cs_float p1,
+                          int32_t mode, int32_t allow_release);
   INSDS *allocate_or_take_instance(CSOUND *, INSTRTXT *, int32_t);
   void recycle_inactive_instance(CSOUND *, INSDS *);
   void link_live_instance(CSOUND *, INSDS *);
@@ -118,6 +138,8 @@ extern "C" {
                             cs_float p1, int32_t *defer);
   int32_t instance_has_async_refs(const INSDS *);
   int32_t instance_is_reclaimable(CSOUND *, const INSDS *);
+  int32_t note_is_over(const INSDS *);
+  int32_t definition_in_use(CSOUND *, const INSTRTXT *);
   typedef enum {
     INSTANCE_INIT_DEFERRED = 0,
     INSTANCE_INIT_COMPLETE,
@@ -130,6 +152,8 @@ extern "C" {
     INSTANCE_TURNOFF_RECLAIM
   } INSTANCE_TURNOFF_STATE;
   int32_t instance_init_begin(CSOUND *, INSDS *);
+  int32_t instance_reinit_begin(CSOUND *, INSDS *);
+  int32_t perf_chain_is_current(CSOUND *, const INSDS *);
   INSTANCE_INIT_RESULT instance_init_finish(CSOUND *, INSDS *);
   void instance_native_callbacks_finished(CSOUND *, INSDS *);
   void instance_init_request_turnoff(CSOUND *, INSDS *);
@@ -140,8 +164,16 @@ extern "C" {
   void *csoundQueryInstanceVariable(CSOUND *, const INSDS *, const char *);
   void reset_instance_variables(INSDS *);
   void free_instance_variables(CSOUND *, INSDS *);
+  /* A reference goes by its number alone: the definition it points to may have
+     been replaced and freed, or another thread may be overwriting both. That of
+     a UDO (this_instr in its body) has this instead of a slot, which moves when
+     the numbered instruments grow. */
+  #define INSTREF_UDO(info) (-2 - (info)->id)
   int32_t instr_num(CSOUND *csound, INSTREF *reference);
+  /* as instr_copy_name() */
+  size_t instr_ref_copy_name(CSOUND *, INSTREF *, char *name, size_t size);
   void free_instr_var_memory(CSOUND* csound, INSDS* ip);
+  void free_instr_template(CSOUND *csound, INSTRTXT *ip);
   void recycle_udo_instance(CSOUND* csound, INSDS* ip);
   int32_t init_instance(CSOUND *csound, INSDS *ip, EVTBLK *newevtp);
   int32_t instr_context_check(CSOUND *csound, INSDS *ip, INSDS *insdshead);
@@ -182,8 +214,8 @@ extern "C" {
   int32_t insert_event(CSOUND *, int32_t,  EVTBLK*);
   int32_t insert_new(CSOUND *, int32_t, EVTBLK *, int32_t order);
   void free_inactive_instances(CSOUND*);
-  void beat_expire(CSOUND *, cs_double);
-  void time_expire(CSOUND *, cs_double);
+  void expire_due_notes(CSOUND *);
+  int32_t first_note_end(CSOUND *, cs_double *time, cs_double *beat);
   int32_t insert_event_at_sample(CSOUND *, const EVTBLK *, const cs_float *, int64_t);
   MEMFIL *csoundLoadMemoryfile(CSOUND *csound, const char *filnam, int32_t csFileType,
                                int32_t (*callback)(CSOUND*, MEMFIL*));
@@ -313,6 +345,7 @@ extern "C" {
      takes the jumps made in them too. Pop it on every way out. */
   int32_t init_landing_push(CSOUND *, INIT_LANDING *);
   void init_landing_pop(const INIT_LANDING *);
+  const INIT_LANDING *init_landing_of(const CSOUND *);
   INIT_LANDING *init_landing_current(void);
   /* Whether an init pass on this thread must stop: a pass took a jump. A
      loop that runs init opcodes of its own (a UDO's, subinstr's) stops too. */
@@ -374,7 +407,9 @@ extern "C" {
     OUTPUT_STATE output;       /* only the current performer can lend API_lock */
     int32_t catching;           /* api_call_catch's */
     int32_t forwardJumpDepth;   /* callback depth for a forwarded jump, or -1 */
-    const CSOUND *ownerBefore;  /* api_call_nested's, when it gave exitjmp */
+    CSOUND *ownerBefore;        /* api_call_nested's, when it gave exitjmp */
+    const INIT_LANDING *scoreReadLanding; /* its own landing, if a score read
+                                   around the call takes the jumps instead */
     jmp_buf target;             /* where a jump inside the call lands */
   } API_CALL;
   /* Performance sets a target for every control period. On macOS setjmp()
@@ -401,14 +436,15 @@ extern "C" {
   void api_call_catch(CSOUND *, API_CALL *);
   int32_t api_call_takes_passes(const CSOUND *);
   /* For the calls that set exitjmp and keep it when they run on their own
-     (csoundCompile, csoundStart, csoundSetOption): whether they run inside
-     another call on this thread
-     (api_call_running); then they catch in a call of their own, and
-     exitjmp stays. api_call_nested gives the landing, exitjmp or the target
+     (csoundCompile, csoundStart, csoundSetOption). Inside another call or a
+     score read on this thread, of any instance, they catch in a call of their
+     own instead, and exitjmp stays. api_call_running gives whether a call of
+     this instance runs on the thread. api_call_nested gives the landing, exitjmp or the target
      of a call it began, and marks the thread while it runs on its own;
      api_call_nested_end ends that, on every way out, after a jump to its
      landing too. */
   int32_t api_call_running(const CSOUND *);
+  CSOUND *exitjmp_owner_current(void);
   jmp_buf *api_call_nested(CSOUND *, API_CALL *);
   void api_call_nested_end(const API_CALL *);
   int32_t sens_midi(CSOUND *);

@@ -23,6 +23,8 @@
 */
 
 #include "csoundCore.h" 
+#include "rendered_note.h"
+#include "engine_clock.h"
 #include "udo.h"   
 #include "goto_ops.h" 
 #include "aops.h"      
@@ -114,11 +116,11 @@ int32_t reinit(CSOUND *csound, GOTO *p)
 
     /* Publish the reinit lifecycle before the request enters the queue. A
        concurrent turnoff is retained until the event thread finishes it. */
-    if (UNLIKELY(instance_init_begin(csound, p->h.insdshead) !=
+    if (UNLIKELY(instance_reinit_begin(csound, p->h.insdshead) !=
                  CSOUND_SUCCESS)) {
+      /* another opcode ends the note: it goes no further */
       p->h.insdshead->reinitflag = 0;
-      return csound->PerfError(csound, &p->h, "%s\n",
-                               Str("reinit: instance is being turned off"));
+      return NOTOK;
     }
     ATOMIC_SET(p->h.insdshead->init_done, 0);
     if (csound->oparms->numThreads > 1) {
@@ -173,10 +175,11 @@ int32_t tival(CSOUND *csound, EVAL *p)      /* I-time only, NOP at reinit */
 
 int32_t ihold(CSOUND *csound, LINK *p)  /* make this note indefinit duration */
 {                                       /* called by ihold statmnt at Itime  */
-  IGN(csound);
   if (!p->h.insdshead->reinitflag) {  /* no-op at reinit                   */
+    instance_list_lock(csound);
     p->h.insdshead->offbet = -1.0;
-    p->h.insdshead->offtim = -1.0;
+    publish_note_end(p->h.insdshead, -1.0);
+    instance_list_unlock(csound);
   }
   return OK;
 }
@@ -226,8 +229,7 @@ int32_t turnoff2(CSOUND *csound, TURNOFF2 *p, int32_t isStringArg)
     return OK;    /* not triggered */
 
   insno = (int32_t) p1;
-  if (UNLIKELY(insno < 1 || insno > (int32_t) csound->engineState.maxinsno ||
-               csound->engineState.instrtxtp[insno] == NULL)) {
+  if (UNLIKELY(insno < 1 || !instr_is_defined(csound, insno))) {
     if(p->h.init == NULL)
       return csoundPerfError(csound, &(p->h),
                              Str("turnoff2: invalid instrument number\n"));
@@ -244,7 +246,7 @@ int32_t turnoff2(CSOUND *csound, TURNOFF2 *p, int32_t isStringArg)
     else return csoundInitError(csound,
                                 Str("turnoff2: invalid mode parameter\n"));
   }
-  xturnoff_instance(csound, p1, insno, csound->actanchor.nxtact,
+  xturnoff_instance(csound, p1, insno, LOAD_LINK(csound->actanchor.nxtact),
                     mode, allow_release);
   /* Mode 0 can also stop its caller. An init-time call has no perf cursor. */
   if (!ATOMIC_GET8(p->h.insdshead->actflg) && CS_PDS != NULL) {
@@ -289,8 +291,7 @@ int32_t turnoff3(CSOUND *csound, TURNOFF2 *p, int32_t isStringArg)
 
   insno = (int32_t) p1;
   //printf("*** turnoff3: insno = %d, p1 = %f\n", insno, p1);
-  if (UNLIKELY(insno < 1 || insno > (int32_t) csound->engineState.maxinsno ||
-               csound->engineState.instrtxtp[insno] == NULL)) {
+  if (UNLIKELY(insno < 1 || !instr_is_defined(csound, insno))) {
     return csoundPerfError(csound, &(p->h),
                            Str("turnoff3: invalid instrument number\n"));
   }

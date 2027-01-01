@@ -575,12 +575,12 @@ static void adsr_stage(ADSR *p, int32_t stage, int64_t count)
     p->increment = (p->target - p->value) / (cs_double)count;
 }
 
-static cs_double adsr_next(ADSR *p)
+static cs_double adsr_next(ADSR *p, int32_t releasing)
 {
   cs_double value;
   if (!p->initialized)
     return 0.0;
-  if (p->midi && p->h.insdshead->relesing && p->stage < ADSR_RELEASE) {
+  if (releasing && p->stage < ADSR_RELEASE) {
     int64_t count = p->xtra >= 0 ? p->xtra : p->h.insdshead->xtratim;
     adsr_stage(p, ADSR_RELEASE, count * p->scale);
   }
@@ -626,7 +626,7 @@ int32_t mxdsrset(CSOUND *csound, ADSR *p)
 int32_t kadsr(CSOUND *csound, ADSR *p)
 {
   IGN(csound);
-  *p->rslt = (cs_float)adsr_next(p);
+  *p->rslt = (cs_float)adsr_next(p, p->midi && ATOMIC_GET8(p->h.insdshead->relesing));
   return OK;
 }
 
@@ -642,8 +642,9 @@ int32_t aadsr(CSOUND *csound, ADSR *p)
     nsmps -= early;
     memset(p->rslt + nsmps, 0, early * sizeof(cs_float));
   }
+  const int32_t releasing = p->midi && ATOMIC_GET8(p->h.insdshead->relesing);
   for (n = offset; n < nsmps; n++)
-    p->rslt[n] = (cs_float)adsr_next(p);
+    p->rslt[n] = (cs_float)adsr_next(p, releasing);
   return OK;
 }
 
@@ -674,7 +675,7 @@ int32_t klnsegr(CSOUND *csound, LINSEG *p)
   IGN(csound);
   if (p->segsrem) {                       /* done if no more segs */
     SEG *segp;
-    if (p->h.insdshead->relesing && p->segsrem > 1) {
+    if (ATOMIC_GET8(p->h.insdshead->relesing) && p->segsrem > 1) {
       while (p->segsrem > 1) {           /* reles flag new:      */
         segp = ++p->cursegp;             /*   go to last segment */
         p->segsrem--;
@@ -708,6 +709,7 @@ int32_t klnsegr(CSOUND *csound, LINSEG *p)
 
 int32_t linsegr(CSOUND *csound, LINSEG *p)
 {
+  const int32_t releasing = ATOMIC_GET8(p->h.insdshead->relesing);
   IGN(csound);
   cs_float  val, ainc, *rs = p->rslt;
   uint32_t offset = p->h.insdshead->ksmps_offset;
@@ -723,7 +725,7 @@ int32_t linsegr(CSOUND *csound, LINSEG *p)
   for (n=offset; n<nsmps; n++) {
     if (LIKELY(p->segsrem)) {               /* if no more segs putk */
       SEG *segp;
-      if (p->h.insdshead->relesing && p->segsrem > 1) {
+      if (releasing && p->segsrem > 1) {
         while (p->segsrem > 1) {            /* release flag new:    */
           segp = ++p->cursegp;              /*   go to last segment */
           p->segsrem--;
@@ -1071,7 +1073,7 @@ int32_t kxpsegr(CSOUND *csound, EXPSEG *p)
   IGN(csound);
   if (p->segsrem) {                   /* done if no more segs */
     SEG *segp;
-    if (p->h.insdshead->relesing && p->segsrem > 1) {
+    if (ATOMIC_GET8(p->h.insdshead->relesing) && p->segsrem > 1) {
       while (p->segsrem > 1) {        /* reles flag new:      */
         segp = ++p->cursegp;          /*   go to last segment */
         p->segsrem--;
@@ -1126,6 +1128,7 @@ int32_t kxpsegr(CSOUND *csound, EXPSEG *p)
 
 int32_t expsegr(CSOUND *csound, EXPSEG *p)
 {
+  const int32_t releasing = ATOMIC_GET8(p->h.insdshead->relesing);
   IGN(csound);
   cs_double val;
 #ifdef USE_FLOAT
@@ -1151,7 +1154,7 @@ int32_t expsegr(CSOUND *csound, EXPSEG *p)
 
     if (p->segsrem) {                   /* if no more segs putk */
       SEG *segp;
-      if (p->h.insdshead->relesing && p->segsrem > 1) {
+      if (releasing && p->segsrem > 1) {
         while (p->segsrem > 1) {        /* if reles flag new    */
           segp = ++p->cursegp;          /*   go to last segment */
           p->segsrem--;
@@ -1436,7 +1439,7 @@ int32_t klinenr(CSOUND *csound, LINENR *p)
     p->lin1 += p->inc1;
     p->cnt1--;
   }
-  if (p->h.insdshead->relesing) {
+  if (ATOMIC_GET8(p->h.insdshead->relesing)) {
     fact *= p->val2;
     p->val2 *= p->mlt2;
   }
@@ -1446,6 +1449,7 @@ int32_t klinenr(CSOUND *csound, LINENR *p)
 
 int32_t linenr(CSOUND *csound, LINENR *p)
 {
+  const int32_t releasing = ATOMIC_GET8(p->h.insdshead->relesing);
   IGN(csound);
   uint32_t offset = p->h.insdshead->ksmps_offset;
   uint32_t early  = p->h.insdshead->ksmps_no_end;
@@ -1469,7 +1473,7 @@ int32_t linenr(CSOUND *csound, LINENR *p)
       p->lin1 += p->inc1;
       p->cnt1--;
     }
-    if (p->h.insdshead->relesing) {
+    if (releasing) {
       flag = 1;
       val *= val2;
       val2 *= p->mlt2;
@@ -1944,7 +1948,7 @@ int32_t knvlpxr(CSOUND *csound, ENVLPR *p)
   else check = ((phs = p->phs) >= 0);
 
   if (!p->rlsing) {                   /* if not in reles seg  */
-    if (p->h.insdshead->relesing) {
+    if (ATOMIC_GET8(p->h.insdshead->relesing)) {
       p->rlsing = 1;                  /*   if new flag, set mlt2 */
       rlscnt = (p->rindep) ? p->rlscnt : p->h.insdshead->xtratim;
       if (rlscnt)
@@ -1997,6 +2001,7 @@ int32_t knvlpxr(CSOUND *csound, ENVLPR *p)
 
 int32_t envlpxr(CSOUND *csound, ENVLPR *p)
 {
+  const int32_t releasing = ATOMIC_GET8(p->h.insdshead->relesing);
   uint32_t offset = p->h.insdshead->ksmps_offset;
   uint32_t early  = p->h.insdshead->ksmps_no_end;
   uint32_t n, nsmps = CS_KSMPS;
@@ -2038,7 +2043,7 @@ int32_t envlpxr(CSOUND *csound, ENVLPR *p)
     else check = ((phs = p->phs) >= 0);
 
     if (!p->rlsing) {                   /* if not in reles seg  */
-      if (p->h.insdshead->relesing) {
+      if (releasing) {
         p->rlsing = 1;                  /*   if new flag, set mlt2 */
         rlscnt = (p->rindep) ? p->rlscnt : p->h.insdshead->xtratim;
         rlscnt *= CS_KSMPS;
@@ -2317,6 +2322,7 @@ int32_t cosseg(CSOUND *csound, COSSEG *p)
 
 int32_t cossegr(CSOUND *csound, COSSEG *p)
 {
+  const int32_t releasing = ATOMIC_GET8(p->h.insdshead->relesing);
   cs_double val1 = p->y1, val2 = p->y2, x = p->x, val = p->val;
   cs_float *rs = p->rslt;
   uint32_t offset = p->h.insdshead->ksmps_offset;
@@ -2329,7 +2335,7 @@ int32_t cossegr(CSOUND *csound, COSSEG *p)
   for (n=offset; n<nsmps; n++) {
     if (LIKELY(p->segsrem)) {             /* if no more segs putk */
       SEG *segp = p->cursegp;
-      if (p->h.insdshead->relesing && p->segsrem > 1) {
+      if (releasing && p->segsrem > 1) {
         while (p->segsrem > 1) {            /* release flag new:    */
           segp = ++p->cursegp;              /*   go to last segment */
           p->segsrem--;
@@ -2342,7 +2348,7 @@ int32_t cossegr(CSOUND *csound, COSSEG *p)
         //      p->segsrem, segp, segp->cnt,val1, segp->nxtpt);
         goto newi;                          /*   and set new curinc */
       }
-      if (p->segsrem == 1 && !p->h.insdshead->relesing) {
+      if (p->segsrem == 1 && !releasing) {
         goto putk;
       }
       if (p->curcnt <= 0) {             /*  if done cur segment */
@@ -2359,7 +2365,7 @@ int32_t cossegr(CSOUND *csound, COSSEG *p)
         p->cursegp = segp+1;              /*   else find the next */
         p->curcnt = segp->acnt;
         /* The release segment starts only after note-off. */
-        if (p->segsrem == 1 && !p->h.insdshead->relesing)
+        if (p->segsrem == 1 && !releasing)
           goto putk;
         if (UNLIKELY(!p->curcnt)) {
           segp = p->cursegp;
@@ -2459,6 +2465,7 @@ int32_t cossegr(CSOUND *csound, COSSEG *p)
 
 int32_t kcssegr(CSOUND *csound, COSSEG *p)
 {
+  const int32_t releasing = ATOMIC_GET8(p->h.insdshead->relesing);
   cs_double val1 = p->y1, val2 = p->y2, x = p->x, val = p->val;
   cs_double inc = p->inc;
 
@@ -2466,7 +2473,7 @@ int32_t kcssegr(CSOUND *csound, COSSEG *p)
 
   if (LIKELY(p->segsrem)) {             /* if no more segs putk */
     SEG *segp = p->cursegp;
-    if (p->h.insdshead->relesing && p->segsrem > 1) {
+    if (releasing && p->segsrem > 1) {
       while (p->segsrem > 1) {           /* reles flag new:      */
         segp = ++p->cursegp;             /*   go to last segment */
         p->segsrem--;
@@ -2476,7 +2483,7 @@ int32_t kcssegr(CSOUND *csound, COSSEG *p)
       p->y1 = val1 = val;
       goto newi;                         /*   and set new curinc */
     }
-    if (p->segsrem == 1 && !p->h.insdshead->relesing) {
+    if (p->segsrem == 1 && !releasing) {
       goto putk;
     }
     if (p->curcnt <= 0) {             /*  if done cur segment */
@@ -2492,7 +2499,7 @@ int32_t kcssegr(CSOUND *csound, COSSEG *p)
       p->cursegp = segp+1;              /*   else find the next */
       p->curcnt = segp->cnt;
       /* The release segment starts only after note-off. */
-      if (p->segsrem == 1 && !p->h.insdshead->relesing)
+      if (p->segsrem == 1 && !releasing)
         goto putk;
       if (UNLIKELY(!p->curcnt)) {
         segp = p->cursegp;

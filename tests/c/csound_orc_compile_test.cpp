@@ -26,6 +26,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -42,7 +43,18 @@ extern "C" {
 #include "interlocks.h"
 #include "opcode.h"
 #include "aops.h"
+#include "csound_orc.h"
+int32_t add_udo_definition(CSOUND *csound, bool newStyle, char *opname,
+                           char *outtypes, char *intypes, int32_t flags,
+                           const TYPE_TABLE *typeTable, OENTRY **pending);
+int32_t complete_udo_declaration(CSOUND *csound, OENTRY *opc, bool newStyle,
+                                 char *outtypes, char *intypes,
+                                 const TYPE_TABLE *typeTable);
+OENTRIES *find_opcode2(CSOUND *csound, char *opname);
+char *check_annotated_type(CSOUND *csound, OENTRIES *entries, char *outArgTypes);
 }
+
+extern "C" size_t csound_tracked_block_count(CSOUND *csound);
 
 #define csoundCompileOrc(a,b) csoundCompileOrc(a,b,0)
 #define csoundReadScore(a,b) csoundEventString(a,b,0)
@@ -286,6 +298,9 @@ endin
         OENTRIES *original = definition->entries;
         ASSERT_NE(nullptr, original);
         ASSERT_EQ(1, original->count);
+        auto *old = static_cast<OPCODINFO *>(original->entries[0]->useropinfo);
+        ASSERT_NE(nullptr, old);
+        const int oldSlot = old->instno;
         ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
         csoundReadScore(csound, "i 1 0 10\n");
         ASSERT_EQ(0, csoundPerformKsmps(csound));
@@ -307,6 +322,12 @@ endin
         EXPECT_EQ(original->entries[0], definition->entries->entries[1]);
         EXPECT_NE(original->entries[0], definition->entries->entries[0]);
         ASSERT_EQ(0, csoundPerformKsmps(csound));
+        EXPECT_EQ(oldSlot, old->instno);
+        EXPECT_EQ(old->ip, csound->engineState.instrtxtp[oldSlot]);
+        ASSERT_NE(nullptr, old->latest);
+        ASSERT_NE(old, old->latest);
+        EXPECT_NE(oldSlot, old->latest->instno);
+        EXPECT_EQ(old->latest->ip, csound->engineState.instrtxtp[old->latest->instno]);
         EXPECT_EQ(FL(0.25), csoundGetSpout(csound)[0]);
         csoundReadScore(csound, "i 2 0 10\n");
         ASSERT_EQ(0, csoundPerformKsmps(csound));
@@ -365,6 +386,9 @@ endin
     ASSERT_EQ(2u, frames.size());
     for (int i = 0; i < 4; ++i) ASSERT_EQ(0, csoundPerformKsmps(csound));
     ASSERT_EQ(1, udo->active); // One frame is active, one is reusable.
+    std::vector<std::pair<OPCODINFO *, int>> slots;
+    for (auto *info = csound->opcodeInfo; info; info = info->prv)
+        slots.emplace_back(info, info->instno);
 
     std::string additional = addUdo ? R"(
 opcode Added,a,a
@@ -374,6 +398,17 @@ endop
 )" : "";
     additional += "instr " + std::to_string(instrument) + "\nkx=(2+3)*4\nendin\n";
     ASSERT_EQ(0, csoundCompileOrc(csound, additional.c_str()));
+    // Only slots now occupied by the numbered instrument range may move.
+    const auto &state = csound->engineState;
+    for (const auto &slot : slots) {
+        auto *info = slot.first;
+        if (slot.second > state.maxinsno) {
+            EXPECT_EQ(slot.second, info->instno);
+        }
+        ASSERT_GT(info->instno, state.maxinsno);
+        ASSERT_LE(info->instno, state.maxopcno);
+        EXPECT_EQ(info->ip, state.instrtxtp[info->instno]);
+    }
     for (INSDS *ip : frames) {
         EXPECT_EQ(udo->opcode_info->instno, ip->insno);
         EXPECT_EQ(udo, csound->engineState.instrtxtp[ip->insno]);
@@ -923,6 +958,44 @@ TEST_F (OrcCompileTests, testSplitArgs)
     csound->Free(csound, results);
 }
 
+TEST_F(OrcCompileTests, ConcurrentUdoDeclarationsKeepArgumentPools)
+{
+    const char *declaration = "declare SharedDecl(input:i):(i)\n";
+    TREE *first = csoundParseOrc(csound, declaration);
+    ASSERT_NE(nullptr, first);
+    OENTRY *entry = find_opcode_new(csound, "SharedDecl", "i", "i");
+    ASSERT_NE(nullptr, entry);
+    auto *info = (OPCODINFO *)entry->useropinfo;
+    ASSERT_NE(nullptr, info);
+    auto *inputs = info->in_arg_pool;
+    auto *outputs = info->out_arg_pool;
+    csoundDeleteTree(csound, first);
+
+    TREE *trees[2] = {};
+    std::atomic<int> ready{0};
+    auto parse = [&](int index) {
+        ++ready;
+        while (ready.load() < 2)
+            std::this_thread::yield();
+        trees[index] = csoundParseOrc(csound, declaration);
+    };
+    std::thread worker(parse, 0);
+    parse(1);
+    worker.join();
+    for (TREE *tree : trees) {
+        EXPECT_NE(nullptr, tree);
+        if (tree != nullptr)
+            csoundDeleteTree(csound, tree);
+    }
+    EXPECT_EQ(inputs, info->in_arg_pool);
+    EXPECT_EQ(outputs, info->out_arg_pool);
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound,
+        "opcode SharedDecl(input:i):i\n  xout input\nendop\n"));
+    EXPECT_NE(nullptr, info->ip);
+    EXPECT_EQ(inputs, info->in_arg_pool);
+    EXPECT_EQ(outputs, info->out_arg_pool);
+}
+
 TEST_F (OrcCompileTests, testMutuallyRecursiveUdoRateInference)
 {
     const char* orchestra = R"(
@@ -1030,8 +1103,10 @@ TEST_F(OrcCompileTests, UdoRateChainsIgnoreDeclarationOrder)
         csoundReset(csound);
         const int count = 64;
         std::string source;
-        for (int i = 0; i < count; ++i)
+        for (int index = 0; index < count; ++index) {
+            int i = callerFirst ? index : count - 1 - index;
             source += "declare RateChain" + std::to_string(i) + "(input:i):(i)\n";
+        }
         for (int index = 0; index < count; ++index) {
             int i = callerFirst ? index : count - 1 - index;
             source += "opcode RateChain" + std::to_string(i) + "(input:i):i\n";
@@ -1047,11 +1122,21 @@ TEST_F(OrcCompileTests, UdoRateChainsIgnoreDeclarationOrder)
             source += "endop\n";
         }
         ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, source.c_str()));
+        std::vector<OENTRY *> entries;
         for (int i = 0; i < count; ++i) {
             auto name = "RateChain" + std::to_string(i);
             OENTRY *entry = find_opcode_new(csound, name.c_str(), "i", "i");
             ASSERT_NE(nullptr, entry) << name;
             EXPECT_EQ(performance, entry->perf != nullptr) << name;
+            entries.push_back(entry);
+        }
+        if (!performance) {
+            // A later merge must reach the same callers, including the old leaf entry.
+            const std::string edit = "opcode RateChain" + std::to_string(count - 1) +
+                "(input:i):i\nprintks \"\", 1\nxout input\nendop\n";
+            ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, edit.c_str()));
+            for (auto *entry : entries)
+                EXPECT_NE(nullptr, entry->perf) << entry->opname;
         }
     }
 }
@@ -1106,13 +1191,13 @@ endop
     EXPECT_NE(nullptr, single->perf);
 }
 
-TEST_F(OrcCompileTests, UdoRatesReachCallersOfSharedEntries)
+TEST_F(OrcCompileTests, UdoRatesReachCallersOfTheirOverloadOnly)
 {
     ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
 declare Helper0(input:i):(i)
 declare Helper1(input:i):(i)
 declare Leaf(input:i):(i)
-; Registering the void overload first can make these definitions share an entry.
+; An overload must not take the entry of the void one registered before it.
 opcode Shared,0,0
   value:i = Helper0(1)
 endop
@@ -1133,20 +1218,27 @@ opcode Leaf(input:i):i
   xout input
 endop
 )"));
+    // the newest definition comes first
     std::vector<OPCODINFO *> shared;
     for (OPCODINFO *info = csound->opcodeInfo; info != nullptr; info = info->prv)
         if (strcmp(info->name, "Shared") == 0) shared.push_back(info);
     ASSERT_EQ(2u, shared.size());
     ASSERT_NE(shared[0]->ip, shared[1]->ip);
-    ASSERT_EQ(shared[0]->oentry, shared[1]->oentry);
-    for (const char *name : {"Helper0", "Helper1", "Shared", "Outer"}) {
+    ASSERT_NE(shared[0]->oentry, shared[1]->oentry);
+    EXPECT_NE(nullptr, shared[1]->oentry->perf);
+    for (const char *name : {"Helper0", "Helper1"}) {
         OENTRY *entry = find_opcode_new(csound, name, "i", "i");
         ASSERT_NE(nullptr, entry);
         EXPECT_NE(nullptr, entry->perf) << name;
     }
+    for (const char *name : {"Shared", "Outer"}) {
+        OENTRY *entry = find_opcode_new(csound, name, "i", "i");
+        ASSERT_NE(nullptr, entry);
+        EXPECT_EQ(nullptr, entry->perf) << name;
+    }
 }
 
-TEST_F(OrcCompileTests, UdoRatesKeepIntrinsicWorkInSharedEntries)
+TEST_F(OrcCompileTests, UdoRatesKeepIntrinsicWorkOfEachOverload)
 {
     ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, R"(
 opcode Shared,0,0
@@ -1159,18 +1251,19 @@ opcode Outer(input:i):i
   xout Shared(input)
 endop
 )"));
-    // These are distinct bodies sharing one callback flag. The second body's
-    // init-only work must not erase the first body's performance-time work.
+    // The second body's init-only work must not erase the first body's
+    // performance-time work, nor take it on. The newest definition comes first.
     std::vector<OPCODINFO *> shared;
     for (OPCODINFO *info = csound->opcodeInfo; info != nullptr; info = info->prv)
         if (strcmp(info->name, "Shared") == 0) shared.push_back(info);
     ASSERT_EQ(2u, shared.size());
     ASSERT_NE(shared[0]->ip, shared[1]->ip);
-    ASSERT_EQ(shared[0]->oentry, shared[1]->oentry);
-    EXPECT_NE(nullptr, shared[0]->oentry->perf);
+    ASSERT_NE(shared[0]->oentry, shared[1]->oentry);
+    EXPECT_EQ(nullptr, shared[0]->oentry->perf);
+    EXPECT_NE(nullptr, shared[1]->oentry->perf);
     OENTRY *outer = find_opcode_new(csound, "Outer", "i", "i");
     ASSERT_NE(nullptr, outer);
-    EXPECT_NE(nullptr, outer->perf);
+    EXPECT_EQ(nullptr, outer->perf);
 }
 
 
@@ -3993,6 +4086,212 @@ endin
     EXPECT_EQ(CSOUND_SUCCESS, error);
 }
 
+TEST_F(OrcCompileTests, InvalidMacroOptionReleasesRegistryMutex)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "--omacro:=1"));
+    EXPECT_NE(CSOUND_SUCCESS, csoundCompileOrc(csound, "instr 1\nendin\n"));
+    // The API mutex is recursive, so probe it from a different thread.
+    bool available = false;
+    std::thread([&] {
+        available = csoundLockMutexNoWait(csound->API_lock) == 0;
+        if (available)
+            csoundUnlockMutex(csound->API_lock);
+    }).join();
+    EXPECT_TRUE(available);
+}
+
+namespace {
+void *(*systemCalloc)(CSOUND *, size_t);
+long allocationsLeft;
+
+void *callocThatFails(CSOUND *csound, size_t size)
+{
+    if (allocationsLeft > 0 && --allocationsLeft == 0)
+        size = SIZE_MAX; // the allocator's own error, and its jump
+    return systemCalloc(csound, size);
+}
+}
+
+// Out of memory under the registry mutex: the compile fails, and leaves the
+// mutex to the other threads and the engine fit for the next compile.
+TEST_F(OrcCompileTests, FailedAllocationReleasesRegistryMutex)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -m0 -d"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "0dbfs = 1\n"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    systemCalloc = csound->Calloc;
+    int id = 0, failures = 0;
+    for (const char *orc : {"struct Mem@ one:i, two:i\nstruct Two@ a:Mem@, b:k\n",
+                            "#define MEM #1#\n#undef MEM\n", "instr Mem@\nendin\n"}) {
+        for (long allocation = 1;; ++allocation) {
+            ASSERT_LT(allocation, 5000) << orc;
+            std::string text = orc;
+            ++id;
+            for (size_t at; (at = text.find('@')) != std::string::npos;)
+                text.replace(at, 1, std::to_string(id));
+            allocationsLeft = allocation;
+            csound->Calloc = callocThatFails;
+            csoundCompileOrc(csound, text.c_str());
+            csound->Calloc = systemCalloc;
+            const bool failed = allocationsLeft == 0;
+            allocationsLeft = 0;
+            if (!failed)
+                break;
+            ++failures;
+            bool available = false;
+            std::thread([&] {
+                available = csoundLockMutexNoWait(csound->API_lock) == 0;
+                if (available)
+                    csoundUnlockMutex(csound->API_lock);
+            }).join();
+            ASSERT_TRUE(available) << text << " allocation " << allocation;
+        }
+        ASSERT_EQ(5, csoundEvalCode(csound, "return 2 + 3\n")) << orc;
+    }
+    EXPECT_GT(failures, 50);
+}
+
+// A parse that ends in a jump frees its copy of the macros and its buffers.
+TEST_F(OrcCompileTests, FailedPreprocessingKeepsNoMemory)
+{
+    std::string macros;
+    for (int i = 0; i < 100; ++i)
+        macros += "#define MACRO" + std::to_string(i) + "(A'B) #$A+$B#\n";
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, macros.c_str()));
+    for (const char *bad : {"#undef UNKNOWN_MACRO\n", "#define BAD(x #1#\n",
+                            "#include \"no_such_file.inc\"\n",
+                            "#ifdef MACRO1\ngi1 = 1\n"}) {
+        for (int i = 0; i < 2; ++i) // settles one-time tables
+            ASSERT_NE(CSOUND_SUCCESS, csoundCompileOrc(csound, bad));
+        const size_t blocks = csound_tracked_block_count(csound);
+        for (int i = 0; i < 10; ++i)
+            ASSERT_NE(CSOUND_SUCCESS, csoundCompileOrc(csound, bad));
+        EXPECT_EQ(blocks, csound_tracked_block_count(csound)) << bad;
+    }
+    EXPECT_EQ(5, csoundEvalCode(csound, "return $MACRO7(2'3)\n"));
+}
+
+// A host may compile on another instance while this one reports to it.
+TEST_F(OrcCompileTests, NestedCompileOnAnotherInstanceKeepsItsErrors)
+{
+    struct Nested {
+        CSOUND *other;
+        int calls, result;
+        bool jump;
+    } nested{};
+    std::unique_ptr<CSOUND, decltype(&csoundDestroy)> other(
+        csoundCreate(nullptr, nullptr), csoundDestroy);
+    ASSERT_NE(nullptr, other);
+    csoundCreateMessageBuffer(other.get(), 0);
+    nested.other = other.get();
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "opcode dup,0,0\nendop\n"));
+    csoundSetHostData(csound, &nested);
+    csoundSetMessageStringCallback(csound, [](CSOUND *cs, int32_t, const char *msg) {
+        auto &data = *static_cast<Nested *>(csoundGetHostData(cs));
+        if (strstr(msg, "redefined opcode")) {
+            ++data.calls;
+            data.result = csoundCompileOrc(data.other, data.jump
+                ? "#undef UNKNOWN_MACRO\n"
+                : "instr 1\n k1 = kUndeclared\nendin\n");
+        }
+    });
+    for (const bool jump : {false, true}) {
+        nested.jump = jump;
+        nested.result = CSOUND_SUCCESS;
+        EXPECT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound,
+            "opcode dup,0,0\nendop\n")) << jump;
+        EXPECT_NE(CSOUND_SUCCESS, nested.result);
+    }
+    csoundSetMessageCallback(csound, nullptr);
+    csoundSetHostData(csound, nullptr);
+    EXPECT_EQ(2, nested.calls);
+}
+
+// A parse finds a struct that another defines, and is over before the other
+// fails: the struct stays for it, in its tree or once it is compiled.
+TEST_F(OrcCompileTests, StructOutlivesTheFailedParseThatDefinedIt)
+{
+    struct Nested {
+        bool compile;
+        int calls, result;
+        TREE *tree;
+    } nested{};
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -m0 -d"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "ksmps = 16\n0dbfs = 1\n"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundStart(csound));
+    csoundSetHostData(csound, &nested);
+    int id = 0;
+    for (const bool compile : {true, false}) {
+        for (const bool use : {true, false}) {
+            nested = {compile, 0, CSOUND_SUCCESS, nullptr};
+            static std::string text;
+            const std::string name = "Shared" + std::to_string(++id);
+            text = use ? "instr 2\n f:" + name + " init 3, 4\n"
+                         " chnset f.two, \"two\"\nendin\n"
+                       : "instr 2\nendin\n";
+            // the report of its first error
+            csoundSetMessageStringCallback(csound,
+                                           [](CSOUND *cs, int32_t, const char *) {
+                auto &data = *static_cast<Nested *>(csoundGetHostData(cs));
+                if (data.calls++ > 0)
+                    return;
+                if (data.compile)
+                    data.result = csoundCompileOrc(cs, text.c_str());
+                else
+                    data.tree = csoundParseOrc(cs, text.c_str());
+            });
+            const std::string failing = "struct " + name + " one:i, two:i\n"
+                "instr 1\n k1 = kUndeclared\nendin\n";
+            EXPECT_NE(CSOUND_SUCCESS, csoundCompileOrc(csound, failing.c_str()));
+            csoundSetMessageCallback(csound, nullptr);
+            ASSERT_GT(nested.calls, 0);
+            EXPECT_EQ(CSOUND_SUCCESS, nested.result);
+            if (!compile) {
+                ASSERT_NE(nullptr, nested.tree);
+                EXPECT_EQ(CSOUND_SUCCESS,
+                          csoundCompileTree(csound, nested.tree, 0));
+                csoundDeleteTree(csound, nested.tree);
+            }
+            if (use) {
+                csoundSetControlChannel(csound, "two", 0);
+                csoundEventString(csound, "i 2 0 0.01", 0);
+                for (int i = 0; i < 10; ++i)
+                    csoundPerformKsmps(csound);
+                EXPECT_EQ(4, csoundGetControlChannel(csound, "two", nullptr));
+            } else {
+                // nobody has it, so the name is free for another definition
+                EXPECT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound,
+                    ("struct " + name + " other:S\n").c_str()));
+            }
+        }
+    }
+    csoundSetHostData(csound, nullptr);
+}
+
+TEST_F(OrcCompileTests, OverlappingMacroDefinitionsHaveOneUndef)
+{
+    ASSERT_EQ(CSOUND_SUCCESS, csoundSetOption(csound, "-n -m7"));
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "#define TRIGGER #1#\n"));
+    // Start another parse after the outer parse copied the macros and
+    // before it publishes them. Neither snapshot contains SHARED.
+    bool nested = false;
+    csoundSetHostData(csound, &nested);
+    csoundSetMessageStringCallback(csound, [](CSOUND *cs, int32_t, const char *msg) {
+        auto &called = *static_cast<bool *>(csoundGetHostData(cs));
+        if (!called && strstr(msg, "TRIGGER")) {
+            called = true;
+            EXPECT_EQ(CSOUND_SUCCESS, csoundCompileOrc(cs, "#define SHARED #1#\n"));
+        }
+    });
+    EXPECT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound,
+        "#undef TRIGGER\n#define SHARED #2#\n"));
+    csoundSetMessageCallback(csound, nullptr);
+    csoundSetHostData(csound, nullptr);
+    ASSERT_TRUE(nested);
+    EXPECT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "#undef SHARED\n"));
+    EXPECT_NE(CSOUND_SUCCESS, csoundCompileOrc(csound, "giValue init $SHARED\n"));
+}
+
 TEST_F(OrcCompileTests, MacroArgumentOver98CharsExpands)
 {
     csoundSetOption(csound, "-n -d -m0");
@@ -5526,6 +5825,43 @@ endin
     }
 }
 
+TEST(ParcsTests, SharedWritersWaitForAllPredecessorsAcrossBlocks)
+{
+#ifndef PARCS
+    GTEST_SKIP() << "Requires PARCS";
+#else
+    auto engine = std::unique_ptr<CSOUND, decltype(&csoundDestroy)>(
+        csoundCreate(nullptr, nullptr), csoundDestroy);
+    CSOUND *csound = engine.get();
+    ASSERT_NE(csound, nullptr);
+    csoundCreateMessageBuffer(csound, 0);
+    ASSERT_EQ(csoundSetOption(csound, "-n -d -m0 -j4"), 0);
+    ASSERT_EQ(csoundCompileOrc(csound, R"(
+        ksmps = 32
+        gkFirst init 0
+        gkSecond init 0
+        instr 1
+          gkFirst += 1
+        endin
+        instr 2
+          gkSecond += 1
+        endin
+        instr 3
+          chnset gkFirst + gkSecond, "sum"
+        endin
+    )"), CSOUND_SUCCESS);
+    ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    std::string score;
+    for (int i = 0; i < 128; ++i)
+        score += "i1 0 1\ni2 0 1\n";
+    csoundEventString(csound, (score + "i3 0 1\n").c_str(), 0);
+    for (int block = 1; block <= 16; ++block) {
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+        EXPECT_EQ(csoundGetControlChannel(csound, "sum", nullptr), block * 256);
+    }
+#endif
+}
+
 TEST(ParcsTests, SharedGlobalsTablesAndChannelsDeterministic)
 {
     struct Case {
@@ -5941,6 +6277,114 @@ endop
 )"));
     ASSERT_NO_FATAL_FAILURE(event("i 1 0 0.001"));
     EXPECT_EQ(FL(3.0), channel("out"));
+}
+
+/* Two threads can verify a body for the same declaration at once. The first one
+   done completes it; the other replaces that, if its rank agrees. */
+TEST_F(UdoRedefinitionTests, OnlyOneOfTwoParsesCompletesADeclaration)
+{
+    char out[] = "i", declared[] = "i[]", grid[] = "i[][]", name[] = "Shared";
+    ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound, "declare Shared(x:i[]):i\n"));
+    OENTRY *declaration = find_opcode_new(csound, name, out, declared);
+    ASSERT_NE(nullptr, declaration);
+    auto *info = static_cast<OPCODINFO *>(declaration->useropinfo);
+    const std::string signature = declaration->intypes;
+    const char *before = declaration->intypes;
+
+    TYPE_TABLE parses[3] = {};
+    OENTRY *pending[3] = {};
+    for (int i = 0; i < 3; i++) {
+        parses[i].parse = ATOMIC_INCR(csound->parses);
+        ASSERT_EQ(0, add_udo_definition(csound, true, name, out, i < 2 ? grid : declared,
+                                        0, &parses[i], &pending[i]));
+        ASSERT_EQ(declaration, pending[i]);
+        // A recursive call is one of the parse, which has not claimed it yet.
+        EXPECT_FALSE(is_udo_of_parse(&parses[i], declaration));
+        parses[i].pendingUdo = pending[i];
+        EXPECT_TRUE(is_udo_of_parse(&parses[i], declaration));
+        EXPECT_TRUE(declaration->flags & UNDEFINED);
+    }
+
+    ASSERT_EQ(0, complete_udo_declaration(csound, declaration, true, out, grid, &parses[0]));
+    EXPECT_FALSE(declaration->flags & UNDEFINED);
+    EXPECT_STREQ(grid, declaration->intypes);
+    EXPECT_STREQ(grid, info->intypes);
+    EXPECT_EQ(parses[0].parse, info->parse);
+    EXPECT_EQ(signature, before);              // another thread may still read it
+
+    ASSERT_EQ(0, complete_udo_declaration(csound, declaration, true, out, grid, &parses[1]));
+    EXPECT_EQ(parses[0].parse, info->parse);
+    ASSERT_NE(info, csound->opcodeInfo);
+    EXPECT_EQ(parses[1].parse, csound->opcodeInfo->parse);
+    EXPECT_STREQ(grid, csound->opcodeInfo->intypes);
+
+    OPCODINFO *newest = csound->opcodeInfo;
+    EXPECT_NE(0, complete_udo_declaration(csound, declaration, true, out, declared, &parses[2]));
+    EXPECT_EQ(newest, csound->opcodeInfo);
+    EXPECT_STREQ(grid, declaration->intypes);
+}
+
+/* Either parse can be first, but the other must see what it registered. The
+   threads start up to a few microseconds apart, to meet at the registration. */
+TEST_F(UdoRedefinitionTests, ParsesAtOnceCannotOverloadByArrayRankAlone)
+{
+    int32_t accepted[3] = {};
+    for (int i = 0; i < 1000; i++) {
+        const std::string keyword = i % 4 < 2 ? "opcode " : "declare ";
+        const std::string body = i % 4 < 2 ? "  xout 1\nendop\n" : "";
+        const std::string name = keyword + "RaceRank" + std::to_string(i);
+        const std::string texts[] = {name + "(x:i[]):i\n" + body,
+                                     name + "(x:i[][]):i\n" + body};
+        TREE *trees[2] = {};
+        std::atomic<int> ready{0};
+        auto parse = [&](int index) {
+            ready++;
+            while (ready < 2) {}
+            if (index == i % 2)
+                for (std::atomic<int> spin{0}; spin < i / 4 % 50 * 20; spin++) {}
+            trees[index] = csoundParseOrc(csound, texts[index].c_str());
+        };
+        std::thread other(parse, 1);
+        parse(0);
+        other.join();
+        accepted[(trees[0] != nullptr) + (trees[1] != nullptr)]++;
+        for (TREE *tree : trees)
+            if (tree != nullptr) csoundDeleteTree(csound, tree);
+    }
+    EXPECT_EQ(1000, accepted[1]) << accepted[0] << " pairs rejected, "
+                                 << accepted[2] << " pairs accepted";
+}
+
+/* An annotated call checks the signature while a definition of another rank
+   completes the declaration. ThreadSanitizer reports a plain read there. */
+TEST_F(UdoRedefinitionTests, AnnotatedCallDuringARankChangingCompletion)
+{
+    char out[] = "i", grid[] = "i[][]";
+    for (int i = 0; i < 100; i++) {
+        std::string name = "Typed" + std::to_string(i);
+        ASSERT_EQ(CSOUND_SUCCESS, csoundCompileOrc(csound,
+            ("declare " + name + "(x:i[]):i\n").c_str()));
+        OENTRIES *entries = find_opcode2(csound, name.data());
+        ASSERT_EQ(1, entries->count);
+        TYPE_TABLE table = {};
+        table.parse = ATOMIC_INCR(csound->parses);
+        std::atomic<bool> reading{false}, completed{false};
+        int32_t missed = 0;
+        std::thread caller([&] {
+            do {
+                missed += check_annotated_type(csound, entries, out) == nullptr;
+                reading = true;
+            } while (!completed);
+        });
+        while (!reading) {}
+        EXPECT_EQ(0, complete_udo_declaration(csound, entries->entries[0], true,
+                                              out, grid, &table));
+        completed = true;
+        caller.join();
+        EXPECT_EQ(0, missed);
+        EXPECT_STREQ(grid, entries->entries[0]->intypes);
+        csound->Free(csound, entries);
+    }
 }
 
 /* A reinit keeps the UDO instance, and so the body it was made from, whatever
@@ -9032,5 +9476,32 @@ instr 14
   schedule SharedParsed, 0, 0.01
 endin
 )"));
+    }
+}
+
+TEST_F(OrcCompileTests, InstrumentWithNoOpcodesPlays)
+{
+    const char *orc = R"(
+opcode Nothing,0,0
+endop
+instr 1
+endin
+instr 2
+lonely:
+endin
+instr 3
+  Nothing
+endin
+)";
+    csoundSetOption(csound, "-n");
+    ASSERT_EQ(0, csoundCompileOrc(csound, orc));
+    ASSERT_EQ(0, csoundStart(csound));
+    /* twice: the second notes reuse the instances of the first */
+    for (int32_t round = 0; round < 2; round++) {
+        csoundEventString(csound, "i1 0 .001\ni2 0 .001\ni3 0 .001\n", 0);
+        for (int32_t block = 0; block < 100; block++)
+            ASSERT_EQ(0, csoundPerformKsmps(csound));
+        for (int32_t instr = 1; instr <= 3; instr++)
+            EXPECT_EQ(0, csound->engineState.instrtxtp[instr]->active);
     }
 }

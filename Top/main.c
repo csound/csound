@@ -18,6 +18,7 @@
 
 #include <ctype.h>
 #include "csoundCore.h" /*                      MAIN.C          */
+#include "engine_clock.h"
 #include "soundio.h"
 #include "csmodule.h"
 #include "corfile.h"
@@ -662,7 +663,7 @@ static int32_t start_csound(CSOUND *csound);
   }
   api_call_nested_end(&call);
   if (csound->engineStatus & CS_STATE_COMP) /* in the engine's start */
-    csound->engineStatus |= CS_STATE_START_FAILED;
+    engine_status_set(csound, CS_STATE_START_FAILED);
   return ((n - CSOUND_EXITJMP_SUCCESS) | CSOUND_EXITJMP_SUCCESS);
 }
 
@@ -835,7 +836,7 @@ static int32_t start_csound(CSOUND *csound)
   }
 #endif
   scsortstr_merge(csound); /* the scores sorted after the first join it */
-  csound->engineStatus |= CS_STATE_COMP;
+  engine_status_set(csound, CS_STATE_COMP);
   if (csound->oparms->daemon > 1)
     csoundUDPServerStart(csound, csound->oparms->daemon);
 
@@ -843,6 +844,6 @@ static int32_t start_csound(CSOUND *csound)
 
   n = start_engine(csound);
   if (UNLIKELY(n != CSOUND_SUCCESS))
-    csound->engineStatus |= CS_STATE_START_FAILED;
+    engine_status_set(csound, CS_STATE_START_FAILED);
   return n;
 }

@@ -49,6 +49,7 @@ static int macro_input(yyscan_t);
 static void do_macro_arg(CSOUND *, char *, yyscan_t);
 static void do_macro(CSOUND *, char *, yyscan_t);
 static void do_umacro(CSOUND *, char *, yyscan_t);
+static int32_t undef_macro(CSOUND *, const char *, yyscan_t);
 static void do_ifdef(CSOUND *, char *, yyscan_t);
 static void do_ifdef_skip_code(CSOUND *, yyscan_t);
 static void do_function(CSOUND*, char *, CORFIL*, int32_t);
@@ -64,7 +65,7 @@ static void csound_pre_line(CSOUND *, CORFIL*, yyscan_t);
 static void pre_fatal(yyscan_t, const char *);
 #define YY_FATAL_ERROR(msg) pre_fatal(yyscanner, msg)
 
-#define YY_USER_INIT {pre_scan_string(csound->orchstr->body, yyscanner); \
+#define YY_USER_INIT {pre_scan_string(PARM->source->body, yyscanner); \
     csound_preset_lineno(csound->orcLineOffset, yyscanner);             \
     PARM->macro_stack_size = 0;                                         \
     PARM->alt_stack = NULL; PARM->macro_stack_ptr = 0;                  \
@@ -196,46 +197,46 @@ QNAN            "qnan"[ \t]*\(
                                        yyscanner);
                   if (PARM->isString==0) {
                     snprintf(bb, 80, "#sline %d ", csound_preget_lineno(yyscanner));
-                    corfile_puts(csound, bb, csound->expanded_orc);
+                    corfile_puts(csound, bb, PARM->expanded);
                   }
                 }
 {NEWLINE}       {
-                  corfile_putc(csound, '\n', csound->expanded_orc);
+                  corfile_putc(csound, '\n', PARM->expanded);
                   csound_preset_lineno(1+csound_preget_lineno(yyscanner),
                                        yyscanner);
-                  csound_pre_line(csound, csound->expanded_orc, yyscanner);
+                  csound_pre_line(csound, PARM->expanded, yyscanner);
                 }
 "//"            {
                   if (PARM->isString != 1) {
                     comment(yyscanner);
-                    corfile_putc(csound, '\n', csound->expanded_orc);
-                    csound_pre_line(csound, csound->expanded_orc, yyscanner);
+                    corfile_putc(csound, '\n', PARM->expanded);
+                    csound_pre_line(csound, PARM->expanded, yyscanner);
                   }
                   else {
-                    corfile_puts(csound, yytext, csound->expanded_orc);
+                    corfile_puts(csound, yytext, PARM->expanded);
                   }
                 }
 ";"             {
                   if (PARM->isString != 1) {
                     comment(yyscanner);
-                    corfile_putc(csound, '\n', csound->expanded_orc);
-                    csound_pre_line(csound, csound->expanded_orc, yyscanner);
+                    corfile_putc(csound, '\n', PARM->expanded);
+                    csound_pre_line(csound, PARM->expanded, yyscanner);
                   }
                   else {
-                    corfile_puts(csound, yytext, csound->expanded_orc);
+                    corfile_puts(csound, yytext, PARM->expanded);
                   }
                   //corfile_putline(csound_preget_lineno(yyscanner),
-                  //                csound->expanded_orc);
+                  //                PARM->expanded);
                 }
 {STCOM}         {
                   if (PARM->isString != 1)
                     do_comment(yyscanner);
                   else
-                    corfile_puts(csound, yytext, csound->expanded_orc);
+                    corfile_puts(csound, yytext, PARM->expanded);
                 }
-{ESCAPE}        { corfile_puts(csound, yytext, csound->expanded_orc); }
+{ESCAPE}        { corfile_puts(csound, yytext, PARM->expanded); }
 {STSTR}         {
-                  corfile_putc(csound, '"', csound->expanded_orc);
+                  corfile_putc(csound, '"', PARM->expanded);
                   PARM->isString = !PARM->isString;
                   if (PARM->isinclude && PARM->isString==0) {
                     do_new_include(csound, yyscanner);
@@ -243,7 +244,7 @@ QNAN            "qnan"[ \t]*\(
                   }
                 }
 "R{"            {
-                  corfile_puts(csound, yytext, csound->expanded_orc);
+                  corfile_puts(csound, yytext, PARM->expanded);
                   if (PARM->isString != 1) {
                     PARM->rstr_depth = 0;
                     BEGIN(rstr);
@@ -252,22 +253,22 @@ QNAN            "qnan"[ \t]*\(
 <rstr>{
   "R{"          {
                   PARM->rstr_depth++;
-                  corfile_puts(csound, yytext, csound->expanded_orc);
+                  corfile_puts(csound, yytext, PARM->expanded);
                 }
   "}R"          {
-                  corfile_puts(csound, yytext, csound->expanded_orc);
+                  corfile_puts(csound, yytext, PARM->expanded);
                   if (PARM->rstr_depth > 0)
                     PARM->rstr_depth--;
                   else
                     BEGIN(INITIAL);
                 }
   {NEWLINE}     {
-                  corfile_putc(csound, '\n', csound->expanded_orc);
+                  corfile_putc(csound, '\n', PARM->expanded);
                   csound_preset_lineno(1+csound_preget_lineno(yyscanner),
                                        yyscanner);
                 }
   .             {
-                  corfile_putc(csound, yytext[0], csound->expanded_orc);
+                  corfile_putc(csound, yytext[0], PARM->expanded);
                 }
   <<EOF>>       {
                   if (PARM->buffers.count > 0) {
@@ -277,8 +278,8 @@ QNAN            "qnan"[ \t]*\(
                       csound->Die(csound, Str("unexpected EOF!\n"));
                     PARM->llocn = PARM->locn; PARM->locn = make_location(PARM);
                     if (!PARM->buffers.current) {
-                      corfile_putc(csound, '\0', csound->expanded_orc);
-                      corfile_putc(csound, '\0', csound->expanded_orc);
+                      corfile_putc(csound, '\0', PARM->expanded);
+                      corfile_putc(csound, '\0', PARM->expanded);
                       BEGIN(INITIAL);
                       return 0;
                     }
@@ -289,17 +290,17 @@ QNAN            "qnan"[ \t]*\(
                     }
                     if (PARM->alt_stack[PARM->macro_stack_ptr].n != 0) {
                       csound_pre_free_macro_args(
-                          csound, PARM->alt_stack[PARM->macro_stack_ptr].s,
+                        csound, &PARM->macros, PARM->alt_stack[PARM->macro_stack_ptr].s,
                           PARM->alt_stack[PARM->macro_stack_ptr].n);
                     }
                     csound_preset_lineno(
                         PARM->alt_stack[PARM->macro_stack_ptr].line,
                         yyscanner);
-                    csound_pre_line(csound, csound->expanded_orc, yyscanner);
+                    csound_pre_line(csound, PARM->expanded, yyscanner);
                     BEGIN(INITIAL);
                   } else {
-                    corfile_putc(csound, '\0', csound->expanded_orc);
-                    corfile_putc(csound, '\0', csound->expanded_orc);
+                    corfile_putc(csound, '\0', PARM->expanded);
+                    corfile_putc(csound, '\0', PARM->expanded);
                     BEGIN(INITIAL);
                     return 0;
                   }
@@ -319,16 +320,16 @@ QNAN            "qnan"[ \t]*\(
                     default: break;
                     }
                   }
-                  corfile_puts(csound, yytext, csound->expanded_orc);
+                  corfile_puts(csound, yytext, PARM->expanded);
                 }
 {MACRONAME}|{MACRONAMED}     {
-                   MACRO     *mm = csound->orc_macros;
+                   MACRO     *mm = PARM->macros;
                    //printf("macro name >>%s<<\n", yytext);
                    mm = csound_pre_find_definition(mm, yytext+1);
                    if (UNLIKELY(mm == NULL)) {
                      csound->Message(csound,Str("Undefined macro: '%s'"), yytext);
                      //csound->LongJmp(csound, 1);
-                     corfile_puts(csound, "$error", csound->expanded_orc);
+                     corfile_puts(csound, "$error", PARM->expanded);
                    }
                    else {
                      /* Need to read from macro definition */
@@ -364,7 +365,7 @@ QNAN            "qnan"[ \t]*\(
                    }
                 }
 {MACRONAMEA}|{MACRONAMEDA}    {
-                   MACRO     *mm = csound->orc_macros;
+                   MACRO     *mm = PARM->macros;
                    int err = 0;
                    char      *mname;
                    int c, i, j, cnt=0;
@@ -374,7 +375,7 @@ QNAN            "qnan"[ \t]*\(
                    mm = csound_pre_find_definition(mm, yytext+1);
                    if (UNLIKELY(mm == NULL)) {
                      csound->Message(csound,Str("Undefined macro: '%s'"), yytext);
-                     corfile_puts(csound, "$error", csound->expanded_orc);
+                     corfile_puts(csound, "$error", PARM->expanded);
                    }
                    else {
                      mname = yytext;
@@ -415,13 +416,13 @@ QNAN            "qnan"[ \t]*\(
                                            Str("Missing argument "
                                                "terminator\n%.98s"),
                                            nn->body);
-                           corfile_puts(csound, "$error", csound->expanded_orc);
+                           corfile_puts(csound, "$error", PARM->expanded);
                            err = 1; break;
                          }
                          if (UNLIKELY(cnt==0 && c == ')')) {
                            csound->Message(csound,
                                            Str("Too few arguments to macro\n"));
-                           corfile_puts(csound, "$error", csound->expanded_orc);
+                           corfile_puts(csound, "$error", PARM->expanded);
                            err = 1; break;
                          }
                          if (c=='(') cnt++;
@@ -442,7 +443,7 @@ QNAN            "qnan"[ \t]*\(
                                              Str("Missing argument "
                                                  "terminator\n%.98s"),
                                              nn->body);
-                             corfile_puts(csound, "$error", csound->expanded_orc);
+                             corfile_puts(csound, "$error", PARM->expanded);
                              err = 1; break;
                            }
                            if (newc == ')')
@@ -454,8 +455,8 @@ QNAN            "qnan"[ \t]*\(
                        nn->body[i] = '\0';
                        csound->DebugMsg(csound, "as...#%s#\n", nn->body);
                        nn->acnt = 0;       /* No arguments for arguments */
-                       nn->next = csound->orc_macros;
-                       csound->orc_macros = nn;
+                       nn->next = PARM->macros;
+                       PARM->macros = nn;
                        PARM->pending_macro = NULL;
                        PARM->pending_arguments = nn;
                        PARM->pending_argument_count++;
@@ -484,7 +485,7 @@ QNAN            "qnan"[ \t]*\(
                          csound_preget_lineno(yyscanner);
                        PARM->alt_stack[PARM->macro_stack_ptr].path = NULL;
                        PARM->alt_stack[PARM->macro_stack_ptr].included = 0;
-                       PARM->alt_stack[PARM->macro_stack_ptr++].s = csound->orc_macros;
+                       PARM->alt_stack[PARM->macro_stack_ptr++].s = PARM->macros;
                        PARM->pending_arguments = NULL;
                        PARM->pending_argument_count = 0;
                        PARM->alt_stack[PARM->macro_stack_ptr].n = 0;
@@ -496,13 +497,13 @@ QNAN            "qnan"[ \t]*\(
                        /* PARM->macro_stack_ptr-1); */
                        PARM->alt_stack[PARM->macro_stack_ptr].s = NULL;
                        //csound->DebugMsg(csound,"Push %p macro stack\n",
-                       //                 csound->orc_macros);
+                       //                 PARM->macros);
                        pre_push_buffer(csound, yyscanner);
                        csound_preset_lineno(1, yyscanner);
                        if (UNLIKELY(PARM->depth>1022)) {
                          csound->ErrorMsg(csound,
                                           Str("macros/include nested too deep: "));
-                         corfile_puts(csound, "$error", csound->expanded_orc);
+                         corfile_puts(csound, "$error", PARM->expanded);
                          err = 1;
                        }
                      }
@@ -513,7 +514,8 @@ QNAN            "qnan"[ \t]*\(
                        csound_preset_lineno(0, yyscanner); /* for Valgrind */
                      }
                      if (PARM->pending_arguments != NULL) {
-                       csound_pre_free_macro_args(csound, PARM->pending_arguments,
+                       csound_pre_free_macro_args(csound, &PARM->macros,
+                                                 PARM->pending_arguments,
                                                    PARM->pending_argument_count);
                        PARM->pending_arguments = NULL;
                        PARM->pending_argument_count = 0;
@@ -524,13 +526,13 @@ QNAN            "qnan"[ \t]*\(
                   if (PARM->isString != 1)
                     PARM->isinclude = 1;
                   else
-                    corfile_puts(csound, yytext, csound->expanded_orc);
+                    corfile_puts(csound, yytext, PARM->expanded);
                 }
 {INCLUDE}       {
                   if (PARM->isString != 1)
                     BEGIN(incl);
                   else
-                    corfile_puts(csound, yytext, csound->expanded_orc);
+                    corfile_puts(csound, yytext, PARM->expanded);
                 }
 <incl>[ \t]*     /* eat the whitespace */
 <incl>.         { /* got the include file name */
@@ -539,10 +541,10 @@ QNAN            "qnan"[ \t]*\(
                 }
 #exit           {
                   if (PARM->isString)
-                    corfile_puts(csound, yytext, csound->expanded_orc);
+                    corfile_puts(csound, yytext, PARM->expanded);
                   else {
-                    corfile_putc(csound, '\0', csound->expanded_orc);
-                    corfile_putc(csound, '\0', csound->expanded_orc);
+                    corfile_putc(csound, '\0', PARM->expanded);
+                    corfile_putc(csound, '\0', PARM->expanded);
                     //delete_macros(csound, yyscanner);
                     return 0;
                   }
@@ -575,7 +577,7 @@ QNAN            "qnan"[ \t]*\(
                   csound->DebugMsg(csound,"n=%d\n", n);
                   if (n!=0) {
                     y = PARM->alt_stack[PARM->macro_stack_ptr].s;
-                    csound_pre_free_macro_args(csound, y, n);
+                    csound_pre_free_macro_args(csound, &PARM->macros, y, n);
                   }
                   csound_preset_lineno(PARM->alt_stack[PARM->macro_stack_ptr].line,
                                        yyscanner);
@@ -586,24 +588,24 @@ QNAN            "qnan"[ \t]*\(
                                    PARM->macro_stack_ptr);
                   csound->DebugMsg(csound,
                                    "End of input segment: macro pop %p -> %p\n",
-                                   y, csound->orc_macros);
+                                   y, PARM->macros);
                   //csound_preset_lineno(PARM->alt_stack[PARM->macro_stack_ptr].line,
                   //                     yyscanner);
                   //print_csound_predata(csound,"Before pre_line", yyscanner);
-                  csound_pre_line(csound, csound->expanded_orc, yyscanner);
+                  csound_pre_line(csound, PARM->expanded, yyscanner);
                   //print_csound_predata(csound,"After pre_line", yyscanner);
                   if (PARM->alt_stack[PARM->macro_stack_ptr].included) {
                     char bb[80];
                     snprintf(bb, 80, "\n#line   %d\n",
                             PARM->alt_stack[PARM->macro_stack_ptr].line);
-                    corfile_puts(csound, bb, csound->expanded_orc);
+                    corfile_puts(csound, bb, PARM->expanded);
                   }
                 }
 {DEFINE}        {
                   if (PARM->isString != 1)
                     BEGIN(macro);
                   else
-                    corfile_puts(csound, yytext, csound->expanded_orc);
+                    corfile_puts(csound, yytext, PARM->expanded);
                 }
 <macro>[ \t]*    /* eat the whitespace */
 <macro>{MACROB} {
@@ -612,8 +614,7 @@ QNAN            "qnan"[ \t]*\(
                                       yytext);
                   /* print_csound_predata(csound, "Before do_macro_arg",
                                           yyscanner); */
-                  csound_pre_undef_macro_quiet(csound, &csound->orc_macros,
-                                               yytext);
+                  undef_macro(csound, yytext, yyscanner);
                   do_macro_arg(csound, yytext, yyscanner);
                   //print_csound_predata(csound,"After do_macro_arg", yyscanner);
                   BEGIN(INITIAL);
@@ -621,8 +622,7 @@ QNAN            "qnan"[ \t]*\(
 <macro>{MACRO} {
                   csound->DebugMsg(csound,"Define macro %s\n", yytext);
                   /* print_csound_predata(csound,"Before do_macro", yyscanner); */
-                  csound_pre_undef_macro_quiet(csound, &csound->orc_macros,
-                                               yytext);
+                  undef_macro(csound, yytext, yyscanner);
                   do_macro(csound, yytext, yyscanner);
                   //print_csound_predata(csound,"After do_macro", yyscanner);
                   BEGIN(INITIAL);
@@ -637,7 +637,7 @@ QNAN            "qnan"[ \t]*\(
                   if (PARM->isString != 1)
                     BEGIN(umacro);
                   else
-                    corfile_puts(csound, yytext, csound->expanded_orc);
+                    corfile_puts(csound, yytext, PARM->expanded);
                 }
 <umacro>[ \t]*    /* eat the whitespace */
 <umacro>{MACRO}  {
@@ -651,12 +651,12 @@ QNAN            "qnan"[ \t]*\(
                     PARM->isIfndef = (yytext[3] == 'n');  /* #ifdef or #ifndef */
                     csound_preset_lineno(1+csound_preget_lineno(yyscanner),
                                          yyscanner);
-                    corfile_putc(csound, '\n', csound->expanded_orc);
-                    csound_pre_line(csound, csound->expanded_orc, yyscanner);
+                    corfile_putc(csound, '\n', PARM->expanded);
+                    csound_pre_line(csound, PARM->expanded, yyscanner);
                     BEGIN(ifdef);
                   }
                   else {
-                    corfile_puts(csound, yytext, csound->expanded_orc);
+                    corfile_puts(csound, yytext, PARM->expanded);
                   }
                 }
 <ifdef>[ \t]*     /* eat the whitespace */
@@ -677,12 +677,12 @@ QNAN            "qnan"[ \t]*\(
                     PARM->ifdefStack->isElse = 1;
                     csound_preset_lineno(1+csound_preget_lineno(yyscanner),
                                          yyscanner);
-                    corfile_putc(csound, '\n', csound->expanded_orc);
-                    csound_pre_line(csound, csound->expanded_orc, yyscanner);
+                    corfile_putc(csound, '\n', PARM->expanded);
+                    csound_pre_line(csound, PARM->expanded, yyscanner);
                     do_ifdef_skip_code(csound, yyscanner);
                   }
                   else {
-                    corfile_puts(csound, yytext, csound->expanded_orc);
+                    corfile_puts(csound, yytext, PARM->expanded);
                   }
                 }
 {END}           {
@@ -697,82 +697,82 @@ QNAN            "qnan"[ \t]*\(
                     csoundFree(csound, pp);
                   }
                   else {
-                    corfile_puts(csound, yytext, csound->expanded_orc);
+                    corfile_puts(csound, yytext, PARM->expanded);
                   }
 }
-{IDENT}         { corfile_puts(csound, yytext,csound->expanded_orc); }
-{INT}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{FRAC}          { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{ROUND}         { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{FLOOR}         { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{CEIL}          { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{RND}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{BIRND}         { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{ABS}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{EXP}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{LOG}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{SQRT}          { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{SIN}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{COS}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{TAN}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{SININV}        { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{COSINV}        { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{TANINV}        { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{LOG10}         { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{LOG2}          { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{SINH}          { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{COSH}          { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{TANH}          { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{AMPDB}         { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{AMPDBFS}       { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{DBAMP}         { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{DBFSAMP}       { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{FTCPS}         { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{FTLEN}         { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{FTSR}          { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{FTLPTIM}       { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{FTCHNLS}       { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{I}             { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{K}             { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{CPSOCT}        { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{OCTPCH}        { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{CPSPCH}        { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{PCHOCT}        { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{OCTCPS}        { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{NSAMP}         { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{POWOFTWO}      { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{LOGBTWO}       { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{A}             { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{TB0}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{TB1}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{TB2}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{TB3}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{TB4}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{TB5}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{TB6}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{TB7}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{TB8}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{TB9}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{TB10}          { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{TB11}          { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{TB12}          { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{TB13}          { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{TB14}          { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{TB15}          { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{URD}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{NOT}           { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{CENT}          { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{OCTAVE}        { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{SEMITONE}      { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{CPSMIDIN}      { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{OCTMIDIN}      { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{PCHMIDIN}      { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{DB}            { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{P}             { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{QINF}          { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
-{QNAN}          { do_function(csound, yytext, csound->expanded_orc, PARM->isString); }
+{IDENT}         { corfile_puts(csound, yytext,PARM->expanded); }
+{INT}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{FRAC}          { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{ROUND}         { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{FLOOR}         { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{CEIL}          { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{RND}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{BIRND}         { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{ABS}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{EXP}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{LOG}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{SQRT}          { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{SIN}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{COS}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{TAN}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{SININV}        { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{COSINV}        { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{TANINV}        { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{LOG10}         { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{LOG2}          { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{SINH}          { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{COSH}          { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{TANH}          { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{AMPDB}         { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{AMPDBFS}       { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{DBAMP}         { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{DBFSAMP}       { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{FTCPS}         { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{FTLEN}         { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{FTSR}          { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{FTLPTIM}       { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{FTCHNLS}       { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{I}             { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{K}             { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{CPSOCT}        { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{OCTPCH}        { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{CPSPCH}        { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{PCHOCT}        { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{OCTCPS}        { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{NSAMP}         { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{POWOFTWO}      { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{LOGBTWO}       { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{A}             { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{TB0}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{TB1}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{TB2}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{TB3}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{TB4}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{TB5}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{TB6}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{TB7}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{TB8}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{TB9}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{TB10}          { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{TB11}          { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{TB12}          { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{TB13}          { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{TB14}          { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{TB15}          { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{URD}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{NOT}           { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{CENT}          { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{OCTAVE}        { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{SEMITONE}      { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{CPSMIDIN}      { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{OCTMIDIN}      { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{PCHMIDIN}      { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{DB}            { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{P}             { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{QINF}          { do_function(csound, yytext, PARM->expanded, PARM->isString); }
+{QNAN}          { do_function(csound, yytext, PARM->expanded, PARM->isString); }
 
-.               { corfile_putc(csound, yytext[0], csound->expanded_orc); }
+.               { corfile_putc(csound, yytext[0], PARM->expanded); }
 
 %%
 static void pre_fatal(yyscan_t yyscanner, const char *msg)
@@ -916,7 +916,7 @@ void do_include(CSOUND *csound, int term, yyscan_t yyscanner)
 #if defined(__wasi__)
       csound->Message(csound,
                       Str("Cannot open #include'd file %s\n"), buffer);
-      csound->synterrcnt++;
+      ++*orc_error_count();
       if (PARM->depth > 0) {
         PARM->depth--;
       }
@@ -932,7 +932,7 @@ void do_include(CSOUND *csound, int term, yyscan_t yyscanner)
       PARM->lstack[PARM->depth] = n;
       snprintf(bb, 80, "#source %"PRIu64"\n", PARM->locn = make_location(PARM)) ;
       PARM->llocn = PARM->locn;
-      corfile_puts(csound, bb, csound->expanded_orc);
+      corfile_puts(csound, bb, PARM->expanded);
     }
     if (UNLIKELY(PARM->macro_stack_ptr +1 >= PARM->macro_stack_size )) {
       PARM->alt_stack =
@@ -969,7 +969,7 @@ void do_include(CSOUND *csound, int term, yyscan_t yyscanner)
 void  do_new_include(CSOUND *csound, yyscan_t yyscanner)
 {
     char buffer[INCLUDE_NAME_SIZE];
-    CORFIL *cf = csound->expanded_orc;
+    CORFIL *cf = PARM->expanded;
     int p = cf->p-2;
 
     //printf("*** in do_new_include\n");
@@ -1008,7 +1008,7 @@ void  do_new_include(CSOUND *csound, yyscan_t yyscanner)
 #if defined(__wasi__)
       csound->Message(csound,
                       Str("Cannot open #include'd file %s\n"), buffer);
-      csound->synterrcnt++;
+      ++*orc_error_count();
       if (PARM->depth > 0) {
         PARM->depth--;
       }
@@ -1024,7 +1024,7 @@ void  do_new_include(CSOUND *csound, yyscan_t yyscanner)
       PARM->lstack[PARM->depth] = n;
       snprintf(bb, 128, "#source %"PRIu64"\n", PARM->locn = make_location(PARM));
       PARM->llocn = PARM->locn;
-      corfile_puts(csound, bb, csound->expanded_orc);
+      corfile_puts(csound, bb, PARM->expanded);
     }
     if (UNLIKELY(PARM->macro_stack_ptr +1 >= PARM->macro_stack_size )) {
       PARM->alt_stack =
@@ -1244,13 +1244,13 @@ static void do_macro_arg(CSOUND *csound, char *name0, yyscan_t yyscanner)
         }
       }
       if (UNLIKELY(c == '\n')) {
-        corfile_putc(csound, '\n', csound->expanded_orc);
-        csound_pre_line(csound, csound->expanded_orc, yyscanner);
+        corfile_putc(csound, '\n', PARM->expanded);
+        csound_pre_line(csound, PARM->expanded, yyscanner);
       }
     }
     mm->body[i] = '\0';
-    mm->next = csound->orc_macros;
-    csound->orc_macros = mm;
+    mm->next = PARM->macros;
+    PARM->macros = mm;
     PARM->pending_macro = NULL;
 }
 
@@ -1332,15 +1332,34 @@ static void do_macro(CSOUND *csound, char *name0, yyscan_t yyscanner)
         }
       }
       if (UNLIKELY(c == '\n')) {
-        corfile_putc(csound, '\n', csound->expanded_orc);
-        csound_pre_line(csound, csound->expanded_orc, yyscanner);
+        corfile_putc(csound, '\n', PARM->expanded);
+        csound_pre_line(csound, PARM->expanded, yyscanner);
       }
     }
     mm->body[i] = '\0';
     csound->DebugMsg(csound,"Body #%s#\n", mm->body);
-    mm->next = csound->orc_macros;
-    csound->orc_macros = mm;
+    mm->next = PARM->macros;
+    PARM->macros = mm;
     PARM->pending_macro = NULL;
+}
+
+/* A definition from an earlier parse is only gone for others once this parse
+   is over: take note of it. */
+static int32_t undef_macro(CSOUND *csound, const char *name, yyscan_t yyscanner)
+{
+    PRE_PARM *parm = PARM;
+    MACRO *mm = parm->macros;
+    int32_t inherited = 0;
+    for (; mm != NULL; mm = mm->next) {
+      if (mm == parm->inherited) inherited = 1;
+      if (strcmp(name, mm->name) == 0) break;
+    }
+    if (mm == NULL) return 0;
+    if (inherited)
+      parm->undefined = cs_cons(csound, csoundStrdup(csound, (char *)name),
+                                parm->undefined);
+    if (mm == parm->inherited) parm->inherited = mm->next;
+    return csound_pre_undef_macro_quiet(csound, &parm->macros, name);
 }
 
 static void do_umacro(CSOUND *csound, char *name0, yyscan_t yyscanner)
@@ -1349,7 +1368,7 @@ static void do_umacro(CSOUND *csound, char *name0, yyscan_t yyscanner)
     if (UNLIKELY(csound->oparms->msglevel))
       csound->Message(csound,Str("macro %s undefined\n"), name0);
     csound->DebugMsg(csound, "macro %s undefined\n", name0);
-    if (!csound_pre_undef_macro_quiet(csound, &csound->orc_macros, name0)) {
+    if (!undef_macro(csound, name0, yyscanner)) {
       csound->Message(csound, Str("Undefining undefined macro"));
       csound->LongJmp(csound, 1);
     }
@@ -1362,7 +1381,7 @@ static void do_ifdef(CSOUND *csound, char *name0, yyscan_t yyscanner)
 {
     int c;
     IFDEFSTACK *pp = csound_pre_push_ifdef(csound, &PARM->ifdefStack,
-                                           csound->orc_macros, name0,
+                                           PARM->macros, name0,
                                            PARM->isIfndef);
     if (pp->isSkip)
       do_ifdef_skip_code(csound, yyscanner);
@@ -1394,8 +1413,8 @@ static void do_ifdef_skip_code(CSOUND *csound, yyscan_t yyscanner)
       }
       csound_preset_lineno(1+csound_preget_lineno(yyscanner),
                            yyscanner);
-      corfile_putc(csound, '\n', csound->expanded_orc);
-      csound_pre_line(csound, csound->expanded_orc, yyscanner);
+      corfile_putc(csound, '\n', PARM->expanded);
+      csound_pre_line(csound, PARM->expanded, yyscanner);
       while (isblank(c = input(yyscanner)));  /* eat the whitespace */
       if (c == '#') {
         for (i=0; islower(c = input(yyscanner)) && i < 7; i++)
@@ -1471,11 +1490,6 @@ void cs_init_math_constants_macros(CSOUND *csound)
     }
 }
 
-void cs_init_omacros(CSOUND *csound, NAMES *nn)
-{
-    csound_pre_init_cli_macros(csound, &csound->orc_macros, nn, "--omacro");
-}
-
 /* int csound_prewrap(void *yyscanner)  */
 /* {  */
 /*     return 1; */
@@ -1525,10 +1539,11 @@ void csound_pre_delete_buffers(void *yyscanner)
 }
 
 /* Argument macros are local to one expansion even though lookup uses the
-   shared macro list. Unlink only that group, keeping definitions made by it. */
-void csound_pre_free_macro_args(CSOUND *csound, MACRO *first, int32_t count)
+   parse's macro list. Unlink only that group, keeping definitions made by it. */
+void csound_pre_free_macro_args(CSOUND *csound, MACRO **head, MACRO *first,
+                                int32_t count)
 {
-    MACRO **link = &csound->orc_macros;
+    MACRO **link = head;
     if (first == NULL || count == 0)
       return;
     while (*link != NULL && *link != first)

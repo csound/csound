@@ -36,6 +36,7 @@
 #include "arrays_internal.h"
 #include "csound_orc_expressions.h"
 #include "csound_orc_semantics.h"
+#include "engine_clock.h"
 #include "csound_orc_compile.h"
 #include "entry.h"
 #include "opcode.h"
@@ -181,7 +182,7 @@ char *check_annotated_type(CSOUND* csound, OENTRIES* entries,
   int32_t i;
   for (i = 0; i < entries->count; i++) {
     OENTRY* temp = entries->entries[i];
-    if (check_out_args(csound, outArgTypes, temp->outypes))
+    if (check_out_args(csound, outArgTypes, LOAD_LINK(temp->outypes)))
       return outArgTypes;
   }
   return NULL;
@@ -235,7 +236,7 @@ CS_VARIABLE* find_var_from_pools(CSOUND* csound, const char* varName,
                                      varBaseName);
   // plus uncommitted named instruments retained by earlier parsed ASTs
   if(var == NULL)
-    var = find_provisional_instr_var(csound, varBaseName);
+    var = find_provisional_instr_var(csound, typeTable, varBaseName);
 
   return var;
 }
@@ -807,7 +808,7 @@ static char* get_arg_type2_impl(CSOUND* csound, TREE* tree, TYPE_TABLE* typeTabl
       if (!strcmp(opname, "i")) {
         check_i_argument(csound, tree, typeTable);
       }
-      OENTRIES* entries = find_opcode2(csound, opname);
+      OENTRIES* entries = find_called_opcodes(csound, opname, typeTable);
       char * out;
 
       if (tree->value->optype != NULL) /* if there is type annotation */
@@ -1028,50 +1029,12 @@ static char* get_arg_type2_impl(CSOUND* csound, TREE* tree, TYPE_TABLE* typeTabl
   case NUMBER_TOKEN:
   case INTEGER_TOKEN:
     return csoundStrdup(csound, "c");     /* const */
-  case FALSE_TOKEN: {  // trap false expr here
-    CS_VARIABLE *var = find_var_from_pools(csound, "false",
-                                           "false", typeTable);
-    if(var == NULL) {
-    var = add_global_variable(csound, &csound->engineState,
-                        &CS_VAR_TYPE_b, "false", NULL);
-    int32_t *p = (int32_t *) &(var->memBlock->value);
-    *p = 0;
-    }
-  }
-  return csoundStrdup(csound, "b");  /* boolean */
-  case TRUE_TOKEN: { // trap true expr here
-     CS_VARIABLE *var = find_var_from_pools(csound, "true",
-                                           "true", typeTable);
-    if(var == NULL) {
-     var = add_global_variable(csound, &csound->engineState,
-                        &CS_VAR_TYPE_b, "true", NULL);
-    int32_t *p = (int32_t *) &(var->memBlock->value);
-    *p = 1;
-    }
-  }
-  return csoundStrdup(csound, "b");     /* boolean */
-  case FALSEK_TOKEN: {  // trap false expr here
-    CS_VARIABLE *var = find_var_from_pools(csound, "falsek",
-                                           "falsek", typeTable);
-    if(var == NULL) {
-    var = add_global_variable(csound, &csound->engineState,
-                        &CS_VAR_TYPE_B, "falsek", NULL);
-    int32_t *p = (int32_t *) &(var->memBlock->value);
-    *p = 0;
-    }
-  }
-  return csoundStrdup(csound, "B");  /* Boolean */
-  case TRUEK_TOKEN: { // trap true expr here
-     CS_VARIABLE *var = find_var_from_pools(csound, "truek",
-                                           "truek", typeTable);
-    if(var == NULL) {
-     var = add_global_variable(csound, &csound->engineState,
-                        &CS_VAR_TYPE_B, "truek", NULL);
-    int32_t *p = (int32_t *) &(var->memBlock->value);
-    *p = 1;
-    }
-  }
-  return csoundStrdup(csound, "B");     /* Boolean */
+  case FALSE_TOKEN:
+  case TRUE_TOKEN:
+    return csoundStrdup(csound, "b");
+  case FALSEK_TOKEN:
+  case TRUEK_TOKEN:
+    return csoundStrdup(csound, "B");
   case STRING_TOKEN:
     return csoundStrdup(csound, "S");   /* quoted String */
   case LABEL_TOKEN:
@@ -1115,7 +1078,8 @@ static char* get_arg_type2_impl(CSOUND* csound, TREE* tree, TYPE_TABLE* typeTabl
         // found it, return type.
         return csoundStrdup(csound, var->varType->varTypeName);
     }
-    if ((var = find_provisional_instr_var(csound, tree->value->lexeme)) != NULL) {
+    if ((var = find_provisional_instr_var(csound, typeTable,
+                                          tree->value->lexeme)) != NULL) {
       return csoundStrdup(csound, var->varType->varTypeName);
     }
 
@@ -1239,9 +1203,10 @@ OENTRY* find_opcode(CSOUND *csound, char *opname)
 
   shortName = get_opcode_short_name(csound, opname);
 
+  int32_t state = live_tables_lock(csound);
   head = cs_hash_table_get(csound, csound->opcodes, shortName);
-
   retVal = (head != NULL) ? head->value : NULL;
+  live_tables_unlock(csound, state);
   if (shortName != opname) csound->Free(csound, shortName);
 
   return retVal;
@@ -1257,12 +1222,15 @@ static OENTRIES* get_entries(CSOUND* csound, int32_t count)
   return x;
 }
 
-OENTRIES *find_opcode_entries_locked(CSOUND *csound, char *shortName)
+OENTRIES *find_opcode_entries(CSOUND *csound, char *shortName)
 {
+  /* a merge, or another parse's UDO, may be adding to the same list */
+  int32_t state = live_tables_lock(csound);
   CONS_CELL *head = cs_hash_table_get(csound, csound->opcodes, shortName);
   OENTRIES *entries = get_entries(csound, cs_cons_length(head));
   for (int32_t i = 0; head != NULL; i++, head = head->next)
     entries->entries[i] = head->value;
+  live_tables_unlock(csound, state);
   return entries;
 }
 
@@ -1273,10 +1241,6 @@ OENTRIES* find_opcode2(CSOUND* csound, char* opname)
 {
   char *shortName;
   OENTRIES* retVal;
-#ifdef CSOUND_WASI_REALTIME
-  CSOUND_WASI_COMPILE_JUMP *compile = csoundWasiCompileJumpContext(csound);
-  int32_t canRecover = compile != NULL ? compile->enabled : 0;
-#endif
 
   if (UNLIKELY(opname == NULL)) {
     return NULL;
@@ -1284,23 +1248,7 @@ OENTRIES* find_opcode2(CSOUND* csound, char* opname)
 
   shortName = get_opcode_short_name(csound, opname);
 
-  /* Lock to protect hash table read during concurrent compilations */
-#ifdef CSOUND_WASI_REALTIME
-  /* Allocation failure must not unwind past a held recursive mutex. */
-  if (compile != NULL)
-    compile->enabled = 0;
-#endif
-  if (csound->init_pass_threadlock)
-    csoundLockMutex(csound->init_pass_threadlock);
-
-  retVal = find_opcode_entries_locked(csound, shortName);
-
-  if (csound->init_pass_threadlock)
-    csoundUnlockMutex(csound->init_pass_threadlock);
-#ifdef CSOUND_WASI_REALTIME
-  if (compile != NULL)
-    compile->enabled = canRecover;
-#endif
+  retVal = find_opcode_entries(csound, shortName);
 
   if (shortName != opname) {
     csound->Free(csound, shortName);
@@ -1308,6 +1256,24 @@ OENTRIES* find_opcode2(CSOUND* csound, char* opname)
 
   return retVal;
 
+}
+
+/* The entries for a call in an orchestra, newest first, but with the UDOs of its
+   own parse before all others: another parse may have defined the same one
+   since, with another rate, and that one is not what this orchestra calls. */
+OENTRIES *find_called_opcodes(CSOUND *csound, char *opname,
+                              const TYPE_TABLE *typeTable)
+{
+  OENTRIES *entries = find_opcode2(csound, opname);
+  int32_t own = 0;
+  for (int32_t i = 0; entries != NULL && i < entries->count; i++) {
+    OENTRY *entry = entries->entries[i];
+    if (!is_udo_of_parse(typeTable, entry)) continue;
+    for (int32_t j = i; j > own; j--)
+      entries->entries[j] = entries->entries[j - 1];
+    entries->entries[own++] = entry;
+  }
+  return entries;
 }
 
 inline static int32_t is_in_optional_arg(const char* arg) {
@@ -1717,6 +1683,8 @@ int32_t check_out_args(CSOUND* csound, const char* outArgsFound, const char* opO
 }
 
 
+/* Completing a declaration on another thread can publish a new signature for
+   its entry (complete_udo_declaration). */
 OENTRY* resolve_opcode_exact(CSOUND* csound, OENTRIES* entries,
                              const char* outArgTypes,
                              const char* inArgTypes) {
@@ -1732,8 +1700,10 @@ OENTRY* resolve_opcode_exact(CSOUND* csound, OENTRIES* entries,
       args_required(outTest) < 0) return NULL;
   for (i = 0; i < entries->count; i++) {
     OENTRY* temp = entries->entries[i];
-    if (temp->intypes != NULL && !strcmp(inTest, temp->intypes) &&
-        temp->outypes != NULL && !strcmp(outTest, temp->outypes)) {
+    const char *in = LOAD_LINK(temp->intypes);
+    const char *out = LOAD_LINK(temp->outypes);
+    if (in != NULL && !strcmp(inTest, in) &&
+        out != NULL && !strcmp(outTest, out)) {
       return temp;
     }
   }
@@ -1752,18 +1722,20 @@ static OENTRY *resolve_array_opcode(CSOUND *csound, OENTRIES *entries,
   /* Match the whole signature before allocating tokens for conversions. */
   for (int32_t i = 0; i < entries->count; i++) {
     OENTRY *entry = entries->entries[i];
-    if (same_overload_args(inputs, entry->intypes) &&
-        (outputs ? same_overload_args(outputs, entry->outypes)
-                 : args_required(entry->outypes) == 1))
+    const char *out = LOAD_LINK(entry->outypes);
+    if (same_overload_args(inputs, LOAD_LINK(entry->intypes)) &&
+        (outputs ? same_overload_args(outputs, out) : args_required(out) == 1))
       return entry;
   }
   for (int32_t i = 0; i < entries->count; i++) {
     OENTRY *entry = entries->entries[i];
     int32_t conversions = 0;
-    if (match_in_args(csound, inputs, entry->intypes, &conversions) <= 0 ||
+    const char *in = LOAD_LINK(entry->intypes);
+    const char *out = LOAD_LINK(entry->outypes);
+    if (match_in_args(csound, inputs, in, &conversions) <= 0 ||
         conversions >= bestConversions) continue;
-    if (outputs ? !check_out_args(csound, outputs, entry->outypes)
-                : args_required(entry->outypes) != 1) continue;
+    if (outputs ? !check_out_args(csound, outputs, out)
+                : args_required(out) != 1) continue;
     if (conversions == 0) return entry;
     bestConversions = conversions;
     best = entry;
@@ -1802,8 +1774,8 @@ OENTRY* resolve_opcode(CSOUND* csound, OENTRIES* entries,
 
   for (i = 0; i < entries->count; i++) {
     OENTRY* temp = entries->entries[i];
-    if (check_in_args(csound, inArgTypes, temp->intypes) > 0 &&
-        check_out_args(csound, outArgTypes, temp->outypes)) {
+    if (check_in_args(csound, inArgTypes, LOAD_LINK(temp->intypes)) > 0 &&
+        check_out_args(csound, outArgTypes, LOAD_LINK(temp->outypes))) {
       return temp;
     }
   }
@@ -1828,8 +1800,8 @@ static OENTRY *resolve_inplace_rate_opcode(CSOUND *csound,
     OENTRY *entry = entries->entries[i];
     const char *suffix = strchr(entry->opname, '.');
     if (suffix != NULL && suffix[1] == rate && suffix[2] == '.' &&
-        check_in_args(csound, inArgTypes, entry->intypes) > 0 &&
-        check_out_args(csound, outArgTypes, entry->outypes)) {
+        check_in_args(csound, inArgTypes, LOAD_LINK(entry->intypes)) > 0 &&
+        check_out_args(csound, outArgTypes, LOAD_LINK(entry->outypes))) {
       return entry;
     }
   }
@@ -1845,20 +1817,20 @@ char* resolve_opcode_get_outarg(CSOUND* csound, OENTRIES* entries,
     int32_t count = args_required(inArgTypes);
     if (count < 0 || count >= VARGMAX) return NULL;
     OENTRY *entry = resolve_array_opcode(csound, entries, NULL, inArgTypes);
-    return entry != NULL ? entry->outypes : NULL;
+    return entry != NULL ? LOAD_LINK(entry->outypes) : NULL;
   }
 
   for (i = 0; i < entries->count; i++) {
     OENTRY* temp = entries->entries[i];
-    if (temp->intypes == NULL && temp->outypes == NULL) {
+    if (LOAD_LINK(temp->intypes) == NULL && LOAD_LINK(temp->outypes) == NULL) {
       continue;
     }
-    if (check_in_args(csound, inArgTypes, temp->intypes) > 0 &&
-        args_required(temp->outypes) >= 0) {
+    if (check_in_args(csound, inArgTypes, LOAD_LINK(temp->intypes)) > 0 &&
+        args_required(LOAD_LINK(temp->outypes)) >= 0) {
       // FIXME this is only returning the first match, we need to check
       // if there are multiple matches and if so, return NULL to signify
       // ambiguity
-      return temp->outypes;
+      return LOAD_LINK(temp->outypes);
     }
   }
   return NULL;
@@ -2511,10 +2483,10 @@ static char *build_arg_type_string(CSOUND *csound, TREE *tree,
         return NULL;
       }
     } else {
-      int32_t prevErrCnt = csound->synterrcnt;
+      int32_t prevErrCnt = *orc_error_count();
       char *rawType = get_arg_type2(csound, current, typeTable);
       if (rawType == NULL) {
-        if (csound->synterrcnt == prevErrCnt) {
+        if (*orc_error_count() == prevErrCnt) {
           synterr(csound, Str("Could not parse type for argument\n"));
         }
         free_arg_type_parts(csound, parts, index);
@@ -2712,18 +2684,26 @@ static CS_VAR_POOL *get_var_pool(CSOUND *csound, TYPE_TABLE* typeTable,
     return NULL;
 }
 
-static void remove_var_binding(CSOUND *csound, CS_VAR_POOL *pool, char *name) {
-  if (pool != csound->engineState.varPool) {
-    cs_hash_table_remove_owned(csound, pool->table, name);
-    return;
+/* Frees the name of an opcode reference for a variable of the orchestra's own.
+   Another thread may have done so since it was found, or merged a variable with
+   that name, which stays: the lookup and the removal are one step. */
+static void remove_opcode_ref(CSOUND *csound, TYPE_TABLE *typeTable,
+                              char *name) {
+  TABLES_HOLD hold;
+  compile_tables_lock(csound, &hold);
+  CS_VAR_POOL *pool = get_var_pool(csound, typeTable, name);
+  if (pool != NULL && csoundFindVariableWithName(csound, pool, name)->varType ==
+                        &CS_VAR_TYPE_OPCODEREF) {
+    if (pool == csound->engineState.varPool) {
+      int32_t state = live_tables_lock(csound);
+      cs_hash_table_remove_owned(csound, pool->table, name);
+      live_tables_unlock(csound, state);
+      opcode_def_namespace_changed(csound, name);
+    }
+    else
+      cs_hash_table_remove_owned(csound, pool->table, name);
   }
-  void *mutex = opcode_registry_mutex(csound);
-  if (mutex != NULL)
-    csoundLockMutex(mutex);
-  cs_hash_table_remove_owned(csound, pool->table, name);
-  opcode_def_namespace_changed(csound, name);
-  if (mutex != NULL)
-    csoundUnlockMutex(mutex);
+  compile_tables_unlock(&hold);
 }
 
 // on new-type UDOS type-annotations can
@@ -2745,7 +2725,7 @@ static char *check_optional_type(CSOUND *csound, char *name) {
     return csoundStrdup(csound, name);
 }
 
-const CS_TYPE *resolve_type_annotation(CSOUND *csound,
+const CS_TYPE *resolve_type_annotation(CSOUND *csound, const TYPE_POOL *pool,
                                         const char *annotation,
                                         ARRAY_VAR_INIT *varInit,
                                         const void **typeArg) {
@@ -2754,7 +2734,7 @@ const CS_TYPE *resolve_type_annotation(CSOUND *csound,
 
   *typeArg = NULL;
   if (firstBracket == NULL) {
-    type = csoundGetTypeWithVarTypeName(csound->typePool, annotation);
+    type = csoundGetTypeWithVarTypeName(pool, annotation);
     if (type == NULL)
       csound->ErrorMsg(csound, Str("Unknown type annotation: %s\n"), annotation);
     return type;
@@ -2773,7 +2753,7 @@ const CS_TYPE *resolve_type_annotation(CSOUND *csound,
   baseType[baseLen] = '\0';
 
   const CS_TYPE *elementType =
-    csoundGetTypeWithVarTypeName(csound->typePool, baseType);
+    csoundGetTypeWithVarTypeName(pool, baseType);
   csound->Free(csound, baseType);
   if (elementType == NULL || dimensions == 0 || *p != '\0') {
     csound->ErrorMsg(csound, Str("Invalid array type annotation: %s\n"),
@@ -2784,7 +2764,7 @@ const CS_TYPE *resolve_type_annotation(CSOUND *csound,
   varInit->dimensions = dimensions;
   varInit->type = elementType;
   *typeArg = varInit;
-  return csoundGetTypeWithVarTypeName(csound->typePool, "[");
+  return csoundGetTypeWithVarTypeName(pool, "[");
 }
 
 /* This function creates a new variable for a rhs argument
@@ -2826,12 +2806,11 @@ int32_t add_arg(CSOUND* csound, char* varName, char* annotation,
          || pool == typeTable->globalPool) {
         // remove var from pool
         if(var)
-          remove_var_binding(csound, get_var_pool(csound, typeTable,
-                                                  var->varName), var->varName);
+          remove_opcode_ref(csound, typeTable, var->varName);
       }
       // check to see if annotation is optional type
       char *nm = check_optional_type(csound, annotation);
-      type = resolve_type_annotation(csound, nm, &varInit, &typeArg);
+      type = resolve_type_annotation(csound, csound->typePool, nm, &varInit, &typeArg);
       csound->Free(csound, nm);
       if (type == NULL) {
         csound->Free(csound, lvarName);
@@ -2896,9 +2875,9 @@ int32_t add_arg(CSOUND* csound, char* varName, char* annotation,
       CS_VAR_POOL *var_pool = get_var_pool(csound, typeTable, lvarName);
       // check for optional type
       t = check_optional_type(csound, annotation);
-      type = resolve_type_annotation(csound, t, &varInit, &typeArg);
+      type = resolve_type_annotation(csound, csound->typePool, t, &varInit, &typeArg);
+      csound->Free(csound, t);
       if (type == NULL) {
-        csound->Free(csound, t);
         csound->Free(csound, lvarName);
         return 0;
       }
@@ -2934,7 +2913,6 @@ int32_t add_arg(CSOUND* csound, char* varName, char* annotation,
             }
             csound->Free(csound, previousType);
             csound->Free(csound, newType);
-            csound->Free(csound, t);
             csound->Free(csound, lvarName);
             return 0;
           }
@@ -2970,7 +2948,6 @@ int32_t add_arg(CSOUND* csound, char* varName, char* annotation,
       var = csoundCreateVariable(csound, csound->typePool,
 				   type, lvarName, typeArg);
       csoundAddVariable(csound, pool, var);
-      csound->Free(csound, t);
     } else {
       // apply shadowing rule for implicit vars
       // for backwards compatibility
@@ -2979,7 +2956,7 @@ int32_t add_arg(CSOUND* csound, char* varName, char* annotation,
 	var = csoundFindVariableWithName(csound, csound->engineState.varPool,
 	                                  varName);
       if(var == NULL)
-        var = find_provisional_instr_var(csound, varName);
+        var = find_provisional_instr_var(csound, typeTable, varName);
       // we are only concerned with opcoderef and instr vars
       // added by the compiler as global read-only, internally
       if(var && (var->varType == &CS_VAR_TYPE_OPCODEREF ||
@@ -2998,6 +2975,11 @@ int32_t add_arg(CSOUND* csound, char* varName, char* annotation,
     }
   }
  end:
+  /* An explicit declaration also fixes the rank of an array introduced
+     earlier in this parse with an implicit type. */
+  if (annotation != NULL && pool == typeTable->globalPool &&
+      var != NULL && var->varType == &CS_VAR_TYPE_ARRAY)
+    typeTable->typedArrays = cs_cons(csound, var, typeTable->typedArrays);
   csound->Free(csound, lvarName);
   return 1;
 }
@@ -3040,8 +3022,7 @@ void add_array_arg(CSOUND* csound, char* varName, char* annotation,
          || pool == typeTable->globalPool) {
         // remove var from pool
         if(var)
-          remove_var_binding(csound, get_var_pool(csound, typeTable,
-                                                  var->varName), var->varName);
+          remove_opcode_ref(csound, typeTable, var->varName);
       }
       varType = csoundGetTypeWithVarTypeName(csound->typePool, annotation);
     } else {
@@ -3053,8 +3034,7 @@ void add_array_arg(CSOUND* csound, char* varName, char* annotation,
            pool = typeTable->globalPool;
        // remove var from pool
        if(var)
-         remove_var_binding(csound, get_var_pool(csound, typeTable,
-                                                 var->varName), var->varName);
+         remove_opcode_ref(csound, typeTable, var->varName);
       }
       if (*t == 'g') t++;
 
@@ -3245,12 +3225,7 @@ static int32_t can_use_legacy_output_call(CSOUND *csound, const TREE *outputs,
                                           const TREE *opcode)
 {
   /* The grammar marks only bare identifiers followed by a separator. */
-  if (csound->init_pass_threadlock)
-    csoundLockMutex(csound->init_pass_threadlock);
-  int32_t known = find_opcode(csound, opcode->value->lexeme) != NULL;
-  if (csound->init_pass_threadlock)
-    csoundUnlockMutex(csound->init_pass_threadlock);
-  if (!known)
+  if (find_opcode(csound, opcode->value->lexeme) == NULL)
     return 0;
 
   /* Multiple outputs cannot represent a Csound 7 no-output call. */
@@ -3264,7 +3239,7 @@ static int32_t can_use_legacy_output_call(CSOUND *csound, const TREE *outputs,
     return 1;
   int32_t can_call_without_outputs = 0;
   for (int32_t i = 0; i < entries->count; i++) {
-    if (check_out_args(csound, NULL, entries->entries[i]->outypes)) {
+    if (check_out_args(csound, NULL, LOAD_LINK(entries->entries[i]->outypes))) {
       can_call_without_outputs = 1;
       break;
     }
@@ -3529,7 +3504,7 @@ int32_t verify_opcode(CSOUND* csound, TREE* root, TYPE_TABLE* typeTable) {
   if (!strcmp(opcodeName, "i"))
     check_i_argument(csound, root, typeTable);
 
-  OENTRIES* entries = find_opcode2(csound, opcodeName);
+  OENTRIES* entries = find_called_opcodes(csound, opcodeName, typeTable);
   if (UNLIKELY(entries == NULL || entries->count == 0)) {
     synterr(csound, Str("unable to find opcode with name: %s, line %d,"
                          " columns %d-%d\n"),
@@ -3601,7 +3576,7 @@ int32_t verify_opcode(CSOUND* csound, TREE* root, TYPE_TABLE* typeTable) {
      statement verified again, once its expressions are expanded or an
      argument is converted, warned the first time. */
   if (oentry && oentry != root->markup &&
-      (oentry->deprecated || (oentry->flags & _QQ))) {
+      (oentry->deprecated || (ATOMIC_GET(oentry->flags) & _QQ))) {
     char message[512];
     csoundOpcodeDeprecationMessage(oentry->opname, oentry->deprecated == 2,
                                   message, sizeof(message));
@@ -3645,8 +3620,8 @@ int32_t verify_opcode(CSOUND* csound, TREE* root, TYPE_TABLE* typeTable) {
     for (i = 0; i < entries->count; i++) {
       OENTRY *entry = entries->entries[i];
       name = strip_extension(csound, entry->opname);
-      displayLeft = csoundFormatTypeList(csound, entry->outypes);
-      displayRight = csoundFormatTypeList(csound, entry->intypes);
+      displayLeft = csoundFormatTypeList(csound, LOAD_LINK(entry->outypes));
+      displayRight = csoundFormatTypeList(csound, LOAD_LINK(entry->intypes));
       csoundMessageS(csound, CSOUNDMSG_ERROR, "  %s %s %s\n",
                      displayLeft, name, displayRight);
       csound->Free(csound, displayLeft);
@@ -3746,13 +3721,14 @@ static TREE* convert_boolean_args(CSOUND* csound, TREE* statement,
 
   if (entry == NULL || entry->init == printv) return statement;
   xout = !strcmp(entry->opname, "xout");
-  numeric = entry->init == eq || entry->perf == eq;
+  numeric = entry->init == eq || entry_perf(entry) == eq;
   if (!strcmp(entry->opname, "=.generic") && statement->left != NULL) {
     char* out = get_arg_type2(csound, statement->left, typeTable);
     audio = out != NULL && !strcmp(out, "a");
     if (out != NULL) csound->Free(csound, out);
   }
-  types = xout ? typeTable->udoOutTypes : audio ? "a" : entry->intypes;
+  types = xout ? typeTable->udoOutTypes : audio ? "a" :
+    LOAD_LINK(entry->intypes);
   if (types == NULL || (!xout && !numeric && !audio &&
                         strpbrk(types, "mMNnzZB") == NULL)) return statement;
   if ((required = split_args(csound, types)) == NULL) return statement;
@@ -3765,7 +3741,8 @@ static TREE* convert_boolean_args(CSOUND* csound, TREE* statement,
     int32_t perf;
     if (type == NULL) break;
     if (is_in_var_arg(type)) varArg = type;
-    perf = xout || entry->perf != NULL;
+    perf = xout || entry_perf(entry) != NULL ||
+      is_udo_of_parse(typeTable, entry);
     if ((found = get_arg_type2(csound, *slot, typeTable)) == NULL) continue;
     opname = boolean_conversion(found, type, numeric, perf, &target);
     csound->Free(csound, found);
@@ -4294,12 +4271,14 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
         top->right->markup = csoundParserStrdup(csound, inArgString);
       }
       if (add_udo_definition(csound, newStyle, udo_name, top->left->markup,
-                             top->right->markup, 0, &pending) != 0) {
+                             top->right->markup, 0, typeTable,
+                             &pending) != 0) {
         anchor = NULL;
         goto cleanup;
       }
       current->markup = typeTable->localPool;
       typeTable->udoHasXout = 0;
+      typeTable->pendingUdo = pending;
 
       if (current->right != NULL) {
 
@@ -4340,13 +4319,15 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
       }
 
       /* Keep the declaration intact until the body and xin/xout pass. */
-      if (pending && (csound->synterrcnt ||
+      if (pending && (*orc_error_count() ||
                       complete_udo_declaration(csound, pending, newStyle,
                                                top->left->markup,
-                                               top->right->markup, 0) != 0)) {
+                                               top->right->markup,
+                                               typeTable) != 0)) {
         anchor = NULL;
         goto cleanup;
       }
+      typeTable->pendingUdo = NULL;
       typeTable->localPool = typeTable->instr0LocalPool;
       break;
     }
@@ -4362,7 +4343,8 @@ TREE* verify_tree(CSOUND * csound, TREE *root, TYPE_TABLE* typeTable)
         goto cleanup;
       }
       if (add_udo_definition(csound, false, current->value->lexeme,
-                             outArgStringDecl, inArgStringDecl, UNDEFINED, NULL) != 0) {
+                             outArgStringDecl, inArgStringDecl, UNDEFINED,
+                             typeTable, NULL) != 0) {
         anchor = NULL;
         goto cleanup;
       }
@@ -5077,6 +5059,9 @@ void csoundDeleteTree(CSOUND *csound, TREE *tree)
       release_provisional_instrs(csound, &types->retainedInstrs);
       csoundFreeParserVarPool(csound, types->globalPool);
       csoundFreeParserVarPool(csound, types->instr0LocalPool);
+      if (types->foundInstrs != NULL)
+        csoundFreeParserVarPool(csound, types->foundInstrs);
+      cs_cons_free(csound, types->typedArrays);
       cs_cons_free_complete(csound, types->labelList);
       csound->Free(csound, types);
     }
@@ -5288,15 +5273,16 @@ void handle_optional_args(CSOUND *csound, TREE *l)
                      " csound_orc-semantics(%d)\n"),
                      __LINE__);
     }
-    if (ep->intypes != NULL) {
-      nreqd = args_required(ep->intypes);
-      inArgParts = split_args(csound, ep->intypes);
+    const char *types = LOAD_LINK(ep->intypes);
+    if (types != NULL) {
+      nreqd = args_required(types);
+      inArgParts = split_args(csound, types);
     }
 
     if (UNLIKELY(csoundGetDebug(csound) & DEBUG_SEMANTICS)) {
       csound->Message(csound, "Handling Optional Args for opcode %s, %d, %d",
                       ep->opname, incnt, nreqd);
-      csound->Message(csound, "ep->intypes = >%s<\n", ep->intypes);
+      csound->Message(csound, "ep->intypes = >%s<\n", types);
     }
     if (incnt < nreqd) {         /*  or set defaults: */
       do {
@@ -5369,24 +5355,43 @@ void handle_optional_args(CSOUND *csound, TREE *l)
 }
 
 
+/* A named instrument of a tree that is parsed but not yet compiled. The list is
+   under live_tables_lock(): each name a parse does not know is looked up. */
 typedef struct provisional_instr_entry {
   char *name;
-  CS_VARIABLE *var;
   int32_t refCount;
   struct provisional_instr_entry *next;
 } PROVISIONAL_INSTR_ENTRY;
 
-CS_VARIABLE *find_provisional_instr_var(CSOUND *csound, const char *name) {
-  PROVISIONAL_INSTR_ENTRY *entry;
-  if (csound == NULL || name == NULL) {
+static PROVISIONAL_INSTR_ENTRY *find_provisional_instr(CSOUND *csound,
+                                                       const char *name) {
+  PROVISIONAL_INSTR_ENTRY *entry = csound->provisionalInstrs;
+  while (entry != NULL && strcmp(entry->name, name) != 0)
+    entry = entry->next;
+  return entry;
+}
+
+/* The variable is this type table's own. The tree that has the instrument may
+   belong to another thread, and go while this one is in use. */
+CS_VARIABLE *find_provisional_instr_var(CSOUND *csound, TYPE_TABLE *typeTable,
+                                        const char *name) {
+  CS_VARIABLE *var;
+  if (name == NULL || typeTable == NULL)
     return NULL;
+  int32_t state = live_tables_lock(csound);
+  int32_t found = find_provisional_instr(csound, name) != NULL;
+  live_tables_unlock(csound, state);
+  if (!found)
+    return NULL;
+  if (typeTable->foundInstrs == NULL)
+    typeTable->foundInstrs = csoundParserCreateVarPool(csound);
+  var = csoundFindVariableWithName(csound, typeTable->foundInstrs, name);
+  if (var == NULL) {
+    var = csoundCreateVariable(csound, csound->typePool, &CS_VAR_TYPE_INSTR,
+                               (char *)name, NULL);
+    csoundAddVariable(csound, typeTable->foundInstrs, var);
   }
-  for (entry = csound->provisionalInstrs; entry != NULL; entry = entry->next) {
-    if (entry->name != NULL && strcmp(entry->name, name) == 0) {
-      return entry->var;
-    }
-  }
-  return NULL;
+  return var;
 }
 
 void retain_parsed_provisional_instrs(CSOUND *csound, TREE *astTree,
@@ -5402,10 +5407,9 @@ void retain_parsed_provisional_instrs(CSOUND *csound, TREE *astTree,
     }
     for (id = node->left; id != NULL; id = id->next) {
       TREE *target = (id->left != NULL) ? id->left : id;
-      const char *varname;
+      char *varname;
       CS_VARIABLE *staged;
-      PROVISIONAL_INSTR_ENTRY *entry = NULL;
-      int32_t alreadyRetained = 0;
+      PROVISIONAL_INSTR_ENTRY *entry;
       CONS_CELL *cell;
 
       if (target->type != T_IDENT || target->value == NULL ||
@@ -5418,44 +5422,23 @@ void retain_parsed_provisional_instrs(CSOUND *csound, TREE *astTree,
       if (staged == NULL || staged->varType != &CS_VAR_TYPE_INSTR) {
         continue;
       }
-      for (entry = csound->provisionalInstrs; entry != NULL; entry = entry->next) {
-        if (entry->name != NULL && strcmp(entry->name, varname) == 0) {
-          break;
-        }
-      }
-      if (entry != NULL) {
-        for (cell = typeTable->retainedInstrs; cell != NULL; cell = cell->next) {
-          if (cell->value == entry) {
-            alreadyRetained = 1;
-            break;
-          }
-        }
-        if (alreadyRetained) {
-          continue;
-        }
-      } else {
-        entry = (PROVISIONAL_INSTR_ENTRY *)csound->Calloc(csound, sizeof(*entry));
-        if (entry == NULL) {
-          continue;
-        }
-        entry->name = csoundStrdup(csound, (char *)varname);
-        entry->var = csoundCreateVariable(csound, csound->typePool,
-                                          &CS_VAR_TYPE_INSTR,
-                                          (char *)varname, NULL);
-        if (entry->name == NULL || entry->var == NULL) {
-          if (entry->var != NULL) {
-            csound->Free(csound, entry->var->varName);
-            csound->Free(csound, entry->var);
-          }
-          csound->Free(csound, entry->name);
-          csound->Free(csound, entry);
-          continue;
-        }
+      int32_t state = live_tables_lock(csound);
+      entry = find_provisional_instr(csound, varname);
+      if (entry == NULL) {
+        entry = csound->Calloc(csound, sizeof(*entry));
+        entry->name = csoundStrdup(csound, varname);
         entry->next = csound->provisionalInstrs;
         csound->provisionalInstrs = entry;
       }
-      entry->refCount++;
-      typeTable->retainedInstrs = cs_cons(csound, entry, typeTable->retainedInstrs);
+      cell = typeTable->retainedInstrs;
+      while (cell != NULL && cell->value != entry)
+        cell = cell->next;
+      if (cell == NULL) {
+        entry->refCount++;
+        typeTable->retainedInstrs =
+          cs_cons(csound, entry, typeTable->retainedInstrs);
+      }
+      live_tables_unlock(csound, state);
     }
   }
 }
@@ -5465,34 +5448,23 @@ void release_provisional_instrs(CSOUND *csound, CONS_CELL **retainedInstrs) {
   if (csound == NULL || retainedInstrs == NULL || *retainedInstrs == NULL) {
     return;
   }
+  int32_t state = live_tables_lock(csound);
   for (cell = *retainedInstrs; cell != NULL; cell = cell->next) {
-    PROVISIONAL_INSTR_ENTRY *target = (PROVISIONAL_INSTR_ENTRY *)cell->value;
-    PROVISIONAL_INSTR_ENTRY **link = &csound->provisionalInstrs;
-    while (*link != NULL) {
-      PROVISIONAL_INSTR_ENTRY *entry = *link;
-      if (entry == target) {
-        entry->refCount--;
-        if (entry->refCount <= 0) {
-          *link = entry->next;
-          if (entry->var != NULL) {
-            csound->Free(csound, entry->var->varName);
-            csound->Free(csound, entry->var);
-          }
-          csound->Free(csound, entry->name);
-          csound->Free(csound, entry);
-        }
-        break;
-      }
-      link = &entry->next;
+    PROVISIONAL_INSTR_ENTRY *entry = cell->value;
+    if (--entry->refCount == 0) {
+      PROVISIONAL_INSTR_ENTRY **link = &csound->provisionalInstrs;
+      while (*link != entry)
+        link = &(*link)->next;
+      *link = entry->next;
+      csound->Free(csound, entry->name);
+      csound->Free(csound, entry);
     }
   }
+  live_tables_unlock(csound, state);
   cs_cons_free(csound, *retainedInstrs);
   *retainedInstrs = NULL;
 }
 
-CS_VARIABLE *add_global_variable(CSOUND *csound, ENGINE_STATE *engineState,
-                                 const CS_TYPE *type, char *name,
-                                 const void *typeArg);
 void stage_instr_variables(CSOUND *csound, TREE *astTree, TYPE_TABLE *typeTable) {
   /* Stage named instrument references into the parser's globalPool so a failed
      parse or compile never leaks InstrDef entries into csound->engineState. */

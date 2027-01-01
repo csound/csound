@@ -38,10 +38,13 @@ static void check_browser_free(CSOUND *csound, void *memory)
     check_channel_allocation(csound);
     /* Observe the exact lifetime error without relying on freed heap contents
        being overwritten before the next compilation. Only the API compiler
-       thread reads the variable pool here. */
-    if (csoundWasiCompileJumpContext(csound) != NULL) {
-      CS_VARIABLE *variable = csoundFindVariableWithName(
-          csound, csound->engineState.varPool, "KeptLookup");
+       thread reads the variable pool here. It may be changing the pool, with
+       live_tables_lock() held: csoundFindVariableWithName() would wait for
+       that lock forever, so read the table itself. */
+    if (csoundWasiCompileJumpContext(csound) != NULL &&
+        csound->engineState.varPool != NULL) {
+      CS_VARIABLE *variable = cs_hash_table_get(
+          csound, csound->engineState.varPool->table, (char *) "KeptLookup");
       if (variable != NULL && variable->memBlock != NULL) {
         OPCODEREF *reference = (OPCODEREF *) &variable->memBlock->value;
         if (memory != NULL && memory == reference->entries)

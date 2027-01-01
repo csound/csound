@@ -83,6 +83,65 @@ static void add_include_udo_dir(CSOUND *csound, CORFIL *xx)
 #endif
 }
 
+/* Install the definitions preceding 'end' with the registry locked. Another
+   parse may have defined a name since our snapshot, even if it was absent
+   then. Keep just one definition so #undef cannot reveal an older one. */
+static void install_macros(CSOUND *csound, MACRO *first, MACRO *end)
+{
+    if (first == end) return;
+    MACRO **link = &first;
+    while (*link != end) {
+      csound_pre_undef_macro_quiet(csound, &csound->orc_macros, (*link)->name);
+      link = &(*link)->next;
+    }
+    *link = csound->orc_macros;
+    csound->orc_macros = first;
+}
+
+/* The macros persist from one parse to the next, and other threads may be
+   parsing: each works on a copy, and publishes what it changed. */
+static void inherit_macros(CSOUND *csound, PRE_PARM *qq)
+{
+    MACRO **link = &qq->macros;
+    TABLES_HOLD hold;
+    /* Decode the options before taking the registry mutex, for they can call
+       the host's message callback. */
+    csound_pre_init_cli_macros(csound, &qq->options, csound->omacros, "--omacro");
+    compile_tables_lock(csound, &hold);
+    cs_init_math_constants_macros(csound);
+    install_macros(csound, qq->options, NULL);
+    qq->options = NULL;
+    for (const MACRO *mm = csound->orc_macros; mm != NULL; mm = mm->next) {
+      size_t size = sizeof(MACRO) + (size_t)mm->margs * sizeof(char *);
+      MACRO *copy = csound->Calloc(csound, size);
+      copy->name = csoundStrdup(csound, mm->name);
+      copy->body = csoundStrdup(csound, mm->body);
+      copy->margs = mm->margs;
+      copy->acnt = mm->acnt;
+      for (int32_t i = 0; i < mm->acnt; i++)
+        copy->arg[i] = csoundStrdup(csound, mm->arg[i]);
+      *link = copy;
+      link = &copy->next;
+      qq->inherited = qq->macros;
+    }
+    compile_tables_unlock(&hold);
+}
+
+static void publish_macros(CSOUND *csound, PRE_PARM *qq)
+{
+    CONS_CELL *cell;
+    TABLES_HOLD hold;
+    compile_tables_lock(csound, &hold);
+    for (cell = qq->undefined; cell != NULL; cell = cell->next)
+      csound_pre_undef_macro_quiet(csound, &csound->orc_macros, cell->value);
+    install_macros(csound, qq->macros, qq->inherited);
+    compile_tables_unlock(&hold);
+    csound_pre_delete_macro_list(csound, &qq->inherited);
+    qq->macros = NULL;
+    cs_cons_free_complete(csound, qq->undefined);
+    qq->undefined = NULL;
+}
+
 static void free_preprocessor(CSOUND *csound, PRE_PARM *qq)
 {
     if (qq->yyscanner != NULL) {
@@ -104,10 +163,10 @@ static void free_preprocessor(CSOUND *csound, PRE_PARM *qq)
       csound->Free(csound, macro);
     }
     csound->Free(csound, qq->macro_name_buffer);
-    csound_pre_free_macro_args(csound, qq->pending_arguments,
+    csound_pre_free_macro_args(csound, &qq->macros, qq->pending_arguments,
                               qq->pending_argument_count);
     for (uint32_t i = qq->macro_stack_ptr; i > 0; --i)
-      csound_pre_free_macro_args(csound, qq->alt_stack[i - 1].s,
+      csound_pre_free_macro_args(csound, &qq->macros, qq->alt_stack[i - 1].s,
                                 qq->alt_stack[i - 1].n);
     /* Includes save their previous path in the macro stack. Compare the
        borrowed root by identity: an include may also allocate ".". */
@@ -119,56 +178,64 @@ static void free_preprocessor(CSOUND *csound, PRE_PARM *qq)
         free(path);
     }
     csound->Free(csound, qq->alt_stack);
-    corfile_rm(csound, &csound->orchstr);
+    corfile_rm(csound, &qq->source);
+    csound_pre_delete_macro_list(csound, &qq->options);
+    publish_macros(csound, qq);
 }
 
 static int32_t preprocess_orc(CSOUND *csound, const char *str, PRE_PARM *qq)
 {
+      TABLES_HOLD hold;
+      /* The host may have left a text here: for this parse if it brings
+         none. */
+      compile_tables_lock(csound, &hold);
+      open_compile_locked(csound);
+      qq->source = csound->orchstr;
+      csound->orchstr = NULL;
+      compile_tables_unlock(&hold);
       /* A failed live edit must not carry errors into the next request. */
-      csound->synterrcnt = 0;
+      *orc_error_count() = 0;
       qq->csound = csound;
       csound_prelex_init(&qq->yyscanner);
       csound_preset_extra(qq, qq->yyscanner);
       qq->line = csound->orcLineOffset;
-      csound->expanded_orc = corfile_create_w(csound);
+      qq->expanded = corfile_create_w(csound);
       file_to_int(csound, "**unknown**");
       if (str==NULL) {
         char bb[80];
-        if (UNLIKELY(csound->orchstr==NULL && !csound->oparms->daemon))
+        if (UNLIKELY(qq->source==NULL && !csound->oparms->daemon))
           csound->Die(csound,
                       Str("parser: failed to open input file %s\n"),
                       csound->orchname);
-        else if (csound->orchstr==NULL && csound->oparms->daemon)  return CSOUND_ERROR;
+        else if (qq->source==NULL && csound->oparms->daemon)  return CSOUND_ERROR;
 
-        add_include_udo_dir(csound, csound->orchstr);
+        add_include_udo_dir(csound, qq->source);
         if (csound->orchname==NULL ||
             csound->orchname[0]=='\0') csound->orchname = csound->csdname;
         /* We know this is the start so stack is empty so far */
         snprintf(bb, 80, "#source %d\n",
                 qq->lstack[0] = file_to_int(csound, csound->orchname));
-        corfile_puts(csound, bb, csound->expanded_orc);
+        corfile_puts(csound, bb, qq->expanded);
         snprintf(bb, 80, "#line %d\n", csound->orcLineOffset);
-        corfile_puts(csound, bb, csound->expanded_orc);
+        corfile_puts(csound, bb, qq->expanded);
       }
       else {
         char bb[80];
-        if (csound->orchstr == NULL ||
-            corfile_body(csound->orchstr) == NULL)
-          csound->orchstr = corfile_create_w(csound);
+        if (qq->source == NULL || corfile_body(qq->source) == NULL)
+          qq->source = corfile_create_w(csound);
         else
-          corfile_reset(csound->orchstr);
+          corfile_reset(qq->source);
         snprintf(bb, 80, "#line %d\n", csound->orcLineOffset);
-        corfile_puts(csound, bb, csound->orchstr);
-        corfile_puts(csound, str, csound->orchstr);
-        corfile_puts(csound, "\n#exit\n", csound->orchstr);
-        corfile_putc(csound, '\0', csound->orchstr);
-        corfile_putc(csound, '\0', csound->orchstr);
+        corfile_puts(csound, bb, qq->source);
+        corfile_puts(csound, str, qq->source);
+        corfile_puts(csound, "\n#exit\n", qq->source);
+        corfile_putc(csound, '\0', qq->source);
+        corfile_putc(csound, '\0', qq->source);
       }
       if(csoundGetDebug(csound) & DEBUG_PARSER)
 	csoundMessage(csound, "Calling preprocess on:\n %s \n",
-              corfile_body(csound->orchstr));
-      cs_init_math_constants_macros(csound);
-      cs_init_omacros(csound, csound->omacros);
+              corfile_body(qq->source));
+      inherit_macros(csound, qq);
       csound_prelex(csound, qq->yyscanner);
       if (UNLIKELY(qq->ifdefStack != NULL)) {
         csound->Message(csound, Str("Unmatched #ifdef or #ifndef\n"));
@@ -176,48 +243,40 @@ static int32_t preprocess_orc(CSOUND *csound, const char *str, PRE_PARM *qq)
       }
       if(csoundGetDebug(csound) & DEBUG_PARSER)
 	csoundMessage(csound, "preprocessing result: \n %s\n",
-                       corfile_body(csound->expanded_orc));
+                       corfile_body(qq->expanded));
     /* Some WASI file errors return instead of jumping. Reject them before
-       the parser replaces synterrcnt with its own error count. */
-    return csound->synterrcnt ? CSOUND_ERROR : CSOUND_SUCCESS;
+       the parser replaces the error count with its own error count. */
+    return *orc_error_count() ? CSOUND_ERROR : CSOUND_SUCCESS;
 }
 
-static int32_t preprocess_orc_scoped(CSOUND *csound, const char *str)
-{
 #ifdef CSOUND_WASI_REALTIME
-    CSOUND_WASI_COMPILE_JUMP *parent = csoundWasiCompileJumpContext(csound);
-    if (parent != NULL && parent->enabled) {
-      /* Keep resources in heap storage: automatic variables modified after
-         setjmp have indeterminate values after a jump. Recover while the
-         scanner and partial macro definition still have an owner. */
-      PRE_PARM *qq = csound->Calloc(csound, sizeof(PRE_PARM));
-      CSOUND_WASI_COMPILE_JUMP context;
-      int32_t result;
-      context.csound = csound;
-      context.enabled = 1;
-      context.execution = opcode_execution_current();
-      csoundWasiSwapCompileJumpContext(&context);
-      if (setjmp(context.target)) {
-        result = CSOUND_ERROR;
-        csound->synterrcnt = 0;
-      } else {
-        result = preprocess_orc(csound, str, qq);
-      }
-      csoundWasiSwapCompileJumpContext(parent);
-      free_preprocessor(csound, qq);
-      csound->Free(csound, qq);
-      if (result != CSOUND_SUCCESS)
-        corfile_rm(csound, &csound->expanded_orc);
-      return result;
-    }
-#endif
-    PRE_PARM qq = {0};
-    int32_t result = preprocess_orc(csound, str, &qq);
-    free_preprocessor(csound, &qq);
+static int32_t preprocess_orc_scoped(CSOUND *csound, const char *str,
+                                     CSOUND_WASI_COMPILE_JUMP *parent,
+                                     CORFIL **expanded)
+{
+    /* Keep resources in heap storage: automatic variables modified after
+       setjmp have indeterminate values after a jump. Recover while the
+       scanner and partial macro definition still have an owner. */
+    PRE_PARM *qq = csound->Calloc(csound, sizeof(PRE_PARM));
+    CSOUND_WASI_COMPILE_JUMP context;
+    int32_t result;
+    context.csound = csound;
+    context.enabled = 1;
+    context.execution = opcode_execution_current();
+    csoundWasiSwapCompileJumpContext(&context);
+    if (setjmp(context.target))
+      result = CSOUND_ERROR;
+    else
+      result = preprocess_orc(csound, str, qq);
+    csoundWasiSwapCompileJumpContext(parent);
+    free_preprocessor(csound, qq);
     if (result != CSOUND_SUCCESS)
-      corfile_rm(csound, &csound->expanded_orc);
+      corfile_rm(csound, &qq->expanded);
+    *expanded = qq->expanded;
+    csound->Free(csound, qq);
     return result;
 }
+#endif
 
 /* These pools have not reached compilation. Each variable and name was
    allocated by csoundCreateVariable; type descriptors are borrowed. Walk the
@@ -249,20 +308,19 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
       TREE* origTree = NULL;
       TREE* newRoot;
       TYPE_TABLE* typeTable = NULL;
-      CONS_CELL *newStructTypes = NULL;
       int32_t hadStatements = 0;
 
       /* Parse */
       csound_orclex_init(&pp->yyscanner);
 
       csound_orcset_extra(pp, pp->yyscanner);
-      csound_orc_scan_buffer(corfile_body(csound->expanded_orc),
-                             corfile_tell(csound->expanded_orc), pp->yyscanner);
+      csound_orc_scan_buffer(corfile_body(pp->expanded),
+                             corfile_tell(pp->expanded), pp->yyscanner);
       err = csound_orcparse(pp, pp->yyscanner, csound, &astTree);
       csound->Free(csound, pp->ternary_depths);
       pp->ternary_depths = NULL;
-      corfile_rm(csound, &csound->expanded_orc);
-      if (UNLIKELY(csound->synterrcnt)) err = 3;
+      corfile_rm(csound, &pp->expanded);
+      if (UNLIKELY(*orc_error_count())) err = 3;
       if (LIKELY(err == 0)) {
         if (csoundGetDebug(csound) & DEBUG_PARSER)
 	  csound->Message(csound,Str("Parsing successful!\n"));
@@ -277,7 +335,7 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
         }
         else if (err == 3){
           csoundErrorMsg(csound, Str("Parsing failed due to %d syntax error%s\n"),
-                         csound->synterrcnt, csound->synterrcnt==1?"":"s");
+                         *orc_error_count(), *orc_error_count()==1?"":"s");
         }
         goto ending;
       }
@@ -287,14 +345,20 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
 
       // EARLY two-phase struct processing: must happen before any variable declarations
       // This ensures struct types are available when parsing variable declarations like john:Person
-      if (!process_struct_definitions_two_phase_tracked(csound, astTree,
-                                                        &newStructTypes)) {
+      TABLES_HOLD hold;
+      compile_tables_lock(csound, &hold);
+      int32_t structsDone =
+        process_struct_definitions_two_phase_tracked(csound, astTree,
+                                                     &pp->structs);
+      compile_tables_unlock(&hold);
+      if (!structsDone) {
         csound->ErrorMsg(csound, Str("Error in early two-phase struct processing\n"));
         err = 3;
         goto ending;
       }
 
       typeTable = csoundParserOwn(csound, csound->Calloc(csound, sizeof(TYPE_TABLE)));
+      typeTable->parse = ATOMIC_INCR(csound->parses);
       typeTable->udos = NULL;
       typeTable->retainedStructs = NULL;
       typeTable->retainedInstrs = NULL;
@@ -328,20 +392,20 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
          still create instr0 and initialise the system constants. Verification
          returns NULL both for that case and for failure, so remember whether
          there was anything to verify rather than inferring it from the result.
-         synterrcnt alone is not sufficient: some verify_tree failures, such
+         The error count alone is not sufficient: some verify_tree failures, such
          as a rejected struct definition, report through ErrorMsg only and
-         leave synterrcnt unchanged. */
+         leave it unchanged. */
       hadStatements = (astTree != NULL);
       origTree = astTree;
       astTree = verify_tree(csound, astTree, typeTable);
 
-      if (UNLIKELY(csound->synterrcnt || (hadStatements && astTree == NULL))) {
+      if (UNLIKELY(*orc_error_count() || (hadStatements && astTree == NULL))) {
         err = 3;
         if (astTree)
           csound->Message(csound,
                           Str("Parsing failed due to %d semantic error%s!, line %d\n"),
-                          csound->synterrcnt, csound->synterrcnt==1?"":"s", astTree->line);
-        else if (csound->synterrcnt)
+                          *orc_error_count(), *orc_error_count()==1?"":"s", astTree->line);
+        else if (*orc_error_count())
           csoundErrorMsg(csound, Str("Parsing failed due to syntax errors\n"));
         else
           csoundErrorMsg(csound, Str("Parsing failed due to semantic errors\n"));
@@ -360,7 +424,7 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
       pp->xstrbuff = NULL;
       if (UNLIKELY(err)) {
         csound->ErrorMsg(csound, "%s", Str("Stopping on parser failure\n"));
-        rollback_struct_definitions(csound, &newStructTypes);
+        release_provisional_structs(csound, &pp->structs);
 #ifdef CSOUND_WASI_REALTIME
         /* The scope also owns nodes discarded by Bison or detached during
            rewriting. A tree walk cannot safely recover those allocations. */
@@ -392,6 +456,9 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
               typeTable->localPool != typeTable->instr0LocalPool) {
             csoundFreeParserVarPool(csound, typeTable->localPool);
           }
+          if (typeTable->foundInstrs != NULL)
+            csoundFreeParserVarPool(csound, typeTable->foundInstrs);
+          cs_cons_free(csound, typeTable->typedArrays);
           cs_cons_free_complete(csound, typeTable->labelList);
           typeTable->labelList = NULL;
           csound->Free(csound, typeTable);
@@ -401,7 +468,7 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
 
       astTree = csound_orc_optimize(csound, astTree, typeTable);
       retain_parsed_provisional_structs(csound, astTree, typeTable,
-                                        &newStructTypes);
+                                        &pp->structs);
       retain_parsed_provisional_instrs(csound, astTree, typeTable);
       /* Prepend a sentinel node to the statement list to carry the
          TYPE_TABLE across to the compilation step, which receives only the
@@ -417,9 +484,80 @@ static TREE *parse_orc(CSOUND *csound, PARSE_PARM *pp)
     }
 }
 
-TREE *csoundParseOrc(CSOUND *csound, const char *str)
+/* What a jump out of parse_orc left. The nodes of its tree stay allocated
+   until the reset. */
+static void free_parser(CSOUND *csound, PARSE_PARM *pp)
 {
-    PARSE_PARM parser = {0};
+    if (pp->yyscanner != NULL)
+      csound_orclex_destroy(pp->yyscanner);
+    free(pp->xstrbuff);
+    csound->Free(csound, pp->ternary_depths);
+    corfile_rm(csound, &pp->expanded);
+    release_provisional_structs(csound, &pp->structs);
+}
+
+#ifdef CSOUND_WASI_REALTIME
+static TREE *parse_orc_scoped(CSOUND *csound, const char *str,
+                              CSOUND_WASI_COMPILE_JUMP *parent)
+{
+    /* The scanner and allocation owner must survive longjmp unchanged. */
+    struct parser_state {
+      PARSE_PARM parser;
+      CSOUND_WASI_ALLOC_SCOPE allocations;
+    } *state;
+    CORFIL *expanded = NULL;
+    CSOUND_WASI_COMPILE_JUMP context;
+    CSOUND_WASI_ALLOC_SCOPE *previous;
+    TREE *result;
+    if (preprocess_orc_scoped(csound, str, parent, &expanded) != CSOUND_SUCCESS)
+      return NULL;
+    state = csound->Calloc(csound, sizeof(*state));
+    state->allocations.csound = csound;
+    state->parser.expanded = expanded;
+    previous = csoundWasiSwapAllocScope(&state->allocations);
+    context.csound = csound;
+    context.enabled = 1;
+    context.execution = opcode_execution_current();
+    csoundWasiSwapCompileJumpContext(&context);
+    if (setjmp(context.target))
+      result = NULL;
+    else
+      result = parse_orc(csound, &state->parser);
+    csoundWasiSwapCompileJumpContext(parent);
+    csoundWasiSwapAllocScope(previous);
+    free_parser(csound, &state->parser);
+    /* A live compiler still needs these allocations until validation ends.
+       Standalone ParseOrc callers keep the usual tree ownership contract. */
+    if (result != NULL && previous != NULL && previous->csound == csound)
+      csoundWasiTransferAllocScope(&state->allocations, previous);
+    else
+      csoundWasiFinishAllocScope(&state->allocations, result == NULL);
+    csound->Free(csound, state);
+    return result;
+}
+#endif
+
+/* The parse, taking the jumps made inside it at the call's target: this
+   frame's. What it modifies is its caller's, out of this setjmp's frame. */
+static CS_NOINLINE int32_t parse_orc_own_jumps(CSOUND *csound, API_CALL *call,
+                                               const char *str, PRE_PARM *qq,
+                                               PARSE_PARM *pp, TREE **tree)
+{
+    int32_t jump = API_CALL_SETJMP(call->target);
+    if (jump == 0 && preprocess_orc(csound, str, qq) == CSOUND_SUCCESS) {
+      pp->expanded = qq->expanded;
+      qq->expanded = NULL;
+      free_preprocessor(csound, qq);
+      qq->csound = NULL;
+      *tree = parse_orc(csound, pp);
+    }
+    return jump;
+}
+
+TREE *open_parse_orc(CSOUND *csound, const char *str)
+{
+    TREE *tree = NULL;
+    int32_t jump = 0;
     /* A host may call this first. Once the plugins are loaded and no
        --opcode-lib is left, which is what csoundLoadRequestedPlugins()
        tests, there is nothing to load. */
@@ -432,47 +570,44 @@ TREE *csoundParseOrc(CSOUND *csound, const char *str)
     }
     if (UNLIKELY(add_opcode_defs(csound) != OK))
       return NULL;
-    if (preprocess_orc_scoped(csound, str) != CSOUND_SUCCESS)
-      return NULL;
+    /* A message callback of another parse on this thread may have called. */
+    int32_t savedErrors = *orc_error_count();
 #ifdef CSOUND_WASI_REALTIME
     CSOUND_WASI_COMPILE_JUMP *parent = csoundWasiCompileJumpContext(csound);
     if (parent != NULL && parent->enabled) {
-      /* The scanner and allocation owner must survive longjmp unchanged. */
-      struct parser_state {
-        PARSE_PARM parser;
-        CSOUND_WASI_ALLOC_SCOPE allocations;
-      } *state = csound->Calloc(csound, sizeof(*state));
-      CSOUND_WASI_COMPILE_JUMP context;
-      CSOUND_WASI_ALLOC_SCOPE *previous;
-      TREE *result;
-      state->allocations.csound = csound;
-      previous = csoundWasiSwapAllocScope(&state->allocations);
-      context.csound = csound;
-      context.enabled = 1;
-      context.execution = opcode_execution_current();
-      csoundWasiSwapCompileJumpContext(&context);
-      if (setjmp(context.target)) {
-        result = NULL;
-        csound->synterrcnt = 0;
-      } else {
-        result = parse_orc(csound, &state->parser);
-      }
-      csoundWasiSwapCompileJumpContext(parent);
-      csoundWasiSwapAllocScope(previous);
-      if (state->parser.yyscanner != NULL)
-        csound_orclex_destroy(state->parser.yyscanner);
-      free(state->parser.xstrbuff);
-      csound->Free(csound, state->parser.ternary_depths);
-      corfile_rm(csound, &csound->expanded_orc);
-      /* A live compiler still needs these allocations until validation ends.
-         Standalone ParseOrc callers keep the usual tree ownership contract. */
-      if (result != NULL && previous != NULL && previous->csound == csound)
-        csoundWasiTransferAllocScope(&state->allocations, previous);
-      else
-        csoundWasiFinishAllocScope(&state->allocations, result == NULL);
-      csound->Free(csound, state);
-      return result;
-    }
+      tree = parse_orc_scoped(csound, str, parent);
+    } else
 #endif
-    return parse_orc(csound, &parser);
+    {
+      API_CALL call;
+      PRE_PARM pre = {0};
+      PARSE_PARM parser = {0};
+      api_call_begin(csound, &call);
+      jump = parse_orc_own_jumps(csound, &call, str, &pre, &parser, &tree);
+      api_call_end(&call);
+      if (pre.csound != NULL)
+        free_preprocessor(csound, &pre);
+      corfile_rm(csound, &pre.expanded);
+      if (jump != 0)
+        free_parser(csound, &parser);
+    }
+    *orc_error_count() = savedErrors;
+    if (tree == NULL)
+      close_compile(csound);
+    /* on to the caller's landing */
+    if (UNLIKELY(jump != 0))
+      csoundLongJmp(csound, CSOUND_EXITJMP_SUCCESS - jump);
+    return tree;
+}
+
+TREE *csoundParseOrc(CSOUND *csound, const char *str)
+{
+    TABLES_HOLD hold;
+    int32_t first = first_compile_begin(csound, &hold);
+    TREE *tree = open_parse_orc(csound, str);
+    if (tree != NULL)
+      close_compile(csound);
+    if (first)
+      first_compile_end(csound, &hold);
+    return tree;
 }

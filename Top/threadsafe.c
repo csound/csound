@@ -20,6 +20,7 @@
  */
 
 #include "csoundCore.h"
+#include "engine_clock.h"
 #include "csound_orc.h"
 #include "namedins.h"
 #include <stdlib.h>
@@ -32,8 +33,8 @@
 
 int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async);
 int32_t csound_compile_orc(CSOUND *csound, const char *str, int32_t async);
-void merge_state(CSOUND *csound, ENGINE_STATE *engineState,
-                 TYPE_TABLE* typetable, OPDS *ids);
+int32_t merge_state(CSOUND *csound, ENGINE_STATE *engineState,
+                    TYPE_TABLE* typetable);
 void csoundInputMessage(CSOUND *csound, const char *message);
 int32_t csoundReadScore(CSOUND *csound, const char *message);
 int32_t csound_score_event(CSOUND *csound, char type,
@@ -41,7 +42,6 @@ int32_t csound_score_event(CSOUND *csound, char type,
 int32_t csound_score_event_absolute(CSOUND *csound, char type,
                                      const cs_float *pfields, long numFields,
                                      cs_double time_ofs);
-void named_instr_assign_numbers(CSOUND *csound, ENGINE_STATE *engineState);
 static void csound_table_copy_out(CSOUND *csound, int32_t table, cs_float *ptable);
 static void csound_table_copy_in(CSOUND *csound, int32_t table, const cs_float *ptable);
 
@@ -226,30 +226,32 @@ void message_dequeue(CSOUND *csound) {
         {
           ENGINE_STATE *e;
           TYPE_TABLE *t;
-          OPDS *ids;
           memcpy(&e, msg->args, sizeof(ENGINE_STATE *));
           memcpy(&t, msg->args + ARG_ALIGN,
                  sizeof(TYPE_TABLE *));
-          memcpy(&ids, msg->args + 2*ARG_ALIGN,
-                 sizeof(OPDS *));
-          named_instr_assign_numbers(csound, e);
-          merge_state(csound, e, t, ids);
+          /* The global code may jump out of here. The merge is not made
+             again then. */
+          msg->message = 0;
+          ATOMIC_SET(msg->ready, 0);
+          read++;
+          ATOMIC_SET(csound->msg_queue_read, (long) read);
+          merge_state(csound, e, t);
         }
-        break;
+        continue;
       case KILL_INSTANCE:
         {
           kill_instance_args_t args;
-          INSDS *ip = csound->actanchor.nxtact;
+          INSDS *ip = LOAD_LINK(csound->actanchor.nxtact);
           memcpy(&args, msg->args, sizeof(args));
           /* Validate the original activation in case its slot was reused.
              A splice may have moved other matches ahead of it, so scan
              from the chain head once the request is validated. */
           while (ip != NULL && (uintptr_t) ip != args.target_address)
-            ip = ip->nxtact;
+            ip = LOAD_LINK(ip->nxtact);
           if (ip != NULL && ip->insno == args.insno &&
               instance_activation_order(ip) == args.activation_order)
             xturnoff_instance(csound, args.instr, args.insno,
-                              csound->actanchor.nxtact, args.mode,
+                              LOAD_LINK(csound->actanchor.nxtact), args.mode,
                               args.allow_release);
         }
         break;
@@ -360,23 +362,21 @@ static int32_t kill_instance_enqueue(CSOUND *csound, cs_float instr, int32_t ins
    csound_compile_tree() in csound_orc_compile.c
 */
 int32_t merge_state_enqueue(CSOUND *csound, ENGINE_STATE *e,
-                            TYPE_TABLE *t, OPDS *ids) {
+                            TYPE_TABLE *t) {
   /* The queue keeps ownership through shutdown; its admission check must
      reject stopped work instead of sending it to the audio-side API queue. */
   if (csound->oparms->realtime && csound->alloc_queue != NULL) {
     ALLOC_DATA data = { 0 };
     data.engine_state = e;
     data.type_table = t;
-    data.ids = ids;
     data.type = ALLOC_DATA_MERGE_STATE;
     return alloc_queue_enqueue(csound, &data);
   }
 
-  const int32_t argsize = ARG_ALIGN*3;
-  char args[ARG_ALIGN*3] = { 0 };
+  const int32_t argsize = ARG_ALIGN*2;
+  char args[ARG_ALIGN*2] = { 0 };
   memcpy(args, &e, sizeof(ENGINE_STATE *));
   memcpy(args+ARG_ALIGN, &t, sizeof(TYPE_TABLE *));
-  memcpy(args+2*ARG_ALIGN, &ids, sizeof(OPDS *));
   return message_enqueue(csound, MERGE_STATE, args, argsize);
 }
 
@@ -439,8 +439,7 @@ int32_t csoundKillInstance(CSOUND *csound, cs_float instr, char *instrName,
     insno = (int32_t) instr;
   } else insno = instr;
 
-  if (UNLIKELY(insno < 1 || insno > (int32_t) csound->engineState.maxinsno ||
-               csound->engineState.instrtxtp[insno] == NULL)) {
+  if (UNLIKELY(insno < 1 || !instr_is_defined(csound, insno))) {
     return CSOUND_ERROR;
   }
 
@@ -449,7 +448,7 @@ int32_t csoundKillInstance(CSOUND *csound, cs_float instr, char *instrName,
   }
   ip = &(csound->actanchor);
 
-  while ((ip = ip->nxtact) != NULL && (int32_t) ip->insno != insno);
+  while ((ip = LOAD_LINK(ip->nxtact)) != NULL && (int32_t) ip->insno != insno);
   if (UNLIKELY(ip == NULL)) {
     return CSOUND_ERROR;
   }

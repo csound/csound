@@ -214,8 +214,7 @@ int32_t event_opcode_init(CSOUND *csound, LINEVENT *p, int32_t pcnt,
         else {                  /* Should check for valid instr num here */
           insno = FABS(*args[0]);
           if (UNLIKELY((opcod == 'i' || opcod == 'd') && (insno ==0 ||
-                       insno > csound->engineState.maxinsno ||
-                       !csound->engineState.instrtxtp[(int)insno]))) {
+                       !instr_is_defined(csound, insno)))) {
             csound->Message(csound, Str("Cannot Find Instrument %d. No action.\n"),
                            (int32_t) insno);
             return OK;
@@ -789,8 +788,8 @@ static int32_t ktriginstr_(CSOUND *csound, TRIGINSTR *p, int32_t stringname)
         if (UNLIKELY(absinsno < 1))
           return NOTOK;
         ip = &(csound->actanchor);
-        while ((ip = ip->nxtact) != NULL)
-          if (ip->insno == absinsno) numinst++;
+        while ((ip = LOAD_LINK(ip->nxtact)) != NULL)
+          if (ip->insno == absinsno && !note_is_over(ip)) numinst++;
         if (numinst >= (int32_t) *p->maxinst)
           return OK;
       }

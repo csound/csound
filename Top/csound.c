@@ -31,6 +31,7 @@
 #include "csoundCore.h"
 #include "engine_clock.h"
 #include "opcode.h"
+#include "csound_orc_structs.h"
 #include "csmodule.h"
 #include "csound_orc_optimize.h"
 #include "corfile.h"
@@ -103,6 +104,7 @@ int32_t DummyMidiOutOpen(CSOUND *csound, void **userData, const char *devName);
 int32_t DummyMidiWrite(CSOUND *csound, void *userData, const unsigned char *buf,
                        int32_t nbytes);
 void csound_init_rand(CSOUND *);
+void init_boolean_constants(CSOUND *);
 
 static void set_util_sr(CSOUND *csound, cs_float sr);
 static void set_util_nchnls(CSOUND *csound, int32_t nchnls);
@@ -121,11 +123,12 @@ void (*msgcallback_)(CSOUND *, int32_t, const char *, va_list) = NULL;
 void *csoundDCTSetup(CSOUND *csound, int32_t FFTsize, int32_t d);
 void csoundDCT(CSOUND *csound, void *p, cs_float *sig);
 void message_dequeue(CSOUND *csound);
+int32_t *orc_error_count(void);
 int32_t csound_compile_tree(CSOUND *csound, TREE *root, int32_t async);
 int32_t csound_compile_orc(CSOUND *csound, const char *str,
                                  int32_t async);
+const INSTRTXT *last_compiled_global_code(void);
 int32_t csoundReadScore(CSOUND *csound, const char *message);
-void score_read_unwind(CSOUND *csound);
 void csoundDefaultMessageCallback(CSOUND *, int32_t, const char *,
                                          va_list);
 static INSTRTXT **csoundGetInstrumentList(CSOUND *csound);
@@ -1131,6 +1134,12 @@ static const CSOUND cenviron_ = {
     .dag_active_snapshot = NULL,
     .dag_active_retired = NULL,
     .provisionalInstrs = NULL,
+    .openCompiles = 0,
+    .unownedStructs = 0,
+    .udoPerfChanges = 0,
+    .firstCompileDone = 0,
+    .renderedNotes = NULL,
+    .parses = 0,
 
 };
 
@@ -1169,8 +1178,12 @@ static int32_t set_output_wait(CSOUND *csound, int32_t waiting)
 }
 
 void csoundLongJmp(CSOUND *csound, int32_t retval) {
+  csound = jump_leaves(csound);
   set_output_wait(csound, 0);
   score_read_unwind(csound);
+  live_tables_unwind(csound);
+  compile_tables_unwind(csound, api_call_of(csound), init_landing_of(csound));
+  live_tables_send_messages();
 #ifdef CSOUND_WASI_REALTIME
   CSOUND_WASI_COMPILE_JUMP *compile = csoundWasiCompileJumpContext(csound);
   if (compile != NULL && compile->enabled) {
@@ -1219,7 +1232,7 @@ static void jump_to_landing(CSOUND *csound, int32_t n) {
   }
   else {
     /* tells the cleanup that it owes the reset */
-    csound->engineStatus |= CS_STATE_JMP;
+    engine_status_set(csound, CS_STATE_JMP);
   }
   // printf("**** longjmp with %d\n", n);
 
@@ -1231,7 +1244,12 @@ static void jump_to_landing(CSOUND *csound, int32_t n) {
 }
 
 void jump_on(CSOUND *csound, int32_t n) {
-  API_CALL *call = api_call_of(csound);
+  API_CALL *call;
+  csound = jump_leaves(csound);
+  score_read_unwind(csound);
+  call = api_call_of(csound);
+  compile_tables_unwind(csound, call, NULL);
+  live_tables_send_messages();
   if (call != NULL)
     api_call_jump(call, n);
   line_event_unlock_on_jump(csound);
@@ -1665,10 +1683,20 @@ static CS_NOINLINE int32_t compile_tree_own_jumps(CSOUND *csound,
 
 int32_t csoundCompileTree(CSOUND *csound, TREE *root, int32_t async) {
   API_CALL call;
-  int32_t retVal;
+  TABLES_HOLD hold;
+  int32_t retVal, first = first_compile_begin(csound, &hold);
+  /* A standalone tree can come from another thread, or precede a failed
+     parse on this one. Preserve any enclosing compiler's diagnostics. */
+  int32_t savedErrors = *orc_error_count();
+  *orc_error_count() = 0;
+  open_compile(csound);
   api_call_begin(csound, &call);
   retVal = compile_tree_own_jumps(csound, &call, root, async);
   api_call_end(&call);
+  close_compile(csound);
+  if (first)
+    first_compile_end(csound, &hold);
+  *orc_error_count() = savedErrors;
   /* the first jump that an init pass of the global code took */
   return call.jumped ? call.jumped : retVal;
 }
@@ -1684,12 +1712,8 @@ static CS_NOINLINE cs_float eval_code_body(CSOUND *csound, const char *str)
     return FL(0.0);
   /* The block evaluated: before the start its global code runs below, and
      a compilestr in it puts another global instrument in instr 0's place. */
-  if (csound->API_lock != NULL)
-    csoundLockMutex(csound->API_lock);
-  INSTRTXT *evaluated = csound->instr0;
-  if (csound->API_lock != NULL)
-    csoundUnlockMutex(csound->API_lock);
-  if (!(csound->engineStatus & CS_STATE_COMP)) {
+  const INSTRTXT *evaluated = last_compiled_global_code();
+  if (!(engine_status(csound) & CS_STATE_COMP)) {
     init0_pending(csound);
   }
   if (csound->API_lock != NULL)
@@ -1829,21 +1853,6 @@ csoundSetOutputChannelCallback(CSOUND *csound,
 /*
  * OPCODES
  */
-static OENTRY *find_shared_udo_entry(CONS_CELL *head, const OENTRY *prototype,
-                                     const char *name) {
-  for (CONS_CELL *cell = head; cell != NULL; cell = cell->next) {
-    OENTRY *entry = cell->value;
-    if (entry->init == prototype->init && entry->perf == prototype->perf &&
-        entry->deinit == prototype->deinit &&
-        strcmp(entry->opname, name) == 0 && entry->outypes != NULL &&
-        entry->intypes != NULL &&
-        strcmp(entry->outypes, prototype->outypes) == 0 &&
-        strcmp(entry->intypes, prototype->intypes) == 0)
-      return entry;
-  }
-  return NULL;
-}
-
 static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
                                                   const OENTRY *ep,
                                                   int32_t prepend,
@@ -1856,19 +1865,27 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
 
   shortName = get_opcode_short_name(csound, ep->opname);
   head = cs_hash_table_get(csound, csound->opcodes, shortName);
-  const OENTRY *prototype = NULL;
-  OENTRY *shared = NULL;
-  if (udo != NULL && !prepend && head != NULL) {
-    prototype = find_opcode(csound, "##userOpcode");
-    /* Ordinary overloads can bind first to an earlier void entry. Keep the
-       appended placeholder and the shared callback used by both bodies. */
-    shared = find_shared_udo_entry(head, prototype, ep->opname);
+  /* A fresh entry can be selected by another parse before this one merges,
+     or after it is discarded. Inherit the body in service for its signature,
+     and its rate (is_udo_of_parse).
+     Registration and merge both hold the opcode registry mutex. */
+  if (udo != NULL && head != NULL) {
+    for (OPCODINFO *prior = csound->opcodeInfo; prior != NULL; prior = prior->prv) {
+      if (strcmp(prior->name, udo->name) == 0 &&
+          strcmp(prior->outtypes, udo->outtypes) == 0 &&
+          inargs_match(prior->intypes, udo->intypes) == 0) {
+        udo->latest = prior->latest;
+        break;
+      }
+    }
   }
   entryCopy = csound->Malloc(csound, sizeof(OENTRY));
-  memcpy(entryCopy, shared == NULL ? ep : prototype, sizeof(OENTRY));
-  entryCopy->opname = ep->opname;
-  entryCopy->useropinfo = shared == NULL ? udo : NULL;
+  memcpy(entryCopy, ep, sizeof(OENTRY));
+  entryCopy->useropinfo = udo;
+  if (udo != NULL && udo->latest != udo)
+    entryCopy->perf = entry_perf(udo->latest->oentry);
 
+  int32_t state = live_tables_lock(csound);
   if (head != NULL) {
     if (prepend) {
       /* Prepend new entry so redefinitions are found first */
@@ -1882,6 +1899,7 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
     head = cs_cons(csound, entryCopy, NULL);
     cs_hash_table_put(csound, csound->opcodes, shortName, head);
   }
+  live_tables_unlock(csound, state);
 
   ATOMIC_INCR(csound->opcode_def_generation);
   if (shortName != ep->opname) {
@@ -1889,19 +1907,17 @@ static CS_NOINLINE int32_t opcode_list_new_oentry(CSOUND *csound,
   }
 
   if (udo != NULL) {
-    if (shared != NULL) {
-      shared->useropinfo = udo;
-      shared->dsblksiz = ep->dsblksiz;
-      shared->outypes = ep->outypes;
-      shared->intypes = ep->intypes;
-      shared->flags |= ep->flags;
-    }
-    OENTRY *entry = shared != NULL ? shared : entryCopy;
-    udo->oentry = entry;
+    udo->oentry = entryCopy;
+    state = live_tables_lock(csound);
     udo->prv = csound->opcodeInfo;
-    csound->opcodeInfo = udo;
+    if (udo->prv != NULL) {
+      udo->prv->newer = udo;
+      udo->id = udo->prv->id + 1;
+    }
+    PUBLISH(csound->opcodeInfo, udo);
+    live_tables_unlock(csound, state);
     /* UDO definitions are already visible while this parse is verified. */
-    return add_opcode_def(csound, entry);
+    return add_opcode_def(csound, entryCopy);
   }
   return CSOUND_SUCCESS;
 }
@@ -1932,11 +1948,11 @@ static int32_t register_opcode_entries(CSOUND *csound, void *data) {
   return result;
 }
 
+/* Called under the registry mutex. */
 int32_t register_udo_entry(CSOUND *csound, const OENTRY *entry, int32_t prepend,
                            OPCODINFO *info) {
   OPCODE_REGISTRATION registration = {entry, 1, prepend, info};
-  return with_opcode_registry_lock(csound, register_opcode_entries,
-                                   &registration);
+  return register_opcode_entries(csound, &registration);
 }
 
  int32_t csoundAppendOpcode(CSOUND *csound,
@@ -2299,6 +2315,7 @@ static void reset(CSOUND *csound) {
     csound->typePool = csound->Calloc(csound, sizeof(TYPE_POOL));
     csound->engineState.varPool = csoundCreateVarPool(csound);
     add_standard_types(csound, csound->typePool);
+    init_boolean_constants(csound);
     /* csoundLoadExternals(csound); */
   }
   int32_t max_len = 21;
@@ -2648,7 +2665,7 @@ int32_t csoundGetSizeOfMYFLT(void) {
  * is pointed to by 'p'.
  */
 char *csoundGetOpcodeName(void *p) {
-  return ((OPDS *)p)->optext->t.oentry->opname;
+  return text_entry(&((OPDS *)p)->optext->t)->opname;
 }
 
 /** Returns the CS_TYPE for an opcode's arg pointer */

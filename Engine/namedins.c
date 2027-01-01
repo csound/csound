@@ -24,6 +24,7 @@
 #include "csound_data_structures_internal.h"
 #include "namedins.h"
 #include "csound_orc_semantics.h"
+#include "opcode.h"
 #include <ctype.h>
 
 typedef struct named_instr_number {
@@ -163,7 +164,9 @@ cs_float  named_instr_find_in_engine(CSOUND *csound, char *s,
 
 cs_float named_instr_find(CSOUND *csound, char *s)
 {
-  if (csound->realtime_locks_initialized) {
+  /* A later compile changes the name table, on any thread. Until the first
+     one is done, which runs alone, the names are only there. */
+  if (ATOMIC_GET(csound->firstCompileDone)) {
     int32_t negative = *s == '-';
     const char *name = s + negative;
     const char *tag = strchr(name, '.');
@@ -199,8 +202,7 @@ int32 csoundStringArg2Insno(CSOUND *csound, void *p, int32_t is_string)
     }
     else {      /* numbered instrument */
       insno = (int32) *((cs_float*) p);
-      if (UNLIKELY(insno < 1 || insno > csound->engineState.maxinsno ||
-                   !csound->engineState.instrtxtp[insno])) {
+      if (UNLIKELY(insno < 1 || !instr_is_defined(csound, insno))) {
         csound->Warning(csound, Str("Cannot Find Instrument %d\n"), (int32_t) insno);
         return NOT_AN_INSTRUMENT;
       }
@@ -241,16 +243,18 @@ int32 string_arg_to_opcno(CSOUND *csound, void *p, int32_t is_string, int32_t fo
       }
       else {      /* numbered instrument */
         insno = (int32) *((cs_float*) p);
-        if (UNLIKELY(insno < 1 || insno > csound->engineState.maxinsno ||
-                     !csound->engineState.instrtxtp[insno])) {
+        if (UNLIKELY(insno < 1 || !instr_is_defined(csound, insno))) {
           csound->InitError(csound, Str("Cannot Find Instrument %d\n"), (int32_t) insno);
           return NOT_AN_INSTRUMENT;
         }
       }
     }
     if (!insno && is_string) {              /* if no instrument was found, */
+      int32_t state = live_tables_lock(csound);
       OPCODINFO *inm = csound->opcodeInfo;  /* search for user opcode */
-      while (inm && sCmp(inm->name, (char*) p)) inm = inm->prv;
+      live_tables_unlock(csound, state);
+      while (inm && (inm->ip == NULL || sCmp(inm->name, (char*) p)))
+        inm = inm->prv;
       if (inm) insno = (int32) inm->instno;
     }
     if (UNLIKELY(insno < 1)) {

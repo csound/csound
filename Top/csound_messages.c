@@ -23,7 +23,6 @@
 #include "csound_message_callbacks.h"
 
 extern void (*msgcallback_)(CSOUND *, int32_t, const char *, va_list);
-void score_read_unwind(CSOUND *csound);
 
 #if defined(_MSC_VER)
 #define MSG_DEFER_LOCAL __declspec(thread)

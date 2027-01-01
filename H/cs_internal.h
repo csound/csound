@@ -242,12 +242,15 @@ extern "C" {
     bool passByRef;
     CS_VAR_POOL* out_arg_pool;
     CS_VAR_POOL* in_arg_pool;
-    struct instr *ip;
+    struct instr *ip; /* NULL until the engine has it: set by a merge */
     int32_t recurse_depth;
     OENTRY *oentry;
     PBR_REWIRE_PLAN *pbr_plan;
     struct opcodinfo *prv;
-    struct opcodinfo *latest;
+    struct opcodinfo *latest; /* the newest in service with this signature */
+    volatile long parse; /* the one that defined it */
+    struct opcodinfo *newer; /* reverse traversal under the registry mutex */
+    int32_t id; /* counts up along the list, and stays: instno can change */
   } OPCODINFO;
 
 

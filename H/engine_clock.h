@@ -84,4 +84,89 @@ static inline void engine_advance_clock(CSOUND *csound)
   ENGINE_CLOCK_SET(csound, icurTimeSamples, samples);
 }
 
+/* The beat, which the same owner advances. An init on another thread reads it
+   to work out when a note begins or ends in beats. */
+#if defined(HAVE_ATOMIC_BUILTIN) && __GCC_ATOMIC_LLONG_LOCK_FREE == 2
+static inline cs_double engine_beat(const CSOUND *csound)
+{
+  cs_double beat;
+  __atomic_load(&csound->curBeat, &beat, __ATOMIC_RELAXED);
+  return beat;
+}
+
+static inline void engine_set_beat(CSOUND *csound, cs_double beat)
+{
+  __atomic_store(&csound->curBeat, &beat, __ATOMIC_RELAXED);
+}
+#else
+static inline cs_double engine_beat(const CSOUND *csound)
+{
+  return csound->curBeat;
+}
+
+static inline void engine_set_beat(CSOUND *csound, cs_double beat)
+{
+  csound->curBeat = beat;
+}
+#endif
+
+/* A list that one thread adds to and the performance walks with no lock: the
+   line readers and the active notes. A node is linked once it is complete. */
+#if defined(MSVC)
+/* An interlocked load writes, and faults on read-only storage such as that of
+   the built-in opcode entries. A volatile read is an acquire on x86 and x64. */
+static __forceinline void *load_link(void *const volatile *link)
+{
+  void *node = *link;
+#if defined(_M_ARM64)
+  __dmb(_ARM64_BARRIER_ISHLD);
+#endif
+  return node;
+}
+#define LOAD_LINK(link) load_link((void *const volatile *) &(link))
+#define PUBLISH(link, node) \
+  _InterlockedExchangePointer((void *volatile *) &(link), (node))
+#elif defined(HAVE_ATOMIC_BUILTIN)
+#define LOAD_LINK(link) __atomic_load_n(&(link), __ATOMIC_ACQUIRE)
+#define PUBLISH(link, node) __atomic_store_n(&(link), (node), __ATOMIC_RELEASE)
+#else
+#define LOAD_LINK(link) (link)
+#define PUBLISH(link, node) ((link) = (node))
+#endif
+
+/* The engine's state bits. The realtime init thread reads them, and can set
+   the one for a jump, while another thread cleans up. */
+static inline int32_t engine_status(CSOUND *csound)
+{
+#if defined(MSVC)
+  return _InterlockedOr8(&csound->engineStatus, 0);
+#elif defined(HAVE_ATOMIC_BUILTIN)
+  return __atomic_load_n(&csound->engineStatus, __ATOMIC_ACQUIRE);
+#else
+  return csound->engineStatus;
+#endif
+}
+
+static inline void engine_status_set(CSOUND *csound, char bits)
+{
+#if defined(MSVC)
+  _InterlockedOr8(&csound->engineStatus, bits);
+#elif defined(HAVE_ATOMIC_BUILTIN)
+  __atomic_fetch_or(&csound->engineStatus, bits, __ATOMIC_ACQ_REL);
+#else
+  csound->engineStatus |= bits;
+#endif
+}
+
+static inline void engine_status_clear(CSOUND *csound, char bits)
+{
+#if defined(MSVC)
+  _InterlockedAnd8(&csound->engineStatus, (char) ~bits);
+#elif defined(HAVE_ATOMIC_BUILTIN)
+  __atomic_fetch_and(&csound->engineStatus, (char) ~bits, __ATOMIC_ACQ_REL);
+#else
+  csound->engineStatus &= ~bits;
+#endif
+}
+
 #endif

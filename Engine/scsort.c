@@ -21,6 +21,7 @@
 */
 
 #include "csoundCore.h"                                  /*   SCSORT.C  */
+#include "engine_clock.h"
 #include "corfile.h"
 #include "sread.h"
 #include "prototyp.h"
@@ -153,7 +154,7 @@ char *scsortstr(CSOUND *csound, CORFIL *scin)
     CORFIL *sco;
     int32_t i = 0;
 
-    if (csound->engineStatus & CS_STATE_COMP)
+    if (engine_status(csound) & CS_STATE_COMP)
       return scsortstr_events(csound, scin);
     if (csound->scstr != NULL) {
       keep_later(csound, scin);

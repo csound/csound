@@ -103,6 +103,7 @@
 */
 
 #include "csoundCore.h"
+#include "engine_clock.h"
 #include "midiops.h"
 #include "midifile.h"
 
@@ -167,11 +168,12 @@ static void sustsoff(CSOUND *csound, MCHNBLK *chn)
       return;
     }
     for (nn = 0; nn < 128; nn++) {
-      ip = chn->kinsptr[nn];
+      ip = LOAD_LINK(chn->kinsptr[nn]);
       while (ip != NULL) {
+        INSDS *nxt = LOAD_LINK(ip->nxtolap);
         if (ip->m_sust)
           xturnoff(csound, ip);
-        ip = ip->nxtolap;
+        ip = nxt;
       }
     }
     if (chn->ksuscnt)
@@ -226,9 +228,8 @@ void m_chanmsg(CSOUND *csound, MEVENT *mep)
       if (chn->insno <= 0)              /* ignore if channel is muted */
         break;
       n = (int16_t) chn->pgm2ins[mep->dat1];      /* program change -> INSTR  */
-      if (n > 0 &&
-          n <= csound->engineState.maxinsno &&  /* if corresp instr exists  */
-          csound->engineState.instrtxtp[n] != NULL) {   /* assign as insno  */
+      if (n > 0 &&                      /* if corresp instr exists  */
+          instr_is_defined(csound, n)) {        /* assign as insno  */
         chn->insno = n;                         /* else ignore prog. change */
         csound->Message(csound, Str("midi channel %d now using instr %d\n"),
                         mep->chan + 1, chn->insno);
@@ -481,10 +482,11 @@ void AllNotesOff(CSOUND *csound, MCHNBLK *chn)
     int32_t     nn;
 
     for (nn = 0; nn < 128; nn++) {
-      ip = chn->kinsptr[nn];
+      ip = LOAD_LINK(chn->kinsptr[nn]);
       while (ip != NULL) {
+        INSDS *nxt = LOAD_LINK(ip->nxtolap);
         xturnoff(csound, ip);   /* allow release - is this correct ? */
-        ip = ip->nxtolap;
+        ip = nxt;
       }
     }
 }
