@@ -340,8 +340,8 @@ extern "C" {
   AUXCH **opcode_execution_auxiliary_for(CSOUND *, AUXCH *);
   FDCH **opcode_execution_files_for(CSOUND *, FDCH *);
   void opcode_execution_unwind(const CSOUND *);
-#ifdef CSOUND_WASI_REALTIME
   OPCODE_EXECUTION *opcode_execution_current(void);
+#ifdef CSOUND_WASI_REALTIME
   void opcode_execution_restore(OPCODE_EXECUTION *);
 #endif
   #define CSOUND_INIT_OP(csound) (*opcode_execution_init_cursor(csound))

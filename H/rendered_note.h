@@ -65,9 +65,8 @@ static inline int32_t rendered_note_slots(CSOUND *csound)
   return csound->oparms->numThreads > 1 ? csound->oparms->numThreads : 1;
 }
 
-static inline void rendered_note_set(CSOUND *csound, int32_t thread, INSDS *ip)
+static inline void rendered_slot_set(INSDS *volatile *slot, INSDS *ip)
 {
-  INSDS *volatile *slot = &csound->renderedNotes[thread * RENDERED_NOTE_STRIDE];
 #if defined(MSVC)
   ATOMIC_SET_SIZE(*slot, ip);
 #elif defined(HAVE_ATOMIC_BUILTIN)
@@ -77,9 +76,8 @@ static inline void rendered_note_set(CSOUND *csound, int32_t thread, INSDS *ip)
 #endif
 }
 
-static inline INSDS *rendered_note_get(CSOUND *csound, int32_t thread)
+static inline INSDS *rendered_slot_get(INSDS *volatile *slot)
 {
-  INSDS *volatile *slot = &csound->renderedNotes[thread * RENDERED_NOTE_STRIDE];
 #if defined(MSVC)
   return (INSDS *) ATOMIC_GET_SIZE(*slot);
 #elif defined(HAVE_ATOMIC_BUILTIN)
@@ -89,11 +87,45 @@ static inline INSDS *rendered_note_get(CSOUND *csound, int32_t thread)
 #endif
 }
 
+static inline void rendered_note_set(CSOUND *csound, int32_t thread, INSDS *ip)
+{
+  rendered_slot_set(&csound->renderedNotes[thread * RENDERED_NOTE_STRIDE], ip);
+}
+
+static inline INSDS *rendered_note_get(CSOUND *csound, int32_t thread)
+{
+  return rendered_slot_get(&csound->renderedNotes[thread *
+                                                  RENDERED_NOTE_STRIDE]);
+}
+
+/* The JIT can render several notes at once, where a single thread performs.
+   They have slots after the others, and the thread's own has none of them. */
+#ifdef USE_JIT
+#define RENDERED_NOTE_GROUP 64
+#else
+#define RENDERED_NOTE_GROUP 0
+#endif
+
+static inline INSDS *volatile *rendered_group(CSOUND *csound)
+{
+  return csound->renderedNotes +
+    rendered_note_slots(csound) * RENDERED_NOTE_STRIDE;
+}
+
+static inline int32_t note_in_rendered_group(CSOUND *csound, const INSDS *ip)
+{
+  for (int32_t i = 0; i < RENDERED_NOTE_GROUP; i++) {
+    if (rendered_slot_get(rendered_group(csound) + i) == ip)
+      return 1;
+  }
+  return 0;
+}
+
 static inline void rendered_notes_create(CSOUND *csound)
 {
   csound->renderedNotes = (INSDS *volatile *)
-    csound->Calloc(csound, rendered_note_slots(csound) * RENDERED_NOTE_STRIDE *
-                           sizeof(INSDS *));
+    csound->Calloc(csound, (rendered_note_slots(csound) * RENDERED_NOTE_STRIDE +
+                            RENDERED_NOTE_GROUP) * sizeof(INSDS *));
 }
 
 static inline void rendered_notes_destroy(CSOUND *csound)
@@ -132,5 +164,29 @@ static inline void note_render_end(CSOUND *csound, int32_t thread)
   if (csound->renderedNotes != NULL)
     rendered_note_set(csound, thread, NULL);
 }
+
+#ifdef USE_JIT
+/* After rendering the group: clears the slots up to this many. */
+static inline void note_group_render_end(CSOUND *csound, int32_t count)
+{
+  for (int32_t i = 0; csound->renderedNotes != NULL && i < count; i++)
+    rendered_slot_set(rendered_group(csound) + i, NULL);
+}
+
+/* note_render_begin() for a note that joins the group, which has this many. */
+static inline int32_t note_group_render_begin(CSOUND *csound, int32_t count,
+                                              INSDS *ip)
+{
+  if (note_init_done(ip) == 0)
+    return 0;
+  if (csound->renderedNotes == NULL)
+    return 1;
+  rendered_slot_set(rendered_group(csound) + count, ip);
+  if (note_init_done(ip) != 0)
+    return 1;
+  rendered_slot_set(rendered_group(csound) + count, NULL);
+  return 0;
+}
+#endif
 
 #endif

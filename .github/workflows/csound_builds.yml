@@ -429,6 +429,69 @@ jobs:
           --output-on-failure
           --no-tests=error
 
+  # The JIT tests render a lot of audio. In the Debug and sanitizer builds of the
+  # other test jobs they take hours, so they have a Release build of their own.
+  # The Mac runs them at the end of macos_build_brew, and Windows at the end of
+  # windows_build and windows_build_arm64.
+  jit_tests:
+    if: *regular_build
+    name: JIT tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        cc: [clang]
+        cxx: [clang++]
+        cflags: [-Wshorten-64-to-32 -Wpointer-sign -Wformat-security -Wimplicit-const-int-float-conversion]
+        cxxflags: [-Wshorten-64-to-32 -Wformat-security -Wimplicit-const-int-float-conversion -Wwritable-strings]
+        include:
+          # GCC's fast maths differs from Clang's in ways that the JIT has to match.
+          - os: ubuntu-24.04-arm
+            cc: gcc
+            cxx: g++
+    runs-on: ${{ matrix.os }}
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+      CFLAGS: ${{ matrix.cflags }}
+      CXXFLAGS: ${{ matrix.cxxflags }}
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Set up build reuse
+        uses: ./.github/actions/setup-build
+        with:
+          compiler-cache: 'true'
+          variant: jit
+
+      - name: Install dependencies
+        uses: ./.github/actions/native-test-deps
+
+      - name: Configure build
+        run: >
+          cmake -S . -B build-jit -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DUSE_JIT=ON
+          -DBUILD_TESTS=ON
+          -DBUILD_STATIC_LIBRARY=ON
+          -DBUILD_INSTALLER=OFF
+          -DUSE_MP3=OFF
+          -DUSE_CURL=OFF
+
+      - name: Build unit tests
+        run: cmake --build build-jit --target unittests csound-bin
+
+      - name: Run JIT tests
+        run: >
+          ctest --test-dir build-jit
+          --tests-regex Jit
+          --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
+          --output-on-failure
+          --no-tests=error
+
   linux_build_vcpkg:
     if: *regular_build
     name: Linux/Ubuntu build (vcpkg)
@@ -1134,6 +1197,29 @@ jobs:
           include-hidden-files: true
           retention-days: 7
 
+      # In a Release build, as with jit_tests, and a GoogleTest to go with it.
+      # They use this runner so that a PR asks for one Mac only.
+      - name: Build unit tests with the JIT
+        run: |
+          brew install googletest
+          cmake -S . -B build-jit -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DUSE_JIT=ON \
+            -DBUILD_TESTS=ON \
+            -DBUILD_STATIC_LIBRARY=ON \
+            -DBUILD_INSTALLER=OFF \
+            -DUSE_MP3=OFF \
+            -DUSE_CURL=OFF
+          cmake --build build-jit --target unittests csound-bin
+
+      - name: Run JIT tests
+        run: >
+          ctest --test-dir build-jit
+          --tests-regex Jit
+          --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
+          --output-on-failure
+          --no-tests=error
+
   bare_arm:
     if: *regular_build
     name: ARM bare metal build (Daisy)
@@ -1401,7 +1487,7 @@ jobs:
 
       - name: Configure Csound
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE="Release" -DUSE_GETTEXT=0 -DCMAKE_PREFIX_PATH="$PWD/platform/osx/libsndfile_build/dependencies;$PWD/portmidi_install;$PWD/portaudio_install;$PWD/samplerate_install;$PWD/liblo_install" -DCMAKE_INSTALL_PREFIX="$PWD/csound_install" -DCS_FRAMEWORK_DEST="$PWD/csound_install" -DCS_OPCODE_DIR="/Applications/Csound/CsoundLib64.framework/Resources/Opcodes64/" -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DUSE_MP3=1 -DCMAKE_VERBOSE_MAKEFILE=1 -DUSE_STATIC_DEPS=1 -DBUILD_SRC_CONV=0 -DBUILD_OSC_OPCODES=1 -DALIGN_MEMORY=1
+          cmake -B build -DCMAKE_BUILD_TYPE="Release" -DUSE_GETTEXT=0 -DCMAKE_PREFIX_PATH="$PWD/platform/osx/libsndfile_build/dependencies;$PWD/portmidi_install;$PWD/portaudio_install;$PWD/samplerate_install;$PWD/liblo_install" -DCMAKE_INSTALL_PREFIX="$PWD/csound_install" -DCS_FRAMEWORK_DEST="$PWD/csound_install" -DCS_OPCODE_DIR="/Applications/Csound/CsoundLib64.framework/Resources/Opcodes64/" -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DUSE_MP3=1 -DCMAKE_VERBOSE_MAKEFILE=1 -DUSE_STATIC_DEPS=1 -DBUILD_SRC_CONV=0 -DBUILD_OSC_OPCODES=1 -DALIGN_MEMORY=1 -DUSE_JIT=ON
 
       - name: Build Csound
         run: |
@@ -1603,7 +1689,7 @@ jobs:
                 --sign "$DEVELOPER_APP_ID"
               )
               if [[ "$file" == "$csound_cli" ]]; then
-                codesign_args+=(--entitlements platform/osx/csound.entitlements)
+                codesign_args+=(--entitlements build/csound.entitlements)
               fi
 
               codesign "${codesign_args[@]}" "$file"
@@ -1921,6 +2007,15 @@ jobs:
             ./include/
           if-no-files-found: error
 
+      # The JIT is experimental, so the uploads above are built without it.
+      - name: Build unit tests with the JIT
+        run: |
+          cmake -B build -DUSE_JIT=ON
+          cmake --build build --config Release --target unittests
+
+      - name: Run JIT tests
+        run: ctest --test-dir build -C Release -R Jit -j --output-on-failure --no-tests=error
+
   windows_build_arm64:
     if: *regular_build
     name: Windows ARM64 build (vcpkg)
@@ -2023,6 +2118,15 @@ jobs:
             ./build/*.py
             ./include/
           if-no-files-found: error
+
+      # The JIT is experimental, so the uploads above are built without it.
+      - name: Build unit tests with the JIT
+        run: |
+          cmake -B build -DUSE_JIT=ON
+          cmake --build build --config Release --target unittests
+
+      - name: Run JIT tests
+        run: ctest --test-dir build -C Release -R Jit -j --output-on-failure --no-tests=error
 
   windows_build_i386:
     if: *regular_build

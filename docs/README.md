@@ -14,6 +14,7 @@
 - [String p-fields in Csound 7](pfield-strings.md)
 - [JSON opcodes](json-opcodes.md)
 - [Memory playback](memplay.md)
+- [JIT compiler for UDOs and instruments](jit-compiler.md)
 
 The `examples/` folder holds sample `.csoundrc` files for Unix and Windows.
 `csound_system_documentation/` holds the system documentation sources.

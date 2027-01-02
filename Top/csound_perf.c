@@ -25,6 +25,9 @@
 #include "rendered_note.h"
 #include "cs_par_base.h"
 #include "opcode.h"
+#ifdef USE_JIT
+#include "jit.h"
+#endif
 
 int32_t dag_get_task(CSOUND *csound, int32_t index, int32_t numThreads,
                      int32_t next_task);
@@ -63,6 +66,9 @@ static inline int32_t node_perf_instance(CSOUND *csound, INSDS *insds,
   insds->spout = csound->spout_tmp + index * csound->nspout;
   if (insds->ksmps == csound->ksmps) {
     insds->kcounter = csound->kcounter;
+#ifdef USE_JIT
+    jit_instr_run(csound, insds, 1, &opstart, &error);
+#endif
     /* The chain belongs to insds; callbacks may redirect its pds. */
     while (error == 0 && opstart != NULL && ATOMIC_GET8(insds->actflg) &&
            (opstart = opstart->nxtp) != NULL) {
@@ -97,6 +103,11 @@ static inline int32_t node_perf_instance(CSOUND *csound, INSDS *insds,
          i += incr, insds->spin += insmps, insds->spout += lksmps) {
       insds->ksmps_no_end = i + incr >= n ? early % lksmps : 0;
       opstart = (OPDS *)insds;
+#ifdef USE_JIT
+      if (error == 0)
+        i += incr * jit_instr_run(csound, insds, (n - i) / incr, &opstart,
+                                  &error);
+#endif
       while (error == 0 && opstart != NULL && ATOMIC_GET8(insds->actflg) &&
              (opstart = opstart->nxtp) != NULL) {
         insds->pds = opstart;
@@ -272,11 +283,9 @@ unsigned long kperf_thread(void *cs) {
 /**
    Run one active instrument instance for a single control cycle.
 */
-static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
-                                      cs_double time_end,
-                                      OPCODE_EXECUTION *execution) {
-  if (note_render_begin(csound, ip, 0)) { /* if init-pass has been done */
-    execution->instrument = ip;
+/* Ready an instance for this control period. */
+static inline void kperf_begin_instance(CSOUND *csound, INSDS *ip,
+                                        cs_double time_end) {
     cs_double end = csound->oparms->sampleAccurate ? note_end_time(csound, ip) : 0;
     if (UNLIKELY(end > 0 && time_end > end)) {
       /* this is the last cycle of performance */
@@ -286,12 +295,23 @@ static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
                         end, ip->no_end);
       ip->ksmps_no_end = ip->no_end;
     }
-    int32_t error = 0;
-    OPDS *opstart = (OPDS *)ip;
     ip->spin = csound->spin;
     ip->spout = csound->spout_tmp;
     ip->kcounter = csound->kcounter;
+}
+
+static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
+                                      cs_double time_end,
+                                      OPCODE_EXECUTION *execution) {
+  if (note_render_begin(csound, ip, 0)) { /* if init-pass has been done */
+    execution->instrument = ip;
+    kperf_begin_instance(csound, ip, time_end);
+    int32_t error = 0;
+    OPDS *opstart = (OPDS *)ip;
     if (ip->ksmps == csound->ksmps) {
+#ifdef USE_JIT
+      jit_instr_run(csound, ip, 1, &opstart, &error);
+#endif
       /* Keep the owner, but reread pds after callbacks for jumps. */
       while (error == 0 && opstart != NULL &&
              (opstart = opstart->nxtp) != NULL && ip->actflg) {
@@ -327,7 +347,13 @@ static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
         ip->ksmps_no_end = i + incr >= n ? early % lksmps : 0;
         ip->kcounter++;
         local_opstart = (OPDS *)ip;
-        while (inner_error == 0 && (local_opstart = local_opstart->nxtp) != NULL &&
+#ifdef USE_JIT
+        if (inner_error == 0)
+          i += incr * jit_instr_run(csound, ip, (n - i) / incr,
+                                    &local_opstart, &inner_error);
+#endif
+        while (inner_error == 0 && local_opstart != NULL &&
+               (local_opstart = local_opstart->nxtp) != NULL &&
                ip->actflg) {
           ip->pds = local_opstart;
           inner_error = (*local_opstart->perf)(csound, local_opstart); /* run each opcode */
@@ -341,6 +367,35 @@ static inline void kperf_run_instance(CSOUND *csound, INSDS *ip,
     note_render_end(csound, 0);
   }
 }
+
+#ifdef USE_JIT
+_Static_assert(JIT_MAX_VOICES == RENDERED_NOTE_GROUP,
+               "each note of a group needs a place to be shown");
+
+/* Run the notes from ip on that can run together. Returns the last of them,
+   or NULL if ip has to run by itself. *next is the instance after them, from
+   before they ran. */
+static INSDS *kperf_run_voices(CSOUND *csound, INSDS *ip, INSDS **next,
+                               cs_double time_end,
+                               OPCODE_EXECUTION *execution) {
+  INSDS *voices[JIT_MAX_VOICES];
+  int32_t count = jit_voices_find(csound, ip, voices);
+  if (count < 2) {
+    note_group_render_end(csound, count);
+    return NULL;
+  }
+  *next = LOAD_LINK(voices[count - 1]->nxtact);
+  for (int32_t i = 0; i < count; i++)
+    kperf_begin_instance(csound, voices[i], time_end);
+  jit_voices_run(csound, voices, count, execution);
+  for (int32_t i = 0; i < count; i++) {
+    voices[i]->ksmps_offset = 0;
+    voices[i]->ksmps_no_end = 0;
+  }
+  note_group_render_end(csound, count);
+  return voices[count - 1];
+}
+#endif
 
 /**
    Perform one k-cycle
@@ -454,8 +509,21 @@ int32_t kperf(CSOUND *csound) {
     opcode_execution_enter(csound, &execution, OPCODE_PERF, NULL, NULL);
     cs_double time_end = (csound->ksmps + csound->icurTimeSamples) / csound->esr;
 
+#ifdef USE_JIT
+    const INSTRTXT *before = NULL; /* what the last note is an instance of */
+#endif
     while (ip != NULL) { /* for each instr active:  */
       INSDS *nxt = LOAD_LINK(ip->nxtact);
+#ifdef USE_JIT
+      const INSTRTXT *instr = ip->instr;
+      INSDS *last = kperf_run_voices(csound, ip, &nxt, time_end, &execution);
+      if (last == NULL && UNLIKELY(csoundGetDebug(csound) & DEBUG_OPTIMIZER))
+        jit_count_alone(csound, ip, before);
+      before = instr;
+      if (last != NULL)
+        ip = last;
+      else
+#endif
       kperf_run_instance(csound, ip, time_end, &execution);
       if (nxt == NULL) {
         ip = LOAD_LINK(ip->nxtact);
@@ -519,6 +587,9 @@ static int32_t performance_jumped(CSOUND *csound, int32_t returnValue,
                (long) ((unsigned long) epoch + 1UL));
   for (int32_t i = 0; i < rendered_note_slots(csound); i++)
     note_render_end(csound, i);
+#ifdef USE_JIT
+  note_group_render_end(csound, JIT_MAX_VOICES);
+#endif
   /* the jump left the k-cycles below, which hold API_lock */
   if (!csound->oparms->realtime)
     csoundUnlockMutex(csound->API_lock);

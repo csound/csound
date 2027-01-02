@@ -72,6 +72,9 @@
 #include "csound_standard_types.h"
 
 #include "csdebug.h"
+#ifdef USE_JIT
+#include "jit.h"
+#endif
 #include <time.h>
 
 int32_t init0(CSOUND *csound);
@@ -2147,6 +2150,9 @@ static void reset(CSOUND *csound) {
   /* IV - Feb 01 2005: clean up configuration variables and */
   /* named dynamic "global" variables of Csound instance */
   csoundDeleteAllConfigurationVariables(csound);
+#ifdef USE_JIT
+  jit_free_all(csound);
+#endif
   csoundDeleteAllGlobalVariables(csound);
 
   if (csound->opcodes != NULL) {
@@ -2286,6 +2292,9 @@ static void reset(CSOUND *csound) {
     }
     if (UNLIKELY(err == CSOUND_ERROR))
       csound->Die(csound, Str("Failed during csoundInitStaticModules\n"));
+#endif
+#ifdef USE_JIT
+    jit_create(csound); /* private state for --enable-jit, which is off */
 #endif
 #ifndef BARE_METAL
     csoundCreateGlobalVariable(csound, "_MODULES",

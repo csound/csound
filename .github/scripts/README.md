@@ -77,6 +77,10 @@ The short run takes its tests from the build and the CSDs.
   Mac check. New and changed native CSDs also run on the PR that changes
   them. The usual skip rules apply.
 
+The same job then makes a Release build with `USE_JIT` and runs the JIT
+compiler's tests, in both modes. Debug and sanitizer builds take hours for them.
+`jit_tests` does this on Linux.
+
 `ci-test-shards.py` keeps linked fixtures together. Both Mac modes check
 for CoreMIDI, Mach and vDSP coverage and a nonempty CSD baseline.
 To reproduce the short run locally, save the changed paths as a JSON
