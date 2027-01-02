@@ -189,7 +189,7 @@ static const char *shortUsageList[] = {
     Str_noop("-T          terminate the performance when miditrack is done"),
     Str_noop("-D          defer GEN01 soundfile loads until performance time"),
     Str_noop("-Q dnam     select MIDI output device"),
-    Str_noop("-z[N]       list opcodes in style N (1: types, 2: types + callbacks)"),
+    Str_noop("-z[N]       list opcodes in style N (bitmask: 1=variants, 2=callbacks, 4=synthetic)"),
     Str_noop("-Z          dither output"),
     Str_noop("-- args...  expose following arguments through the argv opcode"),
 #if defined(LINUX)
@@ -308,7 +308,7 @@ static const char *longUsageList[] = {
     Str_noop("--optimize-unused-temporary-removal"),
     Str_noop("                          remove unused generated variable slots"),
     Str_noop("--list-opcodes          list opcodes in this version"),
-    Str_noop("--list-opcodesN         list opcodes in style N (1: types, 2: types + callbacks)"),
+    Str_noop("--list-opcodesN         list opcodes in style N (bitmask: 1=variants, 2=callbacks, 4=synthetic)"),
     Str_noop("--list-structs          list user-defined types (structs)"),
     Str_noop("--dither                dither output"),
     Str_noop(
