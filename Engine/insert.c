@@ -58,6 +58,7 @@ static void xturnoff_now_internal(CSOUND *, INSDS *, int32_t);
 static void free_unlinked_instance(CSOUND *, INSDS *);
 static int32_t link_note_end_locked(CSOUND *, INSDS *);
 static void unlink_note_end_locked(CSOUND *, INSDS *);
+static int32_t instance_is_reclaimable_locked(const CSOUND *, const INSDS *);
 static void expire_notes(CSOUND *, cs_double end, int32_t beats);
 /* A held note that is being rendered. The init thread waits for that to end
    before it continues the note for another event. */
@@ -220,6 +221,7 @@ struct insds_private {
   INSTANCE_STRINGS *retired_strings;
   long strings_reclaim_epoch;
   char strings_reclaim_checked;
+  INSDS *live_hash_next;
 };
 
 static INSTANCE_STRINGS *load_instance_strings(struct insds_private *data)
@@ -532,6 +534,490 @@ void instance_list_unlock(CSOUND *csound)
     csoundSpinUnLock(&csound->instance_spinlock);
 }
 
+static uint32_t live_instance_hash(const INSDS *ip, uint32_t cap)
+{
+  uintptr_t key = (uintptr_t) ip;
+  key ^= key >> 16;
+  key *= (uintptr_t) 0x9E3779B97F4A7C15ULL;
+  key ^= key >> 13;
+  return (uint32_t) key & (cap - 1);
+}
+
+static int32_t live_instance_needs_grow(const CSOUND *csound)
+{
+  return csound->live_instances_cap == 0 ||
+         csound->live_instances_count + 1 > (csound->live_instances_cap * 3) / 4;
+}
+
+static void live_instance_publish_locked(CSOUND *csound, INSDS **table,
+                                         uint32_t cap)
+{
+  INSDS **old = csound->live_instances;
+  uint32_t old_cap = csound->live_instances_cap;
+  for (uint32_t i = 0; i < old_cap; i++) {
+    INSDS *ip = old[i];
+    while (ip != NULL) {
+      INSDS *next = ip->private_data->live_hash_next;
+      uint32_t bucket = live_instance_hash(ip, cap);
+      ip->private_data->live_hash_next = table[bucket];
+      table[bucket] = ip;
+      ip = next;
+    }
+  }
+  if (old != NULL)
+    csound->Free(csound, old);
+  csound->live_instances = table;
+  csound->live_instances_cap = cap;
+}
+
+void instance_registry_add(CSOUND *csound, INSDS *ip)
+{
+  if (UNLIKELY(ip == NULL || ip->private_data == NULL))
+    return;
+  instance_list_lock(csound);
+  int32_t needs_grow = live_instance_needs_grow(csound);
+  uint32_t cap = csound->live_instances_cap == 0 ? 64 :
+                 csound->live_instances_cap * 2;
+  instance_list_unlock(csound);
+
+  INSDS **table = NULL;
+  if (needs_grow)
+    table = (INSDS **) csound->Calloc(csound, cap * sizeof(INSDS *));
+
+  instance_list_lock(csound);
+  if (table != NULL) {
+    if (live_instance_needs_grow(csound) &&
+        cap > csound->live_instances_cap) {
+      live_instance_publish_locked(csound, table, cap);
+      table = NULL;
+    }
+  }
+  if (live_instance_needs_grow(csound)) {
+    instance_list_unlock(csound);
+    if (table != NULL)
+      csound->Free(csound, table);
+    return;
+  }
+  uint32_t bucket = live_instance_hash(ip, csound->live_instances_cap);
+  ip->private_data->live_hash_next = csound->live_instances[bucket];
+  csound->live_instances[bucket] = ip;
+  csound->live_instances_count++;
+  instance_list_unlock(csound);
+  if (table != NULL)
+    csound->Free(csound, table);
+}
+
+static void instance_registry_remove_locked(CSOUND *csound, INSDS *ip)
+{
+  if (UNLIKELY(ip == NULL || ip->private_data == NULL ||
+               csound->live_instances == NULL))
+    return;
+  uint32_t bucket = live_instance_hash(ip, csound->live_instances_cap);
+  INSDS **slot = &csound->live_instances[bucket];
+  while (*slot != NULL) {
+    if (*slot == ip) {
+      *slot = ip->private_data->live_hash_next;
+      ip->private_data->live_hash_next = NULL;
+      csound->live_instances_count--;
+      break;
+    }
+    slot = &(*slot)->private_data->live_hash_next;
+  }
+}
+
+void instance_registry_remove(CSOUND *csound, INSDS *ip)
+{
+  instance_list_lock(csound);
+  instance_registry_remove_locked(csound, ip);
+  instance_list_unlock(csound);
+}
+
+void instance_registry_free(CSOUND *csound)
+{
+  instance_list_lock(csound);
+  if (csound->pending_output_handles != NULL)
+    csound->Free(csound, csound->pending_output_handles);
+  csound->pending_output_handles = NULL;
+  csound->pending_output_handles_cap = 0;
+  csound->pending_output_dests = NULL;
+  csound->pending_output_dests_cap = 0;
+  if (csound->live_instances != NULL)
+    csound->Free(csound, csound->live_instances);
+  csound->live_instances = NULL;
+  csound->live_instances_cap = 0;
+  csound->live_instances_count = 0;
+  instance_list_unlock(csound);
+}
+
+static int32_t instance_registered_locked(CSOUND *csound, const INSDS *ip)
+{
+  if (csound->live_instances == NULL)
+    return 0;
+  uint32_t bucket = live_instance_hash(ip, csound->live_instances_cap);
+  INSDS *cur = csound->live_instances[bucket];
+  while (cur != NULL && cur != ip)
+    cur = cur->private_data->live_hash_next;
+  return cur != NULL;
+}
+
+static int32_t instance_in_active_chain_locked(CSOUND *csound, const INSDS *ip)
+{
+  INSDS *cur = LOAD_LINK(csound->actanchor.nxtact);
+  while (cur != NULL && cur != ip)
+    cur = LOAD_LINK(cur->nxtact);
+  return cur != NULL;
+}
+
+int32_t instance_handle_state(CSOUND *csound, const INSDS *ip,
+                              int32_t *actflg, int32_t *relesing)
+{
+  if (actflg != NULL)
+    *actflg = 0;
+  if (relesing != NULL)
+    *relesing = 0;
+  if (ip == NULL)
+    return 0;
+  instance_list_lock(csound);
+  int32_t live = instance_registered_locked(csound, ip) ||
+                 instance_in_active_chain_locked(csound, ip);
+  if (live) {
+    if (actflg != NULL)
+      *actflg = ATOMIC_GET8(ip->actflg);
+    if (relesing != NULL)
+      *relesing = ATOMIC_GET8(ip->relesing);
+  }
+  instance_list_unlock(csound);
+  return live;
+}
+
+INSDS *instance_live_hold(CSOUND *csound, const INSDS *ip)
+{
+  if (ip == NULL)
+    return NULL;
+  instance_list_lock(csound);
+  int32_t live = instance_registered_locked(csound, ip) ||
+                 instance_in_active_chain_locked(csound, ip);
+  if (live)
+    ATOMIC_INCR(((INSDS *) ip)->async_ref_count);
+  instance_list_unlock(csound);
+  return live ? (INSDS *) ip : NULL;
+}
+
+void instance_live_release(CSOUND *csound, INSDS *ip)
+{
+  int32_t closeFiles = 0;
+  if (ip == NULL)
+    return;
+  instance_list_lock(csound);
+  int32_t refs = ATOMIC_DECR(ip->async_ref_count);
+  if (refs == 0 && ip->fdchp != NULL && !ATOMIC_GET8(ip->actflg) &&
+      note_is_over(ip) && !instance_has_async_refs(ip) &&
+      (ip->private_data == NULL || ip->private_data->prev_live == NULL)) {
+    closeFiles = 1;
+    ATOMIC_SET(ip->async_ref_count, 1);
+  }
+  instance_list_unlock(csound);
+  if (closeFiles) {
+    fdchclose(csound, ip);
+    ATOMIC_DECR(ip->async_ref_count);
+  }
+}
+
+int32_t instance_set_pause_if_live(CSOUND *csound, INSDS *ip,
+                                   int32_t paused)
+{
+  if (ip == NULL)
+    return 0;
+  instance_list_lock(csound);
+  int32_t live = instance_registered_locked(csound, ip) ||
+                 instance_in_active_chain_locked(csound, ip);
+  if (live)
+    ATOMIC_SET8(ip->actflg, paused ? 0 : 1);
+  instance_list_unlock(csound);
+  return live;
+}
+
+int32_t instance_set_param_if_live(CSOUND *csound, const INSDS *ip,
+                                   int32_t n, cs_float val)
+{
+  if (ip == NULL)
+    return 0;
+  instance_list_lock(csound);
+  int32_t live = instance_registered_locked(csound, ip) ||
+                 instance_in_active_chain_locked(csound, ip);
+  if (live) {
+    INSTRTXT *tp = ip->instr;
+    if (tp != NULL && n > -1 && n < tp->pmax + 1) {
+      CS_VAR_MEM *pfield = ((CS_VAR_MEM *) &ip->p0) + n;
+      pfield->value = val;
+    }
+  }
+  instance_list_unlock(csound);
+  return live;
+}
+
+static uint32_t pointer_hash(const void *p, uint32_t cap)
+{
+  uintptr_t key = (uintptr_t) p;
+  key ^= key >> 16;
+  key *= (uintptr_t) 0x9E3779B97F4A7C15ULL;
+  key ^= key >> 13;
+  return (uint32_t) key & (cap - 1);
+}
+
+static void pending_output_index_insert_locked(CSOUND *csound,
+                                               INSTANCE_OUTPUT *out)
+{
+  uint32_t bucket = pointer_hash(out, csound->pending_output_handles_cap);
+  out->handle_hash_next = csound->pending_output_handles[bucket];
+  csound->pending_output_handles[bucket] = out;
+  if (out->dest != NULL) {
+    bucket = pointer_hash(out->dest, csound->pending_output_dests_cap);
+    out->dest_hash_next = csound->pending_output_dests[bucket];
+    csound->pending_output_dests[bucket] = out;
+  }
+}
+
+static void pending_output_dest_remove_locked(CSOUND *csound,
+                                              INSTANCE_OUTPUT *out)
+{
+  if (out->dest == NULL)
+    return;
+  uint32_t bucket = pointer_hash(out->dest, csound->pending_output_dests_cap);
+  INSTANCE_OUTPUT **slot = &csound->pending_output_dests[bucket];
+  while (*slot != NULL) {
+    if (*slot == out) {
+      *slot = out->dest_hash_next;
+      out->dest_hash_next = NULL;
+      break;
+    }
+    slot = &(*slot)->dest_hash_next;
+  }
+}
+
+static void pending_output_index_remove_locked(CSOUND *csound,
+                                               INSTANCE_OUTPUT *out)
+{
+  uint32_t bucket = pointer_hash(out, csound->pending_output_handles_cap);
+  INSTANCE_OUTPUT **slot = &csound->pending_output_handles[bucket];
+  while (*slot != NULL) {
+    if (*slot == out) {
+      *slot = out->handle_hash_next;
+      out->handle_hash_next = NULL;
+      break;
+    }
+    slot = &(*slot)->handle_hash_next;
+  }
+  pending_output_dest_remove_locked(csound, out);
+}
+
+static int32_t pending_output_needs_grow(const CSOUND *csound)
+{
+  return csound->pending_output_handles_cap == 0 ||
+         csound->pending_outputs_count + 1 >
+           (csound->pending_output_handles_cap * 3) / 4;
+}
+
+static void pending_output_publish_locked(CSOUND *csound,
+                                          INSTANCE_OUTPUT **tables,
+                                          uint32_t cap)
+{
+  INSTANCE_OUTPUT **handles = tables;
+  INSTANCE_OUTPUT **dests = tables + cap;
+  for (INSTANCE_OUTPUT *out = csound->pending_outputs; out != NULL;
+       out = out->next) {
+    out->handle_hash_next = NULL;
+    out->dest_hash_next = NULL;
+    uint32_t bucket = pointer_hash(out, cap);
+    out->handle_hash_next = handles[bucket];
+    handles[bucket] = out;
+    if (out->dest != NULL) {
+      bucket = pointer_hash(out->dest, cap);
+      out->dest_hash_next = dests[bucket];
+      dests[bucket] = out;
+    }
+  }
+  if (csound->pending_output_handles != NULL)
+    csound->Free(csound, csound->pending_output_handles);
+  csound->pending_output_handles = handles;
+  csound->pending_output_dests = dests;
+  csound->pending_output_handles_cap = cap;
+  csound->pending_output_dests_cap = cap;
+}
+
+static INSTANCE_OUTPUT *instance_output_find_locked(CSOUND *csound, void *handle)
+{
+  if (csound->pending_output_handles_cap == 0)
+    return NULL;
+  uint32_t bucket = pointer_hash(handle, csound->pending_output_handles_cap);
+  INSTANCE_OUTPUT *out = csound->pending_output_handles[bucket];
+  while (out != NULL && (void *) out != handle)
+    out = out->handle_hash_next;
+  return out;
+}
+
+void *instance_output_create(CSOUND *csound, INSDS *parent, INSTANCEREF *dest)
+{
+  INSTANCE_OUTPUT *out = (INSTANCE_OUTPUT *) csound->Calloc(csound, sizeof(*out));
+  if (UNLIKELY(out == NULL))
+    return NULL;
+  out->parent = parent;
+  out->dest = dest;
+  ATOMIC_SET(out->pending, 1);
+  ATOMIC_SET(out->cancelled, 0);
+
+  instance_list_lock(csound);
+  int32_t needs_grow = pending_output_needs_grow(csound);
+  uint32_t cap = csound->pending_output_handles_cap == 0 ? 64 :
+                 csound->pending_output_handles_cap * 2;
+  instance_list_unlock(csound);
+
+  INSTANCE_OUTPUT **tables = NULL;
+  if (needs_grow)
+    tables = (INSTANCE_OUTPUT **)
+      csound->Calloc(csound, 2 * cap * sizeof(INSTANCE_OUTPUT *));
+
+  instance_list_lock(csound);
+  if (tables != NULL) {
+    if (pending_output_needs_grow(csound) &&
+        cap > csound->pending_output_handles_cap) {
+      pending_output_publish_locked(csound, tables, cap);
+      tables = NULL;
+    }
+  }
+  if (pending_output_needs_grow(csound)) {
+    instance_list_unlock(csound);
+    if (tables != NULL)
+      csound->Free(csound, tables);
+    csound->Free(csound, out);
+    return NULL;
+  }
+  out->next = csound->pending_outputs;
+  csound->pending_outputs = out;
+  csound->pending_outputs_count++;
+  pending_output_index_insert_locked(csound, out);
+  instance_list_unlock(csound);
+  if (tables != NULL)
+    csound->Free(csound, tables);
+  return out;
+}
+
+void instance_output_retain(CSOUND *csound, void *handle)
+{
+  if (handle == NULL)
+    return;
+  instance_list_lock(csound);
+  INSTANCE_OUTPUT *out = instance_output_find_locked(csound, handle);
+  if (out != NULL)
+    ATOMIC_ADD(out->pending, 1);
+  instance_list_unlock(csound);
+}
+
+void instance_output_deliver(CSOUND *csound, void *handle, const INSDS *child)
+{
+  if (handle == NULL)
+    return;
+  instance_list_lock(csound);
+  INSTANCE_OUTPUT *out = instance_output_find_locked(csound, handle);
+  if (out == NULL) {
+    memcpy(handle, &child, sizeof(INSDS *));
+  }
+  else if (ATOMIC_GET(out->cancelled) == 0 && out->dest != NULL) {
+    memcpy(out->dest, &child, sizeof(INSDS *));
+  }
+  instance_list_unlock(csound);
+}
+
+void instance_output_release(CSOUND *csound, void *handle)
+{
+  if (handle == NULL)
+    return;
+  INSTANCE_OUTPUT *dead = NULL;
+  instance_list_lock(csound);
+  INSTANCE_OUTPUT *out = instance_output_find_locked(csound, handle);
+  if (out != NULL) {
+    ATOMIC_ADD(out->pending, -1);
+    if (ATOMIC_GET(out->pending) <= 0) {
+      INSTANCE_OUTPUT **slot = &csound->pending_outputs;
+      while (*slot != NULL && *slot != out)
+        slot = &(*slot)->next;
+      if (*slot != NULL) {
+        *slot = out->next;
+        pending_output_index_remove_locked(csound, out);
+        csound->pending_outputs_count--;
+        dead = out;
+      }
+    }
+  }
+  instance_list_unlock(csound);
+  if (dead != NULL) {
+    dead->next = NULL;
+    csound->Free(csound, dead);
+  }
+}
+
+void instance_outputs_cancel(CSOUND *csound, const INSDS *parent)
+{
+  if (parent == NULL)
+    return;
+  instance_list_lock(csound);
+  INSTANCE_OUTPUT *out = csound->pending_outputs;
+  while (out != NULL) {
+    if (out->parent == parent) {
+      ATOMIC_SET(out->cancelled, 1);
+      if (out->dest != NULL) {
+        pending_output_dest_remove_locked(csound, out);
+        out->dest = NULL;
+      }
+    }
+    out = out->next;
+  }
+  instance_list_unlock(csound);
+}
+
+void instance_outputs_cancel_dest(CSOUND *csound, const INSDS *parent,
+                                  const INSTANCEREF *dest)
+{
+  if (dest == NULL)
+    return;
+  instance_list_lock(csound);
+  uint32_t cap = csound->pending_output_dests_cap;
+  if (cap == 0) {
+    instance_list_unlock(csound);
+    return;
+  }
+  uint32_t bucket = pointer_hash(dest, cap);
+  INSTANCE_OUTPUT *out = csound->pending_output_dests[bucket];
+  while (out != NULL) {
+    if (out->dest == dest) {
+      if (out->parent == parent) {
+        ATOMIC_SET(out->cancelled, 1);
+        pending_output_dest_remove_locked(csound, out);
+        out->dest = NULL;
+      }
+      break;
+    }
+    out = out->dest_hash_next;
+  }
+  instance_list_unlock(csound);
+}
+
+void instance_outputs_cancel_all(CSOUND *csound)
+{
+  INSTANCE_OUTPUT *dead = NULL;
+  instance_list_lock(csound);
+  dead = csound->pending_outputs;
+  csound->pending_outputs = NULL;
+  csound->pending_outputs_count = 0;
+  instance_list_unlock(csound);
+  while (dead != NULL) {
+    INSTANCE_OUTPUT *next = dead->next;
+    dead->next = NULL;
+    csound->Free(csound, dead);
+    dead = next;
+  }
+}
+
 /* A merge on another thread can move the table of definitions, renumber the
    UDOs and free a definition that has no notes. It does so under the instance
    lock. What renders holds none of the merge's locks, so it takes this one to
@@ -636,6 +1122,36 @@ int32_t instance_is_reclaimable(CSOUND *csound, const INSDS *ip)
   result = instance_is_reclaimable_locked(csound, ip);
   instance_list_unlock(csound);
   return result;
+}
+
+int32_t instance_detach_for_free(CSOUND *csound, const INSDS *ip)
+{
+  int32_t ok;
+  instance_list_lock(csound);
+  ok = instance_is_reclaimable_locked(csound, ip);
+  if (ok)
+    instance_registry_remove_locked(csound, (INSDS *) ip);
+  instance_list_unlock(csound);
+  return ok;
+}
+
+int32_t instance_detach_definition_instances(CSOUND *csound,
+                                             const INSTRTXT *tp)
+{
+  const INSDS *active;
+  instance_list_lock(csound);
+  for (active = tp->instance; active != NULL;
+       active = active->nxtinstance) {
+    if (!instance_is_reclaimable_locked(csound, active)) {
+      instance_list_unlock(csound);
+      return 0;
+    }
+  }
+  for (active = tp->instance; active != NULL;
+       active = active->nxtinstance)
+    instance_registry_remove_locked(csound, (INSDS *) active);
+  instance_list_unlock(csound);
+  return 1;
 }
 
 /* Whether any instance needs its definition: this has to outlive them. */
@@ -1367,6 +1883,10 @@ static void alloc_queue_complete(CSOUND *csound, int32_t type)
 
 static void free_queued_evtblk(CSOUND *csound, ALLOC_DATA *data)
 {
+  if (data->blk.pinstance != NULL) {
+    instance_output_release(csound, data->blk.pinstance);
+    data->blk.pinstance = NULL;
+  }
   if (data->blk.p != NULL && data->blk.p != data->pfields)
     csound->Free(csound, data->blk.p);
   data->blk.p = NULL;
@@ -1381,6 +1901,7 @@ static int32_t copy_evtblk_for_queue(CSOUND *csound, ALLOC_DATA *data,
 {
   EVTBLK *dst = &data->blk;
   *dst = *src;
+  dst->pinstance = NULL;
   dst->p = NULL;
   dst->strarg = NULL;
 
@@ -1408,6 +1929,11 @@ static int32_t copy_evtblk_for_queue(CSOUND *csound, ALLOC_DATA *data,
       return CSOUND_MEMORY;
     }
     memcpy(dst->strarg, src->strarg, bytes);
+  }
+
+  if (src->pinstance != NULL) {
+    instance_output_retain(csound, src->pinstance);
+    dst->pinstance = src->pinstance;
   }
 
   return CSOUND_SUCCESS;
@@ -2169,8 +2695,9 @@ void init_item_release_served(CSOUND *csound)
   release_served(csound, events);
 }
 
-void init_item_holds_event(EVTNODE *e)
+void init_item_holds_event(CSOUND *csound, EVTNODE *e)
 {
+  instance_output_release(csound, e->evt.pinstance);
   e->evt.pinstance = NULL;   /* the init is over when the rewind puts it in */
   e->nxt = NULL;
   if (held_events_last != NULL)
@@ -3299,10 +3826,7 @@ static int32_t insert_note(CSOUND *csound, int32_t insno, EVTBLK *newevtp,
 #endif
     instance_publish_ready(csound, ip);
   }
-  if (newevtp->pinstance != NULL) {
-    /* place instance on output var memory */
-    memcpy(newevtp->pinstance, &ip, sizeof(INSDS *));
-  }
+  instance_output_deliver(csound, newevtp->pinstance, ip);
   return 0;
 }
 
@@ -3948,6 +4472,7 @@ static void deact_internal(CSOUND *csound, INSDS *ip)
 
       opcode_native_creator_end(csound, current);
       deinit_pass(csound, current);
+      instance_outputs_cancel(csound, current);
       uncount_note(csound, current);
 
       frame->stage = DEACT_AFTER_UDO;
@@ -4313,6 +4838,7 @@ void free_inactive_instances(CSOUND *csound)
       do {
         if (instance_is_reclaimable_locked(csound, ip)) {
           cnt++;
+          instance_registry_remove_locked(csound, ip);
           if ((nxtip = ip->nxtinstance) != NULL)
             nxtip->prvinstance = prvip;
           *prvnxtloc = nxtip;
@@ -4365,6 +4891,7 @@ void free_inactive_instances(CSOUND *csound)
       auxchfree(csound, ip);
     free_instr_var_memory(csound, ip);
     free_instance_variables(csound, ip);
+    instance_outputs_cancel(csound, ip);
     csound->Free(csound, (char *) ip);
   }
   /* check current items in deadpool to see if they need deleting */
@@ -4373,8 +4900,8 @@ void free_inactive_instances(CSOUND *csound)
     for (i=0; i < csound->dead_instr_no; i++) {
       if (csound->dead_instr_pool[i] != NULL) {
         if (!definition_in_use(csound, csound->dead_instr_pool[i])) {
-          free_instrtxt(csound, csound->dead_instr_pool[i]);
-          csound->dead_instr_pool[i] = NULL;
+          if (free_instrtxt(csound, csound->dead_instr_pool[i]) == 0)
+            csound->dead_instr_pool[i] = NULL;
         }
       }
     }
@@ -4915,6 +5442,7 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
   /* gbloffbas = csound->globalVarPool; */
   lcloffbas = (CS_VAR_MEM*)&ip->p0;
   ip->private_data = (struct insds_private *) ((char *)ip + private_offset);
+  instance_registry_add(csound, ip);
   lclbas = (cs_float*) ((char*) ip + pextent);   /* split local space */
   csoundInitializeVarPool((void *)csound, lclbas, tp->varPool);
 
@@ -5129,11 +5657,12 @@ INSDS *create_instance(CSOUND *csound, int32_t insno)
 */
 static void free_unlinked_instance(CSOUND *csound, INSDS *ip)
 {
-  /* The pending-turnoff handoff polls readers before reaching this function.
-     Never wait here: delete can run while its caller owns an engine lock. */
-  if (UNLIKELY(instance_has_async_refs(ip) ||
-               instance_has_perf_refs(csound, ip)))
+  /* Check eligibility and detach the registry entry under one lock so no new
+     async_ref_count hold can be acquired before this instance is freed. */
+  if (UNLIKELY(!instance_detach_for_free(csound, ip))) {
+    free_instance(csound, ip);
     return;
+  }
 
   // deactivate any opcodes
   // NB: memory for these is freed elsewhere (free_inactive_instances)
@@ -5171,6 +5700,7 @@ static void free_unlinked_instance(CSOUND *csound, INSDS *ip)
   }
   free_instance_variables(csound, ip);
   ATOMIC_DECR(((COMPILED_INSTR *) ip->instr)->created);
+  instance_outputs_cancel(csound, ip);
   csound->Free(csound, ip);
 }
 

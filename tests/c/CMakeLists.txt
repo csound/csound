@@ -84,6 +84,7 @@ if(BUILD_TESTS)
         global_env_test.cpp
         realtime_chain_test.cpp
         realtime_readiness_test.cpp
+        instance_pause_file_test.cpp
         exit_jump_test.cpp
         instance_variable_test.cpp
         doppler_test.cpp
@@ -671,6 +672,19 @@ if(BUILD_TESTS)
     add_dependencies(unittests json_udt_tests)
     gtest_discover_tests(json_udt_tests
         PROPERTIES LABELS "json-udt")
+
+    if(NOT EMSCRIPTEN AND NOT IOS AND NOT BARE_METAL AND
+       NOT CMAKE_SYSTEM_NAME STREQUAL "WASI")
+        add_executable(registry_oom_tests registry_oom_test.cpp)
+        target_compile_options(registry_oom_tests PRIVATE ${libcsound_CFLAGS})
+        target_include_directories(registry_oom_tests PRIVATE
+            ${libcsound_private_include_dirs} ${libcsound_public_include_dirs})
+        target_link_libraries(registry_oom_tests PRIVATE
+            GTest::gtest_main ${CSOUNDLIB_STATIC})
+        target_compile_features(registry_oom_tests PRIVATE cxx_std_17)
+        add_dependencies(unittests registry_oom_tests)
+        gtest_discover_tests(registry_oom_tests PROPERTIES TIMEOUT 30)
+    endif()
 
     # An Intel Mac would run the half of a universal build that has no JIT.
     if(USE_JIT AND APPLE AND TARGET csound-bin AND

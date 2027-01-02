@@ -2277,6 +2277,15 @@ struct CSOUND_ {
   volatile long firstCompileDone;                            /* later ones may overlap */
   INSDS *volatile *renderedNotes;                            /* --realtime, -j: each performing thread's note */
   volatile long parses;                                      /* parses so far, which numbers them */
+  struct instance_output *pending_outputs;
+  uint32_t pending_outputs_count;
+  struct instance_output **pending_output_handles;
+  uint32_t pending_output_handles_cap;
+  struct instance_output **pending_output_dests;
+  uint32_t pending_output_dests_cap;
+  INSDS **live_instances;
+  uint32_t live_instances_cap;
+  uint32_t live_instances_count;
   /*struct CSOUND_ **self;*/
   /**@}*/
 #endif /* __BUILDING_LIBCSOUND */
