@@ -28,6 +28,7 @@
 typedef struct {
   INSTRTXT text;
   INSDS *live_instances;
+  struct jit_template *jit; /* compiled code, or NULL: see jit.h */
   volatile long created; /* instances by create or play, in no list of these */
   struct getter_use *getterUses;
   size_t getterCount;

@@ -22,6 +22,9 @@
 #include "csoundCore.h" /*                      ARGDECODE.C     */
 #include "soundio.h"
 #include "csound_orc_optimize.h"
+#ifdef USE_JIT
+#include "jit.h"
+#endif
 #include "new_opts.h"
 #include "csmodule.h"
 #include "corfile.h"
@@ -303,6 +306,12 @@ static const char *longUsageList[] = {
     Str_noop("                          enable copy removal"),
     Str_noop("--optimize-common-subexpression-elimination"),
     Str_noop("                          enable scalar common-subexpression elimination"),
+#ifdef USE_JIT
+    Str_noop("--enable-jit             compile UDOs and instruments to machine code"),
+    Str_noop("                          (experimental)"),
+    Str_noop("--enable-jit-udo-inline  the same, with the bodies of small UDOs in place"),
+    Str_noop("                          of calls to them (experimental)"),
+#endif
     Str_noop("--optimize-audio-mul-add"),
     Str_noop("                          fuse adjacent audio multiply-then-add operations"),
     Str_noop("--optimize-unused-temporary-removal"),
@@ -1092,6 +1101,17 @@ static int32_t decode_long(CSOUND *csound, char *s, int32_t argc, char **argv) {
     *selection = passes;
     return 1;
   }
+#ifdef USE_JIT
+  else if (!strcmp(s, "enable-jit") || !strcmp(s, "enable-jit-udo-inline")) {
+    JIT_STATE *state = csoundQueryGlobalVariable(csound, "__jit");
+    if (UNLIKELY(state == NULL))
+      dieu(csound, Str("JIT settings are unavailable\n"));
+    state->mode = JIT_ON;
+    if (s[10] != '\0')
+      state->inlining = 1;
+    return 1;
+  }
+#endif
   /* -x fnam extract from score.srt using extract file 'fnam' */
   else if (!(strncmp(s, "extract-score=", 14))) {
     s += 14;

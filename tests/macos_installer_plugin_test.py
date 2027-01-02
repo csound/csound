@@ -1,4 +1,5 @@
-"""Install the macOS package as a downloaded file and load a third-party plugin.
+"""Install the macOS package as a downloaded file, load a third-party plugin and
+use the JIT.
 
 The package is quarantined like a browser download, installed with the system
 installer, and then exercised with an ad-hoc signed plugin compiled from the
@@ -30,6 +31,35 @@ endin
 </CsInstruments>
 <CsScore>
 i1 0 0.01
+e
+</CsScore>
+</CsoundSynthesizer>
+"""
+
+JIT_SCORE = """<CsoundSynthesizer>
+<CsOptions>
+-n -d --enable-jit -v512
+</CsOptions>
+<CsInstruments>
+sr = 48000
+ksmps = 32
+nchnls = 1
+0dbfs = 1
+opcode filt,a,ak
+  setksmps 1
+  ain, kc xin
+  ky init 0
+  ky = ky + kc * (ain[0] - ky)
+  xout a(ky)
+endop
+instr 1
+  a1 oscili 0.3, 440
+  a2 filt a1, 0.2
+  out a2
+endin
+</CsInstruments>
+<CsScore>
+i1 0 0.1
 e
 </CsScore>
 </CsoundSynthesizer>
@@ -88,6 +118,28 @@ def check_example(command, env, work):
         )
     if "failed to load" in result.stdout.lower():
         sys.exit("Plugin failed to load:\n{}".format(result.stdout))
+
+
+def check_jit(csound, env, work):
+    """The arm64 half compiles. The Intel half has no JIT and interprets."""
+    score = work / "jit.csd"
+    score.write_text(JIT_SCORE)
+    for arch, expected in (("arm64", "JIT filt compiled for"),
+                           ("x86_64", "unknown long option: '--enable-jit'")):
+        command = ["arch", "-" + arch]
+        if subprocess.run(command + ["/usr/bin/true"],
+                          stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode:
+            print("Skipped {}, which this Mac cannot run".format(arch))
+            continue
+        result = run(command + [str(csound), str(score)], env=env, cwd=work,
+                     timeout=60)
+        # It says "compiled" before it asks for executable memory.
+        if (expected not in result.stdout or
+                "JIT filt interpreted" in result.stdout):
+            sys.exit("Expected {} from {}:\n{}".format(
+                expected, arch, result.stdout))
+        print("JIT checked on {}".format(arch))
 
 
 def run_test(package, plugin_source, include_dirs, work):
@@ -160,6 +212,8 @@ def run_test(package, plugin_source, include_dirs, work):
         check_example([str(csound), str(score)], env, work)
 
         print("Third-party plugin loaded by installed package")
+
+        check_jit(csound, env, work)
     finally:
         if installed and install_prefix.exists():
             subprocess.run(["sudo", "rm", "-rf", str(install_prefix)],

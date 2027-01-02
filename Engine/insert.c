@@ -39,6 +39,9 @@
 #include "csound_orc_semantics.h"
 #include "csound_orc_compile.h"
 #include "opcode.h"
+#ifdef USE_JIT
+#include "jit.h"
+#endif
 #include <inttypes.h>
 #include <stddef.h>
 
@@ -203,6 +206,7 @@ typedef struct instance_strings {
    directly to the next voice without loading its private data. nxtact remains
    available to render callbacks after retirement. */
 struct insds_private {
+  struct jit_template *jit; /* first, for jit_of_instance */
   INSDS **prev_live;  /* link pointing here, including the definition's head */
   uint64_t allocation_order;
   uint64_t activation_order;
@@ -1013,6 +1017,11 @@ void instance_process_pending_turnoffs(CSOUND *csound)
   }
 }
 
+#ifdef USE_JIT
+_Static_assert(offsetof(struct insds_private, jit) == 0,
+               "jit_of_instance() reads it there");
+#endif
+
 /* Links the opcodes that have a performance pass. A UDO's can come with a
    redefinition, and instances made before that call the new body too. */
 static void link_perf_chain(CSOUND *csound, INSDS *ip)
@@ -1023,6 +1032,7 @@ static void link_perf_chain(CSOUND *csound, INSDS *ip)
   OPDS *last = (OPDS *) ip;
 
   ip->private_data->udo_perf_changes = ATOMIC_GET(csound->udoPerfChanges);
+  ip->private_data->jit = NULL;
   if (ip->lclbas == NULL)       /* set with the first opcode: there is none */
     return;
   next = (char *) ip->lclbas + tp->varPool->poolSize +
@@ -1047,6 +1057,9 @@ static void link_perf_chain(CSOUND *csound, INSDS *ip)
     }
   }
   last->nxtp = NULL;
+#ifdef USE_JIT
+  jit_link(ip);
+#endif
 }
 
 /* Whether no UDO's rate has changed since the instance was linked. */
@@ -1877,12 +1890,12 @@ void opcode_execution_unwind(const CSOUND *csound)
     opcode_execution = opcode_execution->outer;
 }
 
-#ifdef CSOUND_WASI_REALTIME
 OPCODE_EXECUTION *opcode_execution_current(void)
 {
   return opcode_execution;
 }
 
+#ifdef CSOUND_WASI_REALTIME
 void opcode_execution_restore(OPCODE_EXECUTION *execution)
 {
   opcode_execution = execution;
@@ -2339,7 +2352,7 @@ static int32_t note_is_rendered(CSOUND *csound, const INSDS *ip)
     if (rendered_note_get(csound, i) == ip)
       return 1;
   }
-  return 0;
+  return note_in_rendered_group(csound, ip);
 }
 
 /* Lets the performance finish the note. It may be waiting for a lock that this
@@ -5009,6 +5022,13 @@ static INSDS *instantiate(CSOUND *csound, INSTRTXT *tp, int32_t insno,
 
   if (UNLIKELY(nxtopds > opdslim))
     csoundDie(csound, Str("inconsistent opds total\n"));
+#ifdef USE_JIT
+  /* This can discard code of the instrument, which another thread could be
+     checking for an instance of its own. */
+  instance_list_lock(csound);
+  jit_instr_check(ip);
+  instance_list_unlock(csound);
+#endif
 
   if (link) {
     /* Publish only after the instance and its opcode graph are complete. */

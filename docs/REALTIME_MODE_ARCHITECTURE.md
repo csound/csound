@@ -203,6 +203,8 @@ live engine waits for the merge: another queued compile may add or replace it
 first. Keep new per-instrument work on the caller's side of that line if it
 needs only the new code. The merge still classifies UDO rates, builds their
 rewire plans, frees replaced definitions and runs the global init code.
+With `--enable-jit`, the caller also makes the machine code, and the merge checks
+that it still holds; see [jit-compiler.md](jit-compiler.md#which-thread-compiles).
 Outside `--realtime`, `compilestr`, `compileorc` and `evalstr` called from a
 note compile entirely on the performing thread. Check the call's return
 value for queue rejection. Do not move compilation into an audio callback
@@ -333,7 +335,8 @@ the other way round.
 
 An event can continue a held note (a tie). Its init must not run while a thread
 still renders that note. Each performing thread therefore shows the note it
-renders (`csound->renderedNotes`). The init worker takes the note out of
+renders (`csound->renderedNotes`), and the JIT each of those that it renders together.
+The init worker takes the note out of
 performance and, if it is one of those, lets go of its locks and waits until it
 no longer is. If the note has been
 turned off by then, it goes on with its release, and the event starts a new one.

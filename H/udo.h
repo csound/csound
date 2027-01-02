@@ -5,6 +5,7 @@
 #include "srconvert.h"
 
 typedef struct udo_output_snapshot UDO_OUTPUT_SNAPSHOT;
+struct opcode_execution_s; /* OPCODE_EXECUTION, which plugins do not see */
 
 typedef struct {
     OPCODINFO *opcode_info;
@@ -25,6 +26,11 @@ typedef struct {                /* IV - Sep 8 2002: new structure: UOPCODE */
     UDO_OUTPUT_SNAPSHOT *output_snapshots;
     cs_float **output_work;
     int32_t isolate_outputs;
+    /* compiled code for the body, or NULL: see jit.h */
+    const void *jit;
+    /* The JIT_BASE for this call in the caller's compiled code, if that has the
+       body inlined and is known to fit. Cleared by what can change that. */
+    const void *inlined;
     /* What a by-reference call copies in each block, a set of UDO_COPIES_*.
        It depends only on which storage the arguments and xout's sources are
        bound to, so whatever binds one sets this to UDO_COPIES_UNKNOWN, and
@@ -149,6 +155,12 @@ static inline int32_t inargs_match(const char *intypes, const char *inargs) {
 int32_t useropcd(CSOUND *, UOPCODE *p);
 int32_t useropcdset(CSOUND *, UOPCODE *p);
 int32_t useropcd_local_ksmps(CSOUND *, UOPCODE*);
+/* The perf functions of these calls of one UDO, from different instances.
+   Those with compiled code for several voices run together. execution is the
+   current one, and errors gets what each returns. */
+void useropcd_run_voices(CSOUND *, UOPCODE **calls, int32_t count,
+                         int32_t *errors,
+                         struct opcode_execution_s *execution);
 int32_t useropcd_pass_by_copy(CSOUND *, UOPCODE*);
 int32_t useropcd_pass_by_ref(CSOUND *, UOPCODE *);
 void free_user_opcode_buffers(CSOUND *, UOPCODE *);
@@ -158,6 +170,17 @@ void build_user_opcode_rewire_plan(CSOUND *, OPCODINFO *);
 void free_opcode_info_chain(CSOUND *);
 int32_t set_udo_perf(CSOUND *, OENTRY *, SUBR);
 int32_t csound_publish_latest_udos(CSOUND *, const INSTRTXT *);
+
+/* Whether a call just runs the body once for each block, by reference or by
+   copy as asked for. By reference, it must also copy some of its inputs or
+   none, as copiesInputs says, and no outputs. */
+int32_t user_opcode_can_inline(UOPCODE *, int32_t byReference,
+                               int32_t copiesInputs);
+
+/* Finish such a call, which compiled code began and left after the opcode at
+   ip->pds had returned error. ip is the instance that runs the body, which the
+   call may have lost. Returns what the call returns. */
+int32_t user_opcode_finish(CSOUND *, UOPCODE *, INSDS *ip, int32_t error);
 
 /* Storage a pass-by-ref UDO argument was rewired onto (a caller argument or
    output work buffer), or NULL for an ordinary local or a pass-by-copy call.

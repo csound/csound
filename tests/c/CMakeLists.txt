@@ -175,6 +175,13 @@ if(BUILD_TESTS)
         endif()
     endif()
 
+    if(USE_JIT)
+        target_sources(unittests PRIVATE jit_test.cpp jit_calls_test.cpp)
+        if(JIT_BACKEND STREQUAL "x64")
+            target_sources(unittests PRIVATE jit_x64_test.cpp)
+        endif()
+    endif()
+
     if(REQUIRE_PTHREADS)
         target_compile_definitions(unittests PRIVATE CSOUND_TEST_PTHREADS)
     endif()
@@ -664,6 +671,34 @@ if(BUILD_TESTS)
     add_dependencies(unittests json_udt_tests)
     gtest_discover_tests(json_udt_tests
         PROPERTIES LABELS "json-udt")
+
+    # An Intel Mac would run the half of a universal build that has no JIT.
+    if(USE_JIT AND APPLE AND TARGET csound-bin AND
+            CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "arm64")
+        # The hardened runtime with the entitlements that releases are signed
+        # with, and without allow-jit.
+        foreach(allowed IN ITEMS ON OFF)
+            add_test(NAME JitHardenedRuntime.allow_jit_${allowed}
+                COMMAND ${CMAKE_COMMAND}
+                    -DCSOUND=$<TARGET_FILE:csound-bin>
+                    -DENTITLEMENTS=${CMAKE_BINARY_DIR}/csound.entitlements
+                    -DALLOWED=${allowed}
+                    -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/jit-hardened-${allowed}
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/jit_hardened_test.cmake)
+        endforeach()
+        # An app that may only write code in a way that we don't.
+        foreach(hardened IN ITEMS ON OFF)
+            add_test(NAME JitHardenedRuntime.write_allowlist_${hardened}
+                COMMAND ${CMAKE_COMMAND}
+                    -DCSOUND=$<TARGET_FILE:csound-bin>
+                    -DENTITLEMENTS=${CMAKE_BINARY_DIR}/csound.entitlements
+                    -DALLOWED=ON
+                    -DALLOWLIST=ON
+                    -DHARDENED=${hardened}
+                    -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/jit-allowlist-${hardened}
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/jit_hardened_test.cmake)
+        endforeach()
+    endif()
 
     set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/test_properties.cmake")

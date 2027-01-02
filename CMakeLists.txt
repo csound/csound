@@ -228,6 +228,7 @@ endif()
 
 ### COMPILER OPTIMIZATION FLAGS
 option(USE_COMPILER_OPTIMIZATIONS "Use the default Csound compiler optimization flags" ON)
+option(USE_JIT "Compile UDOs and instruments to machine code with --enable-jit (experimental, arm64 or x86-64 with Linux or Windows, arm64 macOS, or WebAssembly for browsers)" OFF)
 option(USE_AVX2 "Require AVX2 instructions on x86-64 (no runtime CPU dispatch)" OFF)
 option(USE_APPLE_M1_BASELINE "On macOS arm64, tune for Apple M1 as the baseline CPU (-mcpu=apple-m1)" ON)
 ## USER OPTIONS ##
@@ -1578,6 +1579,85 @@ list(APPEND libcsound_static_SRCS
     Engine/symbtab.c)
 
 
+if(USE_JIT)
+    if(NOT USE_DOUBLE)
+        message(FATAL_ERROR "USE_JIT needs double precision")
+    endif()
+    set(JIT_DEFINITION -DUSE_JIT)
+    if(CMAKE_OSX_ARCHITECTURES)
+        set(jit_osx_archs ${CMAKE_OSX_ARCHITECTURES})
+    else()
+        set(jit_osx_archs ${CMAKE_SYSTEM_PROCESSOR})
+    endif()
+    if(APPLE AND NOT IOS AND "arm64" IN_LIST jit_osx_archs)
+        set(JIT_BACKEND arm64)
+        if(NOT jit_osx_archs STREQUAL "arm64")
+            # The other half of a universal build interprets.
+            set(JIT_DEFINITION "SHELL:-Xarch_arm64 -DUSE_JIT")
+        endif()
+        set(jit_backend_SRCS
+            Engine/jit/jit_arm64.c
+            Engine/jit/jit_arm64_voices.c)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+           CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64" AND
+           CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(JIT_BACKEND arm64)
+        set(jit_backend_SRCS
+            Engine/jit/jit_arm64.c
+            Engine/jit/jit_arm64_voices.c)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+           CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64" AND
+           CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(JIT_BACKEND x64)
+        set(jit_backend_SRCS
+            Engine/jit/jit_x64.c
+            Engine/jit/jit_x64_voices.c)
+    elseif(MSVC AND CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64")
+        set(JIT_BACKEND arm64)
+        set(jit_backend_SRCS
+            Engine/jit/jit_arm64.c
+            Engine/jit/jit_arm64_voices.c)
+    elseif(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
+           CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+        set(JIT_BACKEND x64)
+        set(jit_backend_SRCS
+            Engine/jit/jit_x64.c
+            Engine/jit/jit_x64_voices.c)
+    elseif(BUILD_WASI_BROWSER AND NOT BUILD_WASI_REALTIME)
+        # With threads, each would need its own copy of the code.
+        set(JIT_BACKEND wasm)
+        set(jit_backend_SRCS Engine/jit/jit_wasm.c)
+    else()
+        message(FATAL_ERROR
+            "USE_JIT needs arm64 macOS, arm64 or x86-64 with Linux or MSVC, or WebAssembly for browsers without threads")
+    endif()
+    if(NOT JIT_BACKEND STREQUAL "wasm")
+        list(APPEND jit_backend_SRCS Engine/jit/jit_mem.c)
+    endif()
+    set(jit_SRCS
+        ${jit_backend_SRCS}
+        Engine/jit/jit_c.c
+        Engine/jit/jit_ir.c
+        Engine/jit/jit_registers.c
+        Engine/jit/jit.c
+        Engine/jit/jit_voices.c
+        Engine/jit/jit_counts.c)
+    list(APPEND libcsound_SRCS ${jit_SRCS})
+    list(APPEND libcsound_static_SRCS ${jit_SRCS})
+    list(APPEND libcsound_CFLAGS ${JIT_DEFINITION})
+endif()
+
+# What the csound command is signed with. The hardened runtime stops the JIT
+# unless allow-jit is there. Builds without the JIT don't ask for it.
+if(APPLE AND NOT IOS)
+    set(CSOUND_JIT_ENTITLEMENT "")
+    if(USE_JIT)
+        set(CSOUND_JIT_ENTITLEMENT
+            "\n\t<key>com.apple.security.cs.allow-jit</key>\n\t<true/>")
+    endif()
+    configure_file(platform/osx/csound.entitlements.in csound.entitlements @ONLY)
+endif()
+
 # The private audio multiply/add kernel must round twice, never contract to FMA.
 # Scope these flags to the kernel, leaving the other arithmetic opcodes alone.
 # Non-CMake builds use its volatile fallback instead.
@@ -1841,6 +1921,12 @@ if((APPLE AND NOT IOS) OR (OSXCROSS_TARGET))
     list(APPEND libcsound_LIBS ${MATH_LIBRARY} dl ${ACCELERATE_LIBRARY})
     if(APPLE AND NOT IOS)
         set(CSOUND_PRIVATE_LIBS "${CSOUND_PRIVATE_LIBS} -lm -ldl ${ACCELERATE_LIBRARY}")
+    endif()
+    if(USE_JIT AND JIT_BACKEND STREQUAL "arm64")
+        # To ask whether the app may run code made at run time.
+        list(APPEND libcsound_LIBS "-framework Security" "-framework CoreFoundation")
+        set(CSOUND_PRIVATE_LIBS
+            "${CSOUND_PRIVATE_LIBS} -framework Security -framework CoreFoundation")
     endif()
 endif()
 
