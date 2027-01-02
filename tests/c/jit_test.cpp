@@ -22,6 +22,7 @@ extern "C" {
 #include <map>
 #include <memory>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -207,6 +208,22 @@ bool notSilent(const std::vector<uint64_t> &output) {
     for (size_t i = 0; i + 1 < output.size(); ++i)
         if (output[i] << 1) return true;
     return false;
+}
+
+// For a program that can have the clocks after each block, which don't count.
+bool notSilent(const Program &program, const std::vector<uint64_t> &output) {
+    const size_t samples = program.ksmps * program.channels;
+    for (size_t i = 0; i + 1 < output.size(); ++i)
+        if ((!program.clocks || i % (samples + 1) != samples) && output[i] << 1) return true;
+    return false;
+}
+
+TEST(Jit, ClocksAreNoSound) {
+    Program program;
+    program.ksmps = 2;
+    program.clocks = true;
+    EXPECT_FALSE(notSilent(program, {0, bits(-0.0), 6, 0, 0, 8, 0}));
+    EXPECT_TRUE(notSilent(program, {0, 0, 6, 0, bits(0.5), 8, 0}));
 }
 
 #if !defined(_WIN32) && !defined(__wasm__)
@@ -2680,7 +2697,7 @@ void checkInlined(Program program, Expect expect = INLINED, const char *name = "
                   bool viaC = true) {
     program.clocks = true;
     const auto expected = render(program, JIT_OFF);
-    EXPECT_TRUE(notSilent(expected)) << "the test proves nothing";
+    EXPECT_TRUE(notSilent(program, expected)) << "the test proves nothing";
     const auto check = [&](const char *how, const Program &run, bool viaC) {
         SCOPED_TRACE(how);
         int calls = 0;
@@ -3035,9 +3052,10 @@ TEST(JitInline, OpcodesInTheirBodyThatEndTheNoteAtOnce) {
              "opcode Deep,k,k\n kx xin\n ky Stop kx\n xout ky\nendop\n",
              "opcode Stop(kx:k):k\n ky:k = kx + 0.1\n if kx > 0.2 then\n  turnoff2 1, $MODE, 0\n endif\n xout ky\nendop\n"
              "opcode Deep(kx:k):k\n ky:k Stop kx\n xout ky\nendop\n"})
-        for (const char *mode : {"0", "2"})
+        for (const char *mode : {"0", "2"}) for (const char *options : {"", "-j2"})
             for (const char *rate : {"", "setksmps 1\n"}) {
                 Program program;
+                program.options = options; // with -j, only a note itself can end it at once
                 program.udo = std::string("gkSeen init 0\n#define MODE #") + mode + "#\n" + udos + "instr 1\n" + rate +
                               "k0 line -0.5, 0.05, 0.9\nk1 Deep k0\ngkSeen += 0.1\nk2 Stop k1*0.5\ngkSeen += 0.02\n"
                               "out a(k1 + k2)*0.1\ngkSeen = gkSeen*0.5 + k2\nendin\n"
@@ -3050,6 +3068,38 @@ TEST(JitInline, OpcodesInTheirBodyThatEndTheNoteAtOnce) {
                 if (testing::Test::HasFailure()) return;
             }
 }
+
+#ifndef __wasm__ // no threads
+// The same where another thread starts the notes: the rest of the block must not run.
+TEST(JitInline, NoteThatEndsInABodyInRealtime) {
+    std::set<cs_float> seen;
+    for (int mode : {int(JIT_OFF), int(JIT_ON), JIT_INLINING}) {
+        Engine cs = engine(mode, "--realtime");
+        ASSERT_EQ(0, csoundCompileOrc(cs.get(), "ksmps = 64\n0dbfs = 1\ngkAfter init 0\ngkEnded init 0\n"
+            "opcode Stop,k,k\n kx xin\n if kx > 70 then\n  turnoff2 1, 0, 0\n endif\n gkAfter += 1\n"
+            " ky portk kx, 0.01\n xout ky\nendop\n"
+            "opcode Deep,k,k\n kx xin\n ky Stop kx\n gkAfter += 100\n xout ky\nendop\n"
+            "instr 1\n setksmps 1\n k0 init 0\n k0 += 1\n gkEnded = (k0 > 70 ? 1 : 0)\n k1 Deep k0\n"
+            " gkAfter += 10000\n out a(k1)*0.01\nendin\n"
+            "instr 2\n chnset gkAfter, \"after\"\n chnset gkEnded, \"ended\"\nendin\n", 0));
+        if (mode == JIT_INLINING) {
+            ASSERT_NE(nullptr, jitCode(cs.get(), "1"));
+            EXPECT_NE(nullptr, jitCode(cs.get(), "1")->shapes[JIT_ONE_SAMPLE].inlined);
+        }
+        ASSERT_EQ(0, csoundStart(cs.get()));
+        csoundEventString(cs.get(), "i2 0 -1\ni1 0 -1\n", 0);
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (csoundGetControlChannel(cs.get(), "ended", nullptr) == 0 && std::chrono::steady_clock::now() < end) {
+            csoundPerformKsmps(cs.get());
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        for (int i = 0; i < 4; ++i) csoundPerformKsmps(cs.get());
+        EXPECT_EQ(1, csoundGetControlChannel(cs.get(), "ended", nullptr));
+        seen.insert(csoundGetControlChannel(cs.get(), "after", nullptr));
+    }
+    EXPECT_EQ(1u, seen.size());
+}
+#endif
 
 // A body that ends early still gives its caller what xout names, as it was before.
 TEST(JitInline, OldOutputsOfABodyThatEndedEarly) {
@@ -4972,7 +5022,8 @@ TEST(JitRates, UdoDefinedAgainWithAnotherRate) {
         for (const auto &bodies : {std::vector<std::string>{init, perf, init, loop, init, perf},
                                    {perf, init, perf, init, loop, perf}, {loop, init, init, perf, loop, init}}) {
             SCOPED_TRACE(std::string(call) + bodies[0]);
-            Program program{"gkSum init 0\n" + bodies[0] + wrap, body, "i1.1 0 -1 0.1\ni1.2 0 0.03 0.2\n"};
+            Program program{"gkSum init 0\n" + bodies[0] + wrap + "instr 2\n Rate p4\n out a(gkSum)\nendin\n",
+                            body, "i1.1 0 -1 0.1\ni1.2 0 0.03 0.2\n"};
             program.ksmps = 16;
             program.blocks = 120;
             program.step = [&](CSOUND *cs, int block) {

@@ -40,6 +40,8 @@ enum {
 /* How many places outside the instance one piece of code can use, and how many
    counters it can have. */
 enum { JIT_MAX_BASES = 48 };
+/* How many bodies can be inside each other, counting that of the caller. */
+enum { JIT_MAX_DEPTH = 8 };
 
 /* What compiled code needs from one run. Its layout is known to that code. */
 typedef struct {
@@ -61,12 +63,16 @@ typedef struct {
   /* For code with inlined UDOs that call opcodes. Only call is always set. */
   const struct jit_code *code;
   OPCODE_EXECUTION *execution; /* the current one */
+  int32_t depth;       /* how many scopes are in use */
   int64_t call;        /* the JIT_BASE of the innermost of them that is running,
                           or 0. Not 0 on return if the code left it. */
   /* For code with inlined UDOs, by JIT_BASE from 1 on. The first is lclbas.
      These and the counts are only set as far as the code needs them. */
   char *bases[JIT_MAX_BASES + 1];
   cs_float counts[JIT_MAX_BASES];
+  /* Of the bodies that are running, each around the next, as the interpreter has
+     them. What an opcode does to a note depends on being inside that note. */
+  OPCODE_EXECUTION scopes[JIT_MAX_DEPTH - 1];
 } JIT_FRAME;
 
 enum {

@@ -473,6 +473,9 @@ static void inline_calls(CSOUND *csound, JIT_TEMPLATE *jit) {
     jit->inlinedCode = jit_code_alloc(csound, &all, &jit->inlinedSize);
   csound->Free(csound, all.bytes);
   csound->Free(csound, all.functions);
+  if (dump && all.size > 0 && jit->inlinedCode == NULL)
+    csound->Message(csound, "JIT %s runs no inlined UDO calls: executable "
+                    "memory is not available\n", name);
   for (int32_t i = 0; i < JIT_SHAPES; i++) {
     if (jit->inlinedCode == NULL)
       free_inlined(csound, &jit->shapes[i]);
@@ -690,6 +693,7 @@ const JIT_CODE *jit_find_inlined(const JIT_CODE *code, JIT_FRAME *frame) {
   if (inlined->reaches) {
     frame->code = inlined;
     frame->execution = opcode_execution_current();
+    frame->depth = 0;
   }
   return inlined;
 }
@@ -710,8 +714,16 @@ static void enter_body(JIT_FRAME *frame, int64_t base) {
   ip->spout = caller->spout;
   ip->ksmps_offset = caller->ksmps_offset;
   ip->ksmps_no_end = caller->ksmps_no_end;
-  frame->execution->instrument = ip;
+  OPCODE_EXECUTION *scope = &frame->scopes[frame->depth++];
+  opcode_execution_enter(frame->csound, scope, OPCODE_PERF, ip, NULL);
+  frame->execution = scope;
   frame->call = base;
+}
+
+static void leave_scope(JIT_FRAME *frame) {
+  opcode_execution_leave(frame->execution);
+  frame->execution = frame->execution->outer;
+  frame->depth--;
 }
 
 /* And after it */
@@ -723,7 +735,7 @@ static void leave_body(JIT_FRAME *frame, int64_t base) {
     call->ip->ksmps_offset = 0;
     call->ip->ksmps_no_end = 0;
   }
-  frame->execution->instrument = call->h.insdshead;
+  leave_scope(frame);
   frame->call = frame->code->bases[base].from;
 }
 
@@ -768,7 +780,7 @@ int32_t jit_finish_bodies(JIT_FRAME *frame, int32_t status) {
     UOPCODE *call = call_of(frame, frame->call);
     error = user_opcode_finish(frame->csound, call,
                                frame->execution->instrument, error);
-    frame->execution->instrument = call->h.insdshead;
+    leave_scope(frame);
     frame->call = frame->code->bases[frame->call].from;
   }
   frame->error = error;

@@ -184,7 +184,7 @@ typedef struct {
   int32_t base;        /* where its own variables are */
   int32_t firstLabel;
   int32_t enters;      /* it is between JIR_ENTER and JIR_LEAVE */
-  const INSTRTXT *bodies[8]; /* the ones it is inside, by depth */
+  const INSTRTXT *bodies[JIT_MAX_DEPTH]; /* the ones it is inside, by depth */
   JIT_BASE *bases;     /* the first is not used */
   int32_t baseCount, baseSpace;
   int32_t counterCount;

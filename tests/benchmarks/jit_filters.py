@@ -324,15 +324,20 @@ JIT = ["--enable-jit"]
 
 def require(program, text, options, message):
     """Stop unless this message shows that the options do something. Csound only
-    warns about those it was built without, and then interprets."""
+    warns about those it was built without, and then interprets. It also does that
+    if there is no executable memory, which it finds after the message."""
     with tempfile.TemporaryDirectory() as folder:
         path = os.path.join(folder, "test.csd")
         with open(path, "w") as f:
             f.write(text)
         env = dict(os.environ, OPCODE7DIR64=os.path.dirname(program))
-        output = cpu_time([program, "-d", "-n", "--verbose=0x200", *options, path],
-                          env)[1].decode(errors="replace")
-    if not re.search(message, output):
+        code, output, _ = cpu_time(
+            [program, "-d", "-n", "--verbose=0x200", *options, path], env)
+    output = output.decode(errors="replace")
+    if code != 0:
+        sys.exit(output)
+    if (not re.search(message, output)
+            or re.search("JIT .*: executable memory is not available", output)):
         sys.exit(f"{program} compiles nothing with {' '.join(options)}. Is it built "
                  "with USE_JIT, and can it get executable memory?")
 
