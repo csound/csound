@@ -707,7 +707,7 @@ void instance_live_release(CSOUND *csound, INSDS *ip)
   instance_list_lock(csound);
   int32_t refs = ATOMIC_DECR(ip->async_ref_count);
   if (refs == 0 && ip->fdchp != NULL && !ATOMIC_GET8(ip->actflg) &&
-      !instance_has_async_refs(ip) &&
+      note_is_over(ip) && !instance_has_async_refs(ip) &&
       (ip->private_data == NULL || ip->private_data->prev_live == NULL)) {
     closeFiles = 1;
     ATOMIC_SET(ip->async_ref_count, 1);
@@ -974,10 +974,15 @@ void instance_outputs_cancel(CSOUND *csound, const INSDS *parent)
 void instance_outputs_cancel_dest(CSOUND *csound, const INSDS *parent,
                                   const INSTANCEREF *dest)
 {
-  if (dest == NULL || csound->pending_output_dests_cap == 0)
+  if (dest == NULL)
     return;
   instance_list_lock(csound);
-  uint32_t bucket = pointer_hash(dest, csound->pending_output_dests_cap);
+  uint32_t cap = csound->pending_output_dests_cap;
+  if (cap == 0) {
+    instance_list_unlock(csound);
+    return;
+  }
+  uint32_t bucket = pointer_hash(dest, cap);
   INSTANCE_OUTPUT *out = csound->pending_output_dests[bucket];
   while (out != NULL) {
     if (out->dest == dest) {
