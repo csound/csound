@@ -3,6 +3,7 @@
 #include "rendered_note.h"
 #include "gtest/gtest.h"
 #include <array>
+#include <cctype>
 #include <climits>
 #include <atomic>
 #include <chrono>
@@ -1794,6 +1795,278 @@ TEST(PublicationTests, ReferencesAreCopiedBesideTheirReplacement)
         running.store(false);
         render.join();
     }
+}
+
+// The numbers and names of a shared definition can be defined apart again.
+class SplitInstrumentTests : public ::testing::TestWithParam<const char *> {
+protected:
+    void SetUp() override
+    {
+        csound = csoundCreate(nullptr, nullptr);
+        ASSERT_NE(csound, nullptr);
+        csoundCreateMessageBuffer(csound, 0);
+        csoundSetOption(csound, "-n -m0 -d");
+        csoundSetOption(csound, GetParam());
+    }
+    void TearDown() override { csoundDestroy(csound); }
+    void start(const std::string &orc)
+    {
+        compile("sr=48000\nksmps=32\nnchnls=1\n0dbfs=1\n" + orc);
+        ASSERT_EQ(csoundStart(csound), CSOUND_SUCCESS);
+    }
+    void compile(const std::string &orc)
+    {
+        ASSERT_EQ(csoundCompileOrc(csound, orc.c_str(), 0), CSOUND_SUCCESS);
+    }
+    // --realtime starts and ends notes on another thread
+    template <typename Condition> bool performUntil(Condition condition)
+    {
+        const auto end = std::chrono::steady_clock::now() + 5s;
+        while (!condition()) {
+            if (csoundPerformKsmps(csound) != 0 ||
+                std::chrono::steady_clock::now() > end)
+                return false;
+            if (csound->oparms->realtime)
+                std::this_thread::sleep_for(100us);
+        }
+        return true;
+    }
+    static std::string body(const std::string &header, int value)
+    {
+        return "instr " + header + "\n chnset " + std::to_string(value) +
+            ", \"ran\"\nendin\n";
+    }
+    // Which body the event plays
+    int played(const std::string &event)
+    {
+        csoundSetControlChannel(csound, "ran", 0);
+        csoundEventString(csound, event.c_str(), 0);
+        EXPECT_TRUE(performUntil([&] { return channel("ran") != 0; })) << event;
+        return channel("ran");
+    }
+    int channel(const char *name)
+    {
+        return static_cast<int>(csoundGetControlChannel(csound, name, nullptr));
+    }
+    int number(std::string name)
+    {
+        return std::isdigit(name[0])
+            ? std::stoi(name) : csound->StringArg2Insno(csound, name.data(), 1);
+    }
+    std::pair<int, int> counts(const std::string &name)
+    {
+        const INSTRTXT *tp = csound->engineState.instrtxtp[number(name)];
+        return {PERF_ATOMIC_GET(tp->active), PERF_ATOMIC_GET(tp->pending_release)};
+    }
+
+    CSOUND *csound = nullptr;
+};
+
+INSTANTIATE_TEST_SUITE_P(Modes, SplitInstrumentTests,
+                         ::testing::Values("-j1", "-j4", "--realtime",
+                                           "--realtime -j4"));
+
+TEST_P(SplitInstrumentTests, NumbersPlayTheirOwnDefinitions)
+{
+    start(body("1, 2", 1));
+    compile(body("1", 11) + body("2", 12));
+    EXPECT_EQ(played("i1 0 0.01"), 11);
+    EXPECT_EQ(played("i2 0 0.01"), 12);
+    compile(body("1, 2", 3));
+    compile(body("2", 22) + body("1", 21));
+    EXPECT_EQ(played("i1 0 0.01"), 21);
+    EXPECT_EQ(played("i2 0 0.01"), 22);
+}
+
+TEST_P(SplitInstrumentTests, NamesAndReferencesPlayTheirOwnDefinitions)
+{
+    // instr 20 to 22 play what the references of the names hold
+    start(body("foo, bar, baz", 1) +
+          "instr 20\n schedule(foo, 0, 0.01)\nendin\n"
+          "instr 21\n schedule(bar, 0, 0.01)\nendin\n"
+          "instr 22\n schedule(baz, 0, 0.01)\nendin\n");
+    compile(body("foo", 11) + body("bar", 12));
+    EXPECT_EQ(played("i\"foo\" 0 0.01"), 11);
+    EXPECT_EQ(played("i\"bar\" 0 0.01"), 12);
+    EXPECT_EQ(played("i20 0 0.01"), 11);
+    EXPECT_EQ(played("i21 0 0.01"), 12);
+    // baz is not redefined, and follows the last that is
+    EXPECT_EQ(played("i\"baz\" 0 0.01"), 12);
+    EXPECT_EQ(played("i22 0 0.01"), 12);
+    for (const char *name : {"foo", "bar", "baz"}) {
+        const auto *record = static_cast<INSTRNAME *>(cs_hash_table_get(
+            csound, csound->engineState.instrumentNames,
+            const_cast<char *>(name)));
+        ASSERT_NE(record, nullptr);
+        EXPECT_EQ(record->ip, csound->engineState.instrtxtp[record->instno]);
+        const CS_VARIABLE *var = csoundFindVariableWithName(
+            csound, csound->engineState.varPool, name);
+        ASSERT_NE(var, nullptr);
+        const auto *ref = reinterpret_cast<INSTREF *>(&var->memBlock->value);
+        EXPECT_EQ(ref->instr, record->ip) << name;
+        EXPECT_EQ(ref->number, record->instno) << name;
+    }
+}
+
+// Any two of three numbers are defined apart; the other follows the last.
+TEST_P(SplitInstrumentTests, AnotherNumberFollowsTheLastDefinition)
+{
+    start(body("1, 2, 3", 1));
+    for (int other = 1; other <= 3; ++other) {
+        SCOPED_TRACE(other);
+        compile(body("1, 2, 3", 1));
+        std::string orc;
+        for (int i = 1; i <= 3; ++i)
+            if (i != other) orc += body(std::to_string(i), 10 + i);
+        compile(orc);
+        for (int i = 1; i <= 3; ++i)
+            EXPECT_EQ(played("i" + std::to_string(i) + " 0 0.01"),
+                      i != other ? 10 + i : other == 3 ? 12 : 13) << i;
+    }
+    // alone, it takes the numbers it shares with it
+    compile(body("1, 2, 3", 1));
+    compile(body("2", 5));
+    for (const char *event : {"i1 0 0.01", "i2 0 0.01", "i3 0 0.01"})
+        EXPECT_EQ(played(event), 5) << event;
+}
+
+// Notes count for their own number, whichever definition they were started by.
+TEST_P(SplitInstrumentTests, HeldNotesCountForTheirOwnNumber)
+{
+    using Counts = std::pair<int, int>;
+    for (const bool named : {false, true}) {
+        const std::vector<std::string> ids = named
+            ? std::vector<std::string>{"foo", "bar", "baz"}
+            : std::vector<std::string>{"1", "2", "3"};
+        const auto event = [&](int i, const std::string &rest,
+                               const std::string &tag = "") {
+            const std::string id = named ? "\"" + ids[i] + tag + "\""
+                                         : ids[i] + tag;
+            csoundEventString(csound, ("i" + id + rest).c_str(), 0);
+        };
+        const auto shared = "instr " + ids[0] + ", " + ids[1] + ", " + ids[2] +
+            "\n xtratim 0.5\nendin\n";
+        const auto total = [&] { return counts(ids[0]); };
+        const auto all = [&](Counts a, Counts b, Counts c) {
+            EXPECT_EQ(counts(ids[0]), a);
+            EXPECT_EQ(counts(ids[1]), b);
+            EXPECT_EQ(counts(ids[2]), c);
+        };
+        SCOPED_TRACE(ids[0]);
+        if (!named)
+            start(shared + "instr foo, bar, baz\n xtratim 0.5\nendin\n");
+        // a note in its release, and a held one of each of two definitions
+        event(0, " 0 0.001");
+        event(1, " 0 -1");
+        ASSERT_TRUE(performUntil([&] { return total() == Counts(2, 1); }));
+        if (!named) compile(shared);  // only a first compile shares names
+        event(1, " 0 20", ".1");  // not tied to the held one
+        event(2, " 0 20");
+        event(2, " 0 20");
+        ASSERT_TRUE(performUntil([&] { return total() == Counts(5, 1); }));
+        compile("instr " + ids[0] + "\nendin\ninstr " + ids[1] +
+                "\nendin\ninstr " + ids[2] + "\nendin\n");
+        all({1, 1}, {2, 0}, {2, 0});
+        // one that is held through a second redefinition stays with its number
+        compile("instr " + ids[1] + "\nendin\n");
+        all({1, 1}, {2, 0}, {2, 0});
+        for (const auto &id : ids)
+            csoundKillInstance(csound, number(id), nullptr, 0, 0, 0);
+        ASSERT_TRUE(performUntil([&] {
+            return counts(ids[0]).first + counts(ids[1]).first +
+                counts(ids[2]).first <= 0;
+        }));
+        all({0, 0}, {0, 0}, {0, 0});
+    }
+}
+
+// A limit counts the held notes of its own number only.
+TEST_P(SplitInstrumentTests, MaxallocIsInheritedAndCountsItsOwnNotes)
+{
+    start("maxalloc 1, 2\n" + body("1, 2", 1));
+    csoundEventString(csound, "i1 0 20\ni1 0 20", 0);
+    ASSERT_TRUE(performUntil([&] { return counts("1").first == 2; }));
+    compile(body("1", 11) + body("2", 12));
+    EXPECT_EQ(csound->engineState.instrtxtp[1]->maxalloc, 2);
+    EXPECT_EQ(csound->engineState.instrtxtp[2]->maxalloc, 2);
+    EXPECT_EQ(played("i2 0 20"), 12);
+    csoundEventString(csound, "i1 0 20\ni2 0 20\ni2 0 20", 0);
+    ASSERT_TRUE(performUntil([&] { return counts("2").first == 2; }));
+    for (int i = 0; i < 20; ++i)
+        ASSERT_EQ(csoundPerformKsmps(csound), 0);
+    EXPECT_EQ(counts("1").first, 2);
+    EXPECT_EQ(counts("2").first, 2);
+}
+
+// A note's own init can split its definition, and so can its subinstrument.
+TEST_P(SplitInstrumentTests, NotesInInitCountForTheirOwnNumber)
+{
+    start("instr 1, 2\n"
+          " if p1 == 1 then\n  subinstrinit 2\n"
+          "  iRes compilestr {{\n instr 1\n endin\n instr 2\n endin\n }}\n"
+          "  chnset 1, \"ran\"\n endif\nendin\n");
+    EXPECT_EQ(played("i1 0 0.1"), 1);
+    EXPECT_EQ(counts("1").first, 1);
+    EXPECT_EQ(counts("2").first, 1);
+    ASSERT_TRUE(performUntil([&] {
+        return counts("1").first + counts("2").first <= 0; }));
+    EXPECT_EQ(counts("1").first, 0);
+    EXPECT_EQ(counts("2").first, 0);
+}
+
+// Each split divides the counts beside the thread that ends the notes.
+TEST_P(SplitInstrumentTests, NotesStartAndEndBesideSplits)
+{
+    const auto release = [](const char *header) {
+        return std::string("instr ") + header + "\n xtratim 0.002\nendin\n";
+    };
+    start(release("1, 2, 3"));
+    std::atomic<bool> done{false};
+    std::thread compiler([&] {
+        for (int i = 0; i < 60; ++i) {
+            EXPECT_EQ(csoundCompileOrc(csound, release("1, 2, 3").c_str(), 0),
+                      CSOUND_SUCCESS);
+            EXPECT_EQ(csoundCompileOrc(csound,
+                          (release("1") + release("2")).c_str(), 0),
+                      CSOUND_SUCCESS);
+        }
+        done = true;
+    });
+    while (!done) {
+        csoundEventString(csound, "i1 0 0.002\ni2 0 0.003\ni3 0 0.001", 0);
+        if (csoundPerformKsmps(csound) != 0) break;
+    }
+    compiler.join();
+    ASSERT_TRUE(done);
+    compile(release("1") + release("2") + release("3"));
+    EXPECT_TRUE(performUntil([&] {
+        return (!csound->oparms->realtime || !alloc_queue_has_pending(csound)) &&
+            counts("1").first + counts("2").first + counts("3").first <= 0;
+    }));
+    for (const char *id : {"1", "2", "3"})
+        EXPECT_EQ(counts(id), std::make_pair(0, 0)) << id;
+    EXPECT_NE(csound->engineState.instrtxtp[1], csound->engineState.instrtxtp[2]);
+    EXPECT_NE(csound->engineState.instrtxtp[2], csound->engineState.instrtxtp[3]);
+}
+
+TEST_P(SplitInstrumentTests, RepeatedSplitsFreeTheirDefinitions)
+{
+    std::string statements;
+    for (int i = 0; i < 20; ++i)
+        statements += " k" + std::to_string(i + 1) + " = gkShared + 1\n";
+    const auto instr = [&](const char *header) {
+        return std::string("instr ") + header + "\n" + statements + "endin\n";
+    };
+    start("gkShared init 5\n" + instr("1, 2, 3") + instr("foo, bar"));
+    const auto split = [&] {
+        compile(instr("1, 2, 3") + instr("foo, bar"));
+        compile(instr("1") + instr("2") + instr("foo") + instr("bar"));
+    };
+    for (int i = 0; i < 4; ++i) split();
+    const size_t before = csound_tracked_block_count(csound);
+    for (int i = 0; i < 10; ++i) split();
+    // a compile keeps its instr 0 and a few blocks, not the statements
+    EXPECT_LT(csound_tracked_block_count(csound), before + 20 * 40);
 }
 
 TEST_F(AsyncMergeTests, FailedPlayReleasesItsDefinition)
