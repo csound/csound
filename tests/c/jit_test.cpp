@@ -4767,7 +4767,7 @@ TEST(JitAhead, MessagesComeFromTheMerge) {
 TEST(JitCounts, NotesAndDefinitionsComeAndGo) {
     Engine cs = engine(JIT_INLINING, "--realtime --verbose=0x200");
     ASSERT_EQ(0, csoundCompileOrc(cs.get(), "ksmps = 16\n0dbfs = 1\ninstr 30\n freeinactive\nendin\n", 0));
-    csoundEventString(cs.get(), "f 0 3600\n", 0);
+    csoundEventString(cs.get(), "f 0 1000000000\n", 0); // it gets through an hour in seconds
     ASSERT_EQ(0, csoundStart(cs.get()));
     std::atomic<bool> working{true};
     std::thread compiling([&] {
@@ -4783,11 +4783,13 @@ TEST(JitCounts, NotesAndDefinitionsComeAndGo) {
         }
         working = false;
     });
+    int ended = 0;
     while (working) {
-        EXPECT_EQ(0, csoundPerformKsmps(cs.get()));
+        ended |= csoundPerformKsmps(cs.get());
         messages(cs.get());
     }
     compiling.join();
+    EXPECT_EQ(0, ended);
     uint64_t alone = 0; // of the definitions that are freed again
     auto *state = static_cast<JIT_STATE *>(csoundQueryGlobalVariable(cs.get(), "__jit"));
     for (auto *counts = static_cast<const JIT_COUNTS *>(LOAD_LINK(state->counts)); counts;
