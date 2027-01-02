@@ -3373,6 +3373,38 @@ TEST(JitInline, WhatLaterInstrumentsNeedOfAUdo) {
     checkInlined(program, INLINED, "1", false);
 }
 
+TEST(JitInline, WhatAFailedNoteLeaves) {
+    // The first note fails right after it has set variables. The second uses its instance
+    // and reads them without having set them.
+    int count = 0;
+    for (const char *fails : {"kbad = kzero ^ kzero", "kbad = kv[kout]", "kv[kout] = 1", "kw[kzero][kout] = 1",
+                              "abad = av[kout]", "av[kout] = ain"})
+        for (const std::string &sets : {std::string("aleft = ain*3 + 0.25\n"),
+                                        std::string("aleft = ain*3 + 0.25\n aleft += 0.5\n kleft = kzero + 0.3\n")}) {
+            const std::string body = std::string(" kv[] init 2\n kw[][] init 2, 2\n av[] init 2\n kzero init 0\n"
+                                                 " kout init -5\n if kfail > 0 then\n  ") +
+                                     sets + "  " + fails + "\n  aleft = 0\n  kleft = 0\n endif\n";
+            const std::string old = "opcode Old,a,ak\n ain,kfail xin\n", sum = " xout aleft + kleft\nendop\n";
+            for (const std::string &udo :
+                 {std::string(), old + body + sum, old + " setksmps 1\n" + body + sum,
+                  old + body + " aleft = aleft + kleft\n xout aleft\nendop\n",
+                  "opcode Old(ain:a, kfail:k):a\n" + body + " ar:a = aleft + kleft\n xout ar\nendop\n",
+                  "opcode In,a,ak\n ain,kfail xin\n" + body + sum + old + " ax In ain, kfail\n xout ax*0.5\nendop\n"}) {
+                const int ksmps = count++ % 5 ? 32 : 1;
+                Program program{udo, "ain = 0.2\nkfail = p4\n" + (udo.empty() ? body + "ar = aleft + kleft\n"
+                                                                            : "ar Old ain, kfail\n") + "out ar + 0.1",
+                                "i1 0 0.002 1\ni1 0.01 0.004 0\n"};
+                program.ksmps = ksmps;
+                program.blocks = 1000 / ksmps;
+                SCOPED_TRACE(program.udo + program.body);
+                const auto expected = render(program, JIT_OFF);
+                EXPECT_TRUE(notSilent(expected));
+                for (int mode : {static_cast<int>(JIT_ON), JIT_INLINING}) expectSame(expected, render(program, mode));
+                if (testing::Test::HasFailure()) return;
+            }
+        }
+}
+
 TEST(JitInline, WhatInitReadsOfTheLastNote) {
     // A variable that nothing has set yet has what the last note with the same instance
     // left there. By copy, init gives that to a caller's variable that is not k-rate,

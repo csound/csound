@@ -1042,7 +1042,8 @@ between uses of a temporary that is only in a register, and it doesn't force
 other variables into memory. After an error the
 code goes back to the engine, which ends the note as it does in the interpreter.
 Audio operations that were put off to share a loop run before an array access
-if they write something that outlives the note, such as a global or an output.
+if they write a variable. Even a local one outlives the note: the next note that uses the
+same instance can read what this one left there.
 
 An audio element is a whole block, copied with its inactive samples as the opcode
 does. Writing a number to an audio element is still an opcode call.

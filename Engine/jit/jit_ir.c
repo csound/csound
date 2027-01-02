@@ -496,7 +496,6 @@ static int32_t argument_value(CSOUND *csound, JIR *ir, const ARG *arg,
                       var != NULL ? var->varName : "(p-field)");
     ir->values[value].names = name->count;
     ir->values[value].output = name->outside || name->initial;
-    ir->values[value].io = name->io && ir->depth == 0;
     ir->values[value].shared = shared;
     ir->values[value].global = arg->type == ARG_GLOBAL ? key : NULL;
     ir->values[value].local = ir->depth > 0 && !shared && !name->initial;
@@ -769,12 +768,13 @@ static int32_t exact_reciprocal(CSOUND *csound, JIR *ir, int32_t y) {
   return constant_value(csound, ir, FL(1.0) / ir->values[y].number);
 }
 
-/* An op that can fail can move ahead of pending audio ops, unless they write
-   what outlives the note. */
+/* An op that can fail can move ahead of pending audio ops if they only write
+   the compiler's temporaries. Variables outlive the note: the next one that uses
+   its instance can read them. */
 static void before_failure(CSOUND *csound, JIR *ir) {
   for (int32_t i = 0; i < ir->pendingCount; i++) {
     const JIR_VALUE *dst = &ir->values[ir->pending[i].dst];
-    if (dst->shared || dst->io || dst->output) {
+    if (dst->name[0] != '#' || dst->shared || dst->output) {
       flush_audio(csound, ir);
       return;
     }

@@ -112,7 +112,6 @@ typedef struct {
   int32_t base;
   int32_t leader;    /* the binding for that slot */
   int32_t names;     /* how often the body names it */
-  int32_t io;        /* xin or xout names it */
   cs_float number;
   const char *name;  /* borrowed, or NULL */
   int32_t first, last; /* op range, or -1 if no op names it */
