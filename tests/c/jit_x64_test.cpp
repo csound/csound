@@ -180,12 +180,17 @@ std::vector<Case> cases() {
         add(std::string("pop ") + r64[d], x64_pop(d));
         add(std::string("call ") + r64[d], x64_call(d));
     }
-    // the assembler counts from the start of the instruction
+    // Each counts from a label where it starts, as clang takes no "." here.
+    int labels = 0;
+    const auto jump = [&](const std::string &name, int distance, const X64_INSTR &code) {
+        const std::string label = "from" + std::to_string(labels++);
+        add(label + ": " + name + " " + label + (distance < 0 ? "" : "+") + std::to_string(distance),
+            code);
+    };
     for (int distance : {0x12345, -0x12345}) {
-        const std::string to = std::string(distance < 0 ? "" : "+") + std::to_string(distance);
-        add("jmp ." + to, x64_jmp(distance - 5));
+        jump("jmp", distance, x64_jmp(distance - 5));
         for (const auto &c : conditions)
-            add(std::string("j") + c.name + " ." + to, x64_jcc(c.number, distance - 6));
+            jump(std::string("j") + c.name, distance, x64_jcc(c.number, distance - 6));
     }
     add("ret", x64_ret());
     return all;
