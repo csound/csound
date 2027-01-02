@@ -30,9 +30,9 @@
 
 JIT_COUNTS *jit_counts_find(CSOUND *csound, const INSTRTXT *instr) {
   const JIT_STATE *state = csoundQueryGlobalVariable(csound, "__jit");
-  JIT_COUNTS *counts = state != NULL ? state->counts : NULL;
+  JIT_COUNTS *counts = state != NULL ? LOAD_LINK(state->counts) : NULL;
   while (counts != NULL && counts->instr != instr)
-    counts = counts->next;
+    counts = LOAD_LINK(counts->next);
   return counts;
 }
 
@@ -46,7 +46,7 @@ JIT_COUNTS *jit_counts_add(CSOUND *csound, const INSTRTXT *instr,
     JIT_COUNTS **end = &state->counts; /* print them in the order given */
     while (*end != NULL)
       end = &(*end)->next;
-    *end = counts;
+    PUBLISH(*end, counts); /* under --realtime, notes may be looking */
   }
   snprintf(counts->name, sizeof(counts->name), "%s", name);
   return counts;
