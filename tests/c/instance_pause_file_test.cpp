@@ -90,7 +90,7 @@ e
   csoundDestroy(csound);
   std::remove(csdPath.c_str());
 
-  EXPECT_DOUBLE_EQ(8.0, static_cast<double>(finalCycle)) << messages;
+  EXPECT_DOUBLE_EQ(8.0, static_cast<cs_double>(finalCycle)) << messages;
   EXPECT_EQ(std::string::npos, messages.find("write failure in dumpk"))
       << messages;
 
@@ -104,9 +104,9 @@ e
   ASSERT_EQ(8u, lines.size()) << messages;
   for (size_t i = 0; i < lines.size(); ++i) {
     std::istringstream ss(lines[i]);
-    double value = 0.0;
+    cs_double value = 0.0;
     ASSERT_TRUE(static_cast<bool>(ss >> value)) << lines[i];
-    EXPECT_DOUBLE_EQ(static_cast<double>(i + 1), value);
+    EXPECT_DOUBLE_EQ(static_cast<cs_double>(i + 1), value);
   }
 }
 
