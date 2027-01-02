@@ -16,6 +16,11 @@
     else if moduleKind == "command"
     then false
     else throw "csound.nix: moduleKind must be either 'command' or 'browser'";
+  # CMake refuses USE_JIT for the command, so don't build that without saying so.
+  enableJit =
+    if useJit && !browserHosted
+    then throw "csound.nix: useJit needs moduleKind = \"browser\""
+    else useJit;
   tools = [
     "atsa" "csbeats" "cvanal" "dnoise" "envext" "extract" "extractor"
     "het_export" "het_import" "hetro" "lpanal" "lpc_export" "lpc_import"
@@ -100,7 +105,7 @@ in
       ++ lib.optionals (!browserHosted) [
         "-DBUILD_SRC_CONV=ON"
       ]
-      ++ lib.optionals (browserHosted && useJit) [
+      ++ lib.optionals enableJit [
         "-DUSE_JIT=ON"
       ]
       ++ lib.optionals (gitHash != "") [
