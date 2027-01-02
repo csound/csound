@@ -330,8 +330,9 @@ void jit_voices_run(CSOUND *csound, INSDS **voices, int32_t count,
 void jit_voices_free(CSOUND *csound, JIT_TEMPLATE *jit);
 
 /* Count a note that is about to run by itself where it could have run with
-   others. Call only if messages are on, with DEBUG_OPTIMIZER. */
-void jit_count_alone(CSOUND *csound, INSDS *ip);
+   others. before is what the note before it is an instance of, or NULL. Call
+   only if messages are on, with DEBUG_OPTIMIZER. */
+void jit_count_alone(CSOUND *csound, INSDS *ip, const INSTRTXT *before);
 /* Print the counts, if there are any. */
 void jit_counts_print(CSOUND *csound);
 

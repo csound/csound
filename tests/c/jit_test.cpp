@@ -4762,6 +4762,41 @@ TEST(JitAhead, MessagesComeFromTheMerge) {
 }
 
 #ifndef __wasm__ // no threads
+// Another thread starts notes, merges and frees old definitions while the performance counts
+// notes. What this is for is running it under a thread sanitizer.
+TEST(JitCounts, NotesAndDefinitionsComeAndGo) {
+    Engine cs = engine(JIT_INLINING, "--realtime --verbose=0x200");
+    ASSERT_EQ(0, csoundCompileOrc(cs.get(), "ksmps = 16\n0dbfs = 1\ninstr 30\n freeinactive\nendin\n", 0));
+    csoundEventString(cs.get(), "f 0 3600\n", 0);
+    ASSERT_EQ(0, csoundStart(cs.get()));
+    std::atomic<bool> working{true};
+    std::thread compiling([&] {
+        for (int i = 0; i < 100; ++i) {
+            const std::string orc = "opcode Now,k,k\n kx xin\n xout kx + " + std::to_string(i) +
+                                    "\nendop\ninstr 20\n kx init 1\n kx Now kx*0.5\n out a(kx)\nendin\n";
+            EXPECT_EQ(0, csoundCompileOrc(cs.get(), orc.c_str(), 1));
+            for (int note = 0; note < 5; ++note) {
+                csoundEventString(cs.get(), "i 20 0 0.05\ni 20 0 0.1\n", 1);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            csoundEventString(cs.get(), "i 30 0 0.001\n", 1);
+        }
+        working = false;
+    });
+    while (working) {
+        EXPECT_EQ(0, csoundPerformKsmps(cs.get()));
+        messages(cs.get());
+    }
+    compiling.join();
+    uint64_t alone = 0; // of the definitions that are freed again
+    auto *state = static_cast<JIT_STATE *>(csoundQueryGlobalVariable(cs.get(), "__jit"));
+    for (auto *counts = static_cast<const JIT_COUNTS *>(LOAD_LINK(state->counts)); counts;
+         counts = static_cast<const JIT_COUNTS *>(LOAD_LINK(counts->next)))
+        if (!LOAD_LINK(counts->instr))
+            for (const uint64_t count : counts->alone) alone += count;
+    EXPECT_GT(alone, 0u);
+}
+
 // Redefines a UDO and what calls it on one thread while another performs. Every
 // other time, the UDO has something to do as its caller performs. No note starts
 // meanwhile, as it could find a definition that is not merged yet.

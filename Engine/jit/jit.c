@@ -849,7 +849,7 @@ void jit_free_template(CSOUND *csound, const INSTRTXT *instr) {
   JIT_STATE *state = jit_state(csound);
   JIT_COUNTS *counts = jit_counts_find(csound, instr);
   if (counts != NULL)
-    counts->instr = NULL;
+    PUBLISH(counts->instr, NULL);
   JIT_TEMPLATE *jit = jit_of(instr);
   if (jit == NULL || state == NULL)
     return;

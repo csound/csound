@@ -509,12 +509,17 @@ int32_t kperf(CSOUND *csound) {
     opcode_execution_enter(csound, &execution, OPCODE_PERF, NULL, NULL);
     cs_double time_end = (csound->ksmps + csound->icurTimeSamples) / csound->esr;
 
+#ifdef USE_JIT
+    const INSTRTXT *before = NULL; /* what the last note is an instance of */
+#endif
     while (ip != NULL) { /* for each instr active:  */
       INSDS *nxt = LOAD_LINK(ip->nxtact);
 #ifdef USE_JIT
+      const INSTRTXT *instr = ip->instr;
       INSDS *last = kperf_run_voices(csound, ip, &nxt, time_end, &execution);
       if (last == NULL && UNLIKELY(csoundGetDebug(csound) & DEBUG_OPTIMIZER))
-        jit_count_alone(csound, ip);
+        jit_count_alone(csound, ip, before);
+      before = instr;
       if (last != NULL)
         ip = last;
       else

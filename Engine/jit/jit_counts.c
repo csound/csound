@@ -31,7 +31,7 @@
 JIT_COUNTS *jit_counts_find(CSOUND *csound, const INSTRTXT *instr) {
   const JIT_STATE *state = csoundQueryGlobalVariable(csound, "__jit");
   JIT_COUNTS *counts = state != NULL ? LOAD_LINK(state->counts) : NULL;
-  while (counts != NULL && counts->instr != instr)
+  while (counts != NULL && LOAD_LINK(counts->instr) != instr)
     counts = LOAD_LINK(counts->next);
   return counts;
 }
@@ -65,15 +65,15 @@ void jit_list_add(char *list, size_t size, const char *text) {
   snprintf(list + used, size - used, "%s%s", used ? ", " : "", text);
 }
 
-void jit_count_alone(CSOUND *csound, INSDS *ip) {
-  const INSDS *next = LOAD_LINK(ip->nxtact), *before = LOAD_LINK(ip->prvact);
+void jit_count_alone(CSOUND *csound, INSDS *ip, const INSTRTXT *before) {
+  const INSDS *next = LOAD_LINK(ip->nxtact);
   JIT_COUNTS *counts = jit_counts_find(csound, ip->instr);
   if (counts == NULL || !note_render_begin(csound, ip, 0))
     return;
   counts->alone[jit_voices_why_alone(csound, ip)]++;
   note_render_end(csound, 0);
   counts->beside += (next != NULL && next->instr == ip->instr) ||
-                    (before != NULL && before->instr == ip->instr);
+                    before == ip->instr;
 }
 
 void jit_counts_print(CSOUND *csound) {
