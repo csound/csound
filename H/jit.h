@@ -132,6 +132,7 @@ typedef struct jit_code {
   int32_t loop;      /* it is a JIT_SAMPLE_LOOP */
   int32_t calls;     /* it calls opcodes */
   int32_t instructions; /* in fn */
+  int32_t work;      /* how many of its ops are arithmetic */
   int32_t arrays;    /* it has ops that can fail, as array ops can */
   int32_t bindingCount;
   JIT_BINDING *bindings;
@@ -226,6 +227,7 @@ struct jit_ahead; /* see jit_compile_ahead */
 typedef struct {
   int32_t mode;
   int32_t inlining; /* --enable-jit-udo-inline */
+  int32_t alwaysTogether; /* for tests: run notes together even if it is slower */
   uint64_t templates; /* how many there have been */
   uint64_t adopted;   /* how often the merge used what was compiled before it,
                          also where that is no code */

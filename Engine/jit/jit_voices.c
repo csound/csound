@@ -122,7 +122,7 @@ void jit_create(CSOUND *csound) {
 
 int32_t jit_is_builtin(CSOUND *csound, const OENTRY *entry) {
   const JIT_STATE *state = csoundQueryGlobalVariable(csound, "__jit");
-  const JIT_BUILTIN key = {entry->init, entry->perf};
+  const JIT_BUILTIN key = {entry->init, entry_perf(entry)};
   return state != NULL && state->builtins != NULL &&
          bsearch(&key, state->builtins, state->builtinCount,
                  sizeof(JIT_BUILTIN), compare_builtins) != NULL;
@@ -193,10 +193,10 @@ static REACH reach_of(CSOUND *csound, const TEXT *op) {
                          IR | IW | OBJW | VIEWW;
   if (udo_of(op) != NULL)
     return LOCAL_UDO;
-  if (entry->perf == NULL)
+  const SUBR perf = entry_perf(entry);
+  if (perf == NULL)
     return NOTHING;
-  if (entry->perf == (SUBR)kgoto || entry->perf == (SUBR)kcgoto ||
-      entry->perf == (SUBR)kngoto)
+  if (perf == (SUBR)kgoto || perf == (SUBR)kcgoto || perf == (SUBR)kngoto)
     return LOCAL;
   if (!jit_is_builtin(csound, entry))
     return OTHER;
@@ -299,24 +299,43 @@ static const JIT_CODE *voices_code(const JIT_TEMPLATE *jit) {
   return code != NULL && code->voices[0] != NULL ? code : NULL;
 }
 
+/* Running notes together costs time once a block, and saves some with each
+   arithmetic op in each sample. This is how many of these a block needs to gain
+   anything, as measured. Vector code gains less on x86-64, which has half as many
+   registers. */
+#if defined(__aarch64__) || defined(_M_ARM64)
+enum { LEAST_WORK = 48 };
+#else
+enum { LEAST_WORK = 200 };
+#endif
+
+static int32_t is_worthwhile(CSOUND *csound, const JIT_CODE *code) {
+  const JIT_STATE *state = csoundQueryGlobalVariable(csound, "__jit");
+  return state->alwaysTogether ||
+         (csound->ksmps > 1 &&
+          (uint64_t)code->work * csound->ksmps >= LEAST_WORK);
+}
+
 /* Whether the call can be bound to code for several voices. */
-static int32_t can_join(const PLACED_OP *op) {
+static int32_t can_join(CSOUND *csound, const PLACED_OP *op) {
   if (op->reach != LOCAL_UDO || op->spanned > 0)
     return 0;
   const INSTRTXT *body = udo_of(op->op)->ip;
   const JIT_TEMPLATE *jit = body != NULL ? jit_of(body) : NULL;
-  return jit != NULL && jit->local && voices_code(jit) != NULL;
+  const JIT_CODE *code = jit != NULL && jit->local ? voices_code(jit) : NULL;
+  return code != NULL && is_worthwhile(csound, code);
 }
 
 /* The number of opcodes up to and with the last call that notes can run
    together, or 0. */
-static int32_t shared_part(const PLACED_OP *ops, int32_t count) {
+static int32_t shared_part(CSOUND *csound, const PLACED_OP *ops,
+                           int32_t count) {
   int32_t last = 0;
   for (int32_t i = 0; i < count; i++) {
     if (ops[i].reach == OUTPUT ||
         (ops[i].reach != NOTHING && writes_global(ops[i].op)))
       break;
-    if (can_join(&ops[i]))
+    if (can_join(csound, &ops[i]))
       last = i + 1;
   }
   /* What one note writes in the rest, the next has already read. */
@@ -393,9 +412,9 @@ void jit_voices_plan(CSOUND *csound, JIT_TEMPLATE *jit) {
     return;
   }
   mark_branches(ops, count);
-  last = known ? shared_part(ops, count) : 0;
+  last = known ? shared_part(csound, ops, count) : 0;
   for (int32_t i = 0; i < count; i++) {
-    joins += i < last && can_join(&ops[i]);
+    joins += i < last && can_join(csound, &ops[i]);
     jit->localCallCount += ops[i].reach == LOCAL_UDO;
   }
   if (last > 0) {
@@ -409,7 +428,7 @@ void jit_voices_plan(CSOUND *csound, JIT_TEMPLATE *jit) {
         jit->localCalls[jit->localCallCount++] = ops[i].offset;
     int32_t done = 1;
     for (int32_t i = 0; done && i < last; i++) {
-      if (!can_join(&ops[i]))
+      if (!can_join(csound, &ops[i]))
         continue;
       done = compile_part(csound, jit, ops, from, i,
                           &jit->steps[step].code, &all);
@@ -462,13 +481,15 @@ void jit_voices_explain(CSOUND *csound, const INSTRTXT *instr,
       snprintf(text, sizeof(text), "%s is in a branch", name);
       jit_list_add(counts->why, size, text);
     }
-    if (!can_join(&ops[i]) && ops[i].spanned == 0) {
+    if (!can_join(csound, &ops[i]) && ops[i].spanned == 0) {
       const INSTRTXT *udo = udo_of(ops[i].op)->ip;
       const JIT_COUNTS *body = jit_counts_find(csound, udo);
       const char *why = "no code";
       const JIT_TEMPLATE *called = udo != NULL ? jit_of(udo) : NULL;
       if (called != NULL && !called->local && voices_code(called) != NULL)
         why = "its xin or xout has a global";
+      else if (called != NULL && voices_code(called) != NULL)
+        why = "too little work in each block";
       else if (body != NULL && body->code[0] != '\0')
         why = body->code;
       snprintf(text, sizeof(text), "%s cannot be shared (%s)", name, why);

@@ -346,7 +346,7 @@ static int32_t reads_at_init(const JIR *ir, const TEXT *op) {
   if (!strcmp(entry->opname, "xout"))
     udo = ir->instr->opcode_info;
   else if (udo == NULL)
-    return entry->init != NULL || entry->perf == NULL;
+    return entry->init != NULL || entry_perf(entry) == NULL;
   else if (udo->newStyle)
     return 1; /* its body can have the variable itself */
   /* these take what is k at init too if its type is K */
@@ -357,7 +357,7 @@ static int32_t reads_at_init(const JIR *ir, const TEXT *op) {
 /* Whether there can be inline code for this opcode that falls back on the
    opcode itself, which then finds the variables by its own pointers. */
 static int32_t can_fall_back(CSOUND *csound, const TEXT *op) {
-  const SUBR perf = op->oentry->perf;
+  const SUBR perf = entry_perf(op->oentry);
   return perf == (SUBR)array_get || perf == (SUBR)array_set ||
          perf == (SUBR)tablength || perf == (SUBR)ipow ||
          perf == (SUBR)apow || jit_sample_access(csound, op) != JIR_CALL;
@@ -871,6 +871,14 @@ static int32_t function_for(CSOUND *csound, SUBR perf, int32_t function) {
   return function;
 }
 
+/* Whether the thread that plays can take this constant for 0. It does that with
+   denormals if it ignores them, which the thread that compiles can't know. */
+static int32_t can_be_zero(cs_float number) {
+  uint64_t bits;
+  memcpy(&bits, &number, sizeof(bits));
+  return (bits >> 52 & 0x7ff) == 0;
+}
+
 /* A power is just that if it is not divided by a third argument. */
 static int32_t is_plain_power(const TEXT *op) {
   const ARG *norm;
@@ -882,12 +890,14 @@ static int32_t is_plain_power(const TEXT *op) {
   if (norm->type != ARG_CONSTANT)
     return 0;
   const cs_float number = ((const CS_VAR_MEM *)norm->argPtr)->value;
-  return number == FL(1.0) || number == FL(0.0); /* 0 stands for 1 */
+  const cs_float zero = FL(0.0);
+  return number == FL(1.0) || /* 0 stands for 1, but not what is close to it */
+         !memcmp(&number, &zero, sizeof(zero));
 }
 
 static int32_t is_never_zero(const JIR *ir, int32_t value) {
   return ir->values[value].kind == JIR_CONSTANT &&
-         ir->values[value].number != FL(0.0);
+         !can_be_zero(ir->values[value].number);
 }
 
 /* Count the op just emitted, which can fall back on its opcode. */
@@ -905,7 +915,7 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
   cs_float by;
   size_t i;
   for (i = 0; i < sizeof(kernels) / sizeof(kernels[0]); i++)
-    if (kernels[i].perf == op->oentry->perf)
+    if (kernels[i].perf == entry_perf(op->oentry))
       break;
   if (i == sizeof(kernels) / sizeof(kernels[0]))
     return 0;
@@ -1000,8 +1010,7 @@ static int32_t lower_inline(CSOUND *csound, JIR *ir, const TEXT *op,
     /* The interpreter warns when it divides by zero, but not for divka or /=. */
     if (code == JIR_DIV && kernels[i].perf != (SUBR)divka &&
         kernel != KERNEL_UPDATE &&
-        (ir->values[y].kind != JIR_CONSTANT ||
-         ir->values[y].number == FL(0.0)))
+        !is_never_zero(ir, y))
       emit(csound, ir, JIR_CHECK_DIVISOR, kernels[i].rate, -1, y, -1, -1);
     if (kernel == KERNEL_POWER && !is_never_zero(ir, x) &&
         !is_never_zero(ir, y)) {
@@ -1036,7 +1045,7 @@ static int32_t is_audio(const ARG *arg) {
    numbers or audio with one or two dimensions, and for lenarray. */
 static int32_t lower_array(CSOUND *csound, JIR *ir, const TEXT *op,
                            int32_t stateOffset) {
-  const SUBR perf = op->oentry->perf;
+  const SUBR perf = entry_perf(op->oentry);
   const int32_t get = perf == (SUBR)array_get, set = perf == (SUBR)array_set;
   const int32_t pointer = (int32_t)sizeof(cs_float *);
   const ARG *array = op->inArgs, *index, *value;
@@ -1190,7 +1199,7 @@ static int32_t lower_call(CSOUND *csound, JIR *ir, const TEXT *op,
        stateOffset);
   ir->calls++;
   jit_list_add(ir->called, sizeof(ir->called), op->oentry->opname);
-  if (op->oentry->perf == (SUBR)reinit)
+  if (entry_perf(op->oentry) == (SUBR)reinit)
     ir->reinit = 1;
   for (const ARG *arg = op->inArgs; arg != NULL; arg = arg->next) {
     if (arg->type != ARG_LABEL)
@@ -1306,7 +1315,7 @@ static int32_t first_opcode(const INSTRTXT *instr) {
 
 static int32_t is_kernel(const TEXT *op) {
   for (size_t i = 0; i < sizeof(kernels) / sizeof(kernels[0]); i++)
-    if (kernels[i].perf == op->oentry->perf)
+    if (kernels[i].perf == entry_perf(op->oentry))
       return 1;
   return 0;
 }
@@ -1325,7 +1334,7 @@ static int32_t can_jump(const TEXT *op) {
   for (const ARG *arg = op->inArgs; arg != NULL; arg = arg->next)
     if (arg->type == ARG_LABEL)
       return 1;
-  return op->oentry->perf == (SUBR)reinit;
+  return entry_perf(op->oentry) == (SUBR)reinit;
 }
 
 static int32_t is_skipped(const JIR_INLINING *inlining, const TEXT *op) {
@@ -1394,7 +1403,7 @@ static int32_t examine_body(CSOUND *csound, const JIR *ir,
       if (body->calls > JIT_MAX_BASES)
         return 0;
       body->runs = 1;
-    } else if (op->oentry->perf != NULL) {
+    } else if (entry_perf(op->oentry) != NULL) {
       if (!may_be_inline(csound, ir, op)) {
         if (can_jump(op))
           return 0;
@@ -2038,7 +2047,7 @@ static int32_t build(CSOUND *csound, JIR *ir, INSTRTXT *instr, int32_t shape,
       ir->byReference = 0; /* as udo_call_is_pass_by_ref has it */
     } else if (is_label(op)) {
       ir->labelCount++;
-    } else if (op->oentry->perf == (SUBR)reinit) {
+    } else if (entry_perf(op->oentry) == (SUBR)reinit) {
       ir->inlining = NULL; /* it can set up the calls anew */
     }
   }

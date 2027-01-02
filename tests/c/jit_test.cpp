@@ -67,8 +67,9 @@ Engine engine(int mode, const std::string &options = "") {
         const bool inlining = mode == JIT_INLINING;
         EXPECT_EQ(0, csoundSetOption(cs.get(), inlining ? "--enable-jit-udo-inline"
                                                         : "--enable-jit"));
-        *static_cast<int32_t *>(csoundQueryGlobalVariable(cs.get(), "__jit")) =
-            inlining ? JIT_ON : mode;
+        auto *state = static_cast<JIT_STATE *>(csoundQueryGlobalVariable(cs.get(), "__jit"));
+        state->mode = inlining ? JIT_ON : mode;
+        state->alwaysTogether = 1; // as these run little in small blocks
     }
     return cs;
 }
@@ -1304,6 +1305,49 @@ TEST(Jit, FractionsWhereDenormalsAreIgnored) {
         EXPECT_GT(jitBlocks, 0);
         EXPECT_EQ(results[0], results[1]);
     }
+}
+
+// A thread that ignores denormals takes these constants for 0, whatever the one that
+// compiled did.
+TEST(Jit, ConstantsThatAreDenormals) {
+    struct Case { const char *expression; bool warns, fails; };
+    for (const Case &c : {Case{"kx ^ 1e-310", false, true}, Case{"1e-310 ^ kx", false, true},
+                          Case{"pow(kx + 2, 3, 1e-310)", false, false},
+                          Case{"(kx + 2) / 1e-310", true, false}, Case{"(kx + 2) % 1e-310", false, false}})
+        for (const char *setting : {"setksmps 1", ""}) for (bool compiling : {false, true}) {
+            SCOPED_TRACE(std::string(c.expression) + ", " + setting + ", " + std::to_string(compiling));
+            const std::string orc = std::string("ksmps = 1\nopcode Test,k,k\n ") + setting +
+                "\n kx xin\n k1 = " + c.expression + "\n xout k1\nendop\ninstr 1\n kx init 0\n"
+                " k1 Test kx\n chnset k1, \"out\"\n chnset k(timeinstk()), \"ran\"\nendin\n";
+            std::string logs[2];
+            std::vector<uint64_t> results[2];
+            for (int mode : {JIT_OFF, JIT_ON}) {
+                Engine cs = engine(mode, "-m4");
+                {
+                    Denormals before(compiling);
+                    ASSERT_EQ(0, csoundCompileOrc(cs.get(), orc.c_str(), 0));
+                    csoundEventString(cs.get(), "i1 0 1\n", 0);
+                    ASSERT_EQ(0, csoundStart(cs.get()));
+                }
+                if (mode == JIT_ON) countBlocks(jitCode(cs.get(), "Test"));
+                messages(cs.get());
+                Denormals ignored(true);
+                for (int i = 0; i < 3; ++i) {
+                    csoundPerformKsmps(cs.get());
+                    for (const char *name : {"out", "ran"})
+                        results[mode == JIT_ON].push_back(
+                            bits(csoundGetControlChannel(cs.get(), name, nullptr)));
+                }
+                if (mode == JIT_ON && !c.fails) EXPECT_GT(jitBlocks, 0);
+                logs[mode == JIT_ON] = messages(cs.get());
+            }
+            EXPECT_EQ(results[0], results[1]);
+            EXPECT_EQ(logs[0], logs[1]);
+#if defined(ON_ARM64) || defined(__x86_64__) || defined(_M_X64)
+            EXPECT_EQ(c.fails, logs[0].find("NaN in pow") != std::string::npos) << logs[0];
+            EXPECT_EQ(c.warns, logs[0].find("ivision by zero") != std::string::npos) << logs[0];
+#endif
+        }
 }
 
 // In blocks, rounding shares the loop of the arithmetic around it.
@@ -4432,6 +4476,27 @@ TEST(JitVoices, ThreadsAndResets) {
     }
 }
 
+// Running notes together costs more than it saves if there is little to do in a block.
+TEST(JitVoices, OnlyWithEnoughWork) {
+    if (mostTogether == 1) GTEST_SKIP() << "notes run one at a time here";
+    const std::string tiny = "opcode Test,a,akk\n setksmps 1\n ain,kf,kq xin\n"
+                              " xout ain * 0.5\nendop\n";
+    struct Case { std::string udo; int ksmps; bool steps; };
+    for (const Case &c : {Case{tiny, 1, false}, Case{tiny, 2, false}, Case{tiny, 32, false},
+                          Case{svf, 1, false}, Case{svf, 2, false}, Case{svf, 64, true}})
+        for (bool always : {false, true}) {
+            SCOPED_TRACE(std::to_string(c.ksmps) + (c.udo == tiny ? ", tiny" : ", svf"));
+            Engine cs = engine(JIT_ON);
+            static_cast<JIT_STATE *>(csoundQueryGlobalVariable(cs.get(), "__jit"))->alwaysTogether = always;
+            ASSERT_EQ(0, csoundCompileOrc(cs.get(), ("sr = 48000\nksmps = " + std::to_string(c.ksmps) +
+                "\n0dbfs = 1\n" + c.udo + "instr 1\n a1 oscili 0.5, 330\n a1 Test a1, 0.2, 0.4\n"
+                " out a1\nendin\n").c_str(), 0));
+            ASSERT_EQ(0, csoundStart(cs.get()));
+            ASSERT_NE(nullptr, jitCode(cs.get(), "1"));
+            EXPECT_EQ(c.steps || always, jitCode(cs.get(), "1")->stepCount > 0);
+        }
+}
+
 // What --verbose=0x200 says at the end about notes that ran together.
 std::vector<std::string> countLines(const std::string &orchestra, const std::string &score,
                                     int blocks, const std::string &options = "",
@@ -4856,6 +4921,40 @@ TEST(JitAhead, CompilingWhilePerforming) {
         EXPECT_GT(state->adopted, 0u) << options;
         messages(cs.get());
     }
+}
+
+// Merges, all through the time that a long instrument compiles, change whether the UDO
+// performs that it calls. This is for ThreadSanitizer.
+TEST(JitAhead, MergingWhileCompilingCalls) {
+    using clock = std::chrono::steady_clock;
+    Engine cs = engine(JIT_ON);
+    const auto define = [&](bool performs) {
+        return csoundCompileOrc(cs.get(), performs
+            ? "opcode lateRate,i,i\n ix xin\n gkRate = gkRate + 1\n xout ix\nendop\n"
+            : "opcode lateRate,i,i\n ix xin\n xout ix + 1\nendop\n", 1);
+    };
+    ASSERT_EQ(0, csoundCompileOrc(cs.get(), "ksmps = 16\n0dbfs = 1\ngkRate init 0\n", 0));
+    ASSERT_EQ(0, define(true));
+    ASSERT_EQ(0, csoundStart(cs.get()));
+    csoundPerformKsmps(cs.get());
+    std::string orc = "instr 30\n kx init 0.25\n";
+    for (int i = 0; i < 300; ++i) orc += " iy lateRate p2\n kx += iy\n";
+    orc += " out a(kx)\nendin\n";
+    const auto compile = [&] { EXPECT_EQ(0, csoundCompileOrc(cs.get(), orc.c_str(), 1)); };
+    const auto start = clock::now();
+    compile();
+    const auto length = clock::now() - start;
+    csoundPerformKsmps(cs.get());
+    const int tries = 60;
+    for (int i = 0; i < tries; ++i) {
+        ASSERT_EQ(0, define(i % 2));
+        std::thread compiling(compile);
+        std::this_thread::sleep_for(length * i / tries);
+        csoundPerformKsmps(cs.get()); // merges the definition, if not more
+        compiling.join();
+        csoundPerformKsmps(cs.get());
+    }
+    EXPECT_GT(static_cast<JIT_STATE *>(csoundQueryGlobalVariable(cs.get(), "__jit"))->adopted, 0u);
 }
 #endif
 

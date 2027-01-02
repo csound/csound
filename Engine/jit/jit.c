@@ -124,6 +124,8 @@ static int32_t emit_shape(CSOUND *csound, JIR *ir, JIT_CODE *result,
   ir->bindings = NULL;
   ir->bases = NULL;
   result->instructions = code.instructions;
+  for (int32_t i = 0; i < ir->codeCount; i++)
+    result->work += ir->code[i].op >= JIR_ADD && ir->code[i].op <= JIR_NOT;
   return 1;
 }
 

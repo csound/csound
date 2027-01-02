@@ -676,6 +676,24 @@ over. If an opcode fails, its note leaves the group. Each note's UDOs are checke
 again for every block, since a UDO can be redefined. That includes whether the new one can
 write its inputs, as one that takes them by reference can.
 
+**When it is worth it.** Bringing notes together costs time once a block, and saves some with
+each arithmetic operation in each sample. In small blocks, or with a UDO that does little, it
+was slower than one note after the other. So a call is only shared if the UDO's arithmetic
+operations times `ksmps` are at least 48 on arm64 or 200 on x86-64, and never at a `ksmps` of 1.
+This is how much faster 16 notes ran together than one by one, on an M3 Pro and on an N100:
+
+| UDO | Operations | | `ksmps` 2 | 4 | 8 | 16 | 64 |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| `ain * 0.5` | 1 | arm64 | 0.92 | 0.96 | 0.98 | 0.98 | 1.00 |
+| | | x86-64 | 0.67 | 0.73 | 0.70 | 0.85 | 0.98 |
+| State-variable filter | 15 | arm64 | 0.90 | 1.02 | 1.15 | 1.26 | 1.34 |
+| | | x86-64 | 0.74 | 1.03 | 0.87 | 1.01 | 1.16 |
+| Ladder | 26 | arm64 | 1.11 | 1.25 | 1.50 | 1.64 | 1.75 |
+| | | x86-64 | 0.89 | 0.99 | 1.12 | 1.34 | 1.91 |
+
+These are times for the whole instrument, with an `oscili` and `out`. It is only an estimate:
+UDOs without feedback gain less than others with as much arithmetic.
+
 ### Batching at other block sizes
 
 This is a design, not something we have built. The measurements below argue against
