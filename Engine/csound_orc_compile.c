@@ -1927,75 +1927,95 @@ static void ensure_instrtxtp_capacity(CSOUND *csound, ENGINE_STATE *state,
   resize_instrtxtp(csound, state, maxinsno, state->maxopcno);
 }
 
-/* Once no number is left to an old definition, its notes count as the new
-   one's, and leave its count when they end. A UDO counts its own. */
+static int32_t has_number(const ENGINE_STATE *state,
+                          const INSTRTXT *definition) {
+  for (int32_t i = 0; i <= state->maxinsno; i++)
+    if (state->instrtxtp[i] == definition) return 1;
+  return 0;
+}
+
+/* The notes of a number count for the definition it has, and leave that count
+   when they end. They move with their number; the last one takes all that is
+   left. A UDO counts its own. */
 static void set_definition(CSOUND *csound, ENGINE_STATE *state, int32_t insno,
                            INSTRTXT *definition) {
   INSTR_TABLE_HOLD hold;
   INSTRTXT *old = state->instrtxtp[insno];
-  int32_t leaves = old != NULL && old != definition && old->opcode_info == NULL;
-  for (int32_t i = 0; leaves && i <= state->maxinsno; i++)
-    leaves = i == insno || state->instrtxtp[i] != old;
+  int32_t moves = old != NULL && old != definition && old->opcode_info == NULL;
   instr_table_lock(csound, &hold);
-  if (leaves) {
-    PERF_ATOMIC_ADD(definition->active, PERF_ATOMIC_GET(old->active));
-    PERF_ATOMIC_ADD(definition->pending_release,
-                    PERF_ATOMIC_GET(old->pending_release));
-    PERF_ATOMIC_SET(old->active, 0);
-    PERF_ATOMIC_SET(old->pending_release, 0);
-  }
   state->instrtxtp[insno] = definition;
+  if (moves) {
+    int32_t active = 0, releasing = 0;
+    if (has_number(state, old)) {
+      /* a held note can be one of a definition replaced before this one */
+      add_note_counts_locked(old, insno, &active, &releasing);
+      for (int32_t i = 0; i < csound->dead_instr_no; i++)
+        if (csound->dead_instr_pool[i] != NULL)
+          add_note_counts_locked(csound->dead_instr_pool[i], insno, &active,
+                                 &releasing);
+    } else {
+      active = PERF_ATOMIC_GET(old->active);
+      releasing = PERF_ATOMIC_GET(old->pending_release);
+    }
+    PERF_ATOMIC_ADD(definition->active, active);
+    PERF_ATOMIC_ADD(definition->pending_release, releasing);
+    PERF_ATOMIC_ADD(old->active, -active);
+    PERF_ATOMIC_ADD(old->pending_release, -releasing);
+  }
   instr_table_unlock(csound, &hold);
 }
 
 /* Point what is found by name, and the global instrument references, at the
-   definition that takes the place of old. */
+   definitions that took the place of old, each by its own number. */
 static void redirect_definition(CSOUND *csound, ENGINE_STATE *state,
-                                const INSTRTXT *old, INSTRTXT *definition) {
+                                const INSTRTXT *old) {
   CS_HASH_TABLE *names = state->instrumentNames;
   for (int32_t i = 0; names != NULL && i < names->table_size; i++) {
     for (CS_HASH_TABLE_ITEM *item = names->buckets[i]; item != NULL;
          item = item->next) {
       INSTRNAME *name = item->value;
-      if (name->ip == old) name->ip = definition;
+      if (name->ip == old) name->ip = state->instrtxtp[name->instno];
     }
   }
   for (CS_VARIABLE *var = state->varPool != NULL ? state->varPool->head : NULL;
        var != NULL; var = var->next) {
     if (var->varType == &CS_VAR_TYPE_INSTR && var->memBlock != NULL) {
       INSTREF *reference = (INSTREF *) &var->memBlock->value;
-      if (LOAD_LINK(reference->instr) == old)
-        PUBLISH(reference->instr, definition);
+      if (LOAD_LINK(reference->instr) == old) {
+        int32_t number = ATOMIC_GET(reference->number);
+        PUBLISH(reference->instr, number >= 0 && number <= state->maxinsno ?
+                                    state->instrtxtp[number] : NULL);
+      }
     }
   }
-  if (csoundGetDebug(csound) & DEBUG_COMPILER)
-    csoundMessage(csound, "%p takes the place of %p\n", definition, old);
 }
 
-/* Replace the definition in service at insno, under all its numbers, and free
-   it once no note needs it. One replaced by its name gets a new name record
-   from the caller. */
-static void replace_definition(CSOUND *csound, ENGINE_STATE *state,
-                               int32_t insno, INSTRTXT *definition,
-                               int32_t byName) {
-  INSTRTXT *old = state->instrtxtp[insno];
-  int32_t aliased = 0;
-  /* an earlier number of a new definition with several replaced them all */
-  if (old == definition) return;
-  for (int32_t i = 0; i <= state->maxinsno; i++) {
-    if (i != insno && state->instrtxtp[i] == old) {
-      if (csoundGetDebug(csound) & DEBUG_COMPILER)
-        csoundMessage(csound, "duplicate %d %d\n", i, insno);
-      set_definition(csound, state, i, definition);
-      aliased = 1;
-    }
+/* The numbers that share a definition with one that is redefined, and are not
+   redefined themselves, follow it: the last one, if there are several. */
+static void move_shared_numbers(CSOUND *csound, ENGINE_STATE *state,
+                                const ENGINE_STATE *added) {
+  int32_t last = added->maxinsno < state->maxinsno
+                   ? added->maxinsno : state->maxinsno;
+  for (int32_t i = last; i > 0; i--) {
+    INSTRTXT *old = state->instrtxtp[i];
+    if (added->instrtxtp[i] == NULL || old == NULL) continue;
+    for (int32_t j = 1; j <= state->maxinsno; j++)
+      if (state->instrtxtp[j] == old &&
+          (j > added->maxinsno || added->instrtxtp[j] == NULL))
+        set_definition(csound, state, j, added->instrtxtp[i]);
   }
+}
+
+/* Replace the definition in service at insno. Once it has no number left, free
+   it, or retire it until no note needs it. */
+static void replace_definition(CSOUND *csound, ENGINE_STATE *state,
+                               int32_t insno, INSTRTXT *definition) {
+  INSTRTXT *old = state->instrtxtp[insno];
+  if (old == definition) return;
   set_definition(csound, state, insno, definition);
-  /* instr 0 is freed elsewhere; the merge still connects the arguments of a
-     definition it added itself */
-  if (insno == 0 || ((COMPILED_INSTR *) old)->merging) return;
-  if (old->insname != NULL && (aliased || !byName))
-    redirect_definition(csound, state, old, definition);
+  /* instr 0 is freed elsewhere */
+  if (insno == 0 || has_number(state, old)) return;
+  if (old->insname != NULL) redirect_definition(csound, state, old);
   if (definition_in_use(csound, old))
     add_to_deadpool(csound, old);
   else {
@@ -2069,7 +2089,7 @@ static int32_t named_instr_alloc(CSOUND *csound, char *s, INSTRTXT *ip,
            which will be checked for active instances and freed when there are no
            further ones
         */
-        replace_definition(csound, engineState, oldNo, ip, 1);
+        replace_definition(csound, engineState, oldNo, ip);
       }
       csound->Free(csound, old_inm->name);
       csound->Free(csound, old_inm);
@@ -2250,7 +2270,7 @@ static void insert_instrtxt(CSOUND *csound, INSTRTXT *instrtxt,
          which will be checked for active instances and freed when there are no
          further ones
       */
-      replace_definition(csound, engineState, instrNum, instrtxt, 0);
+      replace_definition(csound, engineState, instrNum, instrtxt);
     }
   }
   set_definition(csound, engineState, instrNum, instrtxt);
@@ -2485,17 +2505,20 @@ typedef struct {
 typedef struct instrument_reference {
   INSTREF *destination;
   INSTRTXT *instrument;
+  char *name;
   struct instrument_reference *next;
 } INSTR_REFERENCE;
 
 static void stage_instr_reference(CSOUND *csound, ENGINE_STATE *state,
-                                  INSTREF *destination, INSTRTXT *instrument) {
+                                  INSTREF *destination, INSTRTXT *instrument,
+                                  const char *name) {
   INSTR_REFERENCE *reference = state->instrumentRefs;
   while (reference != NULL && reference->destination != destination)
     reference = reference->next;
   if (reference == NULL) {
     reference = csound->Calloc(csound, sizeof(*reference));
     reference->destination = destination;
+    reference->name = csoundStrdup(csound, name);
     reference->next = state->instrumentRefs;
     state->instrumentRefs = reference;
   }
@@ -2515,7 +2538,8 @@ static void bind_instr_variable(CSOUND *csound, ENGINE_STATE *state,
   if (variable == NULL) return;
   if (variable->varType == &CS_VAR_TYPE_INSTR) {
     stage_instr_reference(csound, state,
-                          (INSTREF *) &variable->memBlock->value, instrument);
+                          (INSTREF *) &variable->memBlock->value, instrument,
+                          name);
     return;
   }
   csound->Warning(csound,
@@ -2534,8 +2558,13 @@ static void finish_instr_references(CSOUND *csound, ENGINE_STATE *state,
   while (reference != NULL) {
     INSTR_REFERENCE *next = reference->next;
     if (publish) {
-      int32_t number = 0;
       ENGINE_STATE *live = &csound->engineState;
+      /* of the numbers of a shared definition, the name's own */
+      int32_t number =
+        (int32_t) named_instr_find_in_engine(csound, reference->name, live);
+      if (number <= 0 || number > live->maxinsno ||
+          live->instrtxtp[number] != reference->instrument)
+        number = 0;
       while (number <= live->maxinsno &&
              live->instrtxtp[number] != reference->instrument) number++;
       PUBLISH(reference->destination->instr, reference->instrument);
@@ -2545,6 +2574,7 @@ static void finish_instr_references(CSOUND *csound, ENGINE_STATE *state,
          number alone: it sees no retired template and no resized table. */
       ATOMIC_SET(reference->destination->number, number);
     }
+    csound->Free(csound, reference->name);
     csound->Free(csound, reference);
     reference = next;
   }
@@ -2575,9 +2605,7 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   if (current_state->instrtxtp[0] != NULL &&
       current_state->instrtxtp[0]->instance == NULL)
     instr0_wait(csound, current_state->instrtxtp[0]);
-  for (current = engineState->instxtanchor.nxtinstxt; current != NULL;
-       current = current->nxtinstxt)
-    ((COMPILED_INSTR *) current)->merging = 1;
+  move_shared_numbers(csound, current_state, engineState);
   /* merge opcodinfo */
   insert_instrtxt(csound, engineState->instrtxtp[0], 0, current_state, 1);
   csound->instr0 = engineState->instrtxtp[0];
@@ -2648,9 +2676,6 @@ static int32_t enginestate_merge(CSOUND *csound, ENGINE_STATE *engineState) {
   adopt_code(csound, engineState);
   jit_plan(csound, engineState->instxtanchor.nxtinstxt);
 #endif
-  for (current = engineState->instxtanchor.nxtinstxt; current != NULL;
-       current = current->nxtinstxt)
-    ((COMPILED_INSTR *) current)->merging = 0;
   /* now we need to patch up instr order */
   {
     INSTRTXT sentinel;

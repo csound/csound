@@ -134,6 +134,9 @@ extern "C" {
   INSDS *allocate_or_take_instance(CSOUND *, INSTRTXT *, int32_t);
   void recycle_inactive_instance(CSOUND *, INSDS *);
   void link_live_instance(CSOUND *, INSDS *);
+  void count_note(CSOUND *, INSDS *);
+  void add_note_counts_locked(const INSTRTXT *, int32_t insno,
+                              int32_t *active, int32_t *releasing);
   INSDS *find_held_instance(CSOUND *, const INSTRTXT *, int32_t insno,
                             cs_float p1, int32_t *defer);
   int32_t instance_has_async_refs(const INSDS *);

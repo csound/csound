@@ -214,6 +214,7 @@ struct insds_private {
   int32_t end_linked;    /* in the csound->frstoff chain */
   int32_t ready;         /* renders again once a turnoff leaves it on */
   volatile long over;    /* counts no more, but may still be in the chain */
+  int32_t counted;       /* among the active notes, under the instance lock */
   int32_t has_reinit;
   REINIT_EVENT *snapshot;
   INSTANCE_STRINGS *current_strings;
@@ -614,6 +615,31 @@ static INSTRTXT *counting_definition_locked(CSOUND *csound, const INSDS *ip)
       csound->engineState.instrtxtp[ip->insno] != NULL)
     tp = csound->engineState.instrtxtp[ip->insno];
   return tp;
+}
+
+/* A note starts to count, until uncount_note(). */
+void count_note(CSOUND *csound, INSDS *ip)
+{
+  INSTRTXT *counting;
+  instance_list_lock(csound);
+  counting = counting_definition_locked(csound, ip);
+  PERF_ATOMIC_ADD(counting->active, 1);
+  PERF_ATOMIC_ADD(counting->instcnt, 1);
+  ip->private_data->counted = 1;
+  instance_list_unlock(csound);
+}
+
+/* Add what the notes of a definition count for one of its numbers: what
+   uncount_note() will take away. */
+void add_note_counts_locked(const INSTRTXT *tp, int32_t insno,
+                            int32_t *active, int32_t *releasing)
+{
+  for (const INSDS *ip = tp->instance; ip != NULL; ip = ip->nxtinstance) {
+    if (ip->insno == insno && ip->private_data->counted) {
+      (*active)++;
+      *releasing += ip->xtratim > 0 && ip->relesing;
+    }
+  }
 }
 
 static int32_t instance_is_reclaimable_locked(const CSOUND *csound,
@@ -3113,8 +3139,7 @@ static int32_t insert_note(CSOUND *csound, int32_t insno, EVTBLK *newevtp,
                                    "it is being turned off\n"), insno);
     }
     /* Add an active instrument */
-    PERF_ATOMIC_ADD(tp->active, 1);
-    PERF_ATOMIC_ADD(tp->instcnt, 1);
+    count_note(csound, ip);
     if (csound->oparms->numThreads > 1) {
       PERF_ATOMIC_ADD(csound->dag_changed, 1);
     }
@@ -3366,8 +3391,6 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
 
     }
   }
-  PERF_ATOMIC_ADD(tp->active, 1);
-  PERF_ATOMIC_ADD(tp->instcnt, 1);
   if (csound->oparms->numThreads > 1) {
     PERF_ATOMIC_ADD(csound->dag_changed, 1);
   }
@@ -3395,8 +3418,6 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
     ip = take_inactive_instance(csound, tp);
   }
   if (UNLIKELY(ip == NULL)) {
-    PERF_ATOMIC_ADD(tp->active, -1);
-    PERF_ATOMIC_ADD(tp->instcnt, -1);
     release_cpu_power(csound, tp);
     return csound->InitError(csound,
                              Str("could not allocate instrument %d\n"), insno);
@@ -3405,13 +3426,12 @@ int32_t insert_midi(CSOUND *csound, int32_t insno, MCHNBLK *chn, MEVENT *mep)
   ip->insno = (int16) insno;
   /* A MIDI note-off can arrive as soon as the instance is published below. */
   if (UNLIKELY(instance_init_begin(csound, ip) != CSOUND_SUCCESS)) {
-    PERF_ATOMIC_ADD(tp->active, -1);
-    PERF_ATOMIC_ADD(tp->instcnt, -1);
     release_cpu_power(csound, tp);
     return csound->InitError(csound,
                              Str("cannot initialize instrument %d while "
                                  "it is being turned off\n"), insno);
   }
+  count_note(csound, ip);
 
   if (UNLIKELY(csoundGetDebug(csound) & DEBUG_RUNTIME))
     csound->Message(csound, "Now %d active instr %d\n", PERF_ATOMIC_GET(tp->active), insno);
@@ -3899,8 +3919,10 @@ static void uncount_note(CSOUND *csound, INSDS *ip)
         PERF_ATOMIC_ADD(counting->pending_release, -1);
       load = counting->cpuload;
     }
-    if (ip->private_data != NULL)
+    if (ip->private_data != NULL) {
+      ip->private_data->counted = 0;
       ATOMIC_SET(ip->private_data->over, 1);
+    }
   }
   instance_list_unlock(csound);
   subtract_cpu_power(csound, load);

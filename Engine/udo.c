@@ -4005,8 +4005,7 @@ static int32_t subinstrset_(CSOUND *csound, SUBINST *p, int32_t instno, int32_t 
                                instno);
     p->ip->insno = (int16) instno;
     p->ip->actflg++;                  /*    and mark the instr active */
-    PERF_ATOMIC_ADD(csound->engineState.instrtxtp[instno]->active, 1);
-    PERF_ATOMIC_ADD(csound->engineState.instrtxtp[instno]->instcnt, 1);
+    count_note(csound, p->ip);
     p->ip->p1.value = (cs_float) instno;
     /* VL 21-10-16: iobufs are not used here and
        are causing trouble elsewhere. Commenting
