@@ -14,6 +14,7 @@ from the opcode is shown.
 import argparse
 import array
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -321,8 +322,28 @@ def audio(program, text, jit):
 JIT = ["--enable-jit"]
 
 
+def require(program, text, options, message):
+    """Stop unless this message shows that the options do something. Csound only
+    warns about those it was built without, and then interprets."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "test.csd")
+        with open(path, "w") as f:
+            f.write(text)
+        env = dict(os.environ, OPCODE7DIR64=os.path.dirname(program))
+        output = cpu_time([program, "-d", "-n", "--verbose=0x200", *options, path],
+                          env)[1].decode(errors="replace")
+    if not re.search(message, output):
+        sys.exit(f"{program} compiles nothing with {' '.join(options)}. Is it built "
+                 "with USE_JIT, and can it get executable memory?")
+
+
 def check(programs, name):
     opcode, call, udo, exact, loop_call, loop = FILTERS[name]
+    for program in programs:
+        require(program, csd(udo, call, 1, 1, KSMPS), JIT,
+                r"JIT (?!instr)\w+ compiled for sample loop")
+        require(program, csd(loop, loop_call, 1, 1, KSMPS), JIT,
+                r"JIT (?!instr)\w+ compiled for any block")
     # The opcode's work for each block is the same with blocks of one sample.
     for style, line, text, port, ksmps in (
             ("setksmps 1", call, udo, exact, 1),

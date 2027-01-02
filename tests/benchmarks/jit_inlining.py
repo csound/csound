@@ -11,7 +11,7 @@ without the piece. Before that, the output must be equal in all modes.
 import argparse
 import sys
 
-from jit_filters import KSMPS, SR, audio, csd, run
+from jit_filters import KSMPS, SR, audio, csd, require, run
 
 STAGES = 10
 
@@ -262,6 +262,8 @@ def main():
              ("by hand, JIT", 1, jit)]
 
     for name, texts in PIECES.items():
+        require(args.csound, csd(texts[0], CALL, 1, 1, KSMPS), inline,
+                r"JIT .* inlined [1-9]\d* UDO calls")
         reference = audio(args.csound, csd(texts[0], CALL, 3, 1, KSMPS), [])
         if max(map(abs, reference)) == 0:
             sys.exit(f"{name} is silent, which proves nothing")
