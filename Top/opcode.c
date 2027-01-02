@@ -267,14 +267,16 @@ static int opcode_cmp_func(const void *a, const void *b) {
   return 0;
 }
 
-/**
- * Gets an alphabetically sorted list of all opcodes.
- * Should be called after externals are loaded by csoundCompile().
- * Returns the number of opcodes, or a negative error code on failure.
- * Make sure to call csoundDisposeOpcodeList() when done with the list.
- */
+static int32_t opcode_name_listed(const char *opname, int32_t synthetic) {
+  if (opname == NULL || opname[0] == '\0')
+    return 0;
+  if (isalpha((unsigned char) opname[0]))
+    return 1;
+  return synthetic && opname[0] == '#' && opname[1] == '#';
+}
 
- int32_t csoundNewOpcodeList(CSOUND *csound, opcodeListEntry **lstp) {
+static int32_t new_opcode_list(CSOUND *csound, opcodeListEntry **lstp,
+                               int32_t synthetic) {
   void *lst = NULL;
   OENTRY *ep;
   char *s;
@@ -294,9 +296,8 @@ static int opcode_cmp_func(const void *a, const void *b) {
     temp = items->value;
     while (temp != NULL) {
       ep = temp->value;
-      if (ep->opname != NULL && ep->opname[0] != '\0' &&
-          isalpha(ep->opname[0]) && ep->outypes != NULL &&
-          ep->intypes != NULL) {
+      if (opcode_name_listed(ep->opname, synthetic) &&
+          ep->outypes != NULL && ep->intypes != NULL) {
         cnt++;
 #ifdef JPFF
         if (strchr(ep->intypes, 'x'))
@@ -335,9 +336,8 @@ static int opcode_cmp_func(const void *a, const void *b) {
     while (temp != NULL) {
       ep = temp->value;
 
-      if (ep->opname != NULL && ep->opname[0] != '\0' &&
-          isalpha(ep->opname[0]) && ep->outypes != NULL &&
-          ep->intypes != NULL) {
+      if (opcode_name_listed(ep->opname, synthetic) &&
+          ep->outypes != NULL && ep->intypes != NULL) {
         for (i = 0; ep->opname[i] != '\0' && ep->opname[i] != '.'; i++)
           s[i] = ep->opname[i];
         s[i++] = '\0';
@@ -356,6 +356,8 @@ static int opcode_cmp_func(const void *a, const void *b) {
         ((opcodeListEntry *)lst)[cnt].flags = ep->flags;
         ((opcodeListEntry *)lst)[cnt].deprecated =
           ep->deprecated ? ep->deprecated : ((ep->flags & _QQ) ? 1 : 0);
+        ((opcodeListEntry *)lst)[cnt].callbacks =
+          (ep->init ? 1 : 0) | (ep->perf ? 2 : 0) | (ep->deinit ? 4 : 0);
         cnt++;
       }
       temp = temp->next;
@@ -367,6 +369,7 @@ static int opcode_cmp_func(const void *a, const void *b) {
   ((opcodeListEntry *)lst)[cnt].intypes = NULL;
   ((opcodeListEntry *)lst)[cnt].flags = 0;
   ((opcodeListEntry *)lst)[cnt].deprecated = 0;
+  ((opcodeListEntry *)lst)[cnt].callbacks = 0;
 
   cs_cons_free(csound, head);
   live_tables_unlock(csound, state);
@@ -376,6 +379,17 @@ static int opcode_cmp_func(const void *a, const void *b) {
 
   /* return the number of opcodes */
   return cnt;
+}
+
+/**
+ * Gets an alphabetically sorted list of all opcodes.
+ * Should be called after externals are loaded by csoundCompile().
+ * Returns the number of opcodes, or a negative error code on failure.
+ * Make sure to call csoundDisposeOpcodeList() when done with the list.
+ */
+
+ int32_t csoundNewOpcodeList(CSOUND *csound, opcodeListEntry **lstp) {
+  return new_opcode_list(csound, lstp, 0);
 }
 
  void csoundDisposeOpcodeList(CSOUND *csound, opcodeListEntry *lst) {
@@ -388,8 +402,12 @@ void list_opcodes(CSOUND *csound, int32_t level) {
   int32_t j, k;
   int32_t cnt, len = 0, xlen = 0;
   int32_t count = 0;
+  int32_t show_callbacks = (level & 2) != 0;
+  int32_t show_synthetic = (level & 4) != 0;
+  int32_t show_variants = show_callbacks || show_synthetic ||
+                          (level & 1) != 0;
 
-  cnt = csoundNewOpcodeList(csound, &lst);
+  cnt = new_opcode_list(csound, &lst, show_synthetic);
   if (UNLIKELY(cnt <= 0)) {
     csound->ErrorMsg(csound, Str("Error creating opcode list"));
     csoundDisposeOpcodeList(csound, lst);
@@ -399,10 +417,10 @@ void list_opcodes(CSOUND *csound, int32_t level) {
   for (j = 0, k = -1; j < cnt; j++) {
 
     //continue;
-    if ((level & 1) == 0) { /* Print in 4 columns */
+    if (!show_variants) { /* Print in 4 columns */
       if (j > 0 && strcmp(lst[j - 1].opname, lst[j].opname) == 0)
         continue;
-      if ((level & 2) == 0 && ((lst[j].flags & _QQ) != 0 || lst[j].deprecated)) {
+      if ((lst[j].flags & _QQ) != 0 || lst[j].deprecated) {
         // printf("dropping %s\n", lst[j].opname);
         continue;
       }
@@ -421,7 +439,7 @@ void list_opcodes(CSOUND *csound, int32_t level) {
       len = (int32_t)strlen(lst[j].opname) + xlen;
     } else {
       char *ans = lst[j].outypes, *arg = lst[j].intypes;
-      if ((level & 2) == 0 &&  ((lst[j].flags & _QQ) != 0 || lst[j].deprecated)) {
+      if ((lst[j].flags & _QQ) != 0 || lst[j].deprecated) {
         // printf("dropping %s\n", lst[j].opname);
         continue;
       }
@@ -441,7 +459,26 @@ void list_opcodes(CSOUND *csound, int32_t level) {
       len = (len < 11 ? len : 11);
       xlen = 0;
       csound->Message(csound, "%s", sp + (len + 8));
-      csound->Message(csound, "%s\n", arg);
+      csound->Message(csound, "%s", arg);
+      if (show_callbacks) {
+        char cbs[4];
+        int32_t ncb = 0;
+        if (lst[j].callbacks & 1)
+          cbs[ncb++] = 'i';
+        if (lst[j].callbacks & 2)
+          cbs[ncb++] = 'k';
+        if (lst[j].callbacks & 4)
+          cbs[ncb++] = 'd';
+        cbs[ncb] = '\0';
+        if (ncb > 0) {
+          len = (int32_t)strlen(arg);
+          if (len > 11)
+            len = 11;
+          csound->Message(csound, "%s", sp + (len + 8));
+          csound->Message(csound, "%s", cbs);
+        }
+      }
+      csound->Message(csound, "\n");
     }
     count++;
   }
