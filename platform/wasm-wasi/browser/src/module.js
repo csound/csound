@@ -18,7 +18,7 @@ import { WASI } from "./filesystem/wasi";
 import { createSystem } from "./filesystem/system.js";
 import { bufferMessageText } from "./utils/message-stream.js";
 import { decoder, uint2String } from "./utils/text-encoders.js";
-import { createJitHost } from "./utils/jit-host.js";
+import { copyFunctionsForPlugin, createJitHost } from "./utils/jit-host.js";
 import { createMonotonicClock } from "./utils/wasi-threads-imports.js";
 import { getBinaryHeaderData as parseBinaryHeaderData } from "./utils/wasm-dylink.js";
 import { Inflate } from "./zlib/inflate.js";
@@ -345,12 +345,13 @@ export default async function loadWasm({ wasmDataURI, withPlugins = [], messageP
   options["env"]["csoundLoadExternals"] = csoundLoadExternals;
   options["env"]["csoundWasiJsMonotonicTime"] = hostMonotonicNow;
   // Only a build with USE_JIT imports these.
+  const jitPlaces = new Set();
   Object.assign(
     options["env"],
     createJitHost(memory, () => pluginRuntime.table, () => {
       // Plugins must not take the places of compiled code.
       sharedTableEnd = Math.max(sharedTableEnd, pluginRuntime.table.length);
-    }),
+    }, jitPlaces),
   );
   options["env"]["csoundWasiJsSystem"] = createSystem(wasi, (log) =>
     messagePort.post({ log }),
@@ -534,12 +535,7 @@ export default async function loadWasm({ wasmDataURI, withPlugins = [], messageP
           16,
         );
         pluginTable = new WebAssembly.Table({ initial: isolatedInitial, element: "anyfunc" });
-        for (let tableIndex = 0; tableIndex < pluginRuntime.table.length; tableIndex += 1) {
-          const tableFn = pluginRuntime.table.get(tableIndex);
-          if (tableFn) {
-            pluginTable.set(tableIndex, tableFn);
-          }
-        }
+        copyFunctionsForPlugin(pluginRuntime.table, pluginTable, jitPlaces);
       } else {
         if (tableGrowth > 0) {
           pluginRuntime.table.grow(tableGrowth);

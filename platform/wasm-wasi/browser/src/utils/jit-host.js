@@ -14,13 +14,31 @@
  */
 
 /**
+ * Copies Csound's functions into the table of a plugin that has one of its own, but
+ * not compiled code. Only Csound calls that, and a copy would keep it from being
+ * collected after Csound has freed it.
+ * @param {!WebAssembly.Table} from
+ * @param {!WebAssembly.Table} to
+ * @param {!Set<number>} places the ones of compiled code
+ */
+export function copyFunctionsForPlugin(from, to, places) {
+  for (let index = 0; index < from.length; index += 1) {
+    const fn = from.get(index);
+    if (fn && !places.has(index)) {
+      to.set(index, fn);
+    }
+  }
+}
+
+/**
  * The imports with which Csound's JIT compiler turns modules that it has written
  * into functions. See Engine/jit/jit_wasm.c.
  * @param {!WebAssembly.Memory} memory
  * @param {function(): !WebAssembly.Table} getTable Csound's function table
  * @param {function(): void} grown called when the table has grown
+ * @param {!Set<number>=} places where compiled code is in the table, kept up to date
  */
-export function createJitHost(memory, getTable, grown) {
+export function createJitHost(memory, getTable, grown, places = new Set()) {
   // Places in the table that were given back, by how many there are together
   const free = new Map();
 
@@ -28,6 +46,7 @@ export function createJitHost(memory, getTable, grown) {
     const table = getTable();
     for (let index = first; index < first + count; index += 1) {
       table.set(index, null);
+      places.delete(index);
     }
     if (!free.has(count)) free.set(count, []);
     free.get(count).push(first);
@@ -45,8 +64,8 @@ export function createJitHost(memory, getTable, grown) {
           new Uint8Array(memory.buffer, bytes >>> 0, size >>> 0).slice(),
         );
         const table = getTable();
-        const places = free.get(count);
-        first = places && places.pop();
+        const unused = free.get(count);
+        first = unused && unused.pop();
         if (first === undefined) {
           first = table.grow(count);
           grown();
@@ -56,6 +75,9 @@ export function createJitHost(memory, getTable, grown) {
         new WebAssembly.Instance(code, {
           "env": { "memory": memory, "table": table, "first": first },
         });
+        for (let index = first; index < first + count; index += 1) {
+          places.add(index);
+        }
         return first;
       } catch (error) {
         console.warn("Csound's JIT compiler could not load its code:", error);

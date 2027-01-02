@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createJitHost } from "../../src/utils/jit-host.js";
+import { copyFunctionsForPlugin, createJitHost } from "../../src/utils/jit-host.js";
 
 // Two functions that return 10 and 20, laid out as Engine/jit/jit_wasm.c does it.
 const code = new Uint8Array([
@@ -19,10 +19,12 @@ describe("JIT host", () => {
     const memory = new WebAssembly.Memory({ initial: 1 });
     const table = new WebAssembly.Table({ initial: 5, element: "anyfunc" });
     let grown = 0;
-    const host = createJitHost(memory, () => table, () => { grown += 1; });
+    const places = new Set();
+    const host = createJitHost(memory, () => table, () => { grown += 1; }, places);
     new Uint8Array(memory.buffer).set(code, 64);
     return {
       table,
+      places,
       load: (size = code.length, count = 2) => host.csoundWasiJsJitLoad(64, size, count),
       free: host.csoundWasiJsJitFree,
       grown: () => grown,
@@ -66,5 +68,20 @@ describe("JIT host", () => {
     assert.equal(table.length, 5);
     assert.equal(grown(), 0);
     assert.equal(load(), 5);
+  });
+
+  it("keeps compiled code out of the tables of plugins", () => {
+    const { table, places, load, free } = prepare();
+    const first = load();
+    const second = load();
+    table.set(1, table.get(first)); // stands for one of Csound's own functions
+    free(first, 2);
+    table.set(first, table.get(1)); // and so does this, in a place that is free again
+    const copy = new WebAssembly.Table({ initial: table.length, element: "anyfunc" });
+    copyFunctionsForPlugin(table, copy, places);
+    assert.equal(copy.get(1)(), 10);
+    assert.equal(copy.get(first)(), 10);
+    assert.equal(copy.get(second), null);
+    assert.equal(copy.get(second + 1), null);
   });
 });
